@@ -3793,6 +3793,10 @@ function addWindow(screen: ViewScreen, el: HTMLElement, windowId?: string, cente
 
 const CLIENT_TITLEBAR_HEIGHT = 38;
 
+/** 普通窗口的默认尺寸（逻辑 px）：客户端给出几何前的占位，也是没有尺寸记忆时的恢复值 */
+const DEFAULT_WINDOW_WIDTH = 800;
+const DEFAULT_WINDOW_HEIGHT = 600;
+
 /**
  * 图像过渡：盒动画之外的独立驱动。
  * 等待客户端提交目标尺寸的 buffer 后，再按 ghost/content 各自 alpha 做交叉淡化。
@@ -3873,6 +3877,8 @@ type ClientWindowFrame = {
     image?: ClientImageTransition;
     /** 最大化/全屏前的位置：退出时回到这里，不重新居中 */
     restorePosition?: { left: number; top: number };
+    /** 最大化/全屏前的内容尺寸（逻辑 px）：退出时恢复到这里 */
+    restoreSize?: { width: number; height: number };
 };
 
 const clientWindowFrames = new Map<WinHandle, ClientWindowFrame>();
@@ -4507,18 +4513,46 @@ function currentFrameTargetPosition(frame: ClientWindowFrame) {
 }
 
 /**
- * 进入最大化/全屏前记下位置，恢复时不用再猜。
- * 只记用户摆过的窗口（已暂停居中）；仍自动居中的窗口恢复后继续交给居中管理器，
- * 避免用旧的左上角把恢复出来的新尺寸放偏。
+ * 进入最大化/全屏前记下尺寸和位置，恢复时不用再猜。
+ * 尺寸总记（窗口稳定后）；位置只记用户摆过的窗口（已暂停居中），
+ * 仍自动居中的窗口恢复后继续交给居中管理器，避免用旧的左上角把恢复出来的新尺寸放偏。
  */
-function rememberFramePosition(frame: ClientWindowFrame) {
-    // 启动动画里的位置不代表用户意图；等窗口稳定后再次最大化时再记
-    if (frame.pending || frame.launching || frame.boxGear || !windowCenterManager.isPaused(frame.handle)) {
+function rememberFrameRestoreState(frame: ClientWindowFrame, info: WindowInfo) {
+    // 启动动画里的位置/尺寸不代表用户意图；等窗口稳定后再次最大化时再记
+    if (frame.pending || frame.launching || frame.boxGear) {
         frame.restorePosition = undefined;
+        frame.restoreSize = undefined;
         return;
     }
-    const position = currentFrameTargetPosition(frame);
-    if (position) frame.restorePosition = position;
+    frame.restoreSize = currentFrameLogicalSize(frame, info);
+    frame.restorePosition = windowCenterManager.isPaused(frame.handle) ? currentFrameTargetPosition(frame) : undefined;
+}
+
+/**
+ * 当前窗口的内容逻辑尺寸。桌面对最大化的恢复会先改 `appliedState`，
+ * 客户端可能还没提交；没有已应用尺寸时退回客户端几何或外框/缩放。
+ */
+function currentFrameLogicalSize(frame: ClientWindowFrame, info: WindowInfo) {
+    const applied = appliedState.get(frame.handle);
+    const scale = info.scale || applied?.scale || 1;
+    const width = applied?.w || info.rect.w || Math.round(frame.surfaceWidth / scale);
+    const height = applied?.h || info.rect.h || Math.round(frame.surfaceHeight / scale);
+    return { width: Math.max(1, width), height: Math.max(1, height) };
+}
+
+/** 取出记忆的恢复尺寸；没有记忆时用默认窗口尺寸 */
+function takeRestoreSize(frame: ClientWindowFrame) {
+    const saved = frame.restoreSize;
+    frame.restoreSize = undefined;
+    return saved ?? { width: DEFAULT_WINDOW_WIDTH, height: DEFAULT_WINDOW_HEIGHT };
+}
+
+/** 退出最大化/全屏：按记忆尺寸恢复布局，再按记忆位置或居中摆放 */
+function restoreClientFrame(frame: ClientWindowFrame, info: WindowInfo) {
+    const size = takeRestoreSize(frame);
+    setClientFrameLayout(frame, size.width * info.scale, size.height * info.scale);
+    restoreFramePosition(frame);
+    return size;
 }
 
 /**
@@ -6024,8 +6058,8 @@ function launchTargetLocalRect(state: PendingLaunch): LaunchRect {
 /** 没有客户端几何的普通窗口先用和启动动画一样的默认尺寸占位 */
 function prepareWindowSizeFallback(frame: ClientWindowFrame, info: WindowInfo) {
     const scale = info.scale || screenManager.getScale() || 1;
-    frame.surfaceWidth = Math.max(1, Math.round((info.rect.w || 800) * scale));
-    frame.surfaceHeight = Math.max(1, Math.round((info.rect.h || 600) * scale));
+    frame.surfaceWidth = Math.max(1, Math.round((info.rect.w || DEFAULT_WINDOW_WIDTH) * scale));
+    frame.surfaceHeight = Math.max(1, Math.round((info.rect.h || DEFAULT_WINDOW_HEIGHT) * scale));
     applyFrameSurfaceSize(frame);
 }
 
@@ -6035,8 +6069,8 @@ function prepareWindowSizeFallback(frame: ClientWindowFrame, info: WindowInfo) {
  */
 function prepareLaunchWindowSize(state: PendingLaunch, frame: ClientWindowFrame, info: WindowInfo) {
     const scale = info.scale || screenManager.getScale() || 1;
-    frame.surfaceWidth = Math.max(1, Math.round((info.rect.w || 800) * scale));
-    frame.surfaceHeight = Math.max(1, Math.round((info.rect.h || 600) * scale));
+    frame.surfaceWidth = Math.max(1, Math.round((info.rect.w || DEFAULT_WINDOW_WIDTH) * scale));
+    frame.surfaceHeight = Math.max(1, Math.round((info.rect.h || DEFAULT_WINDOW_HEIGHT) * scale));
     applyFrameSurfaceSize(frame);
     state.windowWidth = frame.surfaceWidth;
     state.windowHeight = frame.surfaceHeight + titlebarPx(frame);
@@ -6172,8 +6206,8 @@ function launchApp(req: AppLaunchRequest) {
         catchProgress: 0,
         flightSize: { width: rect.width, height: rect.height },
         currentRect: rect,
-        targetWidth: 800 * scale,
-        targetHeight: 600 * scale,
+        targetWidth: DEFAULT_WINDOW_WIDTH * scale,
+        targetHeight: DEFAULT_WINDOW_HEIGHT * scale,
         replacing: false,
         revealed: false,
         claimed: false,
@@ -7621,7 +7655,7 @@ server.server.on("window.created", (info) => {
     server.server.notify(
         "window.setBox",
         wid,
-        parent === undefined ? { width: 800, height: 600 } : { width: 0, height: 0 },
+        parent === undefined ? { width: DEFAULT_WINDOW_WIDTH, height: DEFAULT_WINDOW_HEIGHT } : { width: 0, height: 0 },
     );
     // 启动认领的窗口等启动收尾时再聚焦：创建时客户端还没初始化完，激活会被丢掉
     if (screen && !pending) viewData.focusWin(wid);
@@ -7755,8 +7789,8 @@ server.server.on("window.changed", (info) => {
     if (applied.fullscreen !== info.states.fullscreen) {
         applied.fullscreen = info.states.fullscreen;
         if (info.states.fullscreen) {
-            // 从普通窗口进全屏才记位置；从最大化进入全屏时沿用最大化前记下的位置
-            if (frame && !applied.maximized) rememberFramePosition(frame);
+            // 从普通窗口进全屏才记尺寸和位置；从最大化进入全屏时沿用最大化前记下的值
+            if (frame && !applied.maximized) rememberFrameRestoreState(frame, info);
             // 屏幕轴还在移动也要立刻开始隐藏工具栏；先置位，
             // 换屏过程里的 render 会先跑一次 sync，不能让它先播放显示动画
             fullscreenChromeEntering = true;
@@ -7774,13 +7808,10 @@ server.server.on("window.changed", (info) => {
         lastFullscreenBox.delete(info.handle);
         resumeCenteringForFullscreen(info.handle);
         if (!info.states.maximized) {
-            const width = 800;
-            const height = 600;
-            if (frame) {
-                setClientFrameLayout(frame, width * info.scale, height * info.scale);
-                restoreFramePosition(frame);
-            }
-            server.server.notify("window.unfullscreen", info.handle, { width, height });
+            const size = frame
+                ? restoreClientFrame(frame, info)
+                : { width: DEFAULT_WINDOW_WIDTH, height: DEFAULT_WINDOW_HEIGHT };
+            server.server.notify("window.unfullscreen", info.handle, size);
         } else {
             const available = availableStageSize();
             const contentHeight = Math.max(1, available.height - (frame ? decoratedTitlebarPx(frame) : 0));
@@ -7835,7 +7866,7 @@ server.server.on("window.changed", (info) => {
         if (info.states.fullscreen) return;
         if (!frame) return;
         if (info.states.maximized) {
-            if (!wasMaximized) rememberFramePosition(frame);
+            if (!wasMaximized) rememberFrameRestoreState(frame, info);
             // 最大化按最底层算，被上层盖住才换屏
             viewData.sendWinToBottom(info.handle);
             if (maximizeCoveredByOthers(info.handle)) viewData.moveWindowToNewScreen(info.handle);
@@ -7848,12 +7879,9 @@ server.server.on("window.changed", (info) => {
                 height: Math.max(1, Math.floor(contentHeight / info.scale)),
             });
         } else {
-            // 恢复尺寸是 surface 逻辑尺寸；DOM 按输出缩放放大
-            const width = 800;
-            const height = 600;
-            setClientFrameLayout(frame, width * info.scale, height * info.scale);
-            restoreFramePosition(frame);
-            server.server.notify("window.unmaximize", info.handle, { width, height });
+            // 恢复尺寸是内容逻辑尺寸；DOM 按输出缩放放大
+            const size = restoreClientFrame(frame, info);
+            server.server.notify("window.unmaximize", info.handle, size);
         }
     }
 
@@ -12357,7 +12385,7 @@ function toggleMaximizeWindow(winid = viewData.focusHandle) {
 
     syncClientFrameMaximized(frame, maximized);
     if (maximized) {
-        rememberFramePosition(frame);
+        rememberFrameRestoreState(frame, info);
         // 桌面命令不会回 window.changed；最大化按最底层算，被上层盖住才换屏
         viewData.sendWinToBottom(winid);
         if (maximizeCoveredByOthers(winid)) viewData.moveWindowToNewScreen(winid);
@@ -12376,17 +12404,14 @@ function toggleMaximizeWindow(winid = viewData.focusHandle) {
             height: Math.max(1, Math.floor(contentHeight / info.scale)),
         });
     } else {
-        const width = 800;
-        const height = 600;
-        setClientFrameLayout(frame, width * info.scale, height * info.scale);
-        restoreFramePosition(frame);
+        const size = restoreClientFrame(frame, info);
         if (applied) {
             applied.maximized = false;
-            applied.w = width;
-            applied.h = height;
+            applied.w = size.width;
+            applied.h = size.height;
             applied.scale = info.scale;
         }
-        server.server.notify("window.unmaximize", winid, { width, height });
+        server.server.notify("window.unmaximize", winid, size);
     }
 }
 
@@ -12400,8 +12425,8 @@ function toggleFullscreen(winid = viewData.focusHandle) {
     const frame = clientWindowFrames.get(winid);
 
     if (next) {
-        // 从普通窗口进全屏才记位置；从最大化进全屏时沿用最大化前记下的位置
-        if (frame && !info.states.maximized) rememberFramePosition(frame);
+        // 从普通窗口进全屏才记尺寸和位置；从最大化进全屏时沿用最大化前记下的值
+        if (frame && !info.states.maximized) rememberFrameRestoreState(frame, info);
         // 先把全屏状态发给 server，再换屏：换屏里的 render 会按全屏状态直接开始隐藏工具栏
         const out = fullOutputSize();
         fullscreenChromeEntering = true;
@@ -12423,7 +12448,9 @@ function toggleFullscreen(winid = viewData.focusHandle) {
         return;
     }
 
-    server.server.notify("window.unfullscreen", winid, { width: 800, height: 600 });
+    // 恢复后的尺寸：没有记忆时用默认窗口尺寸
+    const restoreSize = frame?.restoreSize ?? { width: DEFAULT_WINDOW_WIDTH, height: DEFAULT_WINDOW_HEIGHT };
+    server.server.notify("window.unfullscreen", winid, restoreSize);
     lastFullscreenBox.delete(winid);
     resumeCenteringForFullscreen(winid);
     // 先恢复工具栏和 stage 尺寸，再按恢复后的可用区铺窗口（最大化要看 inset 后的尺寸）
@@ -12447,8 +12474,7 @@ function toggleFullscreen(winid = viewData.focusHandle) {
                 height: Math.max(1, Math.floor(contentHeight / info.scale)),
             });
         } else {
-            setClientFrameLayout(frame, 800 * info.scale, 600 * info.scale);
-            restoreFramePosition(frame);
+            restoreClientFrame(frame, info);
         }
     }
 }

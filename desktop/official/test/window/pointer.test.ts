@@ -241,8 +241,8 @@ describe("鼠标窗口操作", () => {
         expect(closed.screens[1].launchpad).toBe(true);
     });
 
-    run("最大化按钮按可用区铺满，恢复回 800×600", { timeout: 30000 }, async () => {
-        const win = await launchDecorated("pointer-i");
+    run("最大化按钮按可用区铺满，恢复回进入前的尺寸", { timeout: 30000 }, async () => {
+        const win = await launchDecorated("pointer-i", 520, 380);
 
         await clickControl(win.handle, "maximize");
         const maximized = await waitState(desktop, (next) => {
@@ -263,12 +263,11 @@ describe("鼠标窗口操作", () => {
             return win?.maximized === false && !win.resizing;
         });
         const rect = windowByAppid(restored, "pointer-i")?.rect;
-        // 没被用户摆过：恢复后仍由居中管理器按 800×600 居中
+        // 没被用户摆过：恢复后仍由居中管理器按进入前的尺寸居中
         expect(rect?.x).toBe(Math.round(restored.available.x + (restored.available.width - (rect?.w ?? 0)) / 2));
         expect(rect?.y).toBe(Math.round(restored.available.y + (restored.available.height - (rect?.h ?? 0)) / 2));
-        expect(Math.abs((rect?.w ?? 0) - 800)).toBeLessThanOrEqual(2);
-        expect(rect?.h ?? 0).toBeGreaterThan(600);
-        expect(rect?.h ?? 0).toBeLessThan(660);
+        expect(Math.abs((rect?.w ?? 0) - 520)).toBeLessThanOrEqual(2);
+        expect(Math.abs((rect?.h ?? 0) - (380 + 38))).toBeLessThanOrEqual(2);
     });
 
     run("最大化和全屏退出后回到进入前的位置", { timeout: 40000 }, async () => {
@@ -277,7 +276,7 @@ describe("鼠标窗口操作", () => {
         const beforeDrag = windowByAppid(await state(desktop), "pointer-pos")?.rect;
         const from = await titlebarPoint(desktop, win.handle);
         // 拖到非居中位置：用户摆过的窗口在最大化/全屏后应回到这里
-        // （留出恢复成 800×600 后的高度，避免贴边时被夹到可用区内）
+        // （留出恢复后的高度，避免贴边时被夹到可用区内）
         await drag(desktop, from, { x: from.x - 140, y: from.y - 180 });
         const moved = await waitState(desktop, (next) => {
             const current = windowByAppid(next, "pointer-pos")?.rect;
@@ -299,6 +298,8 @@ describe("鼠标窗口操作", () => {
         const restoredRect = windowByAppid(restored, "pointer-pos")?.rect;
         expect(restoredRect?.x, "最大化恢复应回到拖动后的位置").toBe(placed.x);
         expect(restoredRect?.y, "最大化恢复应回到拖动后的位置").toBe(placed.y);
+        expect(restoredRect?.w, "最大化恢复应回到进入前的尺寸").toBe(placed.w);
+        expect(restoredRect?.h, "最大化恢复应回到进入前的尺寸").toBe(placed.h);
 
         await desktop.evaluate(`__mydeTest.toggleFullscreen(${JSON.stringify(win.handle)})`);
         await waitState(desktop, (next) => {
@@ -313,6 +314,8 @@ describe("鼠标窗口操作", () => {
         const fullRect = windowByAppid(unfull, "pointer-pos")?.rect;
         expect(fullRect?.x, "全屏退出应回到进入前的位置").toBe(placed.x);
         expect(fullRect?.y, "全屏退出应回到进入前的位置").toBe(placed.y);
+        expect(fullRect?.w, "全屏退出应回到进入前的尺寸").toBe(placed.w);
+        expect(fullRect?.h, "全屏退出应回到进入前的尺寸").toBe(placed.h);
 
         // 最大化 → 全屏 → 退出全屏（回到最大化）→ 恢复：仍要用最初的拖动位置
         await desktop.evaluate(`__mydeTest.toggleMaximize(${JSON.stringify(win.handle)})`);
@@ -338,6 +341,8 @@ describe("鼠标窗口操作", () => {
         const chainedRect = windowByAppid(chained, "pointer-pos")?.rect;
         expect(chainedRect?.x, "从全屏回到最大化后恢复，仍应记得最初的位置").toBe(placed.x);
         expect(chainedRect?.y, "从全屏回到最大化后恢复，仍应记得最初的位置").toBe(placed.y);
+        expect(chainedRect?.w, "从全屏回到最大化后恢复，仍应记得最初的尺寸").toBe(placed.w);
+        expect(chainedRect?.h, "从全屏回到最大化后恢复，仍应记得最初的尺寸").toBe(placed.h);
     });
 
     run("没被摆过的窗口退出最大化时向中间收缩", { timeout: 30000 }, async () => {
