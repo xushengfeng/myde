@@ -5,6 +5,7 @@ import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_run
 import { sleep } from "../../../../src/test_runner/process_utils";
 import {
     backgroundEffectAppPath,
+    frameBox,
     launchMock,
     mockAppPath,
     resetDesktop,
@@ -352,5 +353,44 @@ describe("全屏动画", () => {
             expect(sample.blurOpacity, `@${sample.t.toFixed(0)}ms blur 层不应消失`).toBe(1);
             expect(sample.blurFilter, `@${sample.t.toFixed(0)}ms blur 层应保持生效`).not.toBe("none");
         }
+    });
+
+    run("恢复动画中途进入全屏仍然铺满整块输出", { timeout: 60000 }, async () => {
+        await resetDesktop(desktop);
+        await desktop.evaluate("__mydeTest.setAnimationSpeed(1)");
+        const win = await launchMock(desktop, {
+            appid: "fullscreen-mid",
+            width: 480,
+            height: 360,
+            env: { DECORATED: "1", SIZE_MODE: "configure" },
+        });
+        await waitState(desktop, (next) => windowByAppid(next, "fullscreen-mid")?.painted === true);
+        await sleep(200);
+
+        await desktop.evaluate(`__mydeTest.toggleMaximize(${JSON.stringify(win.handle)})`);
+        await waitState(desktop, (next) => {
+            const current = windowByAppid(next, "fullscreen-mid");
+            return !!current && current.maximized && !current.resizing;
+        });
+        await sleep(150);
+
+        // 退出最大化，动画还在跑时立刻进全屏；沿用旧动画时不能继续按可用区居中
+        await desktop.evaluate(`__mydeTest.toggleMaximize(${JSON.stringify(win.handle)})`);
+        await sleep(40);
+        const mid = await state(desktop);
+        expect(windowByAppid(mid, "fullscreen-mid")?.resizing, "应该还在恢复动画里").toBe(true);
+        await desktop.evaluate(`__mydeTest.toggleFullscreen(${JSON.stringify(win.handle)})`);
+        const full = await waitState(desktop, (next) => {
+            const current = windowByAppid(next, "fullscreen-mid");
+            return !!current && current.fullscreen && !current.resizing;
+        });
+        await sleep(150);
+
+        const rect = await frameBox(desktop, win.handle);
+        expect(rect).toBeTruthy();
+        expect(rect?.x).toBe(0);
+        expect(rect?.y).toBe(0);
+        expect(rect?.width).toBe(full.stage.width);
+        expect(rect?.height).toBe(full.stage.height);
     });
 });

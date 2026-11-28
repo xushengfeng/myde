@@ -4615,6 +4615,8 @@ function releaseFrameBox(frame: ClientWindowFrame) {
     frame.content.style.left = "0px";
     applyClientFrameChrome(frame);
     applyFrameSurfaceSize(frame, undefined, undefined, false);
+    // 启动途中进入全屏：启动盒动画是按窗口中心收缩的，收尾时要把全屏窗口钉回输出左上角
+    if (frame.fullscreen) setClientFramePosition(frame, 0, 0);
     windowCenterManager.resumeCentering(frame.handle);
     windowCenterManager.centerWindow(frame.handle);
 }
@@ -4792,6 +4794,11 @@ function notifyImageFrame(frame: ClientWindowFrame) {
     if (framePaintedAtImageTarget(frame, image)) startImageFade(frame);
 }
 
+/** 整框动画是否按当前尺寸逐帧居中；全屏和已暂停居中的窗口按目标位置走 */
+function frameLayoutCentered(frame: ClientWindowFrame, center: boolean) {
+    return center && !windowCenterManager.isPaused(frame.handle) && windowCenterManager.willCenter(frame.handle);
+}
+
 /** 自动 resize：盒动画先走；图像淡化由 image 状态机在客户端提交新尺寸后独立驱动 */
 function startFrameLayoutTransition(
     frame: ClientWindowFrame,
@@ -4813,8 +4820,7 @@ function startFrameLayoutTransition(
     frame.layoutTarget = { ...target };
     // 全屏必须铺到 0,0：不能按窗口可用区（工具栏内缩）重新居中；
     // 已暂停居中的窗口（用户摆过、刚从最大化/全屏恢复）也按目标位置走
-    frame.layoutCentered =
-        center && !windowCenterManager.isPaused(frame.handle) && windowCenterManager.willCenter(frame.handle);
+    frame.layoutCentered = frameLayoutCentered(frame, center);
     if (!windowCenterManager.isPaused(frame.handle)) {
         windowCenterManager.pauseCentering(frame.handle);
         frame.layoutPausedCentering = true;
@@ -4932,6 +4938,9 @@ function setClientFrameLayout(
     if (frame.layoutGear) {
         if (frame.layoutTarget) {
             frame.layoutTarget = { ...frame.layoutTarget, width, height: height + bar };
+            // 动画还在跑时也要按这次布局的语义决定是否居中：
+            // 从恢复居中的动画切进全屏，如果继续居中，全屏尺寸会被放到可用区中心（顶部冒出去）
+            frame.layoutCentered = frameLayoutCentered(frame, !fullscreen);
             retimeFrameLayout(frame);
         }
         return;
