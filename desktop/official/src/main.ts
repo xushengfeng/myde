@@ -4924,10 +4924,11 @@ function finishFrameLayoutTransition(frame: ClientWindowFrame) {
 function adoptBoxGearIntoFrame(state: PendingLaunch, frame: ClientWindowFrame): boolean {
     const gear = state.sizeGear;
     if (!gear?.getRunningAnimation().isRunning) return false;
-    const center = launchCenterLocal(state);
     frame.boxGear = gear;
     gear.setUpdateCallback((value) => {
-        if (!clientWindowFrames.has(frame.handle)) return;
+        if (frame.boxGear !== gear || !clientWindowFrames.has(frame.handle)) return;
+        // 中心每帧按当前可用区重取：视口 resize 后动画仍落在居中位置
+        const center = launchCenterLocal(state);
         writeFrameBox(frame, center.x - value.width / 2, center.y - value.height / 2, value.width, value.height);
     });
     retimeFrameBox(frame);
@@ -6653,12 +6654,13 @@ function resizeLaunchBox(state: PendingLaunch, duration: number) {
     };
     // 立即按当前盒重算一次拉伸，替换期间内容不会以自然尺寸溢出
     writeFrameBox(frame, current.left, current.top, current.width, current.height);
-    const center = { x: target.left + target.width / 2, y: target.top + target.height / 2 };
     const transition = { duration, map: LAUNCH_FLIGHT.map };
     const gear = createAnimationGear({ width: current.width, height: current.height }, { transition });
     frame.boxGear = gear;
     gear.setUpdateCallback((value) => {
         if (frame.boxGear !== gear || !clientWindowFrames.has(frame.handle)) return;
+        // 中心每帧按当前可用区重取：视口 resize 后动画仍落在居中位置
+        const center = launchCenterLocal(state);
         writeFrameBox(frame, center.x - value.width / 2, center.y - value.height / 2, value.width, value.height);
     });
     gear.moveTo(
@@ -8405,22 +8407,21 @@ windowEl.on("click", (e) => {
     if (viewData.overview && e.target === windowEl.el) viewData.setOverview(false);
 });
 
-const ob = new ResizeObserver((e) => {
-    for (const entry of e) {
-        const rect = entry.contentRect;
-        // stage 始终是整块视口；窗口可用区再按工具栏 inset 内缩
-        windowCenterManager.setViewport(
-            wino.l,
-            wino.t,
-            Math.max(1, rect.width - wino.l - wino.r),
-            Math.max(1, rect.height - wino.t - wino.b),
-        );
-        viewData.setStageSize(rect.width, rect.height);
-        vkb?.relayout();
-    }
-});
+/** 视口尺寸变化：windowEl 铺满视口，按窗口 resize 重设舞台和窗口可用区 */
+function syncViewportSize() {
+    const rect = windowEl.el.getBoundingClientRect();
+    // stage 始终是整块视口；窗口可用区再按工具栏 inset 内缩
+    windowCenterManager.setViewport(
+        wino.l,
+        wino.t,
+        Math.max(1, rect.width - wino.l - wino.r),
+        Math.max(1, rect.height - wino.t - wino.b),
+    );
+    viewData.setStageSize(rect.width, rect.height);
+    vkb?.relayout();
+}
 
-ob.observe(windowEl.el);
+window.addEventListener("resize", syncViewportSize);
 
 // ── 输入法 ──────────────────────────────────────────────────────────────────────────────────────
 // 桌面作为 fcitx5 的输入上下文：按键先经过这里，再决定交给输入法还是转发给聚焦窗口。
