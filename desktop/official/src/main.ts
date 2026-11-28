@@ -3085,6 +3085,15 @@ const DESKTOP_BINDINGS: KeyBinding[] = [
 /** 当前聚焦窗口全屏：Super+F */
 const FULLSCREEN_BINDINGS: KeyBinding[] = [{ code: "KeyF", meta: true }];
 
+/** 当前聚焦窗口最大化：Super+↑ */
+const MAXIMIZE_BINDINGS: KeyBinding[] = [{ code: "ArrowUp", meta: true }];
+
+/** 当前聚焦窗口恢复（退出全屏或最大化）：Super+↓ */
+const RESTORE_BINDINGS: KeyBinding[] = [{ code: "ArrowDown", meta: true }];
+
+/** 关闭当前聚焦窗口：Alt+F4 */
+const CLOSE_BINDINGS: KeyBinding[] = [{ code: "F4", alt: true }];
+
 /** 顶部启动器：Alt+Space 拉出/收起 */
 const LAUNCHER_BINDINGS: KeyBinding[] = [{ code: "Space", alt: true }];
 
@@ -12435,6 +12444,49 @@ function toggleFullscreen(winid = viewData.focusHandle) {
     }
 }
 
+/** 桌面主动下发的命令不会立刻回写 server 状态，优先看本地 frame */
+function focusedWindowState(winid: MWinId) {
+    const info = server.server.windows.get(winid);
+    if (!info) return undefined;
+    const frame = clientWindowFrames.get(winid);
+    return {
+        // 最大化以本地 frame 为准：桌面下发的命令要等 server 回写，连续按键时状态还是旧的
+        maximized: frame ? frame.maximized : info.states.maximized,
+        fullscreen: info.states.fullscreen || frame?.fullscreen === true,
+    };
+}
+
+/** 最大化当前聚焦窗口（Super+↑）；全屏窗口不处理 */
+function maximizeFocusWindow(winid = viewData.focusHandle) {
+    if (winid === undefined || isInternalWindow(winid)) return;
+    const state = focusedWindowState(winid);
+    if (!state || state.maximized || state.fullscreen) return;
+    toggleMaximizeWindow(winid);
+}
+
+/** 恢复当前聚焦窗口到最大化/全屏前（Super+↓）；普通窗口不处理 */
+function restoreFocusWindow(winid = viewData.focusHandle) {
+    if (winid === undefined || isInternalWindow(winid)) return;
+    const state = focusedWindowState(winid);
+    if (!state) return;
+    if (state.fullscreen) {
+        toggleFullscreen(winid);
+        return;
+    }
+    if (state.maximized) toggleMaximizeWindow(winid);
+}
+
+/** 关闭当前聚焦窗口（Alt+F4）；桌面内部窗口走各自的 close */
+function closeFocusWindow(winid = viewData.focusHandle) {
+    if (winid === undefined) return;
+    if (isInternalWindow(winid)) {
+        internalWindows.get(winid)?.close();
+        return;
+    }
+    if (!server.server.windows.get(winid)) return;
+    server.server.notify("window.close", winid);
+}
+
 viewData.setChromeCallback(() => syncFullscreenChrome());
 viewData.setChromeProgressCallback(() => syncFullscreenChrome(true, false));
 syncFullscreenChrome(false);
@@ -12582,6 +12634,21 @@ body.on("keydown", (e) => {
         toggleFullscreen();
         return;
     }
+    if (!e.repeat && matchBindings(e, MAXIMIZE_BINDINGS)) {
+        e.preventDefault();
+        maximizeFocusWindow();
+        return;
+    }
+    if (!e.repeat && matchBindings(e, RESTORE_BINDINGS)) {
+        e.preventDefault();
+        restoreFocusWindow();
+        return;
+    }
+    if (!e.repeat && matchBindings(e, CLOSE_BINDINGS)) {
+        e.preventDefault();
+        closeFocusWindow();
+        return;
+    }
     // 启动器和内部窗口自己处理 DOM 键盘事件，不转发给 Wayland 客户端
     if (isLauncherInputFocused()) return;
     if (isInternalWindow(viewData.focusHandle)) return;
@@ -12605,7 +12672,10 @@ body.on("keyup", (e) => {
         matchBindings(e, DESKTOP_BINDINGS) ||
         matchBindings(e, LAUNCHER_BINDINGS) ||
         isCopilotKey(e) ||
-        matchBindings(e, FULLSCREEN_BINDINGS)
+        matchBindings(e, FULLSCREEN_BINDINGS) ||
+        matchBindings(e, MAXIMIZE_BINDINGS) ||
+        matchBindings(e, RESTORE_BINDINGS) ||
+        matchBindings(e, CLOSE_BINDINGS)
     ) {
         e.preventDefault();
         return;
