@@ -155,8 +155,9 @@ commit」的，被丢掉的提交不会有人再补画。所以像素链路分�
 - **事件**：`server.on("window.created" | "window.changed" | "window.closed" | "window.startMove" |
   "cursor.changed" | "clipboard.changed" | "dnd.started" | "dnd.icon" | "dnd.finished" | "client.opened" | "client.closed", …)`
   ——`window.changed` 覆盖 rect / states / title / appid / decorated / `parent` / `modal`
-  （rect 取 xdg `set_window_geometry`，提交后生效并裁剪到 surface 子树边界；从未设置时为
-  surface+subsurface 的完整包围盒，逻辑坐标，显示尺寸仍乘输出 `scale`）
+  （rect 取 xdg `set_window_geometry`，提交后生效并裁剪到 surface 边界；从未设置时取主 surface
+  与纯子 surface 的并集，同步模式 subsurface 可以超出父 surface，xdg popup 根和 desync
+  覆盖层不计入；逻辑坐标，显示尺寸仍乘输出 `scale`）
 - **查询**：`server.windows.list() / get() / preview() / hitTest() / lookupExport()`、`server.cursor.get(clientId)`、`await server.request(…)`
   （`hitTest(handle, p)` 走 xdg 域的完整几何，含 popup/subsurface/input region，供桌面决定指针事件发给哪个窗口；
   `lookupExport(handle)` 把 xdg-foreign 导出的句柄解析成窗口身份，portal 的 `parent_window` 用它）

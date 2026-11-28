@@ -373,12 +373,14 @@ export interface XdgSurfaceApi {
     popupDestroyed(popupId: XdgPopupId, ctx: ModuleCtx): void;
     toplevelDestroyed(toplevelId: XdgToplevelId): void;
     /**
-     * 有效窗口几何的尺寸：显式 `winGeo` 优先；从未设置时为 surface 及其子 surface 的包围盒。
+     * 有效窗口几何的尺寸：显式 `winGeo` 优先；从未设置时取主 surface 与纯子 surface 的并集
+     *（同步模式 subsurface 可以超出父 surface；xdg popup 根和 desync 覆盖层不计入）。
      * 命中检测与 popup 约束用。
      */
     getReRect(id: XdgSurfaceId): { w: number; h: number };
     /**
-     * 有效窗口几何的完整矩形（surface-local 逻辑坐标）：显式 `winGeo`（已裁剪）或子树包围盒。
+     * 有效窗口几何的完整矩形（surface-local 逻辑坐标）：显式 `winGeo`（已裁剪）或主 surface
+     * 与纯子 surface 的并集；暂时没有 buffer 时保留上一次有效几何。
      * `x`/`y` 是几何原点相对主 surface 的偏移；host 的 `windowRect` 在用。
      */
     getXdgSurfaceRect(id: XdgSurfaceId): { x: number; y: number; w: number; h: number };

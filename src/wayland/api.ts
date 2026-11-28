@@ -88,7 +88,8 @@ export interface WindowInfo {
     /**
      * 窗口几何。
      * - `w`/`h`：客户端 `xdg_surface.set_window_geometry` 声明的尺寸（提交后生效，并裁剪到
-     *   surface 与其全部子 surface 的边界）；从未声明时为该 surface 子树的完整包围盒。
+     *   有效 surface 边界）；从未声明时取主 surface 与纯子 surface 的并集（同步模式的
+     *   subsurface 可以超出父 surface；xdg popup 根和 desync 覆盖层不计入）。
      * - `x`/`y`：几何原点相对主 surface 的偏移（surface 局部坐标），**不是屏幕位置**——
      *   摆放由桌面负责，桌面渲染时几何原点即窗口元素左上角（renderTools 已按 offset 平移内容）。
      *

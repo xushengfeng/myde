@@ -687,17 +687,41 @@ export class xdgSurfaceData {
         this.xdg_surface[id].pendingWinGeo = { x, y, w, h };
     }
     /**
-     * 主 surface 与全部（已生效）子 surface 的包围盒，surface-local 逻辑坐标。
-     * xdg-shell：从未设置 window geometry 时，窗口几何就是 surface 及其子 surface 的完整边界。
+     * 只含“纯 subsurface”的子树：跳过本身是 xdg_surface 主 surface 的节点（popup 等）及其后代，
+     * 也跳过客户端设成 desync 的独立覆盖层（Chromium 的 WaylandBubble）。
+     * 同步模式的 subsurface 随父提交一起生效，才算窗口内容；其尺寸可以超出父 surface。
+     */
+    private getContentChildrenDeep(parent: WaylandObjectId2<"wl_surface">) {
+        return this.subsurface.getChildrenDeep(parent).filter(({ id }) => {
+            if (!this.subsurface.isSynchronized(id)) return false;
+            let cur: WaylandObjectId2<"wl_surface"> | undefined = id;
+            const seen = new Set<number>();
+            while (cur !== undefined && cur !== parent && !seen.has(cur)) {
+                seen.add(cur);
+                if (this.byWlSurface.has(cur)) return false;
+                cur = this.subsurface.getParent(cur);
+            }
+            return true;
+        });
+    }
+    /**
+     * 主 surface 与纯子 surface 的包围盒，surface-local 逻辑坐标。
+     *
+     * 缺省窗口几何包含 subsurface；协议明确 subsurface 可以超出父 surface、不被裁剪，
+     * 所以这里取整棵纯子树的并集。客户端可能把 popup/覆盖层也做成 wl_subsurface，
+     * 这类 xdg 根节点和 desync 覆盖层由 `getContentChildrenDeep` 过滤掉。
+     * 主 surface 还没有 buffer（含 dmabuf 尚未生效）时返回 0，由调用方保留上一次有效几何。
      */
     getSurfaceBounds(id: WaylandObjectId2<"xdg_surface">) {
         const mainSurface = this.getXdgSurface(id).surface;
         const size = this.wl_surface.getWlSurface(mainSurface).size;
+        if (size.w <= 0 || size.h <= 0) return { x: 0, y: 0, w: 0, h: 0 };
+
         let minX = 0;
         let minY = 0;
         let maxX = size.w;
         let maxY = size.h;
-        for (const { offsetRect } of this.subsurface.getChildrenDeep(mainSurface)) {
+        for (const { offsetRect } of this.getContentChildrenDeep(mainSurface)) {
             minX = Math.min(minX, offsetRect.x);
             minY = Math.min(minY, offsetRect.y);
             maxX = Math.max(maxX, offsetRect.x + offsetRect.w);
@@ -784,9 +808,15 @@ export class xdgSurfaceData {
         this.xdg_surface[child].parent = undefined;
         this.xdg_surface[parent].children = this.xdg_surface[parent].children.filter((c) => c !== child);
     }
-    /** 有效窗口几何：显式 `winGeo` 优先；从未设置时取 surface 子树包围盒 */
+    /** 有效窗口几何：显式 `winGeo` 优先；从未设置时取主 surface 与纯子 surface 的并集 */
     getXdgSurfaceRect(id: WaylandObjectId2<"xdg_surface">) {
-        return this.getXdgSurface(id).winGeo ?? this.getSurfaceBounds(id);
+        const s = this.getXdgSurface(id);
+        if (s.winGeo !== undefined) return s.winGeo;
+        const bounds = this.getSurfaceBounds(id);
+        // 主 surface 暂无 buffer（dmabuf 还没生效/正在 unmap）时保留上一次有效几何，
+        // 不要把正在提交的 popup/subsurface 当成窗口尺寸。
+        if (bounds.w > 0 && bounds.h > 0) return bounds;
+        return s.appliedRect ?? bounds;
     }
     /** 获取xdgsurface窗口大小 */
     getReRect(id: WaylandObjectId2<"xdg_surface">) {
