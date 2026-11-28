@@ -3,8 +3,8 @@ export type renderToolsOn = {
     onToplevelRemove?: (wid: string) => void;
     /**
      * xdg 根的显示尺寸（CSS px，已乘输出 scale）：取 xdg window geometry，
-     * 不含客户端自绘阴影/装饰（buffer 可能更大）。
-     * 在像素/画布尺寸写进 DOM 的同一时刻发出，供桌面让窗口外框跟随 surface，
+     * 不含客户端自绘阴影/装饰（buffer 可能更大）。没有显式几何时是 surface 子树包围盒。
+     * 几何变化或像素/画布尺寸写进 DOM 的同一时刻发出，供桌面让窗口外框跟随 surface，
      * 避免用 ResizeObserver 之类异步观察产生一帧偏差。
      */
     onXdgSurfaceSize?: (xdgId: string, width: number, height: number) => void;

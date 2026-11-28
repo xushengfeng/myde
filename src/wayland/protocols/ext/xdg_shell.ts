@@ -283,30 +283,6 @@ function computePopupPosition(
 }
 
 /**
- * 客户端没有 `set_window_geometry` 时，用 surface 尺寸当窗口尺寸（xdg-shell 的缺省语义）。
- *
- * xwayland-satellite 就是这样：它只 attach buffer + 设置 viewport destination，从不设
- * window geometry。只依赖 set_window_geometry 的话，桌面拿到的 rect 会永远停在
- * `window.created` 时的 0×0，窗口元素也就一直不显示。
- */
-function syncToplevelSize(
-    ctx: ModuleCtx,
-    xdgSurfaceId: WaylandObjectId2<"xdg_surface">,
-    role: WaylandObjectId2<"xdg_toplevel">,
-): void {
-    const xdg = ctx.domain.xdgSurface;
-    const s = xdg.getXdgSurface(xdgSurfaceId);
-    // 显式几何由 set_window_geometry 请求自己同步与广播
-    if (s === undefined || s.winGeo !== undefined) return;
-    const size = xdg.getReRect(xdgSurfaceId);
-    if (size.w <= 0 || size.h <= 0) return;
-    if (s.reportedSize?.w === size.w && s.reportedSize?.h === size.h) return;
-    s.reportedSize = size;
-    xdg.setSurfaceGeo(xdgSurfaceId);
-    ctx.domain.windows.resized(role, size.w, size.h);
-}
-
-/**
  * 初始 commit（无 buffer）后才允许 map：此时回一份 configure。
  * 之后的 commit 只在桌面改了状态（configurePending）时补发，避免同一状态反复 configure。
  */
@@ -316,10 +292,6 @@ function onSurfaceCommit(ctx: ModuleCtx, surfaceId: SurfaceId): void {
     if (xdgSurfaceId === undefined) return;
     const s = xdg.getXdgSurface(xdgSurfaceId);
     if (s.xdg_role === undefined) return;
-    const role = s.xdg_role;
-    if (ctx.objects.get(role).protocol.name === "xdg_toplevel") {
-        syncToplevelSize(ctx, xdgSurfaceId, role as WaylandObjectId2<"xdg_toplevel">);
-    }
     // popup 可能在窗口被限速之后才创建：它的首次 commit 也按根窗口的上限走，
     // 否则这个 popup 会按刷新率一直重绘。
     const rootRole = xdg.getXdgSurface(xdg.rootXdgSurface(xdgSurfaceId)).xdg_role;
@@ -541,7 +513,13 @@ export class xdgSurfaceData {
         WaylandObjectId2<"xdg_surface">,
         {
             surface: WaylandObjectId2<"wl_surface">;
+            /**
+             * 已生效的显式窗口几何（`set_window_geometry`），生效时已按 surface 子树边界裁剪。
+             * 一旦设置就保持到下一次 `set_window_geometry` 生效，之后 surface 尺寸变化不再改它。
+             */
             winGeo?: { x: number; y: number; w: number; h: number };
+            /** `set_window_geometry` 的待生效值：双缓冲，主 surface 下一次提交时应用 */
+            pendingWinGeo?: { x: number; y: number; w: number; h: number };
             offset: { x: number; y: number }; // 一般popup的才有
             xdg_role?: WaylandObjectId2<"xdg_toplevel" | "xdg_popup">;
             parent: WaylandObjectId2<"xdg_surface"> | undefined;
@@ -556,11 +534,10 @@ export class xdgSurfaceData {
             /** 已下发、尚未 ack 的 configure serial（按发送顺序；ack 会一并消费更早的） */
             pendingConfigureSerials: number[];
             /**
-             * 最近一次广播给桌面的窗口尺寸。
-             * 客户端可以不调用 `set_window_geometry`（xdg-shell 允许），此时尺寸取 surface 尺寸；
-             * 两个来源都汇总到这里，避免同一尺寸重复发 `window.changed`。
+             * 最近一次同步到渲染元素/桌面的有效几何。
+             * 显式几何和 surface 子树包围盒两个来源都汇总到这里，避免重复写 DOM、重复发 `window.changed`。
              */
-            reportedSize?: { w: number; h: number };
+            appliedRect?: { x: number; y: number; w: number; h: number };
             /** popup 的初始 configure 参数，get_popup 时按 positioner 算好 */
             popupConfigure?: { x: number; y: number; width: number; height: number };
             /** 等待随下一次 popup configure 一起发出的 reposition token（只保留最后一次） */
@@ -705,18 +682,93 @@ export class xdgSurfaceData {
     getXdgSurface(id: WaylandObjectId2<"xdg_surface">) {
         return this.xdg_surface[id];
     }
-    setXdgSurfaceSize(id: WaylandObjectId2<"xdg_surface">, x: number, y: number, w: number, h: number) {
-        this.xdg_surface[id].winGeo = { x, y, w, h };
-
-        this.render.setXdgSurfaceGeo(this.idScope(id), w, h, x, y);
+    /** `xdg_surface.set_window_geometry`：双缓冲，主 surface 下一次提交时生效（见 `syncGeometryFromCommit`） */
+    setWindowGeometry(id: WaylandObjectId2<"xdg_surface">, x: number, y: number, w: number, h: number) {
+        this.xdg_surface[id].pendingWinGeo = { x, y, w, h };
     }
     /**
-     * 没有 `set_window_geometry` 时的窗口几何：协议规定就是 surface 尺寸。
-     * 不写 `winGeo`（客户端可能之后才第一次调用 set_window_geometry），只同步渲染元素。
+     * 主 surface 与全部（已生效）子 surface 的包围盒，surface-local 逻辑坐标。
+     * xdg-shell：从未设置 window geometry 时，窗口几何就是 surface 及其子 surface 的完整边界。
      */
-    setSurfaceGeo(id: WaylandObjectId2<"xdg_surface">) {
-        const size = this.getReRect(id);
-        this.render.setXdgSurfaceGeo(this.idScope(id), size.w, size.h, 0, 0);
+    getSurfaceBounds(id: WaylandObjectId2<"xdg_surface">) {
+        const mainSurface = this.getXdgSurface(id).surface;
+        const size = this.wl_surface.getWlSurface(mainSurface).size;
+        let minX = 0;
+        let minY = 0;
+        let maxX = size.w;
+        let maxY = size.h;
+        for (const { offsetRect } of this.subsurface.getChildrenDeep(mainSurface)) {
+            minX = Math.min(minX, offsetRect.x);
+            minY = Math.min(minY, offsetRect.y);
+            maxX = Math.max(maxX, offsetRect.x + offsetRect.w);
+            maxY = Math.max(maxY, offsetRect.y + offsetRect.h);
+        }
+        return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+    }
+    /**
+     * 显式几何按 surface 子树边界裁剪（xdg-shell 的 effective window geometry）；
+     * 尚未 map、边界为空时保留声明值，交集为空时同样保留（与 wlroots 的兜底一致）。
+     */
+    private clampGeometry(
+        geo: { x: number; y: number; w: number; h: number },
+        bounds: { x: number; y: number; w: number; h: number },
+    ) {
+        if (bounds.w <= 0 || bounds.h <= 0) return { ...geo };
+        const x1 = Math.max(geo.x, bounds.x);
+        const y1 = Math.max(geo.y, bounds.y);
+        const x2 = Math.min(geo.x + geo.w, bounds.x + bounds.w);
+        const y2 = Math.min(geo.y + geo.h, bounds.y + bounds.h);
+        if (x2 <= x1 || y2 <= y1) return { ...geo };
+        return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+    }
+    /** 有效几何变化时同步渲染元素；顶层窗口再广播一次 `window.changed`（矩形全量比较，含 x/y 偏移） */
+    private applyGeometry(
+        id: WaylandObjectId2<"xdg_surface">,
+        rect: { x: number; y: number; w: number; h: number },
+        ctx: ModuleCtx,
+    ) {
+        if (rect.w <= 0 || rect.h <= 0) return;
+        const s = this.getXdgSurface(id);
+        const prev = s.appliedRect;
+        if (prev && prev.x === rect.x && prev.y === rect.y && prev.w === rect.w && prev.h === rect.h) return;
+        s.appliedRect = rect;
+        this.render.setXdgSurfaceGeo(this.idScope(id), rect.w, rect.h, rect.x, rect.y);
+        const role = s.xdg_role;
+        if (role !== undefined && this.objects.get(role).protocol.name === "xdg_toplevel") {
+            ctx.domain.windows.resized(role as WaylandObjectId2<"xdg_toplevel">, rect.w, rect.h);
+        }
+    }
+    /**
+     * 一次提交（含它带动的同步子 surface）生效后更新几何：
+     * - 主 surface 提交时应用挂起的显式几何，并按子树边界裁剪；
+     * - 显式几何一旦生效就不再随 surface 变化（协议规定）；
+     * - 从未设置过时，每次提交都重算 surface+subsurface 包围盒（动态更新）。
+     */
+    syncGeometryFromCommit(committedSurface: SurfaceId, ctx: ModuleCtx) {
+        let cur: SurfaceId | undefined = committedSurface;
+        const seen = new Set<number>();
+        let id: WaylandObjectId2<"xdg_surface"> | undefined;
+        while (cur !== undefined && !seen.has(cur)) {
+            seen.add(cur);
+            id = this.byWlSurface.get(cur);
+            if (id !== undefined) break;
+            cur = this.subsurface.getParent(cur);
+        }
+        if (id === undefined) return;
+        const s = this.getXdgSurface(id);
+        if (s === undefined || s.xdg_role === undefined) return;
+
+        if (s.pendingWinGeo !== undefined && s.surface === committedSurface) {
+            s.winGeo = this.clampGeometry(s.pendingWinGeo, this.getSurfaceBounds(id));
+            s.pendingWinGeo = undefined;
+        }
+        if (s.winGeo !== undefined) {
+            this.applyGeometry(id, s.winGeo, ctx);
+            return;
+        }
+        // 挂起的显式几何等它自己的主 surface 提交；子树里的其它提交先不要冒充窗口尺寸
+        if (s.pendingWinGeo !== undefined) return;
+        this.applyGeometry(id, this.getSurfaceBounds(id), ctx);
     }
     getXdgSurfaceByToplevel(id: WaylandObjectId2<"xdg_toplevel">) {
         return this.xdg_toplevel.get(id);
@@ -732,20 +784,14 @@ export class xdgSurfaceData {
         this.xdg_surface[child].parent = undefined;
         this.xdg_surface[parent].children = this.xdg_surface[parent].children.filter((c) => c !== child);
     }
-    getMainSurfaceRect(id: WaylandObjectId2<"xdg_surface">) {
-        const xdgSurface = this.getXdgSurface(id);
-        const mainWlSurface = this.wl_surface.getWlSurface(xdgSurface.surface);
-        const size = mainWlSurface.size;
-        // todo subsurface 需要考虑吗
-        return { w: size.w, h: size.h };
+    /** 有效窗口几何：显式 `winGeo` 优先；从未设置时取 surface 子树包围盒 */
+    getXdgSurfaceRect(id: WaylandObjectId2<"xdg_surface">) {
+        return this.getXdgSurface(id).winGeo ?? this.getSurfaceBounds(id);
     }
     /** 获取xdgsurface窗口大小 */
     getReRect(id: WaylandObjectId2<"xdg_surface">) {
-        const xdgSurface = this.getXdgSurface(id);
-        const mainWlSurface = this.wl_surface.getWlSurface(xdgSurface.surface);
-        const size = xdgSurface.winGeo ?? mainWlSurface.size;
-        // todo subsurface
-        return { w: size.w, h: size.h };
+        const rect = this.getXdgSurfaceRect(id);
+        return { w: rect.w, h: rect.h };
     }
     setAsToplevel(id: WaylandObjectId2<"xdg_surface">, toplevelId: WaylandObjectId2<"xdg_toplevel">) {
         this.wl_surface.setWlSurfaceRole(this.getXdgSurface(id).surface, "toplevel");
@@ -1066,6 +1112,13 @@ export const xdgShellModule = defineModule({
         onCommit: (surfaceId, _sizeChanged, ctx) => {
             onSurfaceCommit(ctx, surfaceId);
         },
+        /**
+         * 整棵子树的状态都已生效后再同步窗口几何：
+         * 显式 `set_window_geometry` 在这里真正生效，缺省几何按 surface+subsurface 包围盒重算。
+         */
+        onCommitSettled: (surfaceId, ctx) => {
+            ctx.domain.xdgSurface.syncGeometryFromCommit(surfaceId, ctx);
+        },
     },
     requests: {
         "xdg_wm_base.get_xdg_surface": (x, ctx) => {
@@ -1150,13 +1203,18 @@ export const xdgShellModule = defineModule({
         },
         "xdg_surface.set_window_geometry": (x, ctx) => {
             const thisXdgSurface = ctx.domain.xdgSurface.getXdgSurface(x.id);
-            ctx.domain.xdgSurface.setXdgSurfaceSize(x.id, x.args.x, x.args.y, x.args.width, x.args.height);
-            const role = thisXdgSurface.xdg_role;
-            // popup 的几何只影响自身渲染，不该冒充窗口变化广播给桌面
-            if (role !== undefined && ctx.objects.get(role).protocol.name === "xdg_toplevel") {
-                thisXdgSurface.reportedSize = { w: x.args.width, h: x.args.height };
-                ctx.domain.windows.resized(role as WaylandObjectId2<"xdg_toplevel">, x.args.width, x.args.height);
+            if (thisXdgSurface === undefined) return;
+            // xdg-shell：set_window_geometry 只能在 role 构造后调用
+            if (thisXdgSurface.xdg_role === undefined) {
+                ctx.postError("xdg_surface", x.id, "not_constructed", "xdg_surface must have a role");
+                return;
             }
+            if (x.args.width <= 0 || x.args.height <= 0) {
+                ctx.postError("xdg_surface", x.id, "invalid_size", "Tried to set invalid xdg-surface geometry");
+                return;
+            }
+            // 双缓冲：请求本身只记 pending，主 surface 下一次提交时才生效并广播
+            ctx.domain.xdgSurface.setWindowGeometry(x.id, x.args.x, x.args.y, x.args.width, x.args.height);
         },
         "xdg_surface.get_popup": (x, ctx) => {
             const xid = x.id;

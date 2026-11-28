@@ -316,7 +316,13 @@ export interface SubSurfaceApi {
 
 export interface XdgSurfaceInfo {
     surface: SurfaceId;
+    /**
+     * 已生效的显式窗口几何（`set_window_geometry`，生效时已按 surface 子树边界裁剪）。
+     * 一旦设置就保持到下一次 `set_window_geometry` 生效，不随 surface/subsurface 变化重算。
+     */
     winGeo?: { x: number; y: number; w: number; h: number };
+    /** `set_window_geometry` 的待生效值（双缓冲，主 surface 下一次提交时应用） */
+    pendingWinGeo?: { x: number; y: number; w: number; h: number };
     offset: { x: number; y: number };
     xdg_role?: XdgToplevelId | XdgPopupId;
     parent: XdgSurfaceId | undefined;
@@ -325,8 +331,8 @@ export interface XdgSurfaceInfo {
     configurePending: boolean;
     /** 已下发、尚未 ack 的 configure serial（按发送顺序；ack 会一并消费更早的） */
     pendingConfigureSerials: number[];
-    /** 最近一次广播给桌面的窗口尺寸（显式 winGeo 或退化的 surface 尺寸） */
-    reportedSize?: { w: number; h: number };
+    /** 最近一次同步到渲染元素/桌面的有效几何（显式 winGeo 或 surface 子树包围盒） */
+    appliedRect?: { x: number; y: number; w: number; h: number };
     popupConfigure?: { x: number; y: number; width: number; height: number };
     /** 等待随下一次 popup configure 一起发出的 reposition token（只保留最后一次） */
     repositionToken?: number;
@@ -345,9 +351,12 @@ export interface XdgSurfaceApi {
     dismissGrabsForPointer(hit: HitTestResult | undefined, seatName: string, ctx: ModuleCtx): void;
     /** 窗口失焦/销毁：关掉属于该 toplevel 的 grabbing popup */
     dismissGrabsForWindow(winId: WaylandWinId, ctx: ModuleCtx): void;
-    setXdgSurfaceSize(id: XdgSurfaceId, x: number, y: number, w: number, h: number): void;
-    /** 无 `set_window_geometry` 时，按当前 surface 尺寸同步渲染元素（不写 winGeo） */
-    setSurfaceGeo(id: XdgSurfaceId): void;
+    setWindowGeometry(id: XdgSurfaceId, x: number, y: number, w: number, h: number): void;
+    /**
+     * commit（含它带动的同步子 surface）全部生效后调用：应用挂起的 `set_window_geometry`，
+     * 或按 surface 子树包围盒更新有效几何。`committedSurface` 是本次提交的 wl_surface。
+     */
+    syncGeometryFromCommit(committedSurface: SurfaceId, ctx: ModuleCtx): void;
     /** 外部状态（如装饰模式）变化后请求一次 configure；初始 commit 前会转成 pending */
     requestConfigure(id: XdgSurfaceId): void;
     getXdgSurfaceByToplevel(id: XdgToplevelId): XdgSurfaceId | undefined;
@@ -363,8 +372,16 @@ export interface XdgSurfaceApi {
     destroyAll(): void;
     popupDestroyed(popupId: XdgPopupId, ctx: ModuleCtx): void;
     toplevelDestroyed(toplevelId: XdgToplevelId): void;
-    /** 窗口几何：`winGeo` 优先，未声明时退化为 surface 尺寸（host 的 `windowRect` 在用） */
+    /**
+     * 有效窗口几何的尺寸：显式 `winGeo` 优先；从未设置时为 surface 及其子 surface 的包围盒。
+     * 命中检测与 popup 约束用。
+     */
     getReRect(id: XdgSurfaceId): { w: number; h: number };
+    /**
+     * 有效窗口几何的完整矩形（surface-local 逻辑坐标）：显式 `winGeo`（已裁剪）或子树包围盒。
+     * `x`/`y` 是几何原点相对主 surface 的偏移；host 的 `windowRect` 在用。
+     */
+    getXdgSurfaceRect(id: XdgSurfaceId): { x: number; y: number; w: number; h: number };
     /**
      * xdg_surface 子树里所有 popup（含嵌套子菜单），偏移已合并父链、与顶层坐标系一致。
      * 本模块的 `hitTest` 在用。
@@ -453,6 +470,11 @@ export interface SurfaceHooks {
      * 之后仅在状态 pending 时补发。
      */
     onCommit?(surfaceId: SurfaceId, sizeChanged: boolean, ctx: ModuleCtx): void;
+    /**
+     * 一次提交（含它带动的同步子 surface 提交）全部生效后触发，父 surface 最后收到。
+     * 几何依赖整棵子树（例如 xdg window geometry 缺省时的 surface+subsurface 包围盒）用这个时机。
+     */
+    onCommitSettled?(surfaceId: SurfaceId, ctx: ModuleCtx): void;
     /**
      * 像素已合成、渲染之前：可返回替换后的画布（viewporter 之类做后处理）。
      * 与 onCommit 分开是因为两者时机不同——合成逻辑必须在 damage 绘制之后。
@@ -900,6 +922,11 @@ export interface ModuleCtx {
     notify: {
         /** buffer 已应用、像素尚未合成 */
         commit(surfaceId: SurfaceId, sizeChanged: boolean): void;
+        /**
+         * 一次提交（含它带动的同步子 surface 提交）全部生效后触发，父 surface 最后收到。
+         * 依赖整棵子树状态的几何计算（xdg window geometry）用这个时机。
+         */
+        commitSettled(surfaceId: SurfaceId): void;
         /** 像素已合成、渲染之前；返回（可能被替换的）画布 */
         frame(surfaceId: SurfaceId, canvas: OffscreenCanvas, pending: WaylandSurfaceData): OffscreenCanvas;
         destroy(surfaceId: SurfaceId): void;

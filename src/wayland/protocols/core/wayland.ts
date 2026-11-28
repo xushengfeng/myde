@@ -2116,7 +2116,12 @@ async function applySurfaceState(ctx: ModuleCtx, surfaceId: SurfaceId, data: Way
             schedulePresent(ctx, surfaceId);
         }
     } finally {
-        await applySubsurfaceChildren(ctx, surfaceId);
+        try {
+            await applySubsurfaceChildren(ctx, surfaceId);
+        } finally {
+            // 子 surface 的提交也在此刻已经生效：几何依赖整棵子树的计算放在这个时机。
+            ctx.notify.commitSettled(surfaceId);
+        }
     }
 }
 

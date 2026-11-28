@@ -171,11 +171,16 @@ export class MockRenderTools implements renderTools {
 
         info.element.style.width = `${width}px`;
         info.element.style.height = `${height}px`;
+        const prev = info.geometry;
         info.geometry = { width, height };
         const canvasInfo = this.canvasMap.get(info.canvasId);
         if (canvasInfo) {
             canvasInfo.container.style.left = `-${offsetX}px`;
             canvasInfo.container.style.top = `-${offsetY}px`;
+        }
+        // 与真实渲染器一致：窗口几何变化（不只是 buffer 提交）也要通知桌面
+        if (!prev || prev.width !== width || prev.height !== height) {
+            this._on.onXdgSurfaceSize?.(id, width, height);
         }
     }
 

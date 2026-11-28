@@ -65,6 +65,7 @@ const globalsByInterface = new Map(protocolModules.flatMap((m) => m.globals.map(
  * 这是 core → 扩展唯一的反向通道（正向依赖走 ctx.core）。
  */
 const commitHooks = protocolModules.flatMap((m) => (m.hooks.onCommit ? [m.hooks.onCommit] : []));
+const commitSettledHooks = protocolModules.flatMap((m) => (m.hooks.onCommitSettled ? [m.hooks.onCommitSettled] : []));
 const frameHooks = protocolModules.flatMap((m) => (m.hooks.onFrame ? [m.hooks.onFrame] : []));
 const destroyHooks = protocolModules.flatMap((m) => (m.hooks.onDestroy ? [m.hooks.onDestroy] : []));
 const focusHooks = protocolModules.flatMap((m) => (m.hooks.onFocus ? [m.hooks.onFocus] : []));
@@ -314,6 +315,9 @@ export class WaylandClient implements Client {
             notify: {
                 commit: (surfaceId, sizeChanged) => {
                     for (const h of commitHooks) h(surfaceId, sizeChanged, this.ctx);
+                },
+                commitSettled: (surfaceId) => {
+                    for (const h of commitSettledHooks) h(surfaceId, this.ctx);
                 },
                 frame: (surfaceId, canvas, pending) => {
                     let out = canvas;
@@ -677,16 +681,15 @@ export class WaylandClient implements Client {
     }
 
     /**
-     * 窗口几何：客户端 `xdg_surface.set_window_geometry` 声明的尺寸（未设置时为 surface 尺寸）。
-     * x/y 是 surface 局部偏移，**不是屏幕位置**——详见 api.ts 的 WindowInfo.rect。
+     * 窗口几何：显式 `set_window_geometry`（已按 surface 子树边界裁剪）；
+     * 从未设置时为 surface 与全部子 surface 的包围盒。x/y 是几何原点相对主 surface 的偏移，
+     * **不是屏幕位置**——详见 api.ts 的 WindowInfo.rect。
      */
     windowRect(winId: WaylandWinId): Rect | undefined {
         const xdgSurfaceId = this.windowXdgSurface(winId);
         if (xdgSurfaceId === undefined) return undefined;
-        const geo = this.ctx.domain.xdgSurface.getXdgSurface(xdgSurfaceId).winGeo;
-        if (geo) return { x: geo.x, y: geo.y, w: geo.w, h: geo.h };
-        const size = this.ctx.domain.xdgSurface.getReRect(xdgSurfaceId);
-        return { x: 0, y: 0, w: size.w, h: size.h };
+        const rect = this.ctx.domain.xdgSurface.getXdgSurfaceRect(xdgSurfaceId);
+        return { x: rect.x, y: rect.y, w: rect.w, h: rect.h };
     }
 
     /**

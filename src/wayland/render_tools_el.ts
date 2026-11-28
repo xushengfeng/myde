@@ -40,6 +40,8 @@ export class renderToolsHtmlEl implements renderTools {
     private idGen = 0;
     /** 桌面显示缩放：Wayland surface 逻辑 px → 桌面 CSS/物理 px */
     private scale = 1;
+    /** 每个 xdg 元素最近一次通知桌面的显示尺寸（CSS px），避免几何与 buffer 同时变化时重复回调 */
+    private notifiedXdgSizes = new Map<string, { width: number; height: number }>();
     on(op?: renderToolsOn): void {
         if (op) {
             this._on = { ...this._on, ...op };
@@ -59,9 +61,7 @@ export class renderToolsHtmlEl implements renderTools {
         for (const id of this.xdgElMap.keys()) this.applyXdg(id);
         // 逻辑尺寸没变但 CSS/物理尺寸变了，外框也要跟着换
         for (const [id, entry] of this.xdgElMap) {
-            if (entry.logical) {
-                this._on.onXdgSurfaceSize?.(id, entry.logical.width * this.scale, entry.logical.height * this.scale);
-            }
+            if (entry.logical) this.emitXdgSize(id, entry.logical.width, entry.logical.height, true);
         }
     }
     bindCanvas(id: string) {
@@ -146,12 +146,14 @@ export class renderToolsHtmlEl implements renderTools {
      * buffer 可能带阴影/装饰，比窗口几何大；根元素本身按几何摆放，外框和指针映射都跟它走。
      * 还没有几何时退回 buffer 逻辑尺寸（未 map 的 surface）。
      */
-    private xdgDisplaySize(xdgId: string, bufferWidth: number, bufferHeight: number) {
+    private emitXdgSize(xdgId: string, logicalWidth: number, logicalHeight: number, force = false) {
         const geo = this.xdgElMap.get(xdgId)?.logical;
-        return {
-            width: Math.max(1, (geo?.width ?? bufferWidth) * this.scale),
-            height: Math.max(1, (geo?.height ?? bufferHeight) * this.scale),
-        };
+        const width = Math.max(1, (geo?.width ?? logicalWidth) * this.scale);
+        const height = Math.max(1, (geo?.height ?? logicalHeight) * this.scale);
+        const prev = this.notifiedXdgSizes.get(xdgId);
+        if (!force && prev?.width === width && prev.height === height) return;
+        this.notifiedXdgSizes.set(xdgId, { width, height });
+        this._on.onXdgSurfaceSize?.(xdgId, width, height);
     }
     renderCanvas(canvas: OffscreenCanvas, id: string, op?: { logicalWidth: number; logicalHeight: number }) {
         const entry = this.canvasMap.get(id);
@@ -176,8 +178,7 @@ export class renderToolsHtmlEl implements renderTools {
         this.applyBlur(id);
         if (entry.xdgId && op && (prevLogical?.width !== op.logicalWidth || prevLogical?.height !== op.logicalHeight)) {
             // 画布 CSS 尺寸写进 DOM 之后再通知，外框和 surface 在同一任务里对齐
-            const size = this.xdgDisplaySize(entry.xdgId, op.logicalWidth, op.logicalHeight);
-            this._on.onXdgSurfaceSize?.(entry.xdgId, size.width, size.height);
+            this.emitXdgSize(entry.xdgId, op.logicalWidth, op.logicalHeight);
         }
     }
     destroyCanvas(id: string): void {
@@ -260,6 +261,7 @@ export class renderToolsHtmlEl implements renderTools {
         }
         el.warpEl.remove();
         this.xdgElMap.delete(id);
+        this.notifiedXdgSizes.delete(id);
     }
     setXdgSurfaceGeo(id: string, width: number, height: number, offsetX: number, offsetY: number) {
         const surface = this.xdgElMap.get(id);
@@ -267,8 +269,12 @@ export class renderToolsHtmlEl implements renderTools {
             console.error("error");
             return;
         }
+        const prev = surface.logical;
         surface.logical = { width, height, offsetX, offsetY };
         this.applyXdg(id);
+        // 窗口几何本身变化（不是 buffer 变化）也要让桌面同步外框：显式 set_window_geometry
+        // 或缺省时由 surface 子树算出的包围盒都会走到这里。
+        if (!prev || prev.width !== width || prev.height !== height) this.emitXdgSize(id, width, height);
     }
     asToplevel(id: string) {
         const el = this.xdgElMap.get(id);
