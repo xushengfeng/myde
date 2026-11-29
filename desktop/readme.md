@@ -761,6 +761,7 @@ interface WindowInfo {
 
 `decorated` 为 true 时，客户端已把装饰交给桌面：桌面画标题栏/边框，客户端不再画 CSD；
 标题栏高度属于桌面布局，`rect`/configure 仍只表示客户端内容尺寸。为 false 时不要再加一层装饰。
+官方桌面在标题栏空白处按住拖动窗口，双击最大化/恢复（标题栏按钮也提供最大化/恢复）。
 
 `rect` 的 `w`/`h` 是客户端 `set_window_geometry` 声明的 **surface 逻辑尺寸**；客户端不声明时按协议退化为 surface 尺寸
 （xwayland-satellite 就属于这种，靠 size 变化补发 `window.changed`）。`x`/`y` 是 surface 局部的几何偏移，

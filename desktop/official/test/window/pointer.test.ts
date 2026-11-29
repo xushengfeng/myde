@@ -270,6 +270,41 @@ describe("鼠标窗口操作", () => {
         expect(Math.abs((rect?.h ?? 0) - (380 + 38))).toBeLessThanOrEqual(2);
     });
 
+    run("双击标题栏最大化，再次双击恢复", { timeout: 30000 }, async () => {
+        const win = await launchDecorated("pointer-dbl", 520, 380);
+        await sleep(150);
+
+        const point = await titlebarPoint(desktop, win.handle);
+        await desktop.click(point.x, point.y);
+        await desktop.click(point.x, point.y);
+
+        const maximized = await waitState(desktop, (next) => {
+            const current = windowByAppid(next, "pointer-dbl");
+            return current?.maximized === true && !current.resizing;
+        });
+        const maxRect = windowByAppid(maximized, "pointer-dbl")?.rect;
+        expect(maxRect).toBeTruthy();
+        if (!maxRect) return;
+        expect(maxRect.x).toBe(maximized.available.x);
+        expect(maxRect.y).toBe(maximized.available.y);
+        expect(maxRect.w).toBe(maximized.available.width);
+        expect(maxRect.h).toBe(maximized.available.height);
+
+        const restorePoint = await titlebarPoint(desktop, win.handle);
+        await desktop.click(restorePoint.x, restorePoint.y);
+        await desktop.click(restorePoint.x, restorePoint.y);
+
+        const restored = await waitState(desktop, (next) => {
+            const current = windowByAppid(next, "pointer-dbl");
+            return current?.maximized === false && !current.resizing;
+        });
+        const rect = windowByAppid(restored, "pointer-dbl")?.rect;
+        expect(rect?.x).toBe(Math.round(restored.available.x + (restored.available.width - (rect?.w ?? 0)) / 2));
+        expect(rect?.y).toBe(Math.round(restored.available.y + (restored.available.height - (rect?.h ?? 0)) / 2));
+        expect(Math.abs((rect?.w ?? 0) - 520)).toBeLessThanOrEqual(2);
+        expect(Math.abs((rect?.h ?? 0) - (380 + 38))).toBeLessThanOrEqual(2);
+    });
+
     run("最大化和全屏退出后回到进入前的位置", { timeout: 40000 }, async () => {
         const win = await launchDecorated("pointer-pos");
         await sleep(150);

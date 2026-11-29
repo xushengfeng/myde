@@ -3792,6 +3792,9 @@ function addWindow(screen: ViewScreen, el: HTMLElement, windowId?: string, cente
 // 客户端没有协商 server_side（decorated=false）时 frame 只剩内容，行为与以前一致。
 
 const CLIENT_TITLEBAR_HEIGHT = 38;
+/** 双击标题栏最大化：两次按下的最大间隔；按下后位移不超过这个值仍算点击 */
+const TITLEBAR_DOUBLE_CLICK_MS = 450;
+const TITLEBAR_CLICK_MOVE_TOLERANCE = 6;
 
 /** 普通窗口的默认尺寸（逻辑 px）：客户端给出几何前的占位，也是没有尺寸记忆时的恢复值 */
 const DEFAULT_WINDOW_WIDTH = 800;
@@ -3883,6 +3886,8 @@ type ClientWindowFrame = {
 
 const clientWindowFrames = new Map<WinHandle, ClientWindowFrame>();
 const clientFrameByRenderId = new Map<string, ClientWindowFrame>();
+/** 上一次标题栏点击（没有拖动）；用于在没有原生 dblclick 的合成输入下判断双击 */
+let lastTitlebarClick: { handle: WinHandle; time: number; x: number; y: number } | undefined;
 
 // ── 父子窗口 ──────────────────────────────────────────────────────────────────────────
 // 官方桌面「一屏一窗口」：顶层窗口各占一个虚拟屏，子窗口（对话框）不再占屏，
@@ -5043,7 +5048,12 @@ function updateClientFrameInfo(frame: ClientWindowFrame, info: WindowInfo) {
     }
 }
 
-function beginClientFrameMove(frame: ClientWindowFrame, handle: WinHandle, e: PointerEvent) {
+function beginClientFrameMove(
+    frame: ClientWindowFrame,
+    handle: WinHandle,
+    e: PointerEvent,
+    onClick?: (up: PointerEvent) => void,
+) {
     viewData.focusWin(handle);
     windowCenterManager.pauseCentering(handle);
     // 子窗口被拖走后不再自动回到父窗口正中
@@ -5056,8 +5066,16 @@ function beginClientFrameMove(frame: ClientWindowFrame, handle: WinHandle, e: Po
     const origTop = rect.top - parentRect.top;
     let lastLeft = Math.round(origLeft);
     let lastTop = Math.round(origTop);
+    let dragged = false;
 
     function onPointerMove(ev: PointerEvent) {
+        if (
+            !dragged &&
+            (Math.abs(ev.clientX - startX) > TITLEBAR_CLICK_MOVE_TOLERANCE ||
+                Math.abs(ev.clientY - startY) > TITLEBAR_CLICK_MOVE_TOLERANCE)
+        ) {
+            dragged = true;
+        }
         const available = availableStageSize();
         const width = frame.el.el.offsetWidth;
         const height = frame.el.el.offsetHeight;
@@ -5080,12 +5098,19 @@ function beginClientFrameMove(frame: ClientWindowFrame, handle: WinHandle, e: Po
     }
     function cleanup() {
         window.removeEventListener("pointermove", onPointerMove);
-        window.removeEventListener("pointerup", cleanup);
-        window.removeEventListener("pointercancel", cleanup);
+        window.removeEventListener("pointerup", onPointerUp);
+        window.removeEventListener("pointercancel", onPointerCancel);
+    }
+    function onPointerUp(ev: PointerEvent) {
+        cleanup();
+        if (!dragged) onClick?.(ev);
+    }
+    function onPointerCancel() {
+        cleanup();
     }
     window.addEventListener("pointermove", onPointerMove);
-    window.addEventListener("pointerup", cleanup, { once: true });
-    window.addEventListener("pointercancel", cleanup, { once: true });
+    window.addEventListener("pointerup", onPointerUp, { once: true });
+    window.addEventListener("pointercancel", onPointerCancel, { once: true });
 }
 
 function createMaximizeGlyph() {
@@ -5232,9 +5257,25 @@ function buildFrameChrome(frame: ClientWindowFrame, handle: string) {
 
     header.on("pointerdown", (e) => {
         if (e.button !== 0) return;
+        const last = lastTitlebarClick;
+        lastTitlebarClick = undefined;
         if ((e.target as HTMLElement).closest("button, input, select, textarea")) return;
         e.stopPropagation();
-        beginClientFrameMove(frame, handle, e);
+        const now = performance.now();
+        const doubleClick =
+            last !== undefined &&
+            last.handle === handle &&
+            now - last.time <= TITLEBAR_DOUBLE_CLICK_MS &&
+            Math.abs(e.clientX - last.x) <= TITLEBAR_CLICK_MOVE_TOLERANCE &&
+            Math.abs(e.clientY - last.y) <= TITLEBAR_CLICK_MOVE_TOLERANCE;
+        if (doubleClick) {
+            viewData.focusWin(handle);
+            toggleMaximizeWindow(handle);
+            return;
+        }
+        beginClientFrameMove(frame, handle, e, (up) => {
+            lastTitlebarClick = { handle, time: performance.now(), x: up.clientX, y: up.clientY };
+        });
     });
 
     frame.header = header;
