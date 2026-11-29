@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
 import { sleep } from "../../../../src/test_runner/process_utils";
-import { launchMock, mockAppPath, resetDesktop, state } from "./helpers";
+import { launchMock, mockAppPath, resetDesktop, state, waitState } from "./helpers";
 
 const entry = path.join(__dirname, "../../dist/index.js");
 const hasBuild = fs.existsSync(entry) && fs.existsSync(mockAppPath());
@@ -216,6 +216,132 @@ describe("应用启动槽", () => {
         ).toBe(true);
         await desktop.key("Tab", { modifiers: 4 });
         await desktop.evaluate("__mydeTest.closeLaunchPanels()");
+    });
+
+    run("托盘占位还在时，再次启动的窗口认领新启动槽", { timeout: 40000 }, async () => {
+        // 第一次启动只出托盘、不建窗，留下落地后的空 mask 占位
+        await desktop.evaluate(`
+            __mydeTest.launchApp({
+                exec: ${JSON.stringify(mockAppPath())},
+                name: "launch-tray",
+                appid: "launch-tray",
+                sourceRect: { left: 600, top: 400, width: 64, height: 64 },
+                env: {
+                    APP_ID: "launch-tray",
+                    LIFETIME_MS: "60000",
+                    CREATE_AT: "never",
+                },
+            })
+        `);
+        const tray = await waitState(
+            desktop,
+            (value) => value.launches.length === 1 && value.launches[0].phase === "embedded",
+            8000,
+            "托盘占位落地",
+        );
+        const trayScreen = tray.launches[0]?.screen;
+        expect(trayScreen, "托盘占位应该占一张虚拟屏").toBeTruthy();
+
+        // 再次启动同一个应用，窗口在启动动画落地之后才创建；窗口应该认领这一次启动，而不是旧的托盘占位
+        const epoch = Date.now();
+        await desktop.evaluate(`
+            __mydeTest.launchApp({
+                exec: ${JSON.stringify(mockAppPath())},
+                name: "launch-tray",
+                appid: "launch-tray",
+                sourceRect: { left: 600, top: 400, width: 64, height: 64 },
+                env: {
+                    APP_ID: "launch-tray",
+                    LIFETIME_MS: "60000",
+                    CREATE_AT: String(${epoch + 1500}),
+                    BUFFER_AT: String(${epoch + 2500}),
+                    WIDTH: "640",
+                    HEIGHT: "420",
+                },
+            })
+        `);
+        const launching = await waitState(
+            desktop,
+            (value) => value.launches.length === 2 && !!value.launches[1]?.screen,
+            8000,
+            "第二次启动落地",
+        );
+        const freshScreen = launching.launches[1]?.screen;
+        expect(freshScreen, "第二次启动应该占一张新的虚拟屏").toBeTruthy();
+        expect(freshScreen).not.toBe(trayScreen);
+
+        await desktop.waitFor(
+            "(() => { const s = __mydeTest.state(); return s.windows.length === 1 && s.windows[0].painted; })()",
+            15000,
+        );
+        await sleep(600);
+        const opened = await state(desktop);
+        expect(opened.windows[0]?.screen, "窗口应该和这次的 mask 在同一张虚拟屏").toBe(freshScreen);
+        expect(opened.launches.length, "这次启动应该已经收尾").toBe(1);
+        expect(opened.launches[0]?.screen, "旧的托盘占位应该留在原来的屏上").toBe(trayScreen);
+        await desktop.evaluate("__mydeTest.closeWindows(); __mydeTest.closeLaunchPanels();");
+    });
+
+    run("托盘占位不妨碍新启动按时间兜底认领", { timeout: 40000 }, async () => {
+        // 托盘占位没有 appid 可匹配时，晚于启动动画创建的新窗口仍应认领这一次启动
+        await desktop.evaluate(`
+            __mydeTest.launchApp({
+                exec: ${JSON.stringify(mockAppPath())},
+                name: "launch-tray-hold",
+                appid: "launch-tray-hold",
+                sourceRect: { left: 600, top: 400, width: 64, height: 64 },
+                env: {
+                    APP_ID: "launch-tray-hold",
+                    LIFETIME_MS: "60000",
+                    CREATE_AT: "never",
+                },
+            })
+        `);
+        const tray = await waitState(
+            desktop,
+            (value) => value.launches.length === 1 && value.launches[0].phase === "embedded",
+            8000,
+            "托盘占位落地",
+        );
+        const trayScreen = tray.launches[0]?.screen;
+        expect(trayScreen).toBeTruthy();
+
+        const epoch = Date.now();
+        await desktop.evaluate(`
+            __mydeTest.launchApp({
+                exec: ${JSON.stringify(mockAppPath())},
+                name: "launch-unknown",
+                appid: "launch-unknown",
+                sourceRect: { left: 600, top: 400, width: 64, height: 64 },
+                env: {
+                    APP_ID: "",
+                    LIFETIME_MS: "60000",
+                    CREATE_AT: String(${epoch + 1500}),
+                    BUFFER_AT: String(${epoch + 2500}),
+                    WIDTH: "640",
+                    HEIGHT: "420",
+                },
+            })
+        `);
+        const launching = await waitState(
+            desktop,
+            (value) => value.launches.length === 2 && !!value.launches[1]?.screen,
+            8000,
+            "第二次启动落地",
+        );
+        const freshScreen = launching.launches[1]?.screen;
+        expect(freshScreen).not.toBe(trayScreen);
+
+        await desktop.waitFor(
+            "(() => { const s = __mydeTest.state(); return s.windows.length === 1 && s.windows[0].painted; })()",
+            15000,
+        );
+        await sleep(600);
+        const opened = await state(desktop);
+        expect(opened.windows[0]?.screen, "窗口应该和这次的 mask 在同一张虚拟屏").toBe(freshScreen);
+        expect(opened.launches.length, "只有托盘占位还应该待着").toBe(1);
+        expect(opened.launches[0]?.screen).toBe(trayScreen);
+        await desktop.evaluate("__mydeTest.closeWindows(); __mydeTest.closeLaunchPanels();");
     });
 
     run("服务端绘制标题栏时启动白底在首帧后撤掉", { timeout: 30000 }, async () => {

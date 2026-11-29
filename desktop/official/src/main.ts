@@ -6720,12 +6720,16 @@ function resizeLaunchBox(state: PendingLaunch, duration: number) {
 }
 
 function claimPendingLaunch(info: WindowInfo) {
-    let best: PendingLaunch | undefined;
-    let bestScore = -Infinity;
-    let candidates = 0;
     const appid = info.appid.toLowerCase().replace(/\.desktop$/, "");
-    for (const state of pendingLaunches) {
-        if (state.claimed || state.phase === "replaced") continue;
+    const pending = [...pendingLaunches].filter((state) => !state.claimed && state.phase !== "replaced");
+    // 更早的启动项当作占位（例如只出托盘的应用）：没有明确 appid/exec 匹配时让新启动优先，
+    // 避免旧占位把新窗口抢到自己的虚拟屏上；旧占位自己后来弹出的窗口仍可用明确匹配认领
+    const newest = pending.reduce<PendingLaunch | undefined>(
+        (latest, state) => (!latest || state.arrivedAt >= latest.arrivedAt ? state : latest),
+        undefined,
+    );
+    const scored: { state: PendingLaunch; score: number; placeholder: boolean }[] = [];
+    for (const state of pending) {
         const age = Date.now() - state.arrivedAt;
         let score = appid ? 5 : 10;
         const target = state.appid?.toLowerCase().replace(/\.desktop$/, "");
@@ -6742,17 +6746,22 @@ function claimPendingLaunch(info: WindowInfo) {
         }
         // 两分钟后只有明确 appid/exec 匹配还能认领；托盘面板之后弹出的本应用窗口仍会替换它
         if (age > 120000 && score < 40) continue;
-        candidates++;
-        if (score > bestScore) {
-            best = state;
-            bestScore = score;
-        }
+        scored.push({ state, score, placeholder: state !== newest });
     }
-    if (!best) return undefined;
+    if (scored.length === 0) return undefined;
+    // 明确匹配优先；同分时新启动优先于旧占位，再按到达时间取最新的一次启动
+    scored.sort(
+        (a, b) =>
+            b.score - a.score || Number(a.placeholder) - Number(b.placeholder) || b.state.arrivedAt - a.state.arrivedAt,
+    );
+    const best = scored[0];
+    const fresh = scored.filter((item) => !item.placeholder).length;
+    // 只剩一个候选时允许按时间兜底：新启动只数新启动项；旧占位仍是唯一的启动项才兜底
+    const fallback = best.placeholder ? scored.length === 1 : fresh === 1;
     // 有明确匹配才在多任务并发时认领；只剩一个待启动项时允许按时间兜底
-    if (bestScore >= 40 || (candidates === 1 && bestScore > 0)) {
-        best.claimed = true;
-        return best;
+    if (best.score >= 40 || (fallback && best.score > 0)) {
+        best.state.claimed = true;
+        return best.state;
     }
     return undefined;
 }
