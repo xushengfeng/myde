@@ -295,16 +295,34 @@ function onSurfaceCommit(ctx: ModuleCtx, surfaceId: SurfaceId): void {
     // popup 可能在窗口被限速之后才创建：它的首次 commit 也按根窗口的上限走，
     // 否则这个 popup 会按刷新率一直重绘。
     const rootRole = xdg.getXdgSurface(xdg.rootXdgSurface(xdgSurfaceId)).xdg_role;
-    if (rootRole !== undefined && ctx.objects.get(rootRole).protocol.name === "xdg_toplevel") {
+    const rootIsToplevel = rootRole !== undefined && ctx.objects.get(rootRole).protocol.name === "xdg_toplevel";
+    if (rootIsToplevel) {
         const fps = ctx.domain.windows.get(rootRole as WaylandWinId)?.frameRate;
         const pacing = ctx.domain.commitPacing;
         if (fps === undefined) pacing.limits.delete(surfaceId);
         else pacing.limits.set(surfaceId, fps);
     }
+    const hasBuffer = ctx.objects.getOption(surfaceId)?.data.current.buffer != null;
     if (!s.initialCommitDone) {
         s.initialCommitDone = true;
+        // 规范要求初始 commit 不带 buffer；真带了就直接算 map，这时候 configure 本来就在 map 之后
+        if (hasBuffer) s.firstBufferDone = true;
         sendConfigure(ctx, xdgSurfaceId, false);
         return;
+    }
+    // 首次带 buffer 的提交才是 map。map 前下发的 configure 里如果带了
+    // maximized/fullscreen，Chromium 会记住状态但不用它的宽高，之后也不再自己补一次；
+    // 这里在 map 后再下发同一个 configure，客户端才会按最大化尺寸提交新 buffer。
+    // 必须放到当前请求批次之后：Chromium 在 commit 的处理过程中收到的 configure
+    // 会保持未 ack 状态，也不应用其中的尺寸（Electron 43 上能稳定复现）。
+    if (!s.firstBufferDone && hasBuffer) {
+        s.firstBufferDone = true;
+        const isToplevel = ctx.objects.get(s.xdg_role).protocol.name === "xdg_toplevel";
+        const win = isToplevel ? ctx.domain.windows.get(s.xdg_role as WaylandWinId) : undefined;
+        if (win !== undefined && (win.maximized || win.fullscreen)) {
+            queueMicrotask(() => sendConfigure(ctx, xdgSurfaceId, true));
+            return;
+        }
     }
     if (s.configurePending) sendConfigure(ctx, xdgSurfaceId, false);
 }
@@ -529,6 +547,8 @@ export class xdgSurfaceData {
              * 规范要求初始 commit 之后才能发 configure；Qt/KDE 会丢弃更早的 configure。
              */
             initialCommitDone: boolean;
+            /** 是否提交过带 buffer 的首帧（map）；map 前的 configure 不能被所有客户端正确应用 */
+            firstBufferDone?: boolean;
             /** 初始 commit 前桌面就可能改了状态（focus/setBox），先记下，等 commit 再发 */
             configurePending: boolean;
             /** 已下发、尚未 ack 的 configure serial（按发送顺序；ack 会一并消费更早的） */
