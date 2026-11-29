@@ -306,6 +306,33 @@ polkit.ready();
 
 多次错误会导致验证锁定（视pam设置而定）
 
+### fingerprint
+
+fprintd 指纹识别，用于锁屏等需要验证当前用户的场景：
+
+```typescript
+await MSysApi.fingerprint.init();
+const device = await MSysApi.fingerprint.getDefaultDevice();
+if (device) {
+    // 空字符串表示当前进程用户；查询其他用户需要 polkit 授权
+    const fingers = await device.listEnrolledFingers("");
+    if (fingers.length > 0) {
+        device.on("verify-status", ({ result, done }) => {
+            if (result === "verify-match") {
+                // 验证成功，之后调用 verifyStop / release
+            }
+        });
+        // 设备同一时间只能被一个客户端 claim，锁屏显示时占用，离开锁屏要 release
+        await device.claim("");
+        await device.verifyStart("any");
+    }
+}
+```
+
+`verify-status` / `enroll-status` 的 `result` 是 fprintd 的 `verify-*` / `enroll-*` 字符串，`done` 表示这次验证/录入结束；`finger-selected` 是 `VerifyStart("any")` 选中的手指，`finger-present` 表示手指是否放在传感器上。验证结束（包括不匹配）后要 `verifyStop()` 再重新 `verifyStart("any")` 才能继续。
+
+fprintd 没有设备热插拔信号，插入指纹仪后调用 `refreshDevices()` 重新枚举，会发出 `device-added` / `device-removed`。错误信息是 `[net.reactivated.Fprint.Error.Xxx] 消息` 形式，`fingerprintErrorName()`（从 `src/sys_api/fingerprint` 引入）可以取出 `Xxx`，官方桌面用它在锁屏遇到 `AlreadyInUse` 时稍后重试。官方锁屏在显示时自动 claim 并开始验证，匹配后解锁，息屏、解锁或离开锁屏时停止验证并释放设备。
+
 ### tray
 
 拖盘

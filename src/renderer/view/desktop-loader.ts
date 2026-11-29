@@ -13,6 +13,7 @@ import { blue } from "../../sys_api/blue";
 import { brightness } from "../../sys_api/brightness";
 import { display } from "../../sys_api/display";
 import { getEnv } from "../../sys_api/env";
+import { fingerprint } from "../../sys_api/fingerprint";
 import { vfs } from "../../sys_api/fs";
 import { inputMethod } from "../../sys_api/input_method";
 import { inputSim } from "../../sys_api/input_sim";
@@ -117,6 +118,7 @@ async function loadDesktop(p: string) {
     myde.MSysApi.power = new power(await newDBusIO(true));
     myde.MSysApi.powerProfiles = new powerProfiles(await newDBusIO(true));
     myde.MSysApi.lid = new lid(await newDBusIO(true));
+    myde.MSysApi.fingerprint = new fingerprint(await newDBusIO(true));
     myde.MSysApi.brightness = new brightness(await newDBusIO(true));
     myde.MSysApi.temperature = new temperature();
     myde.MSysApi.blue = new blue(await newDBusIO(true));

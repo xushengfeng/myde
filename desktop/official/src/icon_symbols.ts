@@ -2449,6 +2449,38 @@ export const iconsName: Record<string, (env: { color: string; data?: Record<stri
             ],
         };
     },
+    fingerprint: (env) => {
+        const { size } = buildZb(256);
+        const w = 16;
+        // 最外圈顶部和左右都顶到画布边缘，图标本身不预留 padding
+        const center = { x: 128, y: 128 };
+        const arcs: { r: number; from: number; to: number }[] = [
+            { r: 120, from: 150, to: 390 },
+            { r: 90, from: 155, to: 385 },
+            { r: 60, from: 160, to: 380 },
+            { r: 30, from: 165, to: 375 },
+        ];
+        return {
+            size,
+            layout: [
+                {
+                    name: "base",
+                    shapes: arcs.map((arc) => ({
+                        type: "arc" as const,
+                        data: {
+                            center,
+                            r: arc.r,
+                            width: w,
+                            fromAngle: arc.from,
+                            endAngle: arc.to,
+                            capRadius: w / 2,
+                            color: env.color,
+                        },
+                    })),
+                },
+            ],
+        };
+    },
     search: (env) => {
         const { size } = buildZb(256);
         const r = 88;

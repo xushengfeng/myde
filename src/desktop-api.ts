@@ -20,6 +20,7 @@ import type { blue } from "./sys_api/blue";
 import type { brightness } from "./sys_api/brightness";
 import type { display } from "./sys_api/display";
 import { getEnv } from "./sys_api/env";
+import type { fingerprint } from "./sys_api/fingerprint";
 import { vfs } from "./sys_api/fs";
 import type { inputMethod } from "./sys_api/input_method";
 import type { inputSim } from "./sys_api/input_sim";
@@ -51,6 +52,7 @@ export const _myde = {
         fs: new vfs("/"),
         login: setPowerState,
         lid: undefined as unknown as lid,
+        fingerprint: undefined as unknown as fingerprint,
         media: undefined as unknown as mpris,
         notification: undefined as unknown as notification,
         verifyUserPassword: async (_password: string) => {
@@ -115,6 +117,13 @@ export type {
 } from "./sys_api/app_control";
 export type { DesktopIconConfig } from "./sys_api/application";
 export type { BrightnessDisplay, BrightnessEvents, BrightnessKind } from "./sys_api/brightness";
+export type {
+    FingerprintDeviceEvents,
+    FingerprintEnrollStatus,
+    FingerprintEvents,
+    FingerprintFingerName,
+    FingerprintVerifyStatus,
+} from "./sys_api/fingerprint";
 export type { PowerDeviceEvents, PowerEvents, PowerProfile, PowerProfilesEvents } from "./sys_api/power";
 export type { SessionApi } from "./sys_api/session_remote";
 export type {
