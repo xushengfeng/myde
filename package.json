@@ -1,6 +1,6 @@
 {
     "name": "myde",
-    "version": "26.11.30-beta",
+    "version": "26.11.30-beta.1",
     "description": "my desktop",
     "main": "./out/main/main.js",
     "scripts": {
