@@ -12037,7 +12037,8 @@ tools.registerTool(
         }
     }
 
-    async function stopFingerprintVerify() {
+    /** keepClaim=true 用于失败后的快速重试：只停本次验证，设备继续占用，避免重新 claim 的延迟 */
+    async function stopFingerprintVerify(keepClaim = false) {
         clearFingerprintRetry();
         const device = activeFingerprintDevice;
         const running = fingerprintRunning;
@@ -12047,7 +12048,7 @@ tools.registerTool(
         if (running) {
             await device.verifyStop().catch((error) => console.warn("[fingerprint] 停止验证失败:", error));
         }
-        if (device.isClaimed()) {
+        if (!keepClaim && device.isClaimed()) {
             await device.release().catch((error) => console.warn("[fingerprint] 释放设备失败:", error));
         }
     }
@@ -12084,10 +12085,10 @@ tools.registerTool(
             activeFingerprintDevice = undefined;
         }
         if (!status.done) return;
-        // verify-no-match / 错误都会结束本次验证，停掉后重新开始，用户可以直接再按一次
+        // verify-no-match / 错误都会结束本次验证，只停验证、保留 claim，尽快允许下一次按压
         queueFingerprint(async () => {
-            await stopFingerprintVerify();
-            if (fingerprintScreenActive() && fingerprintReady) scheduleFingerprintStart(700);
+            await stopFingerprintVerify(true);
+            if (fingerprintScreenActive() && fingerprintReady) scheduleFingerprintStart(150);
         });
     }
 
