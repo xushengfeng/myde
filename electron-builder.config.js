@@ -31,11 +31,7 @@ const build = {
     artifactName: `\${productName}-\${version}-\${platform}-${arch}.\${ext}`,
     linux: {
         category: "Utility",
-        target: [
-            { target: "tar.gz", arch },
-            { target: "deb", arch },
-            { target: "rpm", arch },
-        ],
+        target: [{ target: "tar.gz", arch }],
         files: [],
     },
     afterPack: async (_c) => {},
