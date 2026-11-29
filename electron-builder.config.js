@@ -81,6 +81,10 @@ const ignoreDir = [
     "node_modules/myde-input/vitest.config.ts",
     // myde-wrap 编译产物由 extraFiles 单独打包，不放进 app 目录
     "resources",
+    // workspace 源码和 Rust target 不打包，运行时二进制在 node_modules/*/{dist,bin,prebuilds}
+    "packages",
+    // myde-wrap 的可执行文件由 extraFiles 打包，源码和 target 不放进 app 目录
+    "myde-wrap",
     "node_modules/**/*.flow",
     "node_modules/**/*.md",
     "node_modules/**/**esm**",
