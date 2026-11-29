@@ -328,6 +328,8 @@ export interface XdgSurfaceInfo {
     parent: XdgSurfaceId | undefined;
     children: XdgSurfaceId[];
     initialCommitDone: boolean;
+    /** 是否已提交带 buffer 的首帧（map）；map 之前的 configure 不是所有客户端都会正确应用 */
+    firstBufferDone?: boolean;
     configurePending: boolean;
     /** 已下发、尚未 ack 的 configure serial（按发送顺序；ack 会一并消费更早的） */
     pendingConfigureSerials: number[];
