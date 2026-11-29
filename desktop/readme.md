@@ -18,6 +18,8 @@
 
 不要使用动态加载机制，而是一起打包，建议使用vite。如果加载资源，可以使用`MSysApi.fs`，可以读取插件文件夹下的所有文件。
 
+原生模式和窗口模式可以同时运行（例如在原生模式的终端里启动窗口模式桌面调试）。窗口模式把 Chromium 会话数据（Local Storage、Cache 等）放在 `<userData>/window-session`，`setting.json` 等 myde 配置仍在 `<userData>`：两个 Electron 实例共用同一个会话目录时，后启动的实例同步访问 `localStorage` 会等前一个实例的文件锁，官方桌面启动时初始化 Connect，表现为窗口长时间黑屏。
+
 ## myde 全局变量
 
 插件通过 `myde` 访问系统 API：

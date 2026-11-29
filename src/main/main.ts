@@ -355,6 +355,20 @@ if (isTestMode) {
 
 const runAsDesktop = Boolean(process.env.runAsDesktop);
 
+// 窗口模式常与正在运行的原生桌面同时存在（在原生模式的终端里启动窗口桌面调试）。
+// Chromium 的会话数据（Local Storage、Cache 等）不能由两个进程共用：第二个实例同步
+// 访问 localStorage 时会等第一个实例持有的文件锁，官方桌面启动时就初始化 Connect，
+// 表现为窗口长时间黑屏。窗口模式改用独立目录，setting.json 等 myde 配置仍在 userData。
+if (!runAsDesktop) {
+    try {
+        const windowSessionData = path.join(app.getPath("userData"), "window-session");
+        mkdirSync(windowSessionData, { recursive: true });
+        app.setPath("sessionData", windowSessionData);
+    } catch (error) {
+        mainLog("warn", `窗口模式会话目录不可用，沿用 userData: ${String(error)}`);
+    }
+}
+
 app.commandLine.appendSwitch("enable-experimental-web-platform-features", "enable");
 
 app.whenReady().then(async () => {
