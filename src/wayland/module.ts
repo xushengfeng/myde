@@ -230,7 +230,7 @@ export type ErrorCode<I extends string> = `${I}.error` extends keyof WaylandEnum
     : number;
 
 export interface EventApi {
-    /** 入队，本批消息处理完统一 flush —— 请求上下文用这个 */
+    /** 入队，本批消息处理完统一 flush；异步流程（提交合成、rAF 等）里入队的消息由微任务补发 */
     send<I extends WaylandInterfaces, T extends keyof WaylandEventObj & `${I}.${string}`>(
         target: WaylandObjectId2<I>,
         event: T,

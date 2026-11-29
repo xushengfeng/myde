@@ -129,6 +129,10 @@ commit」的，被丢掉的提交不会有人再补画。所以像素链路分�
   客户端重绘前最多是短暂变形，不会露出壁纸。
 - **`renderSeq` 只用于取消**：`unmap` / surface 销毁时推进序号，让还在异步导入的旧提交
   过期，避免解绑后又被画回来；正常提交按队列顺序应用，不会互相取代。
+- **异步提交产生的协议事件必须补发**：提交生效/合成在微任务里完成，commit 钩子里发出的
+  configure 等事件可能在当前请求批次之后才入队。`ctx.send` 在入队时同时排一次微任务 flush
+  （`WaylandClient.flushToSend`），不能只等下一批客户端请求；否则这些事件会在下一批开头被
+  清掉（Chromium 的 popup 收不到 configure 就不会 map）。
 - **VideoFrame/导入资源等呈现之后再释放**：Canvas2D 没有完成事件（Chromium 可能只引用
   纹理、延迟栅格化），以「呈现后的下一帧」为界（`pendingReleases`）。稳定副本（GPU 拷贝 /
   CPU 转换）可以立刻归还客户端 buffer；零拷贝要等到那时才 `release`。

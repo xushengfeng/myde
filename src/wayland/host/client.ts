@@ -133,6 +133,10 @@ export class WaylandClient implements Client {
     private displayId = waylandObjectId(1, "wl_display");
     private objects: Map<WaylandObjectId, { protocol: WaylandProtocol; data: any; version: number }>; // 客户端拥有的对象
     private toSend: { objectId: WaylandObjectId; opcode: number; args: Record<string, any> }[] = [];
+    /** 已排队一次微任务 flush，避免每条消息都排一个 */
+    private flushScheduled = false;
+    /** flush 进行中：sendMessage 内部再入队时交给外层循环 */
+    private flushing = false;
     private nextObjectId: number = 0xff000000;
     private render: renderTools;
     /** 光标的唯一写入点（见 host/cursor_store.ts）：唯一由 host 持有的语义状态 */
@@ -275,7 +279,7 @@ export class WaylandClient implements Client {
                     });
                 },
             },
-            /** 入队，本批消息处理完统一 flush */
+            /** 入队，本批消息处理完统一 flush；异步产生的消息由微任务补发 */
             send: (target, event, args) => this.sendMessageX(target, event, args),
             /** 立即写 socket */
             sendNow: (target, event, args) => this.sendMessageImm(target, event, args),
@@ -452,7 +456,8 @@ export class WaylandClient implements Client {
         const decoder = new WaylandDecoder(newData.buffer, newFds);
 
         this.receiveLog(`Parsed data from client ${this.id}:`, newData.buffer, newFds);
-        this.toSend = [];
+        // 上一批之后由异步流程入队的消息先发出去，保证它们排在本批的前面
+        this.flushToSend();
         while (decoder.getRemainingBytes() > 0) {
             const header = decoder.readHeader();
             if (!header) {
@@ -521,10 +526,39 @@ export class WaylandClient implements Client {
             }
         }
 
-        for (const m of this.toSend) {
-            this.sendMessage(m.objectId, m.opcode, m.args);
+        this.flushToSend();
+    }
+
+    /**
+     * 把 `toSend` 里的消息写进 socket。
+     *
+     * `ctx.send` 主要在请求处理时入队、本批结束统一 flush；但提交状态的合成/导入是异步的
+     * （见 core 的 `enqueueSurfaceStates`），commit 钩子里产生的 configure 往往落在批次
+     * 之后。这类消息如果只等下一次客户端数据来 flush，会在下一批开头被清掉，客户端就永远
+     * 收不到 configure（Chromium 的 popup 因此不 map）。所以入队时同时排一个微任务兜底：
+     * 同步批次里的消息仍在批次结束时先发，异步产生的消息在微任务里发。
+     */
+    private flushToSend() {
+        if (this.flushing) return;
+        this.flushing = true;
+        try {
+            while (this.toSend.length > 0) {
+                const batch = this.toSend;
+                this.toSend = [];
+                for (const m of batch) this.sendMessage(m.objectId, m.opcode, m.args);
+            }
+        } finally {
+            this.flushing = false;
         }
-        this.toSend = [];
+    }
+
+    private scheduleFlush() {
+        if (this.flushScheduled) return;
+        this.flushScheduled = true;
+        queueMicrotask(() => {
+            this.flushScheduled = false;
+            this.flushToSend();
+        });
     }
 
     private sendMessageImm<i extends WaylandInterfaces, T extends keyof WaylandEventObj & `${i}.${string}`>(
@@ -540,6 +574,7 @@ export class WaylandClient implements Client {
         args: WaylandEventObj[T],
     ) {
         this.toSend.push({ objectId, opcode: WaylandEventOpcode[op.replace(".", "__")], args });
+        this.scheduleFlush();
     }
     private sendMessage(objectId: WaylandObjectId, opcode: number, args: Record<string, any>) {
         const p = getX(this.objects, "event", objectId, opcode);
