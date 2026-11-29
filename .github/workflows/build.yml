@@ -47,6 +47,12 @@ jobs:
                   sudo apt-get install -y libx11-dev libxext-dev libxtst-dev libxrender-dev libxmu-dev libxmuu-dev rpm
                   sudo apt-get install -y pkg-config libdrm-dev libgbm-dev libudev-dev libinput-dev libseat-dev libpixman-1-dev libxkbcommon-dev
 
+            - name: Install system fpm (arm64)
+              if: matrix.arch == 'arm64'
+              run: |
+                  sudo apt-get install -y ruby ruby-dev build-essential
+                  sudo gem install --no-document fpm
+
             - name: Build myde-wrap
               run: bash script/myde_wrap/build.sh
 
@@ -54,6 +60,7 @@ jobs:
               env:
                   M_ARCH: ${{ matrix.arch }}
                   USE_HARD_LINKS: false
+                  USE_SYSTEM_FPM: ${{ matrix.arch == 'arm64' }}
               run: |
                   pnpm install --frozen-lockfile
                   cd desktop/official
