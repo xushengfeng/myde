@@ -331,7 +331,7 @@ if (device) {
 
 `verify-status` / `enroll-status` 的 `result` 是 fprintd 的 `verify-*` / `enroll-*` 字符串，`done` 表示这次验证/录入结束；`finger-selected` 是 `VerifyStart("any")` 选中的手指，`finger-present` 表示手指是否放在传感器上。验证结束（包括不匹配）后要 `verifyStop()` 再重新 `verifyStart("any")` 才能继续。
 
-fprintd 没有设备热插拔信号，插入指纹仪后调用 `refreshDevices()` 重新枚举，会发出 `device-added` / `device-removed`。错误信息是 `[net.reactivated.Fprint.Error.Xxx] 消息` 形式，`fingerprintErrorName()`（从 `src/sys_api/fingerprint` 引入）可以取出 `Xxx`，官方桌面用它在锁屏遇到 `AlreadyInUse` 时稍后重试。官方锁屏在显示时自动 claim 并开始验证，匹配后解锁，息屏、解锁或离开锁屏时停止验证并释放设备。
+fprintd 没有设备热插拔信号，插入指纹仪后调用 `refreshDevices()` 重新枚举，会发出 `device-added` / `device-removed`。错误信息是 `[net.reactivated.Fprint.Error.Xxx] 消息` 形式，`fingerprintErrorName()`（从 `src/sys_api/fingerprint` 引入）可以取出 `Xxx`，官方桌面用它在锁屏遇到 `AlreadyInUse` 时稍后重试。官方锁屏在显示时自动 claim 并开始验证，匹配后解锁，息屏、解锁或离开锁屏时停止验证并释放设备。不匹配后只 `VerifyStop`、保留 claim 快速重试，连续失败或离开锁屏时才释放；所有设备调用带超时，fprintd 重启或设备状态异常时丢弃缓存并重新初始化，避免一次卡住的调用让锁屏指纹永久失效。
 
 ### tray
 

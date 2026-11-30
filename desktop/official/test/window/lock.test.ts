@@ -36,6 +36,24 @@ describe("锁屏键盘", () => {
         expect((await lockState()).state).toBe("normal");
     });
 
+    run("指纹状态更新提示，验证失败后仍能再次验证解锁", { timeout: 60000 }, async () => {
+        await desktop.key("l", { modifiers: META });
+        await waitSub("lock");
+
+        await desktop.evaluate("__mydeTest.fingerprintStatus('verify-retry-scan', false)");
+        await desktop.waitFor(
+            "__mydeTest.fingerprintInfo().hint === '请再试一次' && __mydeTest.fingerprintInfo().visible",
+            5000,
+        );
+
+        await desktop.evaluate("__mydeTest.fingerprintStatus('verify-no-match', true)");
+        await desktop.waitFor("__mydeTest.fingerprintInfo().hint === '触摸指纹传感器解锁'", 5000);
+
+        await desktop.evaluate("__mydeTest.fingerprintStatus('verify-match', true)");
+        await desktop.waitFor("__mydeTest.lock().state === 'normal'", 5000);
+        expect((await lockState()).state).toBe("normal");
+    });
+
     run("时钟界面 Enter 进密码、其它键直接输入，Esc 逐级退到熄屏", { timeout: 60000 }, async () => {
         await desktop.key("l", { modifiers: META });
         await waitSub("lock");
