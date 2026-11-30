@@ -136,6 +136,8 @@ class WaylandServer {
     socketDir = "/tmp";
     socketName = uniqueSocketName("my-wayland-server");
     private socketPath: string;
+    /** 私有总线服务使用的稳定显示名；设置后会建 `$socketDir/<displayName>` 链接 */
+    private displayName?: string;
     private server: UServer | null = null;
     private render: renderTools;
     private rawClients = new Map<string, WaylandClient>();
@@ -226,9 +228,10 @@ class WaylandServer {
         get: (clientId: string): CursorState | undefined => this.rawClients.get(clientId)?.cursorState(),
     };
 
-    constructor(op: { socketDir?: string; socketName?: string; render: renderTools }) {
+    constructor(op: { socketDir?: string; socketName?: string; displayName?: string; render: renderTools }) {
         this.socketDir = op.socketDir || this.socketDir;
         this.socketName = op.socketName || this.socketName;
+        this.displayName = op.displayName;
         this.render = op.render;
         this.clients = this.rawClients;
 
@@ -553,11 +556,32 @@ class WaylandServer {
             fs.chmod(this.socketPath, 0o700, (err) => {
                 if (err) console.error("Failed to set socket permissions:", err);
             });
+
+            this.linkDisplay();
         });
 
         this.server.on("error", (err) => {
             console.error("Server error:", err);
         });
+    }
+
+    /**
+     * 私有总线上被 D-Bus 激活的服务（ksecretd 等）继承的是主进程写入的
+     * `MYDE_WAYLAND_DISPLAY` 名字；调用方通过 `displayName` 把它传进来
+     * （渲染进程的 `process.env` 只有启动时的快照，读不到主进程后加的值），
+     * 这里在 socket 目录下建一个指向当前 server socket 的稳定链接。
+     */
+    private linkDisplay() {
+        const name = this.displayName;
+        if (!name) return;
+        const link = path.join(this.socketDir, name);
+        try {
+            fs.rmSync(link, { force: true });
+            fs.symlinkSync(this.socketName, link);
+            console.log(`Wayland display link ${link} -> ${this.socketName}`);
+        } catch (e) {
+            console.warn("[wayland] 创建 WAYLAND_DISPLAY 链接失败:", e);
+        }
     }
 
     private handleNewConnection(socket: USocket) {

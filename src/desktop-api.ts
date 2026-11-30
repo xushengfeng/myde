@@ -29,11 +29,13 @@ import { setPowerState } from "./sys_api/login";
 import type { mpris } from "./sys_api/mpris";
 import type { nativefs } from "./sys_api/nativefs";
 import type { network } from "./sys_api/network";
+import type { networkSecretAgent } from "./sys_api/network_secret_agent";
 import type { notification } from "./sys_api/notification";
 import type { PolkitApi } from "./sys_api/polkit";
 import type { power, powerProfiles } from "./sys_api/power";
 import { server } from "./sys_api/run";
 import type { screenshot } from "./sys_api/screenshot";
+import type { secretStorage } from "./sys_api/secret_storage";
 import type { SessionApi } from "./sys_api/session_remote";
 import type { temperature } from "./sys_api/temperature";
 import type { volumeControl } from "./sys_api/volume";
@@ -64,6 +66,8 @@ export const _myde = {
         blue: undefined as unknown as blue,
         brightness: undefined as unknown as brightness,
         network: undefined as unknown as network,
+        networkSecretAgent: undefined as unknown as networkSecretAgent,
+        secretStorage: undefined as unknown as secretStorage,
         polkit: undefined as unknown as PolkitApi,
         session: undefined as unknown as SessionApi,
         display: undefined as unknown as display,

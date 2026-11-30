@@ -18,8 +18,8 @@ importers:
         specifier: ^1.11.0
         version: 1.12.1
       myde-dbus:
-        specifier: ^0.4.0
-        version: 0.4.0
+        specifier: ^0.5.3
+        version: 0.5.3
       myde-drm:
         specifier: workspace:*
         version: link:packages/myde-drm
@@ -2127,8 +2127,8 @@ packages:
   muggle-string@0.4.1:
     resolution: {integrity: sha512-VNTrAak/KhO2i8dqqnqnAHOa3cYBwXEZe9h+D5h/1ZqFSTEFHdM65lR7RoIqq3tBBYavsOXV84NoHXZ0AkPyqQ==}
 
-  myde-dbus@0.4.0:
-    resolution: {integrity: sha512-P+Aw60YIR+GjK+EbS7Kwzpczs7eA4zq8ApMi/ttNoov6uNEy8spcBIkuzj9GyG17DueRAF9ZBlUTpcnpw7IF0A==}
+  myde-dbus@0.5.3:
+    resolution: {integrity: sha512-hbXxgPT3npj235Y3P9uUgsr4V50iiGrkuTZnCBKAKtJu+EY+dY0u3r3z/kZHuQU+6yyxtCwIYRLxtPAVgBMCYg==}
 
   myde-pam-client@0.1.3:
     resolution: {integrity: sha512-dMzNho5cyRynxz8TvSC0YmboiTg1na+6R1jY4NTN68kHapQaUu/FWzFY/wPiyinBB+O3Oj+bYAimfn4bwz1ldA==}
@@ -4840,7 +4840,7 @@ snapshots:
 
   muggle-string@0.4.1: {}
 
-  myde-dbus@0.4.0: {}
+  myde-dbus@0.5.3: {}
 
   myde-pam-client@0.1.3: {}
 

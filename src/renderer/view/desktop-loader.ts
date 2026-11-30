@@ -21,9 +21,11 @@ import { lid } from "../../sys_api/lid";
 import { mpris } from "../../sys_api/mpris";
 import { nativefs } from "../../sys_api/nativefs";
 import { network } from "../../sys_api/network";
+import { networkSecretAgent } from "../../sys_api/network_secret_agent";
 import { notification } from "../../sys_api/notification";
 import { power, powerProfiles } from "../../sys_api/power";
 import { screenshot } from "../../sys_api/screenshot";
+import { secretStorage, secretStorageSet } from "../../sys_api/secret_storage";
 import { sessionRemote } from "../../sys_api/session_remote";
 import { temperature } from "../../sys_api/temperature";
 import { volumeControl } from "../../sys_api/volume";
@@ -123,6 +125,9 @@ async function loadDesktop(p: string) {
     myde.MSysApi.temperature = new temperature();
     myde.MSysApi.blue = new blue(await newDBusIO(true));
     myde.MSysApi.network = new network(await newDBusIO(true));
+    if (myde.MSysApi.display.getType() === "desktop") {
+        void initNetworkSecretAgent();
+    }
     myde.MSysApi.volume = new volumeControl();
     // polkit 认证前端。只有桌面模式需要；窗口模式交给宿主桌面
     if (sessionRemoteAgent) {
@@ -186,6 +191,72 @@ async function loadDesktop(p: string) {
     // 不会回 Pong，wrap 会在启动超时后退出）
     script.text = `${indexData}\n;globalThis.myde?.MSysApi.display.markReady();`;
     document.body.appendChild(script);
+}
+
+/**
+ * 等桌面 Wayland server 建好稳定显示链接（`MYDE_WAYLAND_DISPLAY`）。
+ *
+ * 没有这个变量（例如窗口模式）或等超时都直接返回，不能让 keyring 把
+ * agent 注册挡死。
+ */
+async function waitForWaylandDisplay(timeout = 10000) {
+    const env = getEnv();
+    const name = env.MYDE_WAYLAND_DISPLAY;
+    if (!name) return;
+    const link = `${env.XDG_RUNTIME_DIR || "/tmp"}/${name}`;
+    const deadline = Date.now() + timeout;
+    while (!fs.existsSync(link)) {
+        if (Date.now() >= deadline) {
+            console.warn(`[secret] 等 Wayland 显示链接超时: ${link}`);
+            return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+}
+
+/**
+ * 桌面模式下注册 NetworkManager secret agent。
+ *
+ * agent 本身在系统总线，密码读写走会话总线的 Secret Service（宿主优先，
+ * 内部总线兜底）。keyring 可能晚于桌面启动甚至是 D-Bus 按需激活，所以没有
+ * 可用 keyring 时也先注册，等真正需要密码时再重试连接。
+ */
+async function initNetworkSecretAgent() {
+    const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+    if (env?.testMode === "on" || env?.MYDE_NM_AGENT === "0") return;
+
+    // 私有总线上的 ksecretd 由 D-Bus 按需激活，它的密码框要连桌面的
+    // Wayland server。桌面脚本在本 loader 之后才创建 server，先等稳定显示
+    // 链接出现，否则 ksecretd 连不上显示会直接 abort。
+    await waitForWaylandDisplay();
+
+    try {
+        const deEnv = getEnv();
+        const requested = deEnv.MYDE_SECRET_BUS;
+        const stores: secretStorage[] = [];
+
+        // 默认两条都试，宿主优先：登录管理器 / pam_kwallet5 启动的 ksecretd 在宿主总线；
+        // 内部总线是 myde 私有总线上的复制钱包，作为宿主不可用时的兜底。
+        if (requested !== "session" && requested !== "internal") {
+            stores.push(new secretStorage(await newDBusIO(false, "host")));
+        }
+        if (requested !== "host" && deEnv.MYDE_INTERNAL_BUS_ADDRESS) {
+            stores.push(new secretStorage(await newDBusIO(false, "session")));
+        }
+        if (stores.length === 0) throw new Error("没有可用的 Secret Service 总线");
+
+        const secret = new secretStorageSet(stores);
+        await secret.init();
+        const primary = secret.primary;
+        if (primary) myde.MSysApi.secretStorage = primary;
+
+        const agent = new networkSecretAgent({ systemBus: await newDBusIO(true), secret });
+        await agent.init();
+        myde.MSysApi.networkSecretAgent = agent;
+        console.log("[nm-agent] 已注册到 NetworkManager");
+    } catch (e) {
+        console.warn("[nm-agent] 初始化失败，未注册:", e);
+    }
 }
 
 type BusScope = "session" | "host";

@@ -85,7 +85,11 @@ async function waitForXSocket(display: number, child: AppProcess, timeout: numbe
 
 export function server(op: { dev?: boolean; render: renderTools }) {
     const env = getEnv();
-    const server = createServer({ render: op.render, socketDir: env.XDG_RUNTIME_DIR || "/tmp" });
+    const server = createServer({
+        render: op.render,
+        socketDir: env.XDG_RUNTIME_DIR || "/tmp",
+        displayName: env.MYDE_WAYLAND_DISPLAY,
+    });
     const identity = resolveIdentity(env);
     const user = identity.name || env.USER || "root";
     const uid = identity.uid;

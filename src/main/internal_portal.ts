@@ -1,4 +1,4 @@
-import { uniqueSocketPath } from "../socket-name";
+import { uniqueSocketName, uniqueSocketPath } from "../socket-name";
 
 const child_process = require("node:child_process") as typeof import("node:child_process");
 const fs = require("node:fs") as typeof import("node:fs");
@@ -18,6 +18,8 @@ org.freedesktop.impl.portal.Access=myde;
 
 export interface InternalPortalHandle {
     busAddress: string;
+    /** 私有总线上被激活的服务使用的 WAYLAND_DISPLAY（指向桌面自己的 server socket） */
+    waylandDisplay: string;
     stop(): void;
 }
 
@@ -42,6 +44,7 @@ export async function startInternalPortal(opts: InternalPortalOptions): Promise<
 
     const socketPath = uniqueSocketPath(opts.runtimeDir, "myde-internal-bus");
     const busAddress = `unix:path=${socketPath}`;
+    const waylandDisplay = uniqueSocketName("myde-wayland");
     fs.rmSync(socketPath, { force: true });
 
     const portalDirs = writePortalConfig(opts.userDataDir);
@@ -53,6 +56,12 @@ export async function startInternalPortal(opts: InternalPortalOptions): Promise<
             // 让总线上被激活的 Documents/PermissionStore 也使用隔离的数据目录
             env: {
                 ...process.env,
+                // 私有总线激活的服务（ksecretd 等）要能把提示框显示在 myde 里。
+                // 桌面 Wayland server 启动后会创建 $XDG_RUNTIME_DIR/<waylandDisplay>
+                // 指向自己的 socket；这里只是给它一个稳定的名字。
+                WAYLAND_DISPLAY: waylandDisplay,
+                MYDE_WAYLAND_DISPLAY: waylandDisplay,
+                XDG_RUNTIME_DIR: opts.runtimeDir,
                 XDG_CONFIG_HOME: portalDirs.configHome,
                 XDG_DATA_HOME: portalDirs.dataHome,
                 XDG_CACHE_HOME: portalDirs.cacheHome,
@@ -84,13 +93,17 @@ export async function startInternalPortal(opts: InternalPortalOptions): Promise<
     }
 
     process.env.MYDE_INTERNAL_BUS_ADDRESS = busAddress;
+    process.env.MYDE_WAYLAND_DISPLAY = waylandDisplay;
 
     const handle: InternalPortalHandle = {
         busAddress,
+        waylandDisplay,
         stop() {
             portal?.kill();
             bus.kill();
             fs.rmSync(socketPath, { force: true });
+            // 桌面 server 也会建这个链接；退出时顺便清掉，避免留下悬空链接
+            fs.rmSync(path.join(opts.runtimeDir, waylandDisplay), { force: true });
         },
     };
     current = handle;
@@ -101,6 +114,7 @@ export function stopInternalPortal(): void {
     current?.stop();
     current = undefined;
     delete process.env.MYDE_INTERNAL_BUS_ADDRESS;
+    delete process.env.MYDE_WAYLAND_DISPLAY;
 }
 
 function waitForBus(child: import("node:child_process").ChildProcess, socketPath: string): Promise<void> {
@@ -151,7 +165,37 @@ function writePortalConfig(userDataDir: string): {
     fs.writeFileSync(path.join(configDir, "myde-portals.conf"), PORTAL_CONF);
     // 桌面名匹配不到时也保证读到配置，避免退化为 .portal 的 UseIn
     fs.writeFileSync(path.join(configDir, "portals.conf"), PORTAL_CONF);
+    writeSecretService(dataHome);
     return { portalsDir, configHome, dataHome, cacheHome };
+}
+
+/**
+ * 内部总线上的 `org.freedesktop.secrets` 没有系统级 .service 文件（KDE/GNOME
+ * 通常由桌面会话自己启动 daemon），这里给私有总线补一个。
+ *
+ * 被激活的 daemon 会继承私有 dbus-daemon 的 XDG 目录，钱包因此落在
+ * `userData/portal/data` 下，和宿主钱包互不影响。
+ */
+function writeSecretService(dataHome: string) {
+    const custom = process.env.MYDE_SECRET_SERVICE_EXEC;
+    const candidates: { exec: string; check?: string }[] = [
+        { exec: "/usr/bin/ksecretd", check: "/usr/bin/ksecretd" },
+        {
+            exec: "/usr/bin/gnome-keyring-daemon --start --foreground --components=secrets",
+            check: "/usr/bin/gnome-keyring-daemon",
+        },
+    ];
+    const backend = custom
+        ? { exec: custom }
+        : candidates.find((candidate) => candidate.check && fs.existsSync(candidate.check));
+    if (!backend) return;
+
+    const dir = path.join(dataHome, "dbus-1", "services");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+        path.join(dir, "org.freedesktop.secrets.service"),
+        `[D-BUS Service]\nName=org.freedesktop.secrets\nExec=${backend.exec}\n`,
+    );
 }
 
 function findPortalBinary(): string | undefined {

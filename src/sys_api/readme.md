@@ -10,6 +10,10 @@
 
 `polkit.ts` 是 polkit 的认证前端 agent：在系统总线注册 logind session，接收 polkitd 的认证请求并通过事件交给桌面；PAM 由 polkit-agent-helper-1 完成。`init({ register: false })` 只连接总线，`start()`/`ready()` 才注册 agent。桌面模式下的 agent 跑在主进程最早启动的 `session_helper` 里（它在 Chromium 搬 cgroup 之前 fork，留在登录会话里），桌面报告认证 UI 就绪后才注册；helper 同时代 `runApp` 启动应用，应用及其子进程因此属于该会话，polkit 的会话级 agent 才能接住它们的认证。
 
+`secret_storage.ts` 是 `org.freedesktop.secrets`（Secret Service）的客户端，不是实现方；gnome-keyring、KWallet/ksecretd 等都可以作为后端。`searchItems` / `getSecret` / `store` / `remove` / `unlock` 覆盖 keyring 的查询、读写和解锁，`OpenSession` 使用 plain 会话（同一用户的会话总线，不做 DH）。`secretStorageSet` 把多条会话总线按顺序组合：默认宿主总线优先，没有可用 Secret Service 或没有对应 item 时回退到内部总线上的复制钱包；`store` 优先写回找到 item 的那条总线。`init()` 只做首次连接，一条总线都没有时不抛错，查询/写入时会重试，适合 keyring 由 D-Bus 按需激活、晚于桌面启动的场景。collection 锁着时 `SearchItems` 可能直接返回空，交互请求会先解锁默认 collection；`Unlock` 的提示完成后会重新查询（提示前返回的已解锁列表通常为空），`GetSecrets` 返回空时会重开会话再读一次。
+
+`network_secret_agent.ts` 是 NetworkManager secret agent：在系统总线实现 `org.freedesktop.NetworkManager.SecretAgent`，通过 `AgentManager.Register` 注册，不申请总线名（系统总线也不允许普通用户占名字）。`GetSecrets` 把 NM 的连接设置映射到 Secret Service item，沿用 KDE plasma-nm 的 `org.qt.keychain` 属性（`server=Network Management`、`user={uuid};{setting}`），从而兼容已有 KWallet 数据；没有已保存密码且 NM 允许交互时调用桌面设置的回调，保存后再返回。`SaveSecrets` / `DeleteSecrets` 负责其它程序修改密码和删除连接时的同步。
+
 `run.ts` 负责启动应用。桌面模式下 `runApp()` 优先让 session helper 代启动（应用留在登录会话里，polkit 会话级 agent 才能接住它派生的 systemctl 等），helper 不可用时本地 spawn。应用输出必须被读取（否则写满 64 KiB 后应用阻塞），写到 `$XDG_STATE_HOME/myde/logs/apps/`；helper 代启动时由 helper 写。`runApp(exec, { env })` 可以把应用自带的环境变量合并进子进程环境（最后合并，优先级最高）。子进程会拿到 `USER`/`LOGNAME`/`HOME`；启动身份取桌面进程自身，不依赖启动环境里的 `USER`（应用内再启动的桌面可能没有这个变量，按 `USER` 兜底会变成 root 并 `spawn EPERM`）。
 
 `application.ts` 解析 .desktop：除 Name/Comment/Icon/Exec 外，还会从 `Exec=env A=1 cmd` 的前缀取出环境变量放进 `DesktopEntry.env`（`Exec` 同时还原成 `cmd`），交给 `runApp()`。

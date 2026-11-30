@@ -11,9 +11,14 @@ import type { renderTools } from "./render_tools";
 /**
  * 创建 wayland 服务端。
  * 环境相关参数（socketDir、uid/gid 等）由调用方决定，wayland 层不读环境。
+ * `displayName` 用于给私有总线上的服务建一个稳定的 `WAYLAND_DISPLAY` 链接。
  */
-export function createServer(op: { render: renderTools; socketDir?: string }): WaylandServer {
-    return new WaylandServer({ socketDir: op.socketDir, render: op.render });
+export function createServer(op: { render: renderTools; socketDir?: string; displayName?: string }): WaylandServer {
+    return new WaylandServer({
+        socketDir: op.socketDir,
+        displayName: op.displayName,
+        render: op.render,
+    });
 }
 
 export type {

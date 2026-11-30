@@ -369,6 +369,27 @@ fprintd 没有设备热插拔信号，插入指纹仪后调用 `refreshDevices()
 
 NetworkManager 属性变化发出 `changed`；无线设备属性、接入点增减和接入点属性变化分别发出对应事件
 
+桌面模式下会自动注册 NetworkManager secret agent：agent 在系统总线上实现 `org.freedesktop.NetworkManager.SecretAgent`，密码通过 `MSysApi.secretStorage` 读写。item 沿用 KDE plasma-nm 的 `org.qt.keychain` 属性（`server=Network Management`、`user={connection-uuid};{setting-name}`），所以能读取 KWallet 里已有的 Wi-Fi 密码。没有已保存密码时，agent 调用 `networkSecretAgent.setRequestSecret()` 设置的回调让桌面输入。`MYDE_NM_AGENT=0` 可关闭注册；测试模式不注册。
+
+`secretStorage` 默认同时尝试两条会话总线，按顺序回退：
+
+1. 宿主会话总线：登录管理器 / `pam_kwallet5` 在登录时启动并解锁的 ksecretd，钱包在 `~/.local/share/kwalletd`。
+2. myde 内部总线：`userData/portal/data` 下复制过去的钱包。
+
+宿主总线没有 Secret Service，或没有对应 item 时，才查内部总线。`MYDE_SECRET_BUS=host` 只用宿主，`MYDE_SECRET_BUS=session`（或 `internal`）只用内部。两条总线上的 keyring 是独立实例，宿主总线上的解锁不会自动作用于内部总线。
+
+`MSysApi.secretStorage` 指向第一份可用的 store；agent 内部使用完整的集合，`SaveSecrets` 尽量写回原来有 item 的那条总线。没有可用 keyring 时 `init()` 不报错，查询/写入时会重试连接，因此 agent 总是会注册。
+
+私有总线激活的服务需要能显示窗口：`internal_portal` 把 dbus-daemon 的 `WAYLAND_DISPLAY` 设成 `myde-wayland-<pid>-<rand>`，桌面 Wayland server 启动后在 `XDG_RUNTIME_DIR` 下创建同名链接指向自己的 socket。因此 ksecretd 的解锁框会出现在 myde 里，而不是宿主/测试的 `wayland-1`。agent 注册前会等这个链接出现（最长 10 秒），避免桌面 server 还没启动时 ksecretd 被激活、连不上显示直接退出。
+
+钱包 collection 锁着时 ksecretd 的 `SearchItems` 可能什么都不返回，所以交互请求（NM 带 `ALLOW_INTERACTION`）会先解锁默认 collection 再查 item。`Unlock` 的提示完成后不能直接用返回的列表（提示前已解锁的对象才是那个列表的内容），需要重新 `SearchItems`；`GetSecrets` 返回空时还会重开 Secret Service 会话再试一次。
+
+### secretStorage
+
+`MSysApi.secretStorage` 是 `org.freedesktop.secrets` 的客户端，不是 Secret Service 实现，gnome-keyring、KWallet/ksecretd 都可以作为后端。`searchItems` / `getSecret` / `store` / `remove` / `unlock` 直接操作 keyring。
+
+内部总线的 `org.freedesktop.secrets` 没有系统级 .service 文件，`internal_portal` 会在私有总线的服务目录里补一个（优先 `ksecretd`，其次 `gnome-keyring-daemon`），首次请求时按需激活。被激活的 daemon 继承私有总线的 XDG 目录，钱包落在 `userData/portal/data` 下，和宿主钱包分开；复制宿主钱包后仍需要解锁（PAM 或 keyring 自己的提示界面），启动 daemon 本身不会解锁。
+
 ### volume
 
 音频设备与应用音量控制。PipeWire/WirePlumber 没有音频控制的 D-Bus 接口，这里用 `pactl subscribe` 订阅事件，收到事件后再用 `pactl --format=json` 刷新，不做轮询
