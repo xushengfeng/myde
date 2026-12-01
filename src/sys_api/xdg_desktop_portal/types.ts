@@ -1,3 +1,4 @@
+import type { RemoteDevice, RemoteInputEvent } from "../remote";
 import type {
     ScreenCastSource as CaptureSource,
     ScreenCastStreamInfo as CaptureStreamInfo,
@@ -76,6 +77,9 @@ export type XdgPortalEvents = {
     "screencast.request": [request: ScreenCastRequest];
     "screencast.started": [session: PortalScreenCastSession];
     "screencast.stopped": [sessionId: string, reason: "app" | "desktop" | "error"];
+    "remoteDesktop.request": [request: RemoteDesktopRequest];
+    "remoteDesktop.started": [session: PortalRemoteSession];
+    "remoteDesktop.stopped": [sessionId: string, reason: "app" | "desktop" | "error"];
 };
 
 /** 截屏目标，对应 portal 的 target 位 */
@@ -184,6 +188,32 @@ export interface ScreenCastRequest extends PortalRequest {
             allowAnyType?: boolean;
         },
     ): Promise<ScreenCastAcceptResult>;
+}
+
+/** 交给桌面的远程控制会话。 */
+export interface PortalRemoteSession extends PortalScreenCastSession {
+    readonly devices: RemoteDevice[];
+}
+
+export type RemoteDesktopAcceptResult = { ok: true; session: PortalRemoteSession } | { ok: false; error: string };
+
+export interface RemoteDesktopAcceptOptions {
+    sources: ScreenCastSource[];
+    /** 实际授予的设备；缺省等于请求的设备，后端会收窄到请求范围 */
+    devices?: RemoteDevice[];
+    frameRate?: number;
+    allowAnyType?: boolean;
+    onInput?: (event: RemoteInputEvent) => void;
+}
+
+export interface RemoteDesktopRequest extends PortalRequest {
+    readonly sessionId: string;
+    readonly types: ScreenCastSourceType[];
+    readonly multiple: boolean;
+    readonly cursorMode: ScreenCastCursorMode;
+    /** SelectDevices 请求的设备位 */
+    readonly devices: RemoteDevice[];
+    accept(options: RemoteDesktopAcceptOptions): Promise<RemoteDesktopAcceptResult>;
 }
 
 /** 抓帧 API 的最小接口，测试可注入假实现。 */

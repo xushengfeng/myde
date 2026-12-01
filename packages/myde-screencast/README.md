@@ -52,6 +52,9 @@ producer.destroy();
 - `pipewire` crate（libpipewire 的 Rust 绑定），使用 `pw_stream` 的
   `DRIVER | ALLOC_BUFFERS`，每个流在 `add_buffer` 里创建 memfd，`process` 回调把
   最新帧复制进去。
+- 协商后必须按实际格式填写 `SPA_PARAM_BUFFERS_size` / `stride`；GStreamer 的
+  `pipewiresrc` 按这两个值分配缓冲区，填 0 会报 `error alloc buffers: Invalid argument`，
+  表现为 RustDesk 等客户端起流失败（`Element failed to change its state`）。
 - 每个 producer 一个后台 PipeWire 线程；JS 线程只持有帧槽和命令通道。
 - 原生 API 是过程式的（`createProducer` / `createStream` / `pushFrame` / ...），
   TypeScript 类负责句柄和生命周期。

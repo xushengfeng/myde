@@ -7,9 +7,14 @@ import type {
     FileChooserRequest,
     InputManager,
     PortalScreenCastSource,
+    RemoteDesktopRequest,
+    RemoteInputEvent,
+    RemoteInputRouter,
+    RemoteInputTarget,
     ScreenCastRequest,
     SemanticWheelEvent,
     UniInputEvent,
+    UniPointerEvent,
     WheelEventSemantics,
     WinHandle,
 } from "../../../src/desktop-api";
@@ -19,6 +24,7 @@ import { type fingerprintDevice, fingerprintErrorName } from "../../../src/sys_a
 import type { wifiDevice } from "../../../src/sys_api/network";
 import type { NotificationData } from "../../../src/sys_api/notification";
 import type { powerDevice } from "../../../src/sys_api/power";
+import { createRemoteInputRouter } from "../../../src/sys_api/remote";
 import { normalizePointerSpeed } from "../../../src/utils/pointer_accel";
 import { TouchpadInput } from "../../../src/utils/touchpad";
 import type { DragStartInfo, GestureCommand, WindowInfo } from "../../../src/wayland";
@@ -5742,7 +5748,9 @@ function listScreenCastWindowCandidates(): ScreenCastWindowCandidate[] {
     const out: ScreenCastWindowCandidate[] = [];
     for (const window of server.server.windows.list()) {
         if (window.parent !== null || window.states.minimized) continue;
-        const element = document.querySelector<HTMLElement>(`[data-window-id="${CSS.escape(window.handle)}"]`);
+        // 录屏取的是窗口内容（preview 会裁掉桌面画的标题栏），源矩形也要用内容区，
+        // 否则 portal 报给应用的尺寸会多一条标题栏，绝对坐标就会往下偏。
+        const element = render.getXdgSurfaceEle(window.renderId);
         const rect = element?.getBoundingClientRect();
         if (!rect || rect.width <= 0 || rect.height <= 0) continue;
         out.push({
@@ -5781,10 +5789,15 @@ type ScreenCastPickerTile = {
 };
 
 /**
- * 录屏源选择：整个屏幕或一个（多个）窗口。选择动作本身就是同意录制；
- * 选择器会被第一帧截入，所以等它从画面消失后再启动抓帧。
+ * 共享源选择：录屏可以整屏/多窗口，远程控制只选一个窗口。
+ * 选择动作本身就是同意；选择器会被第一帧截入，所以等它从画面消失后再启动抓帧。
  */
-function chooseScreenCastSources(request: ScreenCastRequest): Promise<PortalScreenCastSource[] | undefined> {
+function chooseShareSources(
+    request: ScreenCastRequest | RemoteDesktopRequest,
+    mode: "screencast" | "remote",
+): Promise<PortalScreenCastSource[] | undefined> {
+    const remote = mode === "remote";
+    const multiple = !remote && request.multiple;
     // 概览里窗口是缩放/错位的，先回到普通桌面再取窗口矩形。
     viewData.setOverview(false);
     return new Promise((resolve) => {
@@ -5806,7 +5819,7 @@ function chooseScreenCastSources(request: ScreenCastRequest): Promise<PortalScre
                 backdropFilter: "blur(8px)",
                 zIndex: "28",
             })
-            .data({ "screencast-picker": "" });
+            .data(remote ? { "remote-control-picker": "" } : { "screencast-picker": "" });
 
         const dialog = view("y").style({
             ...gGlassStyle.bg,
@@ -5856,12 +5869,16 @@ function chooseScreenCastSources(request: ScreenCastRequest): Promise<PortalScre
 
         const header = view("y").style({ gap: "2px" });
         header.add([
-            txt("共享屏幕").style({
+            txt(remote ? "远程控制" : "共享屏幕").style({
                 ...gTextStyle.title,
                 fontSize: "18px",
                 color: gTextStyle.color.primary,
             }),
-            txt(`${requesterName} 想要录制你的屏幕，选择一个源开始共享`).style({
+            txt(
+                remote
+                    ? `${requesterName} 想要控制你的屏幕；选择整块屏幕或一个窗口`
+                    : `${requesterName} 想要录制你的屏幕，选择一个源开始共享`,
+            ).style({
                 ...gTextStyle.caption,
                 color: gTextStyle.color.secondary,
             }),
@@ -5894,7 +5911,7 @@ function chooseScreenCastSources(request: ScreenCastRequest): Promise<PortalScre
             color: gTextStyle.color.secondary,
             flexGrow: "1",
         });
-        const confirmBtn = button(txt("共享")).style({
+        const confirmBtn = button(txt(remote ? "允许控制" : "共享")).style({
             padding: "6px 16px",
             borderRadius: "7px",
             border: "1px solid #0088dd",
@@ -5903,8 +5920,30 @@ function chooseScreenCastSources(request: ScreenCastRequest): Promise<PortalScre
             cursor: "pointer",
             fontSize: "12px",
         });
+        if (remote) confirmBtn.data({ "remote-control-accept": "" });
+        /** 当前选中的窗口是否只 bind 了 seat0（Chromium/Electron）；用于提示会占用本机焦点。 */
+        let seatFallback = false;
+        let seatQuery = 0;
         const refreshFooter = () => {
-            if (!request.multiple) return;
+            if (remote) {
+                const count = selection.size;
+                const wholeScreen = [...selection][0]?.source.type === "monitor";
+                footerHint.sv(
+                    count === 0
+                        ? "选择整块屏幕或一个窗口"
+                        : wholeScreen
+                          ? "控制整个屏幕：与本机共用鼠标和键盘"
+                          : seatFallback
+                            ? "此窗口只支持主 seat：远程控制会占用本机的鼠标和键盘焦点"
+                            : "只共享并控制这个窗口，桌面和其他窗口不受影响",
+                );
+                confirmBtn.style({
+                    opacity: count === 0 ? "0.45" : "1",
+                    pointerEvents: count === 0 ? "none" : "auto",
+                });
+                return;
+            }
+            if (!multiple) return;
             const count = selection.size;
             footerHint.sv(count === 0 ? "选择要共享的内容" : `已选择 ${count} 个源`);
             confirmBtn.style({
@@ -5915,11 +5954,38 @@ function chooseScreenCastSources(request: ScreenCastRequest): Promise<PortalScre
         confirmBtn.on("click", () => {
             if (!takeClick()) return;
             if (selection.size === 0) return;
+            if (remote) {
+                const tile = [...selection][0];
+                if (tile) finish([tile.source]);
+                return;
+            }
             finish([...selection].map((tile) => tile.source));
         });
 
         const activate = (tile: ScreenCastPickerTile) => {
-            if (!request.multiple) {
+            if (remote) {
+                for (const item of selection) if (item !== tile) item.setSelected(false);
+                selection.clear();
+                selection.add(tile);
+                tile.setSelected(true);
+                seatFallback = false;
+                const query = ++seatQuery;
+                refreshFooter();
+                const handle = tile.source.id;
+                if (handle) {
+                    void server.server
+                        .request("window.inputSeats", handle)
+                        .then((seats) => {
+                            // 用户可能已经换了窗口，旧查询不能覆盖新的提示。
+                            if (query !== seatQuery) return;
+                            seatFallback = !seats.includes("seat1");
+                            refreshFooter();
+                        })
+                        .catch(() => {});
+                }
+                return;
+            }
+            if (!multiple) {
                 finish([tile.source]);
                 return;
             }
@@ -6061,7 +6127,13 @@ function chooseScreenCastSources(request: ScreenCastRequest): Promise<PortalScre
             overflow: "auto",
             minHeight: "0",
         });
-        const types = request.types.length > 0 ? request.types : (["monitor", "window"] as const);
+        // 远程控制总能选整块屏幕：客户端通常按显示器坐标算指针，整屏流才能一一对应；
+        // 窗口流仍保留给只需要单个窗口的场景。
+        const types: readonly ("monitor" | "window")[] = remote
+            ? ["monitor", "window"]
+            : request.types.length > 0
+              ? request.types
+              : ["monitor", "window"];
         const grid = view().style({
             display: "grid",
             gridTemplateColumns: "repeat(auto-fit, minmax(190px, 230px))",
@@ -6074,7 +6146,7 @@ function chooseScreenCastSources(request: ScreenCastRequest): Promise<PortalScre
                 createTile({
                     source: { type: "monitor" },
                     title: "整个屏幕",
-                    detail: "包含所有窗口、面板和桌面",
+                    detail: remote ? "可以操作面板、窗口和桌面" : "包含所有窗口、面板和桌面",
                     preview: "monitor",
                 }).el,
             );
@@ -6098,7 +6170,7 @@ function chooseScreenCastSources(request: ScreenCastRequest): Promise<PortalScre
             }
             if (added === 0 && !types.includes("monitor")) {
                 content.add(
-                    txt("没有可共享的窗口").style({
+                    txt(remote ? "没有可控制的窗口" : "没有可共享的窗口").style({
                         ...gTextStyle.caption,
                         color: gTextStyle.color.secondary,
                     }),
@@ -6129,7 +6201,7 @@ function chooseScreenCastSources(request: ScreenCastRequest): Promise<PortalScre
                     finish();
                 }),
         ]);
-        if (request.multiple) footer.add(confirmBtn);
+        if (remote || multiple) footer.add(confirmBtn);
 
         dialog.add([header, content, footer]);
         overlay.add(dialog);
@@ -6145,9 +6217,14 @@ function chooseScreenCastSources(request: ScreenCastRequest): Promise<PortalScre
             if (event.key === "Escape") {
                 event.preventDefault();
                 finish();
-            } else if (event.key === "Enter" && request.multiple && selection.size > 0) {
+            } else if (event.key === "Enter" && (remote || multiple) && selection.size > 0) {
                 event.preventDefault();
-                finish([...selection].map((tile) => tile.source));
+                if (remote) {
+                    const tile = [...selection][0];
+                    if (tile) finish([tile.source]);
+                } else {
+                    finish([...selection].map((tile) => tile.source));
+                }
             }
         };
         document.addEventListener("keydown", onKey, true);
@@ -6166,7 +6243,7 @@ MSysApi.portal?.on("screencast.request", async (request) => {
             if (!result.ok) console.warn("[screencast] 默认录制失败:", result.error);
             return;
         }
-        const sources = await chooseScreenCastSources(request);
+        const sources = await chooseShareSources(request, "screencast");
         if (!sources || sources.length === 0) {
             await request.cancel();
             return;
@@ -6177,6 +6254,294 @@ MSysApi.portal?.on("screencast.request", async (request) => {
         if (!result.ok) console.warn("[screencast] 启动失败:", result.error);
     } catch (error) {
         console.error("[screencast] 处理请求失败:", error);
+        await request.fail(String(error));
+    }
+});
+
+/** 远程输入按目标窗口内容区的当前逻辑尺寸换算，窗口移动/缩放后仍然对得上。 */
+function remoteInputTarget(handle: WinHandle): RemoteInputTarget {
+    return {
+        handle,
+        size: () => {
+            const info = server.server.windows.get(handle);
+            if (!info) return undefined;
+            // 概览里窗口元素被缩放/错位，getBoundingClientRect 不再是 surface 尺寸。
+            if (!viewData.overview && !viewData.gestureActive) {
+                const element = render.getXdgSurfaceEle(info.renderId);
+                const rect = element?.getBoundingClientRect();
+                if (rect && rect.width > 0 && rect.height > 0) {
+                    const scale = info.scale || 1;
+                    return { width: rect.width / scale, height: rect.height / scale };
+                }
+            }
+            return { width: info.rect.w, height: info.rect.h };
+        },
+    };
+}
+
+/**
+ * 整屏控制的输入落点：把远程事件送进桌面的本地输入管线。
+ *
+ * 不自己命中窗口，而是和本机输入一样走 `dispatchInput`：面板/启动器、窗口标题栏
+ * 拖动和缩放、桌面快捷键都能用，指针和键盘落到桌面当前真正聚焦的窗口。
+ * 代价是使用 `seat0`，远程指针会和本机光标共享位置和焦点。
+ */
+function createRemoteDesktopInputSink(): RemoteInputRouter {
+    const size = () => ({ width: window.innerWidth, height: window.innerHeight });
+    const clamp = (value: number) => (Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0);
+    let x = Math.round(window.innerWidth / 2);
+    let y = Math.round(window.innerHeight / 2);
+    let hasPoint = false;
+    const buttons = new Set<number>();
+    const keys = new Set<number>();
+    const touches = new Map<number, { pointerId: number; primary: boolean }>();
+    let primaryTouch: number | undefined;
+    let nextTouchId = 2;
+
+    const moveTo = (px: number, py: number) => {
+        x = Math.min(window.innerWidth - 1, Math.max(0, Math.round(px)));
+        y = Math.min(window.innerHeight - 1, Math.max(0, Math.round(py)));
+        hasPoint = true;
+        dispatchInput({
+            kind: "pointer",
+            type: "move",
+            x,
+            y,
+            button: 0,
+            pointerType: "mouse",
+            pointerId: 1,
+            isPrimary: true,
+            source: "evdev",
+        });
+    };
+
+    const moveToRatio = (nx: number, ny: number) => {
+        const { width, height } = size();
+        moveTo(clamp(nx) * width, clamp(ny) * height);
+    };
+
+    const pointerButton = (button: number, state: "pressed" | "released") => {
+        const domButton = BTN_TO_BUTTON[button];
+        if (domButton === undefined) return;
+        if (state === "pressed") {
+            if (buttons.has(button)) return;
+            buttons.add(button);
+        } else if (!buttons.delete(button)) {
+            return;
+        }
+        dispatchInput({
+            kind: "pointer",
+            type: state === "pressed" ? "down" : "up",
+            x,
+            y,
+            button: domButton,
+            pointerType: "mouse",
+            pointerId: 1,
+            isPrimary: true,
+            source: "evdev",
+        });
+    };
+
+    const wheel = (deltaX: number, deltaY: number, extra?: Partial<UniPointerEvent>) => {
+        dispatchInput({
+            kind: "pointer",
+            type: "wheel",
+            x,
+            y,
+            deltaX,
+            deltaY,
+            deltaMode: 0,
+            source: "evdev",
+            ...extra,
+        });
+    };
+
+    const key = (keycode: number, state: "pressed" | "released") => {
+        if (state === "pressed") keys.add(keycode);
+        else keys.delete(keycode);
+        dispatchInput({
+            kind: "key",
+            type: state === "pressed" ? "down" : "up",
+            code: keycode,
+            repeat: false,
+            source: "evdev",
+        });
+    };
+
+    const touch = (event: Extract<RemoteInputEvent, { kind: "touch" }>) => {
+        if (event.phase === "up") {
+            const contact = touches.get(event.slot);
+            if (!contact) return;
+            touches.delete(event.slot);
+            if (primaryTouch === event.slot) primaryTouch = undefined;
+            dispatchInput({
+                kind: "pointer",
+                type: "up",
+                x,
+                y,
+                button: 0,
+                pointerType: "touch",
+                pointerId: contact.pointerId,
+                isPrimary: contact.primary,
+                source: "evdev",
+            });
+            return;
+        }
+        if (event.x === undefined || event.y === undefined) return;
+        moveToRatio(event.x, event.y);
+        if (event.phase === "down") {
+            const primary = primaryTouch === undefined;
+            if (primary) primaryTouch = event.slot;
+            const contact = { pointerId: nextTouchId++, primary };
+            touches.set(event.slot, contact);
+            dispatchInput({
+                kind: "pointer",
+                type: "down",
+                x,
+                y,
+                button: 0,
+                pointerType: "touch",
+                pointerId: contact.pointerId,
+                isPrimary: contact.primary,
+                source: "evdev",
+            });
+            return;
+        }
+        const contact = touches.get(event.slot);
+        if (!contact) return;
+        dispatchInput({
+            kind: "pointer",
+            type: "move",
+            x,
+            y,
+            button: 0,
+            pointerType: "touch",
+            pointerId: contact.pointerId,
+            isPrimary: contact.primary,
+            source: "evdev",
+        });
+    };
+
+    return {
+        handle(event) {
+            switch (event.kind) {
+                case "pointerMove": {
+                    if (event.space === "absolute") {
+                        moveToRatio(event.x, event.y);
+                        return;
+                    }
+                    const { width, height } = size();
+                    const base = hasPoint ? { x, y } : { x: width / 2, y: height / 2 };
+                    moveTo(base.x + event.dx * width, base.y + event.dy * height);
+                    return;
+                }
+                case "pointerButton":
+                    pointerButton(event.button, event.state);
+                    return;
+                case "pointerAxis": {
+                    const { width, height } = size();
+                    wheel(event.dx * width, event.dy * height, {
+                        wheelSource: "continuous",
+                        wheelEnd: event.finish === true,
+                    });
+                    return;
+                }
+                case "pointerAxisDiscrete": {
+                    const delta = event.steps * WHEEL_STEP;
+                    const value120 = event.steps * 120;
+                    const horizontal = event.axis === "horizontal";
+                    wheel(horizontal ? delta : 0, horizontal ? 0 : delta, {
+                        wheelSource: "wheel",
+                        wheelDevice: "mouse",
+                        wheelStepsX: horizontal ? event.steps : 0,
+                        wheelStepsY: horizontal ? 0 : event.steps,
+                        value120X: horizontal ? value120 : 0,
+                        value120Y: horizontal ? 0 : value120,
+                    });
+                    return;
+                }
+                case "key":
+                    key(event.keycode, event.state);
+                    return;
+                case "text":
+                    return;
+                case "touch":
+                    touch(event);
+                    return;
+            }
+        },
+        release() {
+            for (const button of [...buttons]) pointerButton(button, "released");
+            buttons.clear();
+            for (const keycode of [...keys]) key(keycode, "released");
+            keys.clear();
+            for (const slot of [...touches.keys()]) touch({ kind: "touch", phase: "up", target: 0, slot });
+        },
+    };
+}
+
+/**
+ * 远程控制：共享并控制用户选中的整块屏幕或那一个窗口。
+ *
+ * 窗口模式走 seat1，和本机 seat0 的指针/键盘焦点隔离；整屏模式复用桌面自己的输入
+ * 管线（seat0），面板、窗口装饰、快捷键都和本机一致。选择源本身就是本次会话的授权，
+ * 应用关闭会话、选中窗口销毁时结束。
+ */
+MSysApi.portal?.on("remoteDesktop.request", async (request) => {
+    try {
+        const sources = await chooseShareSources(request, "remote");
+        const source = sources?.[0];
+        if (!source || (source.type === "window" && !source.id)) {
+            await request.cancel();
+            return;
+        }
+        // 等选择器从合成结果里消失，避免录进第一帧。
+        await new Promise((resolve) => setTimeout(resolve, 120));
+
+        const handle = source.type === "window" ? source.id : undefined;
+        let router: RemoteInputRouter;
+        if (handle) {
+            // Chromium/Electron 会忽略第二把 seat，只 bind seat0；这时回退到 seat0，
+            // 否则远程输入会静默丢光。GTK/Firefox/Qt 会同时 bind 两把，优先 seat1 隔离本机焦点。
+            const inputSeats = await server.server.request("window.inputSeats", handle);
+            const seat = inputSeats.includes("seat1") ? "seat1" : "seat0";
+            router = createRemoteInputRouter(server.server, remoteInputTarget(handle), { seat });
+        } else {
+            router = createRemoteDesktopInputSink();
+        }
+        const result = await request.accept({
+            sources: [source],
+            devices: request.devices,
+            allowAnyType: true,
+            onInput: (event) => router.handle(event),
+        });
+        if (!result.ok) {
+            console.warn("[remote] 启动失败:", result.error);
+            router.release();
+            return;
+        }
+        let stopped = false;
+        let offStop: (() => void) | undefined;
+        let offWindow: (() => void) | undefined;
+        const cleanup = () => {
+            stopped = true;
+            offStop?.();
+            offWindow?.();
+            offStop = undefined;
+            offWindow = undefined;
+            router.release();
+        };
+        offStop = result.session.onStop(cleanup);
+        // onStop 在会话已经结束时同步回调；这时不要再挂一个永远不清理的窗口监听。
+        if (!stopped && handle) {
+            offWindow = server.server.on("window.closed", (closed) => {
+                if (closed !== handle) return;
+                router.release();
+                void result.session.stop();
+            });
+        }
+    } catch (error) {
+        console.error("[remote] 处理请求失败:", error);
         await request.fail(String(error));
     }
 });
@@ -14414,9 +14779,12 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
 
     /** 测试里点关闭按钮时先记录关窗请求，不依赖客户端进程的 peer end 时序 */
     const closeRequests: WinHandle[] = [];
+    /** 测试读取输入落点用；只记输入和关窗，避免正常窗口操作把数组撑大 */
+    const notifyCalls: { key: string; args: unknown[] }[] = [];
     const rawNotify = server.server.notify.bind(server.server) as (key: string, ...args: unknown[]) => void;
     server.server.notify = ((key: string, ...args: unknown[]) => {
         if (key === "window.close") closeRequests.push(args[0] as WinHandle);
+        if (key.startsWith("input.") || key === "window.close") notifyCalls.push({ key, args });
         rawNotify(key, ...args);
     }) as unknown as typeof server.server.notify;
 
@@ -14481,6 +14849,10 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
         closeRequests: () => [...closeRequests],
         clearCloseRequests: () => {
             closeRequests.length = 0;
+        },
+        notifyCalls: () => notifyCalls.map((call) => ({ key: call.key, args: call.args })),
+        clearNotifyCalls: () => {
+            notifyCalls.length = 0;
         },
         resetView: () => {
             for (const frame of [...clientWindowFrames.values()]) server.server.notify("window.close", frame.handle);

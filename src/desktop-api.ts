@@ -184,6 +184,14 @@ export type {
     PolkitIdentity,
 } from "./sys_api/polkit";
 export type {
+    RemoteDevice,
+    RemoteInputEvent,
+    RemoteInputRouter,
+    RemoteInputRouterOptions,
+    RemoteInputScreenTarget,
+    RemoteInputTarget,
+} from "./sys_api/remote";
+export type {
     ScreenCastRect,
     ScreenCastSession,
     ScreenCastSize,
@@ -212,8 +220,12 @@ export type {
     PortalFilter,
     PortalFilterRule,
     PortalPlace,
+    PortalRemoteSession,
     PortalScreenCastSession,
     PortalStat,
+    RemoteDesktopAcceptOptions,
+    RemoteDesktopAcceptResult,
+    RemoteDesktopRequest,
     ScreenCastAcceptResult,
     ScreenCastCursorMode,
     ScreenCastRequest,

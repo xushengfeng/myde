@@ -439,6 +439,13 @@ export type ServerNotifyMap = {
 export type ServerRequests = {
     "window.get": { args: [handle: WinHandle]; result: WindowInfo };
     "window.getBounds": { args: [handle: WinHandle]; result: Rect };
+    /**
+     * 该窗口所属连接实际创建了输入对象的 seat 名。
+     *
+     * 客户端可以只 bind 第一把 seat（Chromium 会忽略 `seat1`），也可以完全不 bind（只画不接收
+     * 输入）。桌面给远程会话选 seat 时用它决定用 `seat1` 还是回退 `seat0`。
+     */
+    "window.inputSeats": { args: [handle: WinHandle]; result: string[] };
     /** 该窗口的 text-input 状态与光标矩形，输入法候选窗定位/按键分流用 */
     "textInput.get": { args: [handle: WinHandle]; result: TextInputState };
     /** 桌面提供可用空间，注册一次，见 api.ts */

@@ -174,7 +174,7 @@ mpris，获取正在播放的媒体相关信息，并控制播放暂停等
 
 ### portal
 
-xdg-desktop-portal 后端（`org.freedesktop.impl.portal.desktop.myde`）。当前实现 `FileChooser` 的 `OpenFile` / `SaveFile` / `SaveFiles`，`Screenshot` 的 `Screenshot` / `PickColor`，`ScreenCast` 的 `CreateSession` / `SelectSources` / `Start` / `Session`，以及权限对话框 `Access`；由系统的 xdg-desktop-portal 前端转发，桌面只负责弹窗和返回用户选择。
+xdg-desktop-portal 后端（`org.freedesktop.impl.portal.desktop.myde`）。当前实现 `FileChooser` 的 `OpenFile` / `SaveFile` / `SaveFiles`，`Screenshot` 的 `Screenshot` / `PickColor`，`ScreenCast` 的 `CreateSession` / `SelectSources` / `Start` / `Session`，`RemoteDesktop` 的 `CreateSession` / `SelectDevices` / `Start` / `Notify*`，以及权限对话框 `Access`；由系统的 xdg-desktop-portal 前端转发，桌面只负责弹窗和返回用户选择。
 
 ```typescript
 const portal = MSysApi.portal;
@@ -286,6 +286,44 @@ portal.on("screencast.request", async (req) => {
 
 - MyDE 光标画在桌面页面里，monitor 源的帧在两种光标模式下都会包含光标；窗口 canvas 本身不含光标
 - Chromium/Electron 一次分享会开多个 ScreenCast 会话（预览缩略图 + 实际采集）；选择器打开时每个会话都会弹一次，这是应用侧行为，不是后端重复弹窗
+
+### remoteDesktop
+
+远程控制 portal，实现 `org.freedesktop.impl.portal.RemoteDesktop` **v1**：只支持 D-Bus
+`Notify*` 输入，不提供 `ConnectToEIS` / libei。远程会话和 ScreenCast 共用同一个 session。
+
+```typescript
+portal.on("remoteDesktop.request", async (req) => {
+    // req.sessionId / req.appId / req.types / req.multiple / req.cursorMode
+    // req.devices: ("keyboard" | "pointer" | "touchscreen")[]
+    const result = await req.accept({
+        // 整屏用 { type: "monitor" }；单窗口用 { type: "window", id: handle, rect }
+        sources: [{ type: "window", id: handle, rect }],
+        devices: req.devices,
+        // 绝对坐标和滚轮量是 0..1，按键是 evdev keycode
+        onInput: (event) => router.handle(event),
+    });
+    if (!result.ok) return req.fail(result.error);
+    // result.session: { id, appId, streams, devices, stop(), onStop() }
+});
+```
+
+- 应用流程：`RemoteDesktop.CreateSession` → `RemoteDesktop.SelectDevices` →
+  `ScreenCast.SelectSources`（同一个 session）→ `RemoteDesktop.Start`；`Start` 结果同时带
+  `streams` 和 `devices`
+- `devices` 位：keyboard=1、pointer=2、touchscreen=4；`AvailableDeviceTypes=7`
+- 没有 `remoteDesktop.request` 监听者时直接失败，不会自动放行；远程控制必须由桌面确认
+- `NotifyPointerMotionAbsolute` / `NotifyTouch*` 的坐标按流的 logical size 归一化成
+  0..1 再交给桌面，`NotifyPointerAxis` 的滚动量也一样；整屏流对应桌面页面坐标，窗口流
+  对应窗口内容区，桌面再按目标当前尺寸反算
+- 输入最终由桌面决定落点：官方桌面整屏模式把事件送进自己的本地输入管线（面板、窗口
+  装饰、快捷键都可用），窗口模式固定路由到选中的窗口并按内容区换算坐标
+- 指针按钮是 evdev 码（`BTN_LEFT` 等）；键盘同时支持 `NotifyKeyboardKeycode`（evdev）
+  和 `NotifyKeyboardKeysym`（按 US 布局换算，大写/符号自动补 Shift；非 ASCII 字符应用应走剪贴板）
+- 只共享视频，不含音频；`Notify*` 每个事件一次 D-Bus 调用，低延迟的 EIS 路径留到以后
+- 输入 seat 由桌面决定：`window.inputSeats` 查询窗口实际 bind 的 seat，优先 `seat1`，
+  只 bind `seat0` 的客户端（Chromium/Electron）回退 `seat0`
+- 官方桌面的远程选择器同时提供整屏和窗口；应用只请求 `monitor` 时也能选窗口（`allowAnyType`）
 
 ### access
 

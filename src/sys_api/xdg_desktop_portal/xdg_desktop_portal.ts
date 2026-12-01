@@ -1,9 +1,18 @@
 import { type dbusIO, dbusServer } from "myde-dbus";
 import { EventEmitter } from "../../event-emitter/event-emitter";
+import { InputEventCodes } from "../../input_codes/types";
+import type { RemoteDevice, RemoteInputEvent } from "../remote";
 import { AccessRequestImpl, parseAccessOptions } from "./access";
 import { portalFileBrowser } from "./browse";
 import { FileChooserRequestImpl, parseFileChooserOptions } from "./file_chooser";
+import { keysymToKey } from "./keysym";
 import type { PortalRequestBase } from "./portal_request";
+import {
+    ALL_REMOTE_DEVICES,
+    PortalRemoteSessionImpl,
+    parseRemoteDevices,
+    RemoteDesktopRequestImpl,
+} from "./remote_desktop";
 import {
     PortalScreenCastSessionImpl,
     parseScreenCastOptions,
@@ -51,11 +60,15 @@ function errorMessage(error: unknown): string {
 interface ScreenCastSessionState {
     id: string;
     appId: string;
+    kind: "screencast" | "remote";
     select?: ReturnType<typeof parseScreenCastOptions>;
+    /** RemoteDesktop.SelectDevices 请求的设备；缺省全部 */
+    devices?: RemoteDevice[];
     capture?: ScreenCastCaptureSession;
     portal?: PortalScreenCastSessionImpl;
+    remote?: PortalRemoteSessionImpl;
     /** 仍在等用户选择的 Start 请求；应用关闭会话时要一并结束 */
-    request?: ScreenCastRequestImpl;
+    request?: ScreenCastRequestImpl | RemoteDesktopRequestImpl;
     started: boolean;
 }
 
@@ -113,6 +126,80 @@ export class xdgDesktopPortal extends EventEmitter<XdgPortalEvents> {
                 this.selectScreenCastSources(handle, sessionHandle, appId, options),
             Start: (handle: string, sessionHandle: string, appId: string, parentWindow: string, options: WireDict) =>
                 this.startScreenCast(handle, sessionHandle, appId, parentWindow, options),
+        });
+        this.dbusServer.addObject(this.objectPath, "org.freedesktop.impl.portal.RemoteDesktop", {
+            CreateSession: (handle: string, sessionHandle: string, appId: string, options: WireDict) =>
+                this.createRemoteDesktopSession(handle, sessionHandle, appId, options),
+            SelectDevices: (handle: string, sessionHandle: string, appId: string, options: WireDict) =>
+                this.selectRemoteDesktopDevices(handle, sessionHandle, appId, options),
+            Start: (handle: string, sessionHandle: string, appId: string, parentWindow: string, options: WireDict) =>
+                this.startRemoteDesktop(handle, sessionHandle, appId, parentWindow, options),
+            NotifyPointerMotion: (sessionHandle: string, _options: WireDict, dx: number, dy: number) => {
+                this.remotePointerMotion(sessionHandle, dx, dy);
+                return undefined;
+            },
+            NotifyPointerMotionAbsolute: (
+                sessionHandle: string,
+                _options: WireDict,
+                stream: number,
+                x: number,
+                y: number,
+            ) => {
+                this.remotePointerMotionAbsolute(sessionHandle, stream, x, y);
+                return undefined;
+            },
+            NotifyPointerButton: (sessionHandle: string, _options: WireDict, button: number, state: number) => {
+                this.remotePointerButton(sessionHandle, button, state);
+                return undefined;
+            },
+            NotifyPointerAxis: (sessionHandle: string, options: WireDict, dx: number, dy: number) => {
+                this.remotePointerAxis(sessionHandle, dx, dy, optionValue(options, "finish", "b") ?? false);
+                return undefined;
+            },
+            NotifyPointerAxisDiscrete: (sessionHandle: string, _options: WireDict, axis: number, steps: number) => {
+                this.remotePointerAxisDiscrete(sessionHandle, axis, steps);
+                return undefined;
+            },
+            NotifyKeyboardKeycode: (sessionHandle: string, _options: WireDict, keycode: number, state: number) => {
+                this.remoteKeyboardKeycode(sessionHandle, keycode, state);
+                return undefined;
+            },
+            NotifyKeyboardKeysym: (sessionHandle: string, _options: WireDict, keysym: number, state: number) => {
+                this.remoteKeyboardKeysym(sessionHandle, keysym, state);
+                return undefined;
+            },
+            NotifyTouchDown: (
+                sessionHandle: string,
+                _options: WireDict,
+                stream: number,
+                slot: number,
+                x: number,
+                y: number,
+            ) => {
+                this.remoteTouch(sessionHandle, "down", stream, slot, x, y);
+                return undefined;
+            },
+            NotifyTouchMotion: (
+                sessionHandle: string,
+                _options: WireDict,
+                stream: number,
+                slot: number,
+                x: number,
+                y: number,
+            ) => {
+                this.remoteTouch(sessionHandle, "move", stream, slot, x, y);
+                return undefined;
+            },
+            NotifyTouchUp: (sessionHandle: string, _options: WireDict, slot: number) => {
+                this.remoteTouchUp(sessionHandle, slot);
+                return undefined;
+            },
+            ConnectToEIS: () => {
+                throw dbusError(
+                    "org.freedesktop.portal.Error.NotSupported",
+                    "MyDE RemoteDesktop 暂不支持 EIS，请使用 Notify* 方法",
+                );
+            },
         });
         this.dbusServer.addObject(this.objectPath, "org.freedesktop.impl.portal.Access", {
             AccessDialog: (
@@ -332,10 +419,49 @@ export class xdgDesktopPortal extends EventEmitter<XdgPortalEvents> {
         this.screenCastSessions.set(sessionHandle, {
             id: sessionHandle,
             appId: appId ?? "",
+            kind: "screencast",
             started: false,
         });
         this.addScreenCastSessionObject(sessionHandle);
         // 前端会自己创建 session_handle；这里不返回 results。
+        return { signature: "ua{sv}", value: [0, []] };
+    }
+
+    private async createRemoteDesktopSession(
+        handle: string,
+        sessionHandle: string,
+        appId: string,
+        _options: WireDict | undefined,
+    ): Promise<PortalReply> {
+        if (
+            this.destroyed ||
+            !handle.startsWith("/") ||
+            !sessionHandle.startsWith("/") ||
+            this.screenCastSessions.has(sessionHandle)
+        ) {
+            return failedReply();
+        }
+        this.screenCastSessions.set(sessionHandle, {
+            id: sessionHandle,
+            appId: appId ?? "",
+            kind: "remote",
+            started: false,
+        });
+        this.addScreenCastSessionObject(sessionHandle);
+        return { signature: "ua{sv}", value: [0, []] };
+    }
+
+    private async selectRemoteDesktopDevices(
+        handle: string,
+        sessionHandle: string,
+        _appId: string,
+        options: WireDict | undefined,
+    ): Promise<PortalReply> {
+        const session = this.screenCastSessions.get(sessionHandle);
+        if (this.destroyed || !handle.startsWith("/") || !session || session.kind !== "remote" || session.started) {
+            return failedReply();
+        }
+        session.devices = parseRemoteDevices(options);
         return { signature: "ua{sv}", value: [0, []] };
     }
 
@@ -361,7 +487,7 @@ export class xdgDesktopPortal extends EventEmitter<XdgPortalEvents> {
         _options: WireDict | undefined,
     ): Promise<PortalReply> {
         const session = this.screenCastSessions.get(sessionHandle);
-        if (this.destroyed || !handle.startsWith("/") || !session || session.started) {
+        if (this.destroyed || !handle.startsWith("/") || !session || session.kind !== "screencast" || session.started) {
             return failedReply();
         }
         // portal 只允许 Start 一次；先占位，避免并发/重试产生第二个录制会话。
@@ -412,6 +538,217 @@ export class xdgDesktopPortal extends EventEmitter<XdgPortalEvents> {
         }
     }
 
+    private async startRemoteDesktop(
+        handle: string,
+        sessionHandle: string,
+        appId: string,
+        parentWindow: string,
+        _options: WireDict | undefined,
+    ): Promise<PortalReply> {
+        const session = this.screenCastSessions.get(sessionHandle);
+        if (this.destroyed || !handle.startsWith("/") || !session || session.kind !== "remote" || session.started) {
+            return failedReply();
+        }
+        session.started = true;
+        const select = session.select ?? parseScreenCastOptions(undefined);
+        const devices = session.devices ?? ALL_REMOTE_DEVICES;
+        let request: RemoteDesktopRequestImpl | undefined;
+        try {
+            request = new RemoteDesktopRequestImpl({
+                id: handle,
+                appId: appId ?? "",
+                parentWindow: parentWindow ?? "",
+                sessionId: sessionHandle,
+                options: select,
+                devices,
+                capture: this.captureApi(),
+                createSession: (capture, granted, onInput) => {
+                    const remote = new PortalRemoteSessionImpl({
+                        id: sessionHandle,
+                        appId: session.appId,
+                        capture,
+                        devices: granted,
+                        callbacks: {
+                            onStopRequest: (reason) => {
+                                void this.stopScreenCastSession(sessionHandle, reason);
+                            },
+                        },
+                    });
+                    remote.setInputHandler(onInput);
+                    session.capture = capture;
+                    session.portal = remote;
+                    session.remote = remote;
+                    this.emit("remoteDesktop.started", remote);
+                    return remote;
+                },
+            });
+            this.trackRequest(request);
+            session.request = request;
+            if (this.listenerCount("remoteDesktop.request") === 0) {
+                // 远程控制不做无确认兜底：没有桌面 UI 就失败。
+                await request.acceptDefault();
+            } else {
+                this.emit("remoteDesktop.request", request);
+            }
+            const result = await request.wait();
+            return { signature: "ua{sv}", value: [result.response, result.results] };
+        } catch (e) {
+            console.warn(`[portal] remote desktop ${handle} failed:`, e);
+            await request?.fail(errorMessage(e));
+            return failedReply();
+        } finally {
+            if (request) this.untrackRequest(request.id);
+        }
+    }
+
+    /** 远程输入统一入口：会话、设备权限和已停止状态都在这里检查。 */
+    private emitRemoteInput(sessionId: string, event: RemoteInputEvent): void {
+        const session = this.screenCastSessions.get(sessionId);
+        if (!session?.remote || !session.started) return;
+        session.remote.emitInput(event);
+    }
+
+    private remoteStreamSize(sessionId: string, stream?: number): { width: number; height: number } | undefined {
+        const session = this.screenCastSessions.get(sessionId);
+        const streams = session?.capture?.streams ?? [];
+        // 参数是 PipeWire 节点 id，不是数组下标；只有一个流时直接用它。
+        const info = (stream === undefined ? undefined : streams.find((item) => item.nodeId === stream)) ?? streams[0];
+        if (!info || info.size.width <= 0 || info.size.height <= 0) return undefined;
+        return info.size;
+    }
+
+    private remotePointerMotion(sessionId: string, dx: number, dy: number): void {
+        const size = this.remoteStreamSize(sessionId);
+        if (!size) return;
+        this.emitRemoteInput(sessionId, {
+            kind: "pointerMove",
+            space: "relative",
+            dx: dx / size.width,
+            dy: dy / size.height,
+        });
+    }
+
+    private remotePointerMotionAbsolute(sessionId: string, stream: number, x: number, y: number): void {
+        const size = this.remoteStreamSize(sessionId, stream);
+        if (!size) return;
+        this.emitRemoteInput(sessionId, {
+            kind: "pointerMove",
+            space: "absolute",
+            target: stream,
+            x: x / size.width,
+            y: y / size.height,
+        });
+    }
+
+    private remotePointerButton(sessionId: string, button: number, state: number): void {
+        this.emitRemoteInput(sessionId, {
+            kind: "pointerButton",
+            button,
+            state: state === 0 ? "released" : "pressed",
+        });
+    }
+
+    private remotePointerAxis(sessionId: string, dx: number, dy: number, finish: boolean): void {
+        const size = this.remoteStreamSize(sessionId);
+        if (!size) return;
+        this.emitRemoteInput(sessionId, {
+            kind: "pointerAxis",
+            dx: dx / size.width,
+            dy: dy / size.height,
+            finish,
+        });
+    }
+
+    private remotePointerAxisDiscrete(sessionId: string, axis: number, steps: number): void {
+        this.emitRemoteInput(sessionId, {
+            kind: "pointerAxisDiscrete",
+            axis: axis === 1 ? "horizontal" : "vertical",
+            steps,
+        });
+    }
+
+    private remoteKeyboardKeycode(sessionId: string, keycode: number, state: number): void {
+        const session = this.screenCastSessions.get(sessionId);
+        const pressed = state !== 0;
+        if (session?.remote) {
+            if (pressed) session.remote.pressedKeys.add(keycode);
+            else session.remote.pressedKeys.delete(keycode);
+        }
+        this.emitRemoteInput(sessionId, {
+            kind: "key",
+            keycode,
+            state: pressed ? "pressed" : "released",
+        });
+    }
+
+    /**
+     * RustDesk 的 portal 输入模式对 ASCII 可打印字符用 keysym；这里按 US 布局换成
+     * evdev keycode。大写/符号需要 Shift 时自动补一次，但如果远端已经按着 Shift
+     * （同一个 session 的 keycode 事件）就不再补，也不会在 release 时收掉它。
+     */
+    private remoteKeyboardKeysym(sessionId: string, keysym: number, state: number): void {
+        const session = this.screenCastSessions.get(sessionId);
+        const remote = session?.remote;
+        const mapped = keysymToKey(keysym);
+        if (!remote) return;
+        if (!mapped) {
+            console.warn(`[portal] RemoteDesktop 未知 keysym: 0x${keysym.toString(16)}`);
+            return;
+        }
+        const pressed = state !== 0;
+        if (pressed) {
+            const shiftHeld =
+                remote.pressedKeys.has(InputEventCodes.KEY_LEFTSHIFT) ||
+                remote.pressedKeys.has(InputEventCodes.KEY_RIGHTSHIFT);
+            if (mapped.shift && !shiftHeld) {
+                remote.pressedKeys.add(InputEventCodes.KEY_LEFTSHIFT);
+                remote.autoShiftKeysyms.add(keysym);
+                this.emitRemoteInput(sessionId, {
+                    kind: "key",
+                    keycode: InputEventCodes.KEY_LEFTSHIFT,
+                    state: "pressed",
+                });
+            }
+            remote.pressedKeys.add(mapped.keycode);
+            this.emitRemoteInput(sessionId, { kind: "key", keycode: mapped.keycode, state: "pressed" });
+            return;
+        }
+        remote.pressedKeys.delete(mapped.keycode);
+        this.emitRemoteInput(sessionId, { kind: "key", keycode: mapped.keycode, state: "released" });
+        if (remote.autoShiftKeysyms.delete(keysym)) {
+            remote.pressedKeys.delete(InputEventCodes.KEY_LEFTSHIFT);
+            this.emitRemoteInput(sessionId, {
+                kind: "key",
+                keycode: InputEventCodes.KEY_LEFTSHIFT,
+                state: "released",
+            });
+        }
+    }
+
+    private remoteTouch(
+        sessionId: string,
+        phase: "down" | "move",
+        stream: number,
+        slot: number,
+        x: number,
+        y: number,
+    ): void {
+        const size = this.remoteStreamSize(sessionId, stream);
+        if (!size) return;
+        this.emitRemoteInput(sessionId, {
+            kind: "touch",
+            phase,
+            target: stream,
+            slot,
+            x: x / size.width,
+            y: y / size.height,
+        });
+    }
+
+    private remoteTouchUp(sessionId: string, slot: number): void {
+        this.emitRemoteInput(sessionId, { kind: "touch", phase: "up", target: 0, slot });
+    }
+
     /**
      * 结束 session 的抓帧。`app` 是应用调用 Session.Close，前端不需要 Closed；
      * `desktop`/`error` 由后端主动结束，需要发 Closed 让前端通知应用。
@@ -441,7 +778,8 @@ export class xdgDesktopPortal extends EventEmitter<XdgPortalEvents> {
                 console.warn("[portal] 发送 Session.Closed 失败:", e);
             }
         }
-        this.emit("screencast.stopped", sessionId, reason);
+        if (session.kind === "remote") this.emit("remoteDesktop.stopped", sessionId, reason);
+        else this.emit("screencast.stopped", sessionId, reason);
         // 应用调用 Close 时，前端正等当前方法返回；下一轮再移除对象，避免回复失败。
         setImmediate(() => {
             if (!this.destroyed) this.dbusServer.removeObject(sessionId);
@@ -507,6 +845,13 @@ export class xdgDesktopPortal extends EventEmitter<XdgPortalEvents> {
                 AvailableTargets: { signature: "u", value: [targets] },
             };
         }
+        if (iface === "org.freedesktop.impl.portal.RemoteDesktop") {
+            return {
+                // v1：只实现 D-Bus Notify*；ConnectToEIS/libei 留到以后。
+                version: { signature: "u", value: [1] },
+                AvailableDeviceTypes: { signature: "u", value: [7] },
+            };
+        }
         if (iface === "org.freedesktop.impl.portal.ScreenCast") {
             let sources = 0;
             for (const type of ["monitor", "window"] as const) sources |= SCREEN_CAST_SOURCE_BITS[type];
@@ -554,8 +899,12 @@ export type {
     PortalFilter,
     PortalFilterRule,
     PortalPlace,
+    PortalRemoteSession,
     PortalScreenCastSession,
     PortalStat,
+    RemoteDesktopAcceptOptions,
+    RemoteDesktopAcceptResult,
+    RemoteDesktopRequest,
     ScreenCastAcceptResult,
     ScreenCastCapture,
     ScreenCastCaptureSession,

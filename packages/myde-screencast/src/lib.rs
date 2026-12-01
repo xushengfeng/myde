@@ -301,7 +301,11 @@ fn format_pod(opts: &StreamOptions) -> Vec<u8> {
     serialize(Value::Object(object))
 }
 
-fn buffer_pod() -> Vec<u8> {
+fn buffer_pod(width: u32, height: u32) -> Vec<u8> {
+    // 源节点必须给出实际帧大小和行跨距；GStreamer 的 pipewiresrc 会按这里分配 buffer，
+    // 0 会被当成无效参数（EINVAL），表现为 "error alloc buffers: Invalid argument"。
+    let stride = (width.max(1) * 4) as i32;
+    let size = (width.max(1) as i64 * height.max(1) as i64 * 4) as i32;
     let memfd = (1i32) << (spa_sys::SPA_DATA_MemFd as i32);
     let object = Object {
         type_: SpaTypes::ObjectParamBuffers.as_raw(),
@@ -319,8 +323,8 @@ fn buffer_pod() -> Vec<u8> {
                 ))),
             ),
             Property::new(spa_sys::SPA_PARAM_BUFFERS_blocks, Value::Int(1)),
-            Property::new(spa_sys::SPA_PARAM_BUFFERS_size, Value::Int(0)),
-            Property::new(spa_sys::SPA_PARAM_BUFFERS_stride, Value::Int(0)),
+            Property::new(spa_sys::SPA_PARAM_BUFFERS_size, Value::Int(size)),
+            Property::new(spa_sys::SPA_PARAM_BUFFERS_stride, Value::Int(stride)),
             Property::new(spa_sys::SPA_PARAM_BUFFERS_align, Value::Int(16)),
             Property::new(
                 spa_sys::SPA_PARAM_BUFFERS_dataType,
@@ -454,7 +458,7 @@ fn create_stream(
                 _ => data.negotiated.format,
             };
 
-            let buffer_bytes = buffer_pod();
+            let buffer_bytes = buffer_pod(size.width, size.height);
             let meta_bytes = header_meta_pod();
             let Some(buffer_pod) = spa::pod::Pod::from_bytes(&buffer_bytes) else {
                 return;

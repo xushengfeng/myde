@@ -165,7 +165,9 @@ commit」的，被丢掉的提交不会有人再补画。所以像素链路分�
   覆盖层不计入；逻辑坐标，显示尺寸仍乘输出 `scale`）
 - **查询**：`server.windows.list() / get() / preview() / hitTest() / lookupExport()`、`server.cursor.get(clientId)`、`await server.request(…)`
   （`hitTest(handle, p)` 走 xdg 域的完整几何，含 popup/subsurface/input region，供桌面决定指针事件发给哪个窗口；
-  `lookupExport(handle)` 把 xdg-foreign 导出的句柄解析成窗口身份，portal 的 `parent_window` 用它）
+  `lookupExport(handle)` 把 xdg-foreign 导出的句柄解析成窗口身份，portal 的 `parent_window` 用它；
+  `await server.request("window.inputSeats", handle)` 返回该连接实际 bind 了输入对象的 seat 名——
+  Chromium/Electron 只 bind `seat0`，桌面给远程会话选 `seat1` 前应先查这个）
 - **命令**：`server.notify("window.focus" | … | "input.pointer" | …, handle, …)`
   → `host/server.ts` 按 handle 反查 `(client, winId)` → 协议模块的 `actions` 表，组包在协议文件里。
   `input.pointer|scroll|gesture|touch|key|text` 末尾可带 `seat`（缺省 `"seat0"`，选择器语义、不广播）：

@@ -258,6 +258,15 @@ class WaylandServer {
             if (info === undefined) throw new Error(`unknown window handle: ${handle}`);
             return info.rect;
         });
+        this.respond("window.inputSeats", (handle) => {
+            const entry = this.windowTable.get(handle);
+            if (entry === undefined) return [];
+            const seats: string[] = [];
+            for (const seat of entry.client.ctx.domain.seat.all()) {
+                if (seat.pointers.size > 0 || seat.keyboards.size > 0 || seat.touches.size > 0) seats.push(seat.name);
+            }
+            return seats;
+        });
         this.respond("textInput.get", (handle) => {
             const entry = this.windowTable.get(handle);
             if (entry === undefined) throw new Error(`unknown window handle: ${handle}`);

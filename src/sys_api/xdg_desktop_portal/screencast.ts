@@ -203,7 +203,7 @@ export class ScreenCastRequestImpl extends PortalRequestBase implements ScreenCa
             return { ok: false, error };
         }
 
-        const selected = normalizeSources(sources, this.types, this.multiple, options?.allowAnyType === true);
+        const selected = normalizeScreenCastSources(sources, this.types, this.multiple, options?.allowAnyType === true);
         if (selected.length === 0) {
             const error = "没有可用的录制源";
             await this.fail(error);
@@ -237,7 +237,7 @@ export class ScreenCastRequestImpl extends PortalRequestBase implements ScreenCa
     }
 }
 
-function normalizeSources(
+export function normalizeScreenCastSources(
     sources: ScreenCastSource[],
     allowed: ScreenCastSourceType[],
     multiple: boolean,

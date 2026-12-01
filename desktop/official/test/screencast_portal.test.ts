@@ -119,6 +119,62 @@ class PortalClient {
         return String(entry?.[1].value[0]);
     }
 
+    async createRemoteSession(token: string): Promise<string> {
+        const reply = await this.call("org.freedesktop.portal.RemoteDesktop", "CreateSession", "a{sv}", [
+            [
+                ["handle_token", variant("s", [`${token}_request`])],
+                ["session_handle_token", variant("s", [`${token}_session`])],
+            ],
+        ]);
+        const handle = reply.getBody()[0] as string;
+        const result = await this.waitReply(handle);
+        expect(result.response, JSON.stringify(result.results)).toBe(0);
+        const entry = result.results.find(([key]) => key === "session_handle");
+        expect(entry, JSON.stringify(result.results)).toBeDefined();
+        return String(entry?.[1].value[0]);
+    }
+
+    async selectDevices(sessionHandle: string, token: string, types = 7): Promise<void> {
+        const reply = await this.call("org.freedesktop.portal.RemoteDesktop", "SelectDevices", "oa{sv}", [
+            sessionHandle,
+            [
+                ["types", variant("u", [types])],
+                ["handle_token", variant("s", [`${token}_devices`])],
+            ],
+        ]);
+        const result = await this.waitReply(reply.getBody()[0] as string);
+        expect(result.response, JSON.stringify(result.results)).toBe(0);
+    }
+
+    async startRemote(sessionHandle: string, token: string): Promise<SignalReply> {
+        const reply = await this.call("org.freedesktop.portal.RemoteDesktop", "Start", "osa{sv}", [
+            sessionHandle,
+            "",
+            [["handle_token", variant("s", [`${token}_remote_start`])]],
+        ]);
+        return this.waitReply(reply.getBody()[0] as string, 40000);
+    }
+
+    private async notify(member: string, signature: string, args: unknown[]): Promise<void> {
+        await this.call("org.freedesktop.portal.RemoteDesktop", member, signature, args);
+    }
+
+    async notifyPointerMotionAbsolute(sessionHandle: string, stream: number, x: number, y: number): Promise<void> {
+        await this.notify("NotifyPointerMotionAbsolute", "oa{sv}udd", [sessionHandle, [], stream, x, y]);
+    }
+
+    async notifyPointerButton(sessionHandle: string, button: number, state: number): Promise<void> {
+        await this.notify("NotifyPointerButton", "oa{sv}iu", [sessionHandle, [], button, state]);
+    }
+
+    async notifyKeyboardKeycode(sessionHandle: string, keycode: number, state: number): Promise<void> {
+        await this.notify("NotifyKeyboardKeycode", "oa{sv}iu", [sessionHandle, [], keycode, state]);
+    }
+
+    async notifyKeyboardKeysym(sessionHandle: string, keysym: number, state: number): Promise<void> {
+        await this.notify("NotifyKeyboardKeysym", "oa{sv}iu", [sessionHandle, [], keysym, state]);
+    }
+
     async selectSources(
         sessionHandle: string,
         token: string,
@@ -376,6 +432,332 @@ describe.skipIf(!hasPortal || !onPath("dbus-daemon"))("official desktop screenca
             );
         },
     );
+
+    it.skipIf(!fs.existsSync(windowOpenBin))(
+        "remote desktop controls only the selected window",
+        { timeout: 180000 },
+        async () => {
+            await testRunnerDesktop(
+                async (desktop: DesktopRunner) => {
+                    const busAddress = await desktop.evaluate<string>("process.env.MYDE_INTERNAL_BUS_ADDRESS || ''");
+                    await installFakeCapture(desktop);
+
+                    const waylandDisplay = await desktop.evaluate<string>("process.env.MYDE_WAYLAND_DISPLAY || ''");
+                    const app = spawn(windowOpenBin, [], {
+                        env: {
+                            ...process.env,
+                            WAYLAND_DISPLAY: waylandDisplay,
+                            APP_ID: "test.remote.window",
+                            LIFETIME_MS: "60000",
+                        },
+                        stdio: "ignore",
+                    });
+                    try {
+                        await desktop.waitFor("document.querySelector('[data-window-id]') !== null", 20000);
+                        const handle = await desktop.evaluate<string>("__mydeTest.state().windows[0]?.handle ?? ''");
+                        expect(handle).not.toBe("");
+
+                        const portal = await PortalClient.connect(busAddress);
+                        await portal.waitForPortal();
+                        const session = await portal.createRemoteSession("remote");
+                        await portal.selectDevices(session, "remote", 3);
+                        await portal.selectSources(session, "remote", 1, 3);
+
+                        const startPromise = portal.startRemote(session, "remote");
+                        await desktop.waitFor("!!document.querySelector('[data-remote-control-picker]')", 20000);
+                        // 选择要控制的窗口，再点“允许控制”。选择器本身是这次会话的授权。
+                        await desktop.evaluate(`(() => {
+                            const el = document.querySelector(
+                                '[data-remote-control-picker] [data-screencast-source="window"]',
+                            );
+                            el?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, composed: true }));
+                            el?.click();
+                            return true;
+                        })()`);
+                        await desktop.evaluate(`(() => {
+                            const el = document.querySelector('[data-remote-control-accept]');
+                            el?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, composed: true }));
+                            el?.click();
+                            return true;
+                        })()`);
+
+                        const start = await startPromise;
+                        expect(start.response, JSON.stringify(start.results)).toBe(0);
+                        const streams = start.results.find(([key]) => key === "streams")?.[1].value[0] as
+                            | [number, WireDict][]
+                            | undefined;
+                        expect(streams).toHaveLength(1);
+                        expect(start.results.find(([key]) => key === "devices")?.[1].value[0]).toBe(3);
+
+                        const calls = await desktop.evaluate<{ sources: { type: string; id?: string }[] }[]>(
+                            "globalThis.__screencastCalls ?? []",
+                        );
+                        expect(calls).toHaveLength(1);
+                        expect(calls[0]?.sources[0]?.type).toBe("window");
+                        expect(calls[0]?.sources[0]?.id).toBe(handle);
+
+                        await desktop.evaluate("__mydeTest.clearNotifyCalls(); true");
+                        await portal.notifyPointerMotionAbsolute(session, 0, 100, 120);
+                        await desktop.waitFor(
+                            "__mydeTest.notifyCalls().some((c) => c.key === 'input.pointer' && c.args[1]?.type === 'move')",
+                            10000,
+                        );
+                        await portal.notifyPointerButton(session, 0x110, 1);
+                        await portal.notifyPointerButton(session, 0x110, 0);
+                        await desktop.waitFor(
+                            "__mydeTest.notifyCalls().filter((c) => c.key === 'input.pointer' && c.args[1]?.type === 'down').length === 1",
+                            10000,
+                        );
+
+                        await portal.notifyKeyboardKeycode(session, 30, 1);
+                        await desktop.waitFor("__mydeTest.notifyCalls().some((c) => c.key === 'input.key')", 10000);
+
+                        const notifyCalls =
+                            await desktop.evaluate<{ key: string; args: unknown[] }[]>("__mydeTest.notifyCalls()");
+                        const pointerDown = notifyCalls.find(
+                            (call) =>
+                                call.key === "input.pointer" && (call.args[1] as { type?: string })?.type === "down",
+                        );
+                        expect(pointerDown?.args[0]).toBe(handle);
+                        expect((pointerDown?.args[1] as { button?: number })?.button).toBe(0);
+                        // window_open 不 bind 任何 seat；没有 seat1 时回退 seat0。
+                        expect(pointerDown?.args[2]).toBe("seat0");
+                        const keyPress = notifyCalls.find(
+                            (call) => call.key === "input.key" && call.args[2] === "pressed",
+                        );
+                        expect(keyPress?.args[0]).toBe(handle);
+                        expect(keyPress?.args[1]).toBe(30);
+                        expect(keyPress?.args[3]).toBe("seat0");
+
+                        // RustDesk 的 portal 输入模式对 ASCII 用 keysym；大写 A 应自动补 Shift。
+                        await portal.notifyKeyboardKeycode(session, 30, 0);
+                        await desktop.evaluate("__mydeTest.clearNotifyCalls(); true");
+                        await portal.notifyKeyboardKeysym(session, 0x41, 1);
+                        await portal.notifyKeyboardKeysym(session, 0x41, 0);
+                        await desktop.waitFor(
+                            "__mydeTest.notifyCalls().filter((c) => c.key === 'input.key').length >= 4",
+                            10000,
+                        );
+                        const keysymCalls =
+                            await desktop.evaluate<{ key: string; args: unknown[] }[]>("__mydeTest.notifyCalls()");
+                        const shiftPress = keysymCalls.find(
+                            (call) => call.key === "input.key" && call.args[1] === 42 && call.args[2] === "pressed",
+                        );
+                        const letterPress = keysymCalls.find(
+                            (call) => call.key === "input.key" && call.args[1] === 30 && call.args[2] === "pressed",
+                        );
+                        const shiftRelease = keysymCalls.find(
+                            (call) => call.key === "input.key" && call.args[1] === 42 && call.args[2] === "released",
+                        );
+                        expect(shiftPress?.args[0]).toBe(handle);
+                        expect(letterPress?.args[0]).toBe(handle);
+                        expect(shiftRelease?.args[0]).toBe(handle);
+
+                        // 会话关闭后路由停止；close 本身会补发仍按着的键。
+                        await portal.closeSession(session);
+                        await new Promise((resolve) => setTimeout(resolve, 300));
+                        await desktop.evaluate("__mydeTest.clearNotifyCalls(); true");
+                        await new Promise((resolve) => setTimeout(resolve, 300));
+                        expect(await desktop.evaluate<number>("__mydeTest.notifyCalls().length")).toBe(0);
+                    } finally {
+                        app.kill("SIGKILL");
+                    }
+                },
+                {
+                    desktop: "desktop/official",
+                    env: { MYDE_INTERNAL_PORTAL: "1" },
+                    timeout: 60000,
+                    ready: "!!globalThis.myde?.MSysApi?.portal?.listenerCount('remoteDesktop.request')",
+                },
+            );
+        },
+    );
+
+    it.skipIf(!fs.existsSync(windowOpenBin))(
+        "remote desktop controls the whole screen through the window under the pointer",
+        { timeout: 180000 },
+        async () => {
+            await testRunnerDesktop(
+                async (desktop: DesktopRunner) => {
+                    const busAddress = await desktop.evaluate<string>("process.env.MYDE_INTERNAL_BUS_ADDRESS || ''");
+                    await installFakeCapture(desktop);
+
+                    const waylandDisplay = await desktop.evaluate<string>("process.env.MYDE_WAYLAND_DISPLAY || ''");
+                    const app = spawn(windowOpenBin, [], {
+                        env: {
+                            ...process.env,
+                            WAYLAND_DISPLAY: waylandDisplay,
+                            APP_ID: "test.remote.screen",
+                            LIFETIME_MS: "60000",
+                        },
+                        stdio: "ignore",
+                    });
+                    try {
+                        await desktop.waitFor(
+                            "(() => { const el = document.querySelector('[data-window-id]'); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; })()",
+                            20000,
+                        );
+                        const handle = await desktop.evaluate<string>("__mydeTest.state().windows[0]?.handle ?? ''");
+                        const point = await desktop.evaluate<{ x: number; y: number; width: number; height: number }>(
+                            `(() => {
+                                const el = document.querySelector('[data-window-id]');
+                                const r = el.getBoundingClientRect();
+                                return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height };
+                            })()`,
+                        );
+
+                        const portal = await PortalClient.connect(busAddress);
+                        await portal.waitForPortal();
+                        const session = await portal.createRemoteSession("remote_screen");
+                        await portal.selectDevices(session, "remote_screen", 3);
+                        // RustDesk 只请求 monitor，选择器仍然给整屏和窗口两种源。
+                        await portal.selectSources(session, "remote_screen", 1, 1);
+
+                        const startPromise = portal.startRemote(session, "remote_screen");
+                        await desktop.waitFor("!!document.querySelector('[data-remote-control-picker]')", 20000);
+                        await desktop.evaluate(`(() => {
+                            const el = document.querySelector(
+                                '[data-remote-control-picker] [data-screencast-source="monitor"]',
+                            );
+                            el?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, composed: true }));
+                            el?.click();
+                            return true;
+                        })()`);
+                        await desktop.evaluate(`(() => {
+                            const el = document.querySelector('[data-remote-control-accept]');
+                            el?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, composed: true }));
+                            el?.click();
+                            return true;
+                        })()`);
+
+                        const start = await startPromise;
+                        expect(start.response, JSON.stringify(start.results)).toBe(0);
+                        const streams = start.results.find(([key]) => key === "streams")?.[1].value[0] as
+                            | [number, WireDict][]
+                            | undefined;
+                        expect(streams).toHaveLength(1);
+                        const calls = await desktop.evaluate<{ sources: { type: string }[] }[]>(
+                            "globalThis.__screencastCalls ?? []",
+                        );
+                        expect(calls[0]?.sources[0]?.type).toBe("monitor");
+
+                        // 假流固定报 1280x720，绝对坐标按整屏换算；窗口中心的指针应落到它的 handle。
+                        const iw = await desktop.evaluate<number>("innerWidth");
+                        const ih = await desktop.evaluate<number>("innerHeight");
+                        await desktop.evaluate("__mydeTest.clearNotifyCalls(); true");
+                        await portal.notifyPointerMotionAbsolute(
+                            session,
+                            0,
+                            (point.x / iw) * 1280,
+                            (point.y / ih) * 720,
+                        );
+                        await desktop.waitFor(
+                            `__mydeTest.notifyCalls().some((c) => c.key === 'input.pointer' && c.args[0] === ${JSON.stringify(handle)} && c.args[1]?.type === 'move')`,
+                            10000,
+                        );
+
+                        await portal.notifyPointerButton(session, 0x110, 1);
+                        await portal.notifyPointerButton(session, 0x110, 0);
+                        await desktop.waitFor(
+                            `__mydeTest.notifyCalls().some((c) => c.key === 'input.pointer' && c.args[0] === ${JSON.stringify(handle)} && c.args[1]?.type === 'down')`,
+                            10000,
+                        );
+                        await portal.notifyKeyboardKeycode(session, 30, 1);
+                        await desktop.waitFor(
+                            `__mydeTest.notifyCalls().some((c) => c.key === 'input.key' && c.args[0] === ${JSON.stringify(handle)})`,
+                            10000,
+                        );
+
+                        const notifyCalls =
+                            await desktop.evaluate<{ key: string; args: unknown[] }[]>("__mydeTest.notifyCalls()");
+                        const pointerMove = notifyCalls.find(
+                            (call) =>
+                                call.key === "input.pointer" &&
+                                call.args[0] === handle &&
+                                (call.args[1] as { type?: string })?.type === "move",
+                        );
+                        const local = pointerMove?.args[1] as { x?: number; y?: number } | undefined;
+                        expect(local?.x).toBeGreaterThan(0);
+                        expect(local?.y).toBeGreaterThan(0);
+                        const keyPress = notifyCalls.find(
+                            (call) => call.key === "input.key" && call.args[2] === "pressed",
+                        );
+                        // 整屏模式复用桌面输入管线：按键和本机一样落到 seat0（缺省）。
+                        expect(keyPress?.args[0]).toBe(handle);
+                        expect(keyPress?.args[3] ?? "seat0").toBe("seat0");
+                    } finally {
+                        app.kill("SIGKILL");
+                    }
+                },
+                {
+                    desktop: "desktop/official",
+                    env: { MYDE_INTERNAL_PORTAL: "1" },
+                    timeout: 60000,
+                    ready: "!!globalThis.myde?.MSysApi?.portal?.listenerCount('remoteDesktop.request')",
+                },
+            );
+        },
+    );
+
+    it("remote desktop whole screen also drives the desktop UI", { timeout: 180000 }, async () => {
+        await testRunnerDesktop(
+            async (desktop: DesktopRunner) => {
+                const busAddress = await desktop.evaluate<string>("process.env.MYDE_INTERNAL_BUS_ADDRESS || ''");
+                await installFakeCapture(desktop);
+
+                const portal = await PortalClient.connect(busAddress);
+                await portal.waitForPortal();
+                const session = await portal.createRemoteSession("remote_ui");
+                await portal.selectDevices(session, "remote_ui", 3);
+                await portal.selectSources(session, "remote_ui", 1, 1);
+
+                const startPromise = portal.startRemote(session, "remote_ui");
+                await desktop.waitFor("!!document.querySelector('[data-remote-control-picker]')", 20000);
+                await desktop.evaluate(`(() => {
+                    const el = document.querySelector(
+                        '[data-remote-control-picker] [data-screencast-source="monitor"]',
+                    );
+                    el?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, composed: true }));
+                    el?.click();
+                    return true;
+                })()`);
+                await desktop.evaluate(`(() => {
+                    const el = document.querySelector('[data-remote-control-accept]');
+                    el?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, composed: true }));
+                    el?.click();
+                    return true;
+                })()`);
+                const start = await startPromise;
+                expect(start.response, JSON.stringify(start.results)).toBe(0);
+
+                // 整屏输入走桌面自己的输入管线：工具栏按钮和窗口内容一样能点。
+                const point = await desktop.evaluate<{ x: number; y: number } | null>(`(() => {
+                    const el = document.querySelector('[data-tool="overview"]');
+                    if (!el) return null;
+                    const r = el.getBoundingClientRect();
+                    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+                })()`);
+                expect(point).not.toBeNull();
+                const iw = await desktop.evaluate<number>("innerWidth");
+                const ih = await desktop.evaluate<number>("innerHeight");
+                await portal.notifyPointerMotionAbsolute(
+                    session,
+                    0,
+                    ((point?.x ?? 0) / iw) * 1280,
+                    ((point?.y ?? 0) / ih) * 720,
+                );
+                await portal.notifyPointerButton(session, 0x110, 1);
+                await portal.notifyPointerButton(session, 0x110, 0);
+                await desktop.waitFor("__mydeTest.state().overview === true", 10000);
+            },
+            {
+                desktop: "desktop/official",
+                env: { MYDE_INTERNAL_PORTAL: "1" },
+                timeout: 60000,
+                ready: "!!globalThis.myde?.MSysApi?.portal?.listenerCount('remoteDesktop.request')",
+            },
+        );
+    });
 
     it("records the whole screen without the picker by default", { timeout: 180000 }, async () => {
         await testRunnerDesktop(
