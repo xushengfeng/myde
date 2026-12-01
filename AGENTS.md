@@ -38,6 +38,7 @@
 
 - `packages/myde-drm/`：DRM dmabuf / wl_shm 像素格式转换（Rust neon 原生模块 + TS），产物 `dist/` 与 `prebuilds/<platform>-<arch>/index.node`
 - `packages/myde-input/`：evdev 输入读取（Rust 子进程 + TS），产物 `dist/` 与 `bin/myde-input-reader-<platform>-<arch>`
+- `packages/myde-screencast/`：PipeWire 视频源节点（Rust neon + TS），供 xdg ScreenCast portal 和应用录制桌面，产物 `dist/` 与 `prebuilds/<platform>-<arch>/index.node`
 
 编译：根目录 `pnpm build` / `pnpm dev` / `pnpm typecheck` 会先跑 `pnpm build:packages`（`pnpm -r --filter "./packages/*"`）。单独开发某个包时进入该目录执行它自己的 `pnpm dev` / `pnpm build` / `pnpm test`。
 

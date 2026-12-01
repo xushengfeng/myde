@@ -242,6 +242,7 @@ resize ↔ `move` / `all_scroll` / `all_resize` 过渡时优先用十字的一�
 - 输入法：候选窗预编辑 `ime.panelPreedit`（`auto` / `always` / `never`）
 - 互联：启用开关、本机 ID、已配对设备列表和忘记设备；添加设备时显示本机配对 ID/PIN，输入对方配对 ID/PIN 和是否记住
 - 窗口：新窗口居中，保存到 `desktop.centerWindows` 命名空间
+- 录屏：是否弹出源选择器 `desktop.screencastPicker`（默认关闭；关闭时直接整屏，`multiple=true` 时给整屏 + 所有窗口）
 - 关于：重启桌面，重新载入桌面界面（会关闭正在运行的窗口）；不会重启 myde 进程
 
 顶栏有互联工具，类似 WiFi：开关互联、显示本机 ID、列出已记忆和当前连接的设备；点击设备可在连接/断开之间切换。互联开关状态保存在 `connect.enabled`。
@@ -271,6 +272,42 @@ resize ↔ `move` / `all_scroll` / `all_resize` 过渡时优先用十字的一�
 - 真实 portal 弹窗：`cd test/electron_app && npm run file`，用窗口里的文件输入框或保存下载按钮触发；在 MyDE internal portal 环境里启动该应用即可看到官方桌面的选择器
 
 UI 调试页在 `desktop/official/test/file_chooser`，直接复用真实的 `file_chooser.ts`，只替换 `nativefs.list` 和 `portal.browse.places` 的 mock 数据。
+
+## 屏幕录制
+
+监听 `MSysApi.portal` 的 `screencast.request`，由设置 `desktop.screencastPicker` 决定
+是否弹选择器，默认 **关闭**。
+
+### 默认行为（选择器关闭）
+
+和截屏一样不做限制，不弹任何确认框：
+
+| 应用请求 | 返回的源 |
+| --- | --- |
+| `multiple=false` | 一个整屏源。**不看 `types`**：即使应用只允许 `window`，也给整屏 |
+| `multiple=true`，允许 monitor | 一个整屏源（MyDE 只有一个输出） |
+| `multiple=true`，允许 window | 当前所有顶层、未最小化的窗口，每个窗口一个源 |
+| `multiple=true`，同时允许 monitor/window | 整屏 + 所有窗口（内容有重叠） |
+| `multiple=true`，没有匹配的窗口 | 回退为一个整屏源 |
+
+每个源对应一条 PipeWire 流，`Start` 的 `streams` 数组里会按顺序列出。整屏源走
+`webContents.capturePage()`（主进程），窗口源走 `server.windows.preview()` 的窗口
+canvas（渲染进程），两者都通过 `myde-screencast` 创建节点。窗口源使用请求时的窗口矩形；
+整屏源包含光标，窗口源不含光标。
+
+### 选择器打开时
+
+设置 → 录屏 → “选择录制源”打开后，`Start` 会显示居中选择器：
+
+- `multiple=false`：点击一个源立即共享；
+- `multiple=true`：点击卡片切换选中，底部“共享”按钮确认；
+- `Escape` 或点击遮罩取消；没有单独的允许/拒绝步骤。
+
+选择器里整屏是一张显示器图，窗口是带实时缩略图的卡片（`windows.preview()` 每 100ms
+刷新一次）。打开请求的那一下如果还没抬起，抬起合成的 click 会被忽略，避免误选或误关。
+
+窗口源的像素尺寸取窗口 canvas 自身尺寸，位置/逻辑尺寸取窗口元素在桌面页面里的矩形。
+请求没有 `appId` 时用 `parent_window` 对应窗口的 appid/标题作为请求方名字。
 
 ## 输入法
 

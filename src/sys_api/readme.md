@@ -26,7 +26,9 @@
 
 `screenshot.ts` 截取桌面页面（整个输出或一块矩形），返回 PNG 字节并提供保存到图片目录的接口；主进程侧用 Electron `webContents.capturePage` 实现。portal 的 Screenshot 后端用它完成截图，沙箱应用通过 xdg-desktop-portal 请求。
 
-`xdg_desktop_portal/` 是 xdg-desktop-portal 的 desktop 后端（当前实现 FileChooser、Screenshot、Access），前端由系统的 xdg-desktop-portal 提供。
+`xdg_desktop_portal/` 是 xdg-desktop-portal 的 desktop 后端（当前实现 FileChooser、Screenshot、ScreenCast、Access），前端由系统的 xdg-desktop-portal 提供。ScreenCast 的 Start 通过 `MSysApi.screencast` 创建 PipeWire 视频源；主进程负责 monitor/region 抓帧，渲染进程负责窗口 canvas，PipeWire 节点由 `packages/myde-screencast` 提供。
+
+`screencast.ts` 是按帧抓取桌面并创建 PipeWire 节点的 API：`start(sources)` 返回带 `streams`/`stop()` 的会话。`monitor`/`region` 走主进程 `webContents.capturePage()`（BGRA），`window` 走 `server.windows.preview()` 的窗口 canvas（RGBA）。`myde-screencast` 是 Rust neon 模块，链接系统 libpipewire，每个流导出 `Video/Source` 节点。
 
 ## 测试
 

@@ -7,7 +7,8 @@ import { format } from "node:util";
 import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, sharedTexture } from "electron";
 import { uniqueSocketPath } from "../socket-name";
 import { formatLogTime, getLogDir, RotatingLogFile } from "../utils/log";
-import { startInternalPortal, stopInternalPortal } from "./internal_portal";
+import { type InternalPortalHandle, startInternalPortal, stopInternalPortal } from "./internal_portal";
+import { startScreenCast, stopScreenCast } from "./screencast";
 import type { SessionAppEvent, SessionHelperCommand, SessionHelperEvent } from "./session_ipc";
 
 const run_path = path.join(path.resolve(__dirname, ""), "../../");
@@ -326,6 +327,21 @@ process.env.MYDE_BUS_MODE = busMode;
 mainLog("info", `bus mode: ${busMode}`);
 mainLog("info", `internal portal: ${useInternalPortal ? "on" : "off"}`);
 
+let internalPortal: InternalPortalHandle | undefined;
+
+// 桌面把 portal impl 后端注册到私有总线后会通知这里；此时再启动前端，
+// 前端启动时才能读到后端的 AvailableCursorModes / AvailableSourceTypes。
+ipcMain.handle("portal:backend-ready", async () => {
+    if (!internalPortal) return false;
+    try {
+        await internalPortal.startFrontend();
+        return true;
+    } catch (e) {
+        console.warn("[portal] 内部 xdg-desktop-portal 启动失败:", e);
+        return false;
+    }
+});
+
 if (isTestMode) {
     dev = false;
     // 测试实例与正在运行的 myde 隔离；ozone 平台由 test_runner 在启动前用环境变量选择。
@@ -374,11 +390,11 @@ app.commandLine.appendSwitch("enable-experimental-web-platform-features", "enabl
 app.whenReady().then(async () => {
     if (useInternalPortal) {
         try {
-            const handle = await startInternalPortal({
+            internalPortal = await startInternalPortal({
                 userDataDir: app.getPath("userData"),
                 runtimeDir: process.env.XDG_RUNTIME_DIR || app.getPath("temp"),
             });
-            console.log(`[portal] 内部 portal 已启动: ${handle.busAddress}`);
+            console.log(`[portal] 内部 portal 总线已启动: ${internalPortal.busAddress}`);
         } catch (e) {
             console.warn("[portal] 内部 portal 启动失败，回退到宿主 session bus:", e);
         }
@@ -680,6 +696,22 @@ ipcMain.handle("screenshot:capture", async (event, request?: { rect?: Screenshot
     if (image.isEmpty()) throw new Error("截屏结果为空");
     const size = image.getSize();
     return { png: image.toPNG(), width: size.width, height: size.height };
+});
+
+ipcMain.handle(
+    "screencast:start",
+    async (
+        event,
+        request: {
+            sessionId: string;
+            frameRate?: number;
+            sources: import("../sys_api/screencast").ScreenCastSource[];
+        },
+    ) => startScreenCast(event.sender, request),
+);
+
+ipcMain.handle("screencast:stop", async (_event, request: { sessionId: string }) => {
+    return stopScreenCast(request.sessionId);
 });
 
 ipcMain.handle("screenshot:save", async (_event, request: { png: Uint8Array; name?: string; directory?: string }) => {

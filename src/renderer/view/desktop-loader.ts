@@ -1,4 +1,5 @@
 const fs = require("node:fs") as typeof import("node:fs");
+const { ipcRenderer } = require("electron") as typeof import("electron");
 const { dbusIO } = require("myde-dbus") as typeof import("myde-dbus");
 const mus = require("myde-unix-socket") as typeof import("myde-unix-socket");
 
@@ -24,6 +25,7 @@ import { network } from "../../sys_api/network";
 import { networkSecretAgent } from "../../sys_api/network_secret_agent";
 import { notification } from "../../sys_api/notification";
 import { power, powerProfiles } from "../../sys_api/power";
+import { screencast } from "../../sys_api/screencast";
 import { screenshot } from "../../sys_api/screenshot";
 import { secretStorage, secretStorageSet } from "../../sys_api/secret_storage";
 import { sessionRemote } from "../../sys_api/session_remote";
@@ -87,6 +89,7 @@ async function loadDesktop(p: string) {
     myde.MSysApi.fs = new vfs(dirPath);
     myde.MSysApi.nativefs = new nativefs();
     myde.MSysApi.screenshot = new screenshot();
+    myde.MSysApi.screencast = new screencast();
     myde.MSysApi.verifyUserPassword = async (password: string) => {
         return new Promise<boolean>((resolve) => {
             loginService.authenticate(getEnv().USER, password, (e) => {
@@ -140,6 +143,8 @@ async function loadDesktop(p: string) {
         const portal = new xdgDesktopPortal(await newDBusIO());
         await portal.init();
         myde.MSysApi.portal = portal;
+        // 后端已经占住 impl 名字；让主进程现在启动 portal 前端，前端启动时会读后端属性。
+        void ipcRenderer.invoke("portal:backend-ready");
     } catch (e) {
         console.warn("[portal] 初始化失败:", e);
     }

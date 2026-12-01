@@ -174,7 +174,7 @@ mpris，获取正在播放的媒体相关信息，并控制播放暂停等
 
 ### portal
 
-xdg-desktop-portal 后端（`org.freedesktop.impl.portal.desktop.myde`）。当前实现 `FileChooser` 的 `OpenFile` / `SaveFile` / `SaveFiles`，`Screenshot` 的 `Screenshot` / `PickColor`，以及权限对话框 `Access`；由系统的 xdg-desktop-portal 前端转发，桌面只负责弹窗和返回用户选择。
+xdg-desktop-portal 后端（`org.freedesktop.impl.portal.desktop.myde`）。当前实现 `FileChooser` 的 `OpenFile` / `SaveFile` / `SaveFiles`，`Screenshot` 的 `Screenshot` / `PickColor`，`ScreenCast` 的 `CreateSession` / `SelectSources` / `Start` / `Session`，以及权限对话框 `Access`；由系统的 xdg-desktop-portal 前端转发，桌面只负责弹窗和返回用户选择。
 
 ```typescript
 const portal = MSysApi.portal;
@@ -237,11 +237,55 @@ portal.on("screenshot.pickColor", async (req) => {
 });
 ```
 
+- **默认行为**：官方桌面没有监听 `screenshot.request`，所以任何应用截屏都直接拿全屏、无确认，后端保存到图片目录后返回 URI
 - 没有 `screenshot.request` 监听者时，后端直接截全屏并保存，应用无需桌面配合也能用
 - `accept` 由后端把 PNG 写到图片目录（缺省 `<Pictures>/Screenshots`）并返回 `file://` URI；`cancel()` = 用户取消，`fail()` = 内部错误
+- `interactive` 和 `permission_store_checked` 目前只解析，不改变默认的“直接整屏”行为
 - 截屏目标默认只广告 `screen`。桌面能处理窗口/区域选择时，在收到请求前调用 `portal.setScreenshotTargets(["screen", "window", "area", "active-window"])`
 - `PickColor` 需要桌面自己做取色 UI；没有 `screenshot.pickColor` 监听者时请求失败
 - 前端只有在配置了 `Access` 后端时才会提供 Screenshot portal，所以 `myde.portal` 里两个接口必须一起声明
+
+### screencast
+
+录屏 portal。`CreateSession` / `SelectSources` 只记录会话选项，`Start` 时发出
+`screencast.request`，桌面选择源并调用 `accept` 后由 `MSysApi.screencast` 创建 PipeWire
+节点：
+
+```typescript
+portal.on("screencast.request", async (req) => {
+    // req.sessionId / req.appId / req.types: ("monitor" | "window")[]
+    // req.multiple / req.cursorMode / req.restoreData
+    const result = await req.accept([{ type: "monitor" }], { frameRate: 30 });
+    if (!result.ok) return req.fail(result.error);
+    // result.session: { id, appId, streams, stop(), onStop() }
+    // 用户点“停止录制”时 result.session.stop()
+    // 应用关闭 Session 时 onStop("app") 触发
+});
+```
+
+- `monitor` 源在**主进程**用 `webContents.capturePage()` 抓帧，BGRA；`window` 源在**渲染进程**用 `server.windows.preview()` 的窗口 canvas，RGBA，不带遮挡/桌面光标
+- 每个源创建一个 PipeWire `Video/Source`；`streams` 里的 `nodeId` 就是 portal `Start` 返回给应用的值。当前广告 `version=3`（不处理 restore token）、`AvailableSourceTypes=monitor|window`、`AvailableCursorModes=hidden|embedded`；只录视频，不含音频
+- 应用（如 OBS）默认请求 `hidden`，所以 hidden 必须一起广告，否则前端在 `SelectSources` 阶段直接拒绝，桌面收不到请求
+- 应用关闭 Session 时，仍在等用户选择的 Start 请求会一起结束（response=1），桌面收起选择器
+- 没有 `screencast.request` 监听者时，后端 `acceptDefault()` 直接整屏，但只在请求允许 monitor 时；否则返回错误。这是后端的兜底，不是官方桌面的默认
+- `accept(sources, { allowAnyType: true })` 可以跳过 `SelectSources` 的 `types` 限制，让桌面在关闭选择器时对 window-only 请求也给整屏
+
+**官方桌面默认行为（`desktop.screencastPicker=false`）**：
+
+| 应用请求 | 返回的源 |
+| --- | --- |
+| `multiple=false` | 一个整屏源，不看 `types`（window-only 也给整屏） |
+| `multiple=true`，允许 monitor | 一个整屏源（MyDE 只有一个输出） |
+| `multiple=true`，允许 window | 当前所有顶层、未最小化的窗口，每个窗口一个源 |
+| `multiple=true`，同时允许 monitor/window | 整屏 + 所有窗口（内容有重叠） |
+| `multiple=true`，没有匹配窗口 | 回退为一个整屏源 |
+
+整屏不弹窗、不做权限确认；每个源一条流，按顺序出现在 `streams` 里。设置 → 录屏 →
+“选择录制源”打开选择器后，`multiple=false` 点击即选，`multiple=true` 多选后点“共享”；
+`Escape` 或点遮罩取消。
+
+- MyDE 光标画在桌面页面里，monitor 源的帧在两种光标模式下都会包含光标；窗口 canvas 本身不含光标
+- Chromium/Electron 一次分享会开多个 ScreenCast 会话（预览缩略图 + 实际采集）；选择器打开时每个会话都会弹一次，这是应用侧行为，不是后端重复弹窗
 
 ### access
 

@@ -90,6 +90,10 @@ export function server(op: { dev?: boolean; render: renderTools }) {
         socketDir: env.XDG_RUNTIME_DIR || "/tmp",
         displayName: env.MYDE_WAYLAND_DISPLAY,
     });
+    // 录屏窗口源从当前桌面的 Wayland server 取窗口合成帧。
+    globalThis.myde?.MSysApi?.screencast?.setWindowPreview((handle) =>
+        server.windows.preview(handle, { contentOnly: true }),
+    );
     const identity = resolveIdentity(env);
     const user = identity.name || env.USER || "root";
     const uid = identity.uid;

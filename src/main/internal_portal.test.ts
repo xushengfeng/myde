@@ -38,6 +38,7 @@ describe("internal portal", () => {
             const handle = await startInternalPortal({ userDataDir, runtimeDir: os.tmpdir() });
             busAddress = handle.busAddress;
             try {
+                await handle.startFrontend();
                 expect(process.env.MYDE_INTERNAL_BUS_ADDRESS).toBe(handle.busAddress);
                 expect(process.env.DBUS_SESSION_BUS_ADDRESS).toBe(oldSessionBus);
 

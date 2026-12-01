@@ -6,6 +6,8 @@ import type {
     DeviceInfo,
     FileChooserRequest,
     InputManager,
+    PortalScreenCastSource,
+    ScreenCastRequest,
     SemanticWheelEvent,
     UniInputEvent,
     WheelEventSemantics,
@@ -5611,6 +5613,8 @@ function openSettingsWindow() {
                     desktopSetting.nset("centerWindows", enabled);
                     windowCenterManager.setEnabled(enabled);
                 },
+                getScreencastPicker: () => desktopSetting.nget("screencastPicker") ?? false,
+                setScreencastPicker: (enabled) => desktopSetting.nset("screencastPicker", enabled),
                 getScale: () => screenManager.getScale(),
                 setScale: (scale) => screenManager.setScale(scale),
                 scaleFollowsHost: () => screenManager.scaleFollowsHost(),
@@ -5723,6 +5727,457 @@ MSysApi.portal?.on("fileChooser.request", (request) => {
     } catch (error) {
         console.error("[file-chooser] 打开失败:", error);
         void request.cancel();
+    }
+});
+
+/** 一个可录制的窗口：portal 源 + 选择器展示用的标题。 */
+type ScreenCastWindowCandidate = {
+    source: PortalScreenCastSource;
+    title: string;
+    detail?: string;
+};
+
+/** 当前桌面上可以作为录屏源的窗口（顶层、未最小化、已布局）。 */
+function listScreenCastWindowCandidates(): ScreenCastWindowCandidate[] {
+    const out: ScreenCastWindowCandidate[] = [];
+    for (const window of server.server.windows.list()) {
+        if (window.parent !== null || window.states.minimized) continue;
+        const element = document.querySelector<HTMLElement>(`[data-window-id="${CSS.escape(window.handle)}"]`);
+        const rect = element?.getBoundingClientRect();
+        if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+        out.push({
+            source: {
+                type: "window",
+                id: window.handle,
+                rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+            },
+            title: window.title || window.appid || window.handle,
+            detail: window.appid && window.title ? window.appid : undefined,
+        });
+    }
+    return out;
+}
+
+/**
+ * 不弹选择器时的默认源。应用允许多选时给请求类型里的全部源
+ * （整屏 + 所有窗口），否则只给整屏。
+ */
+function automaticScreenCastSources(request: ScreenCastRequest): PortalScreenCastSource[] {
+    if (!request.multiple) return [{ type: "monitor" }];
+    const types = request.types.length > 0 ? request.types : (["monitor", "window"] as const);
+    const sources: PortalScreenCastSource[] = [];
+    if (types.includes("monitor")) sources.push({ type: "monitor" });
+    if (types.includes("window")) {
+        sources.push(...listScreenCastWindowCandidates().map((candidate) => candidate.source));
+    }
+    return sources.length > 0 ? sources : [{ type: "monitor" }];
+}
+
+/** 录屏源选择器里的一个可选源。 */
+type ScreenCastPickerTile = {
+    source: PortalScreenCastSource;
+    el: ElType<HTMLElement>;
+    setSelected: (selected: boolean) => void;
+};
+
+/**
+ * 录屏源选择：整个屏幕或一个（多个）窗口。选择动作本身就是同意录制；
+ * 选择器会被第一帧截入，所以等它从画面消失后再启动抓帧。
+ */
+function chooseScreenCastSources(request: ScreenCastRequest): Promise<PortalScreenCastSource[] | undefined> {
+    // 概览里窗口是缩放/错位的，先回到普通桌面再取窗口矩形。
+    viewData.setOverview(false);
+    return new Promise((resolve) => {
+        let done = false;
+        let previewFrame: number | undefined;
+        let lastPreviewDraw = 0;
+        const cleanup: (() => void)[] = [];
+
+        const overlay = view()
+            .style({
+                position: "fixed",
+                inset: "0",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                padding: "24px",
+                boxSizing: "border-box",
+                background: "rgba(20, 22, 26, 0.32)",
+                backdropFilter: "blur(8px)",
+                zIndex: "28",
+            })
+            .data({ "screencast-picker": "" });
+
+        const dialog = view("y").style({
+            ...gGlassStyle.bg,
+            borderRadius: px(gRadius.container),
+            boxShadow: gShadowStyle.window,
+            padding: px(sSize2.padding + 8),
+            gap: px(sSize2.padding + 4),
+            width: "min(680px, 86vw)",
+            maxHeight: "84vh",
+            boxSizing: "border-box",
+        });
+
+        const finish = (sources?: PortalScreenCastSource[]) => {
+            if (done) return;
+            done = true;
+            if (previewFrame !== undefined) cancelAnimationFrame(previewFrame);
+            for (const fn of cleanup) fn();
+            overlay.remove();
+            resolve(sources);
+        };
+
+        cleanup.push(request.onCancel(() => finish()));
+        // 请求可能已经结束（应用在注册监听前关闭了它）；此时不要把选择器加到桌面。
+        if (done) return;
+
+        // 打开选择器的那一下可能还没抬起（例如应用在鼠标按下时就发起请求）：
+        // 按下时弹窗还不存在，抬起后合成的 click 会落到刚出现的弹窗上。
+        // 只响应按下也在弹窗里的 click，避免这次抬起被当成选择/取消。
+        let pointerDownInPicker = false;
+        const onPickerPointerDown = (event: PointerEvent) => {
+            pointerDownInPicker = overlay.el.contains(event.target as Node);
+        };
+        window.addEventListener("pointerdown", onPickerPointerDown, true);
+        cleanup.push(() => window.removeEventListener("pointerdown", onPickerPointerDown, true));
+        const takeClick = () => {
+            if (!pointerDownInPicker) return false;
+            pointerDownInPicker = false;
+            return true;
+        };
+
+        // 应用没带 appId 时，用请求方窗口的 appid/标题代替，避免只显示“应用”。
+        const parentHandle = request.parentWindow
+            ? server.server.windows.lookupExport(request.parentWindow)
+            : undefined;
+        const parentInfo = parentHandle ? server.server.windows.get(parentHandle) : undefined;
+        const requesterName = request.appId || parentInfo?.appid || parentInfo?.title || "应用";
+
+        const header = view("y").style({ gap: "2px" });
+        header.add([
+            txt("共享屏幕").style({
+                ...gTextStyle.title,
+                fontSize: "18px",
+                color: gTextStyle.color.primary,
+            }),
+            txt(`${requesterName} 想要录制你的屏幕，选择一个源开始共享`).style({
+                ...gTextStyle.caption,
+                color: gTextStyle.color.secondary,
+            }),
+        ]);
+
+        /** 窗口缩略图：有合成帧就持续刷新，画不出时保留深色底板。 */
+        const previews: { handle: string; canvas: HTMLCanvasElement }[] = [];
+        const drawPreviews = (time: number) => {
+            previewFrame = requestAnimationFrame(drawPreviews);
+            if (time - lastPreviewDraw < 100) return;
+            lastPreviewDraw = time;
+            for (const item of previews) {
+                const ctx = item.canvas.getContext("2d");
+                if (!ctx) continue;
+                const { width, height } = item.canvas;
+                ctx.fillStyle = "#1b2028";
+                ctx.fillRect(0, 0, width, height);
+                const preview = server.server.windows.preview(item.handle, { contentOnly: true });
+                if (!preview || preview.width <= 1 || preview.height <= 1) continue;
+                const scale = Math.min(width / preview.width, height / preview.height);
+                const w = preview.width * scale;
+                const h = preview.height * scale;
+                ctx.drawImage(preview, (width - w) / 2, (height - h) / 2, w, h);
+            }
+        };
+
+        const selection = new Set<ScreenCastPickerTile>();
+        const footerHint = txt("").style({
+            ...gTextStyle.caption,
+            color: gTextStyle.color.secondary,
+            flexGrow: "1",
+        });
+        const confirmBtn = button(txt("共享")).style({
+            padding: "6px 16px",
+            borderRadius: "7px",
+            border: "1px solid #0088dd",
+            background: "#00aaff",
+            color: "#fff",
+            cursor: "pointer",
+            fontSize: "12px",
+        });
+        const refreshFooter = () => {
+            if (!request.multiple) return;
+            const count = selection.size;
+            footerHint.sv(count === 0 ? "选择要共享的内容" : `已选择 ${count} 个源`);
+            confirmBtn.style({
+                opacity: count === 0 ? "0.45" : "1",
+                pointerEvents: count === 0 ? "none" : "auto",
+            });
+        };
+        confirmBtn.on("click", () => {
+            if (!takeClick()) return;
+            if (selection.size === 0) return;
+            finish([...selection].map((tile) => tile.source));
+        });
+
+        const activate = (tile: ScreenCastPickerTile) => {
+            if (!request.multiple) {
+                finish([tile.source]);
+                return;
+            }
+            if (selection.has(tile)) selection.delete(tile);
+            else selection.add(tile);
+            tile.setSelected(selection.has(tile));
+            refreshFooter();
+        };
+
+        const createTile = (op: {
+            source: PortalScreenCastSource;
+            title: string;
+            detail?: string;
+            preview: "monitor" | HTMLCanvasElement;
+        }): ScreenCastPickerTile => {
+            const tileEl = view("y")
+                .style({
+                    gap: "6px",
+                    padding: px(sSize2.padding),
+                    borderRadius: px(gRadius.item),
+                    background: "#ffffff66",
+                    border: "2px solid transparent",
+                    boxSizing: "border-box",
+                    cursor: "pointer",
+                    transition: "background 120ms, border-color 120ms",
+                })
+                .data({
+                    "screencast-source": op.source.type,
+                    ...(op.source.type === "window" ? { "window-id": op.source.id } : {}),
+                });
+
+            const previewBox = view().style({
+                position: "relative",
+                width: "100%",
+                aspectRatio: "16 / 9",
+                borderRadius: px(gRadius.item - 2),
+                overflow: "hidden",
+                background: "linear-gradient(150deg, #e9eef4, #c4cdd9)",
+                flexShrink: "0",
+            });
+            if (op.preview === "monitor") {
+                previewBox.add([
+                    view().style({
+                        position: "absolute",
+                        left: "17%",
+                        top: "20%",
+                        width: "66%",
+                        height: "50%",
+                        borderRadius: "7px",
+                        background: "linear-gradient(150deg, #45505f, #222a35)",
+                        boxShadow: "inset 0 0 0 2px #ffffff40",
+                    }),
+                    view().style({
+                        position: "absolute",
+                        left: "46%",
+                        top: "70%",
+                        width: "8%",
+                        height: "7%",
+                        background: "#7c8795",
+                    }),
+                    view().style({
+                        position: "absolute",
+                        left: "34%",
+                        top: "77%",
+                        width: "32%",
+                        height: "5%",
+                        borderRadius: "3px",
+                        background: "#95a0ae",
+                    }),
+                ]);
+            } else {
+                op.preview.style.width = "100%";
+                op.preview.style.height = "100%";
+                op.preview.style.display = "block";
+                previewBox.add(op.preview);
+                previews.push({ handle: op.source.id ?? "", canvas: op.preview });
+            }
+
+            const badge = view()
+                .style({
+                    position: "absolute",
+                    top: "6px",
+                    right: "6px",
+                    width: "18px",
+                    height: "18px",
+                    borderRadius: "9px",
+                    background: "#00aaff",
+                    color: "#fff",
+                    display: "none",
+                    alignItems: "center",
+                    justifyContent: "center",
+                })
+                .add(getIconXEl("check", { size: 12 }));
+            previewBox.add(badge);
+
+            const text = view("y").style({ gap: "1px", padding: "0 2px", minWidth: "0" });
+            text.add(
+                txt(op.title).style({
+                    ...gTextStyle.body,
+                    fontWeight: gTextStyle.weight.medium,
+                    color: gTextStyle.color.primary,
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                }),
+            );
+            if (op.detail) {
+                text.add(
+                    txt(op.detail).style({
+                        ...gTextStyle.micro,
+                        color: gTextStyle.color.secondary,
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                    }),
+                );
+            }
+            tileEl.add([previewBox, text]);
+            tileEl.on("click", () => {
+                if (!takeClick()) return;
+                activate(tile);
+            });
+            const tile: ScreenCastPickerTile = {
+                source: op.source,
+                el: tileEl,
+                setSelected: (selected) => {
+                    tileEl.style({
+                        borderColor: selected ? "#00aaff" : "transparent",
+                        background: selected ? "#ffffffcc" : "#ffffff66",
+                    });
+                    badge.style({ display: selected ? "flex" : "none" });
+                },
+            };
+            return tile;
+        };
+
+        const content = view("y").style({
+            gap: px(sSize2.padding + 2),
+            overflow: "auto",
+            minHeight: "0",
+        });
+        const types = request.types.length > 0 ? request.types : (["monitor", "window"] as const);
+        const grid = view().style({
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(190px, 230px))",
+            justifyContent: "center",
+            gap: px(sSize2.padding + 2),
+        });
+
+        if (types.includes("monitor")) {
+            grid.add(
+                createTile({
+                    source: { type: "monitor" },
+                    title: "整个屏幕",
+                    detail: "包含所有窗口、面板和桌面",
+                    preview: "monitor",
+                }).el,
+            );
+        }
+
+        if (types.includes("window")) {
+            let added = 0;
+            for (const candidate of listScreenCastWindowCandidates()) {
+                const canvas = document.createElement("canvas");
+                canvas.width = 384;
+                canvas.height = 216;
+                grid.add(
+                    createTile({
+                        source: candidate.source,
+                        title: candidate.title,
+                        detail: candidate.detail,
+                        preview: canvas,
+                    }).el,
+                );
+                added += 1;
+            }
+            if (added === 0 && !types.includes("monitor")) {
+                content.add(
+                    txt("没有可共享的窗口").style({
+                        ...gTextStyle.caption,
+                        color: gTextStyle.color.secondary,
+                    }),
+                );
+            }
+        }
+        if (grid.el.childElementCount > 0) content.add(grid);
+
+        const footer = view("x").style({
+            alignItems: "center",
+            gap: px(sSize2.padding),
+            paddingTop: px(2),
+        });
+        footer.add([
+            footerHint,
+            button(txt("取消"))
+                .style({
+                    padding: "6px 14px",
+                    borderRadius: "7px",
+                    border: "1px solid #00000020",
+                    background: "#fff",
+                    color: gTextStyle.color.primary,
+                    cursor: "pointer",
+                    fontSize: "12px",
+                })
+                .on("click", () => {
+                    if (!takeClick()) return;
+                    finish();
+                }),
+        ]);
+        if (request.multiple) footer.add(confirmBtn);
+
+        dialog.add([header, content, footer]);
+        overlay.add(dialog);
+        // 点击遮罩空白处等同取消；对话框内部的点击会冒泡到这里，需要排除。
+        overlay.on("click", (event) => {
+            if (!takeClick()) return;
+            if (event.target === overlay.el) finish();
+        });
+        mainEl.add(overlay);
+        refreshFooter();
+
+        const onKey = (event: KeyboardEvent) => {
+            if (event.key === "Escape") {
+                event.preventDefault();
+                finish();
+            } else if (event.key === "Enter" && request.multiple && selection.size > 0) {
+                event.preventDefault();
+                finish([...selection].map((tile) => tile.source));
+            }
+        };
+        document.addEventListener("keydown", onKey, true);
+        cleanup.push(() => document.removeEventListener("keydown", onKey, true));
+
+        if (previews.length > 0) previewFrame = requestAnimationFrame(drawPreviews);
+    });
+}
+
+MSysApi.portal?.on("screencast.request", async (request) => {
+    try {
+        // 默认不做限制、不弹选择器：multiple 给全部源，否则整屏。设置里可以开启选择器。
+        if (!(desktopSetting.nget("screencastPicker") ?? false)) {
+            const sources = automaticScreenCastSources(request);
+            const result = await request.accept(sources, { allowAnyType: true });
+            if (!result.ok) console.warn("[screencast] 默认录制失败:", result.error);
+            return;
+        }
+        const sources = await chooseScreenCastSources(request);
+        if (!sources || sources.length === 0) {
+            await request.cancel();
+            return;
+        }
+        // 等选择器从合成结果里消失，避免录进第一帧。
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        const result = await request.accept(sources);
+        if (!result.ok) console.warn("[screencast] 启动失败:", result.error);
+    } catch (error) {
+        console.error("[screencast] 处理请求失败:", error);
+        await request.fail(String(error));
     }
 });
 
@@ -7349,6 +7804,8 @@ const desktopSetting = MSetting.init({
         reorderDelay: DEFAULT_REORDER_DELAY,
         /** 桌面绘制的窗口圆角（px，视觉值） */
         windowRadius: 18,
+        /** 录屏时是否弹出源选择器；关闭时直接给整屏 */
+        screencastPicker: false,
     },
 });
 

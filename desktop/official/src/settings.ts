@@ -27,6 +27,9 @@ export type SettingsContentOptions = {
     setImePanelPreedit(mode: ImePanelPreeditMode): void;
     getCenterWindows(): boolean;
     setCenterWindows(enabled: boolean): void;
+    /** 录屏时是否弹出源选择器；关闭时直接整屏 */
+    getScreencastPicker(): boolean;
+    setScreencastPicker(enabled: boolean): void;
     /** Wayland 客户端/窗口缩放（1 = 100%） */
     getScale(): number;
     setScale(scale: number): void;
@@ -843,6 +846,22 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                             "新窗口居中",
                             "新开的窗口和尺寸变化后的窗口自动放到当前桌面区域中央。",
                             createToggle(op.getCenterWindows, op.setCenterWindows),
+                        ),
+                    ]);
+            },
+        },
+        {
+            id: "screencast",
+            name: "录屏",
+            build: () => {
+                return view("y")
+                    .style({ gap: px(sSize2.padding + 8) })
+                    .add([
+                        sectionTitle("录屏", "应用通过 xdg ScreenCast portal 录制屏幕时的行为。"),
+                        settingRow(
+                            "选择录制源",
+                            "关闭时不做限制：单源请求直接整屏，多源请求给整屏 + 所有窗口；开启后每次录屏都让你选择屏幕或窗口。",
+                            createToggle(op.getScreencastPicker, op.setScreencastPicker),
                         ),
                     ]);
             },

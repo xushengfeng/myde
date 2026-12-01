@@ -65,6 +65,18 @@ export class PortalRequestBase {
 
     /** 前端调用 org.freedesktop.impl.portal.Request.Close */
     closeFromFrontend(): void {
+        this.cancelAndNotify();
+    }
+
+    /**
+     * 后端主动取消：会话被应用关闭时，仍在等待用户选择的请求也要结束，
+     * 否则桌面的选择器会留在屏幕上，下一次请求会叠出第二个。
+     */
+    cancelFromBackend(): void {
+        this.cancelAndNotify();
+    }
+
+    private cancelAndNotify(): void {
         if (this.closed) return;
         const handlers = [...this.cancelHandlers];
         this.cancelHandlers.clear();

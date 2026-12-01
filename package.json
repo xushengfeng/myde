@@ -44,6 +44,7 @@
         "myde-dbus": "^0.5.3",
         "myde-drm": "workspace:*",
         "myde-input": "workspace:*",
+        "myde-screencast": "workspace:*",
         "msgpackr": "^1.11.0",
         "myde-pam-client": "^0.1.3",
         "myde-remote-connect": "^0.0.5",

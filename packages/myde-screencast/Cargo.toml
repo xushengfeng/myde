@@ -1,0 +1,21 @@
+[package]
+name = "myde-screencast"
+version = "0.1.0"
+description = "PipeWire video source for MyDE screen casting"
+license = "AGPL-3.0-only"
+edition = "2021"
+exclude = ["index.node", "dist", "target"]
+
+[lib]
+name = "myde_screencast"
+crate-type = ["cdylib"]
+
+[dependencies]
+neon = { version = "1.1", features = ["napi-6"] }
+pipewire = { version = "0.10", features = ["v0_3_41"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

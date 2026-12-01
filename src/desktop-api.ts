@@ -34,6 +34,7 @@ import type { notification } from "./sys_api/notification";
 import type { PolkitApi } from "./sys_api/polkit";
 import type { power, powerProfiles } from "./sys_api/power";
 import { server } from "./sys_api/run";
+import type { screencast } from "./sys_api/screencast";
 import type { screenshot } from "./sys_api/screenshot";
 import type { secretStorage } from "./sys_api/secret_storage";
 import type { SessionApi } from "./sys_api/session_remote";
@@ -78,6 +79,7 @@ export const _myde = {
         portal: undefined as unknown as xdgDesktopPortal,
         nativefs: undefined as unknown as nativefs,
         screenshot: undefined as unknown as screenshot,
+        screencast: undefined as unknown as screencast,
         temperature: undefined as unknown as temperature,
         appControl: {
             getPidTree,
@@ -182,6 +184,14 @@ export type {
     PolkitIdentity,
 } from "./sys_api/polkit";
 export type {
+    ScreenCastRect,
+    ScreenCastSession,
+    ScreenCastSize,
+    ScreenCastSource,
+    ScreenCastStartOptions,
+    ScreenCastStreamInfo,
+} from "./sys_api/screencast";
+export type {
     SavedScreenshot,
     ScreenshotCaptureOptions,
     ScreenshotImage,
@@ -202,7 +212,15 @@ export type {
     PortalFilter,
     PortalFilterRule,
     PortalPlace,
+    PortalScreenCastSession,
     PortalStat,
+    ScreenCastAcceptResult,
+    ScreenCastCursorMode,
+    ScreenCastRequest,
+    ScreenCastRestoreData,
+    ScreenCastSource as PortalScreenCastSource,
+    ScreenCastSourceType,
+    ScreenCastStreamInfo as PortalScreenCastStreamInfo,
     ScreenshotAcceptOptions,
     ScreenshotAcceptResult,
     ScreenshotRequest,

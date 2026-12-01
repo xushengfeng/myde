@@ -6,13 +6,14 @@ const path = require("node:path") as typeof import("node:path");
 
 const PORTAL_FILE = `[portal]
 DBusName=org.freedesktop.impl.portal.desktop.myde
-Interfaces=org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.Screenshot;org.freedesktop.impl.portal.Access;
+Interfaces=org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.Screenshot;org.freedesktop.impl.portal.ScreenCast;org.freedesktop.impl.portal.Access;
 UseIn=MyDE
 `;
 
 const PORTAL_CONF = `[preferred]
 org.freedesktop.impl.portal.FileChooser=myde;
 org.freedesktop.impl.portal.Screenshot=myde;
+org.freedesktop.impl.portal.ScreenCast=myde;
 org.freedesktop.impl.portal.Access=myde;
 `;
 
@@ -20,6 +21,11 @@ export interface InternalPortalHandle {
     busAddress: string;
     /** 私有总线上被激活的服务使用的 WAYLAND_DISPLAY（指向桌面自己的 server socket） */
     waylandDisplay: string;
+    /**
+     * 启动 xdg-desktop-portal 前端。必须等桌面把 impl 后端注册到总线上之后再调用：
+     * 前端启动时会读取后端属性（AvailableCursorModes 等），看不到就会一直用空值。
+     */
+    startFrontend(): Promise<void>;
     stop(): void;
 }
 
@@ -33,11 +39,14 @@ export interface InternalPortalOptions {
 let current: InternalPortalHandle | undefined;
 
 /**
- * 启动 MyDE 私有 session bus + xdg-desktop-portal。
+ * 启动 MyDE 私有 session bus。
  *
  * 只影响通过 MSysApi.server().runApp() 启动的应用：它们会拿到私有
  * DBUS_SESSION_BUS_ADDRESS，从而使用 MyDE 的 portal 后端；宿主的
  * org.freedesktop.portal.Desktop 和用户配置不会被修改。
+ *
+ * xdg-desktop-portal 前端由 `startFrontend()` 在桌面后端就绪后单独拉起，
+ * 见 `InternalPortalHandle.startFrontend`。
  */
 export async function startInternalPortal(opts: InternalPortalOptions): Promise<InternalPortalHandle> {
     stopInternalPortal();
@@ -75,22 +84,8 @@ export async function startInternalPortal(opts: InternalPortalOptions): Promise<
     });
 
     let portal: import("node:child_process").ChildProcess | undefined;
-    try {
-        portal = await startPortalFrontend({
-            busAddress,
-            runtimeDir: opts.runtimeDir,
-            ...portalDirs,
-        });
-    } catch (e) {
-        bus.kill();
-        fs.rmSync(socketPath, { force: true });
-        throw e;
-    }
-    if (!portal) {
-        bus.kill();
-        fs.rmSync(socketPath, { force: true });
-        throw new Error("找不到可用的 xdg-desktop-portal；可用 MYDE_XDG_DESKTOP_PORTAL 指定路径");
-    }
+    let stopped = false;
+    let frontend: Promise<void> | undefined;
 
     process.env.MYDE_INTERNAL_BUS_ADDRESS = busAddress;
     process.env.MYDE_WAYLAND_DISPLAY = waylandDisplay;
@@ -98,7 +93,27 @@ export async function startInternalPortal(opts: InternalPortalOptions): Promise<
     const handle: InternalPortalHandle = {
         busAddress,
         waylandDisplay,
+        startFrontend() {
+            if (stopped) return Promise.resolve();
+            frontend ??= (async () => {
+                const child = await startPortalFrontend({
+                    busAddress,
+                    runtimeDir: opts.runtimeDir,
+                    ...portalDirs,
+                });
+                if (!child) {
+                    throw new Error("找不到可用的 xdg-desktop-portal；可用 MYDE_XDG_DESKTOP_PORTAL 指定路径");
+                }
+                if (stopped) {
+                    child.kill();
+                    return;
+                }
+                portal = child;
+            })();
+            return frontend;
+        },
         stop() {
+            stopped = true;
             portal?.kill();
             bus.kill();
             fs.rmSync(socketPath, { force: true });

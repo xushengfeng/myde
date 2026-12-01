@@ -1,3 +1,8 @@
+import type {
+    ScreenCastSource as CaptureSource,
+    ScreenCastStreamInfo as CaptureStreamInfo,
+    ScreenCastRect,
+} from "../screencast";
 import type { ScreenshotImage } from "../screenshot";
 
 export type PortalFilterRule = { kind: "glob" | "mime"; pattern: string };
@@ -68,6 +73,9 @@ export type XdgPortalEvents = {
     "screenshot.request": [request: ScreenshotRequest];
     "screenshot.pickColor": [request: PickColorRequest];
     "access.request": [request: AccessRequest];
+    "screencast.request": [request: ScreenCastRequest];
+    "screencast.started": [session: PortalScreenCastSession];
+    "screencast.stopped": [sessionId: string, reason: "app" | "desktop" | "error"];
 };
 
 /** 截屏目标，对应 portal 的 target 位 */
@@ -112,6 +120,80 @@ export interface AccessRequest extends PortalRequest {
     accept(choices?: Record<string, string>): Promise<PortalAcceptResult>;
     /** 用户拒绝：response=1 */
     deny(): Promise<void>;
+}
+
+export type ScreenCastSourceType = "monitor" | "window";
+
+export type ScreenCastCursorMode = "hidden" | "embedded" | "metadata";
+
+/** impl ScreenCast v4 的 restore_data：厂商、版本号、实现私有数据。 */
+export interface ScreenCastRestoreData {
+    vendor: string;
+    version: number;
+    data: unknown;
+}
+
+/** 桌面在 Start 里选择的一个源。 */
+export interface ScreenCastSource {
+    type: ScreenCastSourceType;
+    /** monitor: 输出名，可省略；window: WinHandle */
+    id?: string;
+    /** 桌面页面里的 CSS 矩形；报告给应用的 position/size 用，window 源必填 */
+    rect?: ScreenCastRect;
+}
+
+/** portal Start 返回的流，交给 xdg-desktop-portal 前端。 */
+export interface ScreenCastStreamInfo {
+    nodeId: number;
+    serial: number;
+    /** 1 monitor，2 window */
+    sourceType: 1 | 2;
+    position?: { x: number; y: number };
+    size: { width: number; height: number };
+}
+
+/** 交给桌面的录制会话：应用关闭或桌面停止时结束。 */
+export interface PortalScreenCastSession {
+    readonly id: string;
+    readonly appId: string;
+    readonly streams: ScreenCastStreamInfo[];
+    /** 桌面主动停止；后端会停掉抓帧并给应用发 Closed */
+    stop(): Promise<void>;
+    /** 会话结束时触发；返回值用于取消监听 */
+    onStop(handler: (reason: "app" | "desktop" | "error") => void): () => void;
+}
+
+export type ScreenCastAcceptResult = { ok: true; session: PortalScreenCastSession } | { ok: false; error: string };
+
+export interface ScreenCastRequest extends PortalRequest {
+    readonly sessionId: string;
+    readonly types: ScreenCastSourceType[];
+    readonly multiple: boolean;
+    readonly cursorMode: ScreenCastCursorMode;
+    /** v4 起才有；当前只广告 v3，保留给以后恢复 */
+    readonly restoreData?: ScreenCastRestoreData;
+    /**
+     * 桌面从 `server.windows.list()` 等来源选好源后调用。
+     * window 源必须带 handle 和 rect；桌面对关闭了选择器的应用可以直接给整屏。
+     */
+    accept(
+        sources: ScreenCastSource[],
+        options?: {
+            frameRate?: number;
+            /** 桌面已决定不做类型限制（例如默认整屏）时，允许传入请求类型之外的源 */
+            allowAnyType?: boolean;
+        },
+    ): Promise<ScreenCastAcceptResult>;
+}
+
+/** 抓帧 API 的最小接口，测试可注入假实现。 */
+export interface ScreenCastCaptureSession {
+    readonly streams: CaptureStreamInfo[];
+    stop(): Promise<void>;
+}
+
+export interface ScreenCastCapture {
+    start(sources: CaptureSource[], options?: { frameRate?: number }): Promise<ScreenCastCaptureSession>;
 }
 
 export type PortalFileKind = "file" | "directory" | "symlink" | "other";
