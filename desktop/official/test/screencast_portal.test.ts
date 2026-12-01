@@ -704,6 +704,8 @@ describe.skipIf(!hasPortal || !onPath("dbus-daemon"))("official desktop screenca
             async (desktop: DesktopRunner) => {
                 const busAddress = await desktop.evaluate<string>("process.env.MYDE_INTERNAL_BUS_ADDRESS || ''");
                 await installFakeCapture(desktop);
+                // 界面缩放不是 1 时，选择器也要按视觉尺寸居中，不能停在 680px。
+                await desktop.evaluate("__mydeTest.applyUiScale(1.5); true");
 
                 const portal = await PortalClient.connect(busAddress);
                 await portal.waitForPortal();
@@ -713,6 +715,13 @@ describe.skipIf(!hasPortal || !onPath("dbus-daemon"))("official desktop screenca
 
                 const startPromise = portal.startRemote(session, "remote_ui");
                 await desktop.waitFor("!!document.querySelector('[data-remote-control-picker]')", 20000);
+                const picker = await desktop.evaluate<{ width: number; left: number; iw: number }>(`(() => {
+                    const el = document.querySelector('[data-remote-control-picker] > *');
+                    const r = el.getBoundingClientRect();
+                    return { width: r.width, left: r.left, iw: innerWidth };
+                })()`);
+                expect(picker.width).toBeGreaterThan(900);
+                expect(Math.abs(picker.left * 2 + picker.width - picker.iw)).toBeLessThan(2);
                 await desktop.evaluate(`(() => {
                     const el = document.querySelector(
                         '[data-remote-control-picker] [data-screencast-source="monitor"]',

@@ -5821,15 +5821,19 @@ function chooseShareSources(
             })
             .data(remote ? { "remote-control-picker": "" } : { "screencast-picker": "" });
 
+        // 选择器不是内部窗口，直接放在 mainEl 里；自己跟随界面缩放，宽高先用视觉 px
+        // 除掉缩放，zoom 之后才不会顶到屏幕外。
+        const uiScaleVar = "var(--desktop-ui-scale, 1)";
         const dialog = view("y").style({
             ...gGlassStyle.bg,
             borderRadius: px(gRadius.container),
             boxShadow: gShadowStyle.window,
             padding: px(sSize2.padding + 8),
             gap: px(sSize2.padding + 4),
-            width: "min(680px, 86vw)",
-            maxHeight: "84vh",
+            width: `min(680px, calc((100vw - 48px) / ${uiScaleVar}))`,
+            maxHeight: `calc((100vh - 48px) / ${uiScaleVar})`,
             boxSizing: "border-box",
+            zoom: uiScaleVar,
         });
 
         const finish = (sources?: PortalScreenCastSource[]) => {
@@ -6156,8 +6160,9 @@ function chooseShareSources(
             let added = 0;
             for (const candidate of listScreenCastWindowCandidates()) {
                 const canvas = document.createElement("canvas");
-                canvas.width = 384;
-                canvas.height = 216;
+                // 选择器整体随界面缩放放大，缩略图的后备分辨率也跟着提高，避免放大后发虚。
+                canvas.width = Math.round(384 * (uiScale > 0 ? uiScale : 1));
+                canvas.height = Math.round(216 * (uiScale > 0 ? uiScale : 1));
                 grid.add(
                     createTile({
                         source: candidate.source,
