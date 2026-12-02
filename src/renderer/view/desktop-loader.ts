@@ -87,7 +87,7 @@ async function loadDesktop(p: string) {
         }
     }
     myde.MSysApi.fs = new vfs(dirPath);
-    myde.MSysApi.nativefs = new nativefs();
+    myde.MSysApi.nativefs = new nativefs(getEnv());
     myde.MSysApi.screenshot = new screenshot();
     myde.MSysApi.screencast = new screencast();
     myde.MSysApi.verifyUserPassword = async (password: string) => {

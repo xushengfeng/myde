@@ -54,6 +54,7 @@ import {
     WHEEL_STEP,
 } from "./input_evdev";
 import { latinVariants } from "./latin";
+import { createPerfLog, type PerfLog } from "./perf_log";
 import { createLidPowerPolicy } from "./policies";
 import { createPolkitDialog } from "./polkit_dialog";
 import { type BindingSource, Registry } from "./registry";
@@ -107,6 +108,9 @@ declare const scheduler: { yield(): Promise<void> };
 
 const debugGesture =
     (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.MYDE_DEBUG_GESTURE === "1";
+/** 测试实例默认不写真实用户的 72h 日志；需要验证日志时用 MYDE_PERF_LOG=1 显式打开 */
+const perfLogEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+const perfLogEnabled = perfLogEnv?.testMode !== "on" || perfLogEnv?.MYDE_PERF_LOG === "1";
 
 // ========== Registry ==========
 
@@ -123,6 +127,8 @@ let activeDrag: DragStartInfo | undefined;
 /** 中转站自动弹出可能正好盖住指针，要求指针在弹窗上停留一小段时间才算“要放这里” */
 let stationHoverAt = 0;
 let stationWasHover = false;
+/** 72h 性能/电池日志；Registry 建立后初始化 */
+let perfLog: PerfLog | undefined;
 
 const { MSysApi, MInputMap, MUtils, MSetting } = myde;
 const fs = MSysApi.fs;
@@ -5633,6 +5639,8 @@ function openSettingsWindow() {
                 getRefreshRates: () => screenManager.getRefreshRates(),
                 setRefreshRate: (refreshRate) => screenManager.setRefreshRate(refreshRate),
                 screenModeAvailable: () => MSysApi.display.supports("screen-mode"),
+                getBatteryReport: () => perfLog?.batteryReport() ?? null,
+                subscribeBatteryLog: (callback) => perfLog?.subscribe(callback) ?? (() => {}),
                 getTouchpadSpeed: () => touchpadSpeed,
                 setTouchpadSpeed: (speed) => {
                     touchpadSpeed = normalizePointerSpeed(speed);
@@ -8386,11 +8394,17 @@ const screenManager = new ScreenManager({
     setScaleSetting: (scale) => desktopSetting.nset("scale", scale),
     applyOutput: (output) => server.server.outputs.set(output),
     onScaleChanged: (scale) => applyUiScale(scale),
-    onModeChanged: reconfigureMaximizedWindows,
+    onModeChanged: () => {
+        reconfigureMaximizedWindows();
+        perfLog?.refreshScreen();
+    },
 });
 void screenManager
     .init()
-    .then(() => applyUiScale(screenManager.getScale()))
+    .then(() => {
+        applyUiScale(screenManager.getScale());
+        perfLog?.refreshScreen();
+    })
     .catch((e) => console.error("[screen] 初始化失败", e));
 
 // 桌面提供窗口可用空间（surface-local 逻辑尺寸）：工具栏通过内缩体现，stage 本身仍是整块视口
@@ -9106,6 +9120,7 @@ function setScreenOff(off: boolean): Promise<void> {
         // 立即取消黑层，输入不需要等 socket 往返
         screenOffState = "on";
         screenOffLayer.style({ display: "none" });
+        perfLog?.refreshScreen();
     }
 
     const seq = ++screenOffSeq;
@@ -9122,10 +9137,12 @@ function setScreenOff(off: boolean): Promise<void> {
                 if (seq !== screenOffSeq) return; // 关屏请求在途时被唤醒，后面排队的开屏会处理
                 if (result.screens.length === 0) throw new Error("wrap 未接受关屏");
                 screenOffState = "off";
+                perfLog?.refreshScreen();
             } catch (e) {
                 console.warn("[screen] 关屏失败:", e);
                 screenOffState = "on";
                 screenOffLayer.style({ display: "none" });
+                perfLog?.refreshScreen();
             }
         } else {
             try {
@@ -9724,6 +9741,25 @@ const hub = createHub({
 });
 
 createLidPowerPolicy(hub);
+
+if (perfLogEnabled) {
+    perfLog = createPerfLog({
+        namespace: MSysApi.nativefs.namespace("official"),
+        watchSystem: MSysApi.appControl.watchSystem,
+        registry: rawRegistry,
+        server: server.server,
+        getScreen: () => ({ refresh: screenManager.getRefreshRate(), on: screenOffState !== "off" }),
+        getForeground: () => {
+            const handle = viewData.focusHandle;
+            if (!handle) return null;
+            const info = server.server.windows.get(handle);
+            if (!info) return null;
+            return { handle, appid: info.appid, title: info.title };
+        },
+        isCurrentWindow: (handle) => viewData.isCurrentWin(handle),
+    });
+    void perfLog.init().catch((error) => console.warn("[perf] 初始化失败", error));
+}
 
 // 策略写 store 时驱动真实硬件
 const actuator = hub.scope("actuator.power", { reads: ["store.power.profile"] });

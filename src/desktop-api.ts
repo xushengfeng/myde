@@ -174,6 +174,7 @@ export type {
     NativeFsFileKind,
     NativeFsListOptions,
     NativeFsListResult,
+    NativeFsNamespace,
     NativeFsReadImageOptions,
 } from "./sys_api/nativefs";
 export type {

@@ -1,6 +1,8 @@
 import { button, dynamicSelect, type ElType, image, input, select, spacer, txt, view } from "dkh-ui";
 import type { ConnectConnection, PairingSession } from "../../../src/desktop-api";
+import { createBatteryChart } from "./battery_chart";
 import { createFrameChart } from "./frame_chart";
+import type { BatteryReport } from "./perf_log";
 import { aLineText, gGlassStyle, gTextStyle, px, sSize2 } from "./ui";
 import type { WallpaperSlot } from "./wallpaper";
 
@@ -49,6 +51,10 @@ export type SettingsContentOptions = {
     setRefreshRate(refreshRate: number): Promise<boolean>;
     /** wrap 是否支持切换屏幕模式（DRM） */
     screenModeAvailable(): boolean;
+    /** 最近 72h 的电池记录；日志还没准备好时返回 null */
+    getBatteryReport(): BatteryReport | null;
+    /** 电池日志变化；返回取消订阅 */
+    subscribeBatteryLog(callback: () => void): () => void;
     /** 触摸板单指移动的指针速度（libinput 速度设置，-1 ~ 1） */
     getTouchpadSpeed(): number;
     setTouchpadSpeed(speed: number): void;
@@ -96,6 +102,42 @@ function sectionTitle(title: string, desc?: string) {
             txt(title).style({ ...gTextStyle.display, color: gTextStyle.color.primary }),
             ...(desc ? [txt(desc).style({ fontSize: "12px", opacity: "0.6", lineHeight: "1.5" })] : []),
         ]);
+}
+
+function formatDuration(ms: number | null): string {
+    if (ms === null || !Number.isFinite(ms) || ms < 0) return "—";
+    const minutes = Math.round(ms / 60_000);
+    if (minutes < 1) return "不到 1 分钟";
+    if (minutes < 60) return `${minutes} 分钟`;
+    const hours = Math.floor(minutes / 60);
+    const rest = minutes % 60;
+    if (hours < 24) return rest > 0 ? `${hours} 小时 ${rest} 分` : `${hours} 小时`;
+    const days = Math.floor(hours / 24);
+    const dayHours = hours % 24;
+    return dayHours > 0 ? `${days} 天 ${dayHours} 小时` : `${days} 天`;
+}
+
+function formatDateTime(t: number): string {
+    const date = new Date(t);
+    const pad = (value: number) => String(value).padStart(2, "0");
+    const year = date.getFullYear() === new Date().getFullYear() ? "" : `${date.getFullYear()}-`;
+    return `${year}${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function batteryStateText(report: BatteryReport): string {
+    const current = report.current;
+    if (!current) return "未检测到电池";
+    if (current.percent >= 99.5 && !current.charging) return "已充满";
+    if (current.charging) return "充电中";
+    return "放电中";
+}
+
+function batteryPredictionText(report: BatteryReport): string {
+    const prediction = report.prediction;
+    if (!prediction) return "历史数据不足";
+    if (prediction.kind === "full") return "已充满";
+    if (prediction.kind === "charging") return `约 ${formatDuration(prediction.remainingMs)} 后充满`;
+    return `约 ${formatDuration(prediction.remainingMs)} 后耗尽`;
 }
 
 function settingRow(label: string, desc: string | undefined, control: ElType<HTMLElement>) {
@@ -610,6 +652,96 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                                 ...gGlassStyle.itemInBg,
                             })
                             .add(frameChart.el),
+                    ]);
+            },
+        },
+        {
+            id: "battery",
+            name: "电池",
+            build: () => {
+                const summary = view("y").style({ gap: px(sSize2.padding + 8) });
+                const chart = createBatteryChart();
+                let disposed = false;
+                let timer: number | undefined;
+
+                const render = () => {
+                    if (disposed) return;
+                    const report = op.getBatteryReport();
+                    summary.clear();
+                    if (!report) {
+                        summary.add(
+                            settingRow(
+                                "电池记录",
+                                "没有可用的电池日志；测试模式不记录。",
+                                txt("—").style({ opacity: "0.6" }),
+                            ),
+                        );
+                        chart.setData([], Date.now());
+                        return;
+                    }
+                    const current = report.current;
+                    summary.add([
+                        settingRow(
+                            "当前",
+                            "主电池的剩余电量和充放电状态。",
+                            txt(
+                                current
+                                    ? `${Math.round(current.percent)}% · ${batteryStateText(report)}`
+                                    : batteryStateText(report),
+                            ),
+                        ),
+                        settingRow(
+                            current?.charging ? "预计充满" : "预计剩余",
+                            "按最近 12 小时的电池变化估算；数据不足时不显示。",
+                            txt(batteryPredictionText(report)),
+                        ),
+                        settingRow(
+                            "上次充满",
+                            "最近 72 小时记录中的最后一次充满时间。",
+                            txt(report.lastFullAt ? formatDateTime(report.lastFullAt) : "72 小时内未记录"),
+                        ),
+                        settingRow(
+                            "充满后使用",
+                            "上次充满后累计处于放电状态的时间；充电和关机/休眠的空档不计入。",
+                            txt(formatDuration(report.usedSinceFullMs)),
+                        ),
+                        settingRow(
+                            "记录",
+                            "官方桌面每 5 分钟记录一次，保存在本地，只保留最近 72 小时。",
+                            txt(`${report.points.length} 个数据点`).style({ opacity: "0.7" }),
+                        ),
+                    ]);
+                    chart.setData(report.points, report.now);
+                };
+
+                const unsubscribe = op.subscribeBatteryLog(() => {
+                    if (disposed || timer) return;
+                    timer = window.setTimeout(() => {
+                        timer = undefined;
+                        render();
+                    }, 300);
+                });
+                sectionCleanup = () => {
+                    disposed = true;
+                    if (timer) clearTimeout(timer);
+                    timer = undefined;
+                    unsubscribe();
+                    chart.destroy();
+                };
+                render();
+
+                return view("y")
+                    .style({ gap: px(sSize2.padding + 8) })
+                    .add([
+                        sectionTitle("电池", "最近 72 小时的电量记录、使用时长和剩余时间预测。"),
+                        summary,
+                        view("y")
+                            .style({
+                                padding: `${px(sSize2.padding)} ${px(sSize2.padding + 4)}`,
+                                borderRadius: px(sSize2.radius1),
+                                ...gGlassStyle.itemInBg,
+                            })
+                            .add(chart.el),
                     ]);
             },
         },

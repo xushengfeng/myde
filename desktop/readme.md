@@ -89,7 +89,7 @@ const stat = await fs.stat("file.txt"); // { size, mtime, isFile, isDirectory }
 
 ### nativefs
 
-原生文件系统的只读接口。`list` 列出目录和元数据，`readImage` 只读取图片文件并返回 data URL（默认上限 32MB），不提供读取其他文件内容的方法。支持绝对路径和 `~`，默认列主目录：
+原生文件系统接口。`list` 列出目录和元数据，`readImage` 只读取图片文件并返回 data URL（默认上限 32MB）。支持绝对路径和 `~`，默认列主目录：
 
 ```typescript
 const listing = await MSysApi.nativefs.list("~/Documents", { showHidden: false });
@@ -103,6 +103,17 @@ const imageDataUrl = await MSysApi.nativefs.readImage("~/Pictures/wallpaper.jpg"
 ```
 
 目录项按目录优先、名称自然排序。符号链接的 `kind` 为 `symlink`，指向目录时 `targetKind` 为 `directory`。文件选择器用它列出目录。
+
+`namespace(name)` 返回该桌面自己的可写目录，根目录为 `$XDG_STATE_HOME/myde/<name>`（默认 `~/.local/state/myde/<name>`）。文件路径相对命名空间根，不能越界：
+
+```typescript
+const store = MSysApi.nativefs.namespace("official");
+await store.writeText("perf/state.json", json); // 原子写，自动创建父目录
+await store.appendText("perf/2026-12-03.jsonl", line + "\n");
+const text = await store.readText("perf/state.json"); // 不存在返回 null
+const files = await store.list("perf");
+await store.remove("perf/2026-11-30.jsonl");
+```
 
 ### login
 
