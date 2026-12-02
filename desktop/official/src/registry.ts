@@ -14,6 +14,7 @@ export class Registry<T = object> {
     private subscribers = new Map<string, Set<(value: unknown) => void>>();
     private setCallbacks = new Map<string, (value: unknown) => Promise<void>>();
     private pendingBinds = new Map<string, Set<(value: unknown) => void>>();
+    private anySubscribers = new Set<(id: string, value: unknown) => void>();
 
     setData<K extends keyof T & string>(id: K, data: T[K]) {
         this.data.set(id, data);
@@ -26,6 +27,11 @@ export class Registry<T = object> {
             }
         }
 
+        // 通知不区分 key 的观察者
+        for (const cb of this.anySubscribers) {
+            cb(id, data);
+        }
+
         // 解决 pending 的 get 请求
         const pending = this.pendingBinds.get(id);
         if (pending) {
@@ -34,6 +40,43 @@ export class Registry<T = object> {
             }
             this.pendingBinds.delete(id);
         }
+    }
+
+    /** 观察所有写入，供 hub 之类需要按 key 分发的层使用 */
+    onAny(callback: (id: string, value: unknown) => void) {
+        this.anySubscribers.add(callback);
+        return () => {
+            this.anySubscribers.delete(callback);
+        };
+    }
+
+    /** 同步读取当前值；不存在时返回 undefined，不创建 pending 绑定 */
+    peek<K extends keyof T & string>(id: K): T[K] | undefined {
+        return this.data.get(id) as T[K] | undefined;
+    }
+
+    has(id: string) {
+        return this.data.has(id);
+    }
+
+    keys(): string[] {
+        return Array.from(this.data.keys());
+    }
+
+    /** 删除一个键；订阅者会收到 undefined，调用方需要能处理 */
+    deleteData(id: string) {
+        if (!this.data.has(id)) return false;
+        this.data.delete(id);
+        const subs = this.subscribers.get(id);
+        if (subs) {
+            for (const cb of subs) {
+                cb(undefined);
+            }
+        }
+        for (const cb of this.anySubscribers) {
+            cb(id, undefined);
+        }
+        return true;
     }
 
     setSetCallback<K extends keyof T & string>(id: K, callback: (value: T[K]) => Promise<void>) {

@@ -34,6 +34,7 @@ import { clipboardPreview, clipboardTime, createClipboardStationTool } from "./c
 import { Cursor } from "./cursor";
 import { DragIcon } from "./drag_icon";
 import { createFileChooserContent, fileChooserHeaderIcon, fileChooserTitle } from "./file_chooser";
+import { createHub } from "./hub";
 import { getIconX, getIconXEl } from "./icon";
 import { contentOpacityForGhost } from "./image_fade";
 import { ImeController } from "./ime/ime";
@@ -53,6 +54,7 @@ import {
     WHEEL_STEP,
 } from "./input_evdev";
 import { latinVariants } from "./latin";
+import { createLidPowerPolicy } from "./policies";
 import { createPolkitDialog } from "./polkit_dialog";
 import { type BindingSource, Registry } from "./registry";
 import type { id, RegistrySchema } from "./registry_schema";
@@ -9708,14 +9710,27 @@ async function confirm(text: string) {
 
 // 硬件
 const rawRegistry = new Registry<RegistrySchema>();
-// 桌面注册，如桌面自定义通知
-const _desktopRegistry = new Registry();
-// 聚合硬件和桌面注册，广播出去，接收其他广播
-// 事件中枢，可以被脚本、ai控制
-const _hubRegistry = new Registry<RegistrySchema>();
-// 预留：桌面注册与事件中枢尚未接线，void 引用以满足 noUnusedLocals
-void _desktopRegistry;
-void _hubRegistry;
+// 用户意图
+const userRegistry = new Registry<RegistrySchema>();
+// hub 的权威状态
+const storeRegistry = new Registry<RegistrySchema>();
+
+// 只记录 lid/profile 的 raw 事件，避免 time.second 之类刷满历史
+const hub = createHub({
+    raw: rawRegistry,
+    user: userRegistry,
+    store: storeRegistry,
+    record: ({ source, key }) => source !== "raw" || key === "power.lidClosed" || key === "power.profile",
+});
+
+createLidPowerPolicy(hub);
+
+// 策略写 store 时驱动真实硬件
+const actuator = hub.scope("actuator.power", { reads: ["store.power.profile"] });
+actuator.on("store.power.profile", (value) => {
+    if (typeof value !== "string") return;
+    MSysApi.powerProfiles.setActiveProfile(value).catch((e) => console.warn("[lid.power] setActiveProfile failed", e));
+});
 
 function updateConnectRegistry() {
     rawRegistry.setData("connect.id", connect.getId());
@@ -10038,6 +10053,7 @@ MSysApi.powerProfiles
         profiles.on("changed", (active) => rawRegistry.setData("power.profile", active));
         rawRegistry.setSetCallback("power.profile", async (name) => {
             try {
+                hub.userSet("power.profile", name);
                 await profiles.setActiveProfile(name);
                 rawRegistry.setData("power.profile", name);
             } catch (e) {
