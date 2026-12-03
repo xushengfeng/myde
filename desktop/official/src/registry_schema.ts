@@ -90,10 +90,128 @@ export interface RegistrySchema {
     };
     "tray.list[].active": boolean;
     "tray.list[].menu": MenuItem[];
+    "volume.outputs": id<"volume.outputs[]">[];
+    "volume.outputs[]": {
+        /** pactl id 的字符串形式；source / source-output 为负数 */
+        id: string;
+        name: string;
+        description?: string;
+        isDefault: boolean;
+        /** raw 观测值 */
+        volume: number;
+        muted: boolean;
+    };
+    "volume.outputs[].setVolume": number;
+    "volume.outputs[].setMuted": boolean;
+    "volume.inputs": id<"volume.inputs[]">[];
+    "volume.inputs[]": {
+        id: string;
+        name: string;
+        description?: string;
+        isDefault: boolean;
+        volume: number;
+        muted: boolean;
+    };
+    "volume.inputs[].setVolume": number;
+    "volume.inputs[].setMuted": boolean;
+    "volume.streams": id<"volume.streams[]">[];
+    "volume.streams[]": {
+        id: string;
+        name: string;
+        pid?: number;
+        type: "input" | "output";
+        applicationName?: string;
+        mediaClass?: string;
+        volume?: number;
+        muted?: boolean;
+    };
+    "volume.streams[].setVolume": number;
+    "volume.streams[].setMuted": boolean;
     "volume.output.default.muted": boolean;
     "volume.input.default.muted": boolean;
     "volume.output.default.volume": number;
     "volume.input.default.volume": number;
+    /** user 动作：作用于当前默认输出 */
+    "volume.output.default.setVolume": number;
+    "volume.output.default.setMuted": boolean;
+    /** user 动作：作用于当前默认输入 */
+    "volume.input.default.setVolume": number;
+    "volume.input.default.setMuted": boolean;
+    "app.list": id<"app.list[]">[];
+    "app.list[]": {
+        id: string;
+        desktopFile: string;
+        name: string;
+        nameLocal: string;
+        comment: string;
+        commentLocal: string;
+        icon: string;
+        exec: string;
+        env?: Record<string, string>;
+    };
+    /** user 动作 */
+    "app.list[].launch": boolean;
+    /** user 动作：重新扫描 .desktop */
+    "app.refresh": boolean;
+    "display.screens": id<"display.screens[]">[];
+    "display.screens[]": {
+        /** 当前 wrap 的下标；单屏时为 "0" */
+        id: string;
+        index: number;
+        name: string;
+        width: number;
+        height: number;
+        refreshRate: number;
+        modes: { width: number; height: number; refreshRate: number }[];
+        primary: boolean;
+    };
+    /** user 动作；不传 refreshRate 时保留当前刷新率 */
+    "display.screens[].setMode": { width: number; height: number; refreshRate?: number };
+    "display.screens[].setRefreshRate": number;
+    "clipboard.list": id<"clipboard.list[]">[];
+    "clipboard.list[]": {
+        id: string;
+        mimes: string[];
+        text: string;
+        appid: string;
+        seat: string;
+        time: number;
+        kind: "clipboard" | "drag";
+        size: number;
+    };
+    /** user 动作 */
+    "clipboard.list[].copy": boolean;
+    "clipboard.list[].delete": boolean;
+    "clipboard.clear": "clipboard" | "drag" | "all";
+    "fingerprint.devices": id<"fingerprint.devices[]">[];
+    "fingerprint.devices[]": {
+        id: string;
+        path: string;
+        name: string;
+        scanType: string;
+        numEnrollStages: number;
+        enrolledFingers: string[];
+        fingerPresent: boolean;
+        fingerNeeded: boolean;
+        claimed: boolean;
+        default: boolean;
+    };
+    "fingerprint.verify": {
+        state: "idle" | "starting" | "verifying" | "matched" | "failed" | "done" | "unavailable";
+        device?: string;
+        finger?: string;
+        result?: string;
+        match: boolean;
+        done: boolean;
+        hint: string;
+        error?: string;
+    };
+    /** user 动作：开始识别；已有会话时直接加入并共享 match */
+    "fingerprint.verify.request": boolean;
+    /** user 动作：结束本次识别 */
+    "fingerprint.verify.stop": boolean;
+    /** user 动作：重新枚举设备 */
+    "fingerprint.refresh": boolean;
     "brightness.displays": id<"brightness.displays[]">[];
     "brightness.displays[]": {
         name: string;

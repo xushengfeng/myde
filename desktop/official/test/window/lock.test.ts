@@ -34,6 +34,7 @@ describe("锁屏键盘", () => {
         await desktop.evaluate("__mydeTest.fingerprintMatch()");
         await desktop.waitFor("__mydeTest.lock().state === 'normal'", 5000);
         expect((await lockState()).state).toBe("normal");
+        await desktop.waitFor("__mydeTest.rawRegistry.peek('fingerprint.verify')?.match === true", 5000);
     });
 
     run("指纹状态更新提示，验证失败后仍能再次验证解锁", { timeout: 60000 }, async () => {

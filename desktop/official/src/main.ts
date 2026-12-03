@@ -146,6 +146,59 @@ function desktopApp(appid: string, lans: string[] = []): Promise<DesktopApp | un
         : MSysApi.getDesktopEntry(appid, lans);
 }
 
+const knownAppIds = new Set<string>();
+function publishApps(apps: DesktopApp[]) {
+    const ids: id<"app.list[]">[] = [];
+    const alive = new Set<string>();
+    for (const app of apps) {
+        const itemId = app.desktopFile;
+        alive.add(itemId);
+        rawRegistry.setData(`app.list.${itemId}` as "app.list[]", {
+            id: itemId,
+            desktopFile: app.desktopFile,
+            name: app.name,
+            nameLocal: app.nameLocal,
+            comment: app.comment,
+            commentLocal: app.commentLocal,
+            icon: app.icon,
+            exec: app.exec,
+            env: app.env,
+        });
+        userRegistry.setSetCallback(userRegistry.buildVarId("app.list[].launch", [itemId]), async (value) => {
+            if (value) await launchRegisteredApp(itemId);
+        });
+        ids.push(itemId as id<"app.list[]">);
+    }
+    for (const itemId of knownAppIds) {
+        if (!alive.has(itemId)) rawRegistry.deleteData(`app.list.${itemId}`);
+    }
+    knownAppIds.clear();
+    for (const itemId of alive) knownAppIds.add(itemId);
+    rawRegistry.setData("app.list", ids);
+}
+
+function refreshAppList() {
+    return desktopApps()
+        .then(publishApps)
+        .catch((error) => console.warn("[app] 读取应用列表失败", error));
+}
+
+async function launchRegisteredApp(id: string) {
+    let app = rawRegistry.peek(`app.list.${id}` as "app.list[]");
+    if (!app) {
+        await refreshAppList();
+        app = rawRegistry.peek(`app.list.${id}` as "app.list[]");
+    }
+    if (!app) return;
+    launchApp({
+        exec: app.exec,
+        env: app.env,
+        name: app.nameLocal || app.name,
+        appid: app.desktopFile,
+        icon: searchIcon(app.icon),
+    });
+}
+
 type InternalWindowEntry = {
     el: ElType<HTMLDivElement>;
     title: string;
@@ -8307,6 +8360,42 @@ render.on({
 const server = MSysApi.server({ render });
 // 剪贴板字节、历史、持久化都在桌面；server 只发事件、按需要数据
 clipboard = initClipboard(server.server);
+
+const knownClipboardIds = new Set<string>();
+function publishClipboard() {
+    const station = clipboard;
+    if (!station) return;
+    const ids: id<"clipboard.list[]">[] = [];
+    const alive = new Set<string>();
+    for (const item of station.items) {
+        const itemId = item.id;
+        alive.add(itemId);
+        rawRegistry.setData(`clipboard.list.${itemId}` as "clipboard.list[]", {
+            id: itemId,
+            mimes: item.mimes,
+            text: item.text,
+            appid: item.appid,
+            seat: item.seat,
+            time: item.time,
+            kind: item.kind,
+            size: item.size,
+        });
+        userRegistry.setSetCallback(userRegistry.buildVarId("clipboard.list[].copy", [itemId]), async (value) => {
+            if (value) clipboard?.copy(itemId);
+        });
+        userRegistry.setSetCallback(userRegistry.buildVarId("clipboard.list[].delete", [itemId]), async (value) => {
+            if (value) clipboard?.remove(itemId);
+        });
+        ids.push(itemId as id<"clipboard.list[]">);
+    }
+    for (const itemId of knownClipboardIds) {
+        if (!alive.has(itemId)) rawRegistry.deleteData(`clipboard.list.${itemId}`);
+    }
+    knownClipboardIds.clear();
+    for (const itemId of alive) knownClipboardIds.add(itemId);
+    rawRegistry.setData("clipboard.list", ids);
+}
+
 // 客户端开始拖拽 → 自动展开中转站弹窗，作为拖拽落点；结束时收起拖拽态
 let dragIconToken: string | undefined;
 server.server.on("dnd.started", (drag) => {
@@ -8397,6 +8486,7 @@ const screenManager = new ScreenManager({
     onModeChanged: () => {
         reconfigureMaximizedWindows();
         perfLog?.refreshScreen();
+        void syncDisplayScreens();
     },
 });
 void screenManager
@@ -8404,8 +8494,77 @@ void screenManager
     .then(() => {
         applyUiScale(screenManager.getScale());
         perfLog?.refreshScreen();
+        void syncDisplayScreens();
     })
     .catch((e) => console.error("[screen] 初始化失败", e));
+
+function installDisplayCallbacks(itemId: string) {
+    userRegistry.setSetCallback(userRegistry.buildVarId("display.screens[].setMode", [itemId]), async (value) => {
+        const mode = value as { width?: unknown; height?: unknown; refreshRate?: unknown } | undefined;
+        if (!mode || typeof mode.width !== "number" || typeof mode.height !== "number") return;
+        try {
+            const ok = await screenManager.setResolution(mode.width, mode.height);
+            if (ok && typeof mode.refreshRate === "number") {
+                await screenManager.setRefreshRate(mode.refreshRate);
+            }
+        } catch (error) {
+            console.warn("[display] 设置模式失败", error);
+        }
+    });
+    userRegistry.setSetCallback(
+        userRegistry.buildVarId("display.screens[].setRefreshRate", [itemId]),
+        async (value) => {
+            if (typeof value !== "number") return;
+            try {
+                await screenManager.setRefreshRate(value);
+            } catch (error) {
+                console.warn("[display] 设置刷新率失败", error);
+            }
+        },
+    );
+}
+
+async function syncDisplayScreens() {
+    const ids: id<"display.screens[]">[] = [];
+    if (MSysApi.display.getType() === "desktop") {
+        const screens = await MSysApi.display.getScreens().catch(() => []);
+        screens.forEach((screen, index) => {
+            const itemId = String(index);
+            rawRegistry.setData(rawRegistry.buildVarId("display.screens[]", [itemId]), {
+                id: itemId,
+                index,
+                name: screen.name,
+                width: screen.width,
+                height: screen.height,
+                refreshRate: screen.refresh_rate,
+                modes: (screen.modes ?? []).map((mode) => ({
+                    width: mode.width,
+                    height: mode.height,
+                    refreshRate: mode.refresh_rate,
+                })),
+                primary: index === 0,
+            });
+            installDisplayCallbacks(itemId);
+            ids.push(itemId as id<"display.screens[]">);
+        });
+    } else {
+        const resolution = screenManager.getResolution();
+        const itemId = "0";
+        rawRegistry.setData(rawRegistry.buildVarId("display.screens[]", [itemId]), {
+            id: itemId,
+            index: 0,
+            name: "window",
+            width: resolution.width,
+            height: resolution.height,
+            refreshRate: screenManager.getRefreshRate(),
+            modes: [],
+            primary: true,
+        });
+        installDisplayCallbacks(itemId);
+        ids.push(itemId as id<"display.screens[]">);
+    }
+    rawRegistry.setData("display.screens", ids);
+}
 
 // 桌面提供窗口可用空间（surface-local 逻辑尺寸）：工具栏通过内缩体现，stage 本身仍是整块视口
 server.server.respond("surfaceBounds.request", () => {
@@ -9014,6 +9173,11 @@ let fingerprintTestMatch: (() => void) | undefined;
 let fingerprintTestStatus: ((result: string, done: boolean) => void) | undefined;
 /** 测试读取锁屏指纹提示状态；只在 testMode 的 __mydeTest 里暴露 */
 let fingerprintTestInfo: (() => { ready: boolean; running: boolean; hint: string; visible: boolean }) | undefined;
+/** registry 指纹动作；锁屏和 AI/自动化共用同一个 fprintd 会话 */
+let fingerprintRequest: (() => void) | undefined;
+let fingerprintStop: (() => void) | undefined;
+let fingerprintRefresh: (() => void) | undefined;
+let fingerprintPublish: (() => void) | undefined;
 
 /** 桌面其它区域的焦点（搜索框、内部窗口）不能留在锁屏下面 */
 function blurDesktopDomFocus() {
@@ -9741,6 +9905,18 @@ const hub = createHub({
 });
 
 createLidPowerPolicy(hub);
+installActionCallbacks();
+rawRegistry.setData("fingerprint.devices", []);
+rawRegistry.setData("fingerprint.verify", {
+    state: "idle",
+    match: false,
+    done: false,
+    hint: "",
+});
+void refreshAppList();
+void syncDisplayScreens();
+clipboard?.subscribe(publishClipboard);
+publishClipboard();
 
 if (perfLogEnabled) {
     perfLog = createPerfLog({
@@ -10469,77 +10645,203 @@ MSysApi.tray.init().then(async () => {
     }
 });
 
+/** 音量动作：user 绑定只负责调用，不保存动作值 */
+async function applyVolumeAction(key: string, value: unknown) {
+    if (key === "volume.output.default.setVolume") {
+        const sink = defaultSink();
+        if (!sink || typeof value !== "number" || !Number.isFinite(value)) return;
+        const volume = Math.min(1, Math.max(0, value));
+        volumeTargets.set(sink.id, volume);
+        await MSysApi.volume.setDeviceVolume(sink.id, volume);
+        return;
+    }
+    if (key === "volume.output.default.setMuted") {
+        const sink = defaultSink();
+        if (!sink || typeof value !== "boolean") return;
+        await MSysApi.volume.setDeviceMute(sink.id, value);
+        return;
+    }
+    if (key === "volume.input.default.setVolume") {
+        const source = MSysApi.volume.getSources().find((device) => device.isDefault);
+        if (!source || typeof value !== "number" || !Number.isFinite(value)) return;
+        await MSysApi.volume.setDeviceVolume(source.id, Math.min(1, Math.max(0, value)));
+        return;
+    }
+    if (key === "volume.input.default.setMuted") {
+        const source = MSysApi.volume.getSources().find((device) => device.isDefault);
+        if (!source || typeof value !== "boolean") return;
+        await MSysApi.volume.setDeviceMute(source.id, value);
+        return;
+    }
+
+    const match = /^volume\.(outputs|inputs|streams)\.([^.]+)\.(setVolume|setMuted)$/.exec(key);
+    if (!match) return;
+    const [, group, rawId, action] = match;
+    const id = Number(rawId);
+    if (!Number.isInteger(id)) return;
+
+    if (action === "setVolume") {
+        if (typeof value !== "number" || !Number.isFinite(value)) return;
+        const volume = Math.min(1, Math.max(0, value));
+        if (group === "streams") await MSysApi.volume.setStreamVolume(id, volume);
+        else {
+            volumeTargets.set(id, volume);
+            await MSysApi.volume.setDeviceVolume(id, volume);
+        }
+        return;
+    }
+
+    if (typeof value !== "boolean") return;
+    if (group === "streams") await MSysApi.volume.setStreamMute(id, value);
+    else await MSysApi.volume.setDeviceMute(id, value);
+}
+
+/** 静态 user 动作，沿用原来的 setSetCallback 写法 */
+function installActionCallbacks() {
+    userRegistry.setSetCallback("volume.output.default.setVolume", (value) =>
+        applyVolumeAction("volume.output.default.setVolume", value),
+    );
+    userRegistry.setSetCallback("volume.output.default.setMuted", (value) =>
+        applyVolumeAction("volume.output.default.setMuted", value),
+    );
+    userRegistry.setSetCallback("volume.input.default.setVolume", (value) =>
+        applyVolumeAction("volume.input.default.setVolume", value),
+    );
+    userRegistry.setSetCallback("volume.input.default.setMuted", (value) =>
+        applyVolumeAction("volume.input.default.setMuted", value),
+    );
+    userRegistry.setSetCallback("app.refresh", async (value) => {
+        if (value) await refreshAppList();
+    });
+    userRegistry.setSetCallback("clipboard.clear", async (value) => {
+        if (value === "clipboard" || value === "drag" || value === "all") {
+            clipboard?.clear(value === "all" ? undefined : value);
+        }
+    });
+    userRegistry.setSetCallback("fingerprint.verify.request", async (value) => {
+        if (value) fingerprintRequest?.();
+    });
+    userRegistry.setSetCallback("fingerprint.verify.stop", async (value) => {
+        if (value) fingerprintStop?.();
+    });
+    userRegistry.setSetCallback("fingerprint.refresh", async (value) => {
+        if (value) fingerprintRefresh?.();
+    });
+}
+
 /** 音量键的目标值：pactl 写入是异步的，连续按键时按本地目标累加 */
 const volumeTargets = new Map<number, number>();
 
-MSysApi.volume.init().then(async () => {
-    const volume = MSysApi.volume;
-    const d = volume.getDevices();
-    console.log(d);
-    function findDefault() {
-        const output = volume.getSinks();
-        const dop = output.find((o) => o.isDefault);
-        const input = volume.getSources();
-        const dip = input.find((o) => o.isDefault);
-        return {
-            output: dop,
-            input: dip,
-        };
-    }
-    function syncDefault() {
-        const { output, input } = findDefault();
-        if (output?.volume !== undefined) rawRegistry.setData("volume.output.default.volume", output.volume);
-        if (input?.volume !== undefined) rawRegistry.setData("volume.input.default.volume", input.volume);
-        if (output?.isMuted !== undefined) rawRegistry.setData("volume.output.default.muted", output.isMuted);
-        if (input?.isMuted !== undefined) rawRegistry.setData("volume.input.default.muted", input.isMuted);
-    }
-    function df() {
-        volume.ev.on("deviceVolumeChange", (id, v) => {
-            volumeTargets.set(id, v);
-            const { output, input } = findDefault();
-            if (output?.id === id) {
-                rawRegistry.setData("volume.output.default.volume", v);
-            }
-            if (input?.id === id) {
-                rawRegistry.setData("volume.input.default.volume", v);
-            }
-        });
-        volume.ev.on("deviceRemove", (id) => volumeTargets.delete(id));
-        volume.ev.on("deviceMuteChange", (id, b) => {
-            const { output, input } = findDefault();
-            if (output?.id === id) rawRegistry.setData("volume.output.default.muted", b);
-            if (input?.id === id) rawRegistry.setData("volume.input.default.muted", b);
-        });
-        // 默认设备可能中途变化（插拔、连接蓝牙、手动切换），同步成新设备的状态
-        volume.ev.on("defaultDeviceChange", syncDefault);
-        syncDefault();
+MSysApi.volume
+    .init()
+    .then(async () => {
+        const volume = MSysApi.volume;
 
-        rawRegistry.setSetCallback("volume.output.default.volume", (v) => {
-            const { output } = findDefault();
-            if (output?.id !== undefined) {
-                volumeTargets.set(output.id, v);
-                volume.setDeviceVolume(output.id, v);
+        const syncDefault = () => {
+            const output = volume.getSinks().find((device) => device.isDefault);
+            const input = volume.getSources().find((device) => device.isDefault);
+            if (output) {
+                rawRegistry.setData("volume.output.default.volume", output.volume ?? 0);
+                rawRegistry.setData("volume.output.default.muted", output.isMuted ?? false);
             }
-            return Promise.resolve();
+            if (input) {
+                rawRegistry.setData("volume.input.default.volume", input.volume ?? 0);
+                rawRegistry.setData("volume.input.default.muted", input.isMuted ?? false);
+            }
+        };
+
+        const syncDevices = () => {
+            const outputIds: id<"volume.outputs[]">[] = [];
+            for (const device of volume.getSinks()) {
+                const itemId = String(device.id);
+                rawRegistry.setData(rawRegistry.buildVarId("volume.outputs[]", [itemId]), {
+                    id: itemId,
+                    name: device.name,
+                    description: device.description,
+                    isDefault: device.isDefault,
+                    volume: device.volume ?? 0,
+                    muted: device.isMuted ?? false,
+                });
+                userRegistry.setSetCallback(userRegistry.buildVarId("volume.outputs[].setVolume", [itemId]), (value) =>
+                    applyVolumeAction(`volume.outputs.${itemId}.setVolume`, value),
+                );
+                userRegistry.setSetCallback(userRegistry.buildVarId("volume.outputs[].setMuted", [itemId]), (value) =>
+                    applyVolumeAction(`volume.outputs.${itemId}.setMuted`, value),
+                );
+                outputIds.push(itemId as id<"volume.outputs[]">);
+            }
+            rawRegistry.setData("volume.outputs", outputIds);
+
+            const inputIds: id<"volume.inputs[]">[] = [];
+            for (const device of volume.getSources()) {
+                const itemId = String(device.id);
+                rawRegistry.setData(rawRegistry.buildVarId("volume.inputs[]", [itemId]), {
+                    id: itemId,
+                    name: device.name,
+                    description: device.description,
+                    isDefault: device.isDefault,
+                    volume: device.volume ?? 0,
+                    muted: device.isMuted ?? false,
+                });
+                userRegistry.setSetCallback(userRegistry.buildVarId("volume.inputs[].setVolume", [itemId]), (value) =>
+                    applyVolumeAction(`volume.inputs.${itemId}.setVolume`, value),
+                );
+                userRegistry.setSetCallback(userRegistry.buildVarId("volume.inputs[].setMuted", [itemId]), (value) =>
+                    applyVolumeAction(`volume.inputs.${itemId}.setMuted`, value),
+                );
+                inputIds.push(itemId as id<"volume.inputs[]">);
+            }
+            rawRegistry.setData("volume.inputs", inputIds);
+
+            syncDefault();
+        };
+
+        const syncStreams = () => {
+            const ids: id<"volume.streams[]">[] = [];
+            for (const stream of volume.getStreams()) {
+                const itemId = String(stream.id);
+                rawRegistry.setData(rawRegistry.buildVarId("volume.streams[]", [itemId]), {
+                    id: itemId,
+                    name: stream.name,
+                    pid: stream.pid,
+                    type: stream.type,
+                    applicationName: stream.applicationName,
+                    mediaClass: stream.mediaClass,
+                    volume: stream.volume ?? 0,
+                    muted: stream.isMuted ?? false,
+                });
+                userRegistry.setSetCallback(userRegistry.buildVarId("volume.streams[].setVolume", [itemId]), (value) =>
+                    applyVolumeAction(`volume.streams.${itemId}.setVolume`, value),
+                );
+                userRegistry.setSetCallback(userRegistry.buildVarId("volume.streams[].setMuted", [itemId]), (value) =>
+                    applyVolumeAction(`volume.streams.${itemId}.setMuted`, value),
+                );
+                ids.push(itemId as id<"volume.streams[]">);
+            }
+            rawRegistry.setData("volume.streams", ids);
+        };
+
+        volume.ev.on("deviceAdd", syncDevices);
+        volume.ev.on("deviceRemove", (id) => {
+            volumeTargets.delete(id);
+            syncDevices();
         });
-        rawRegistry.setSetCallback("volume.input.default.volume", (v) => {
-            const { input } = findDefault();
-            if (input?.id !== undefined) volume.setDeviceVolume(input.id, v);
-            return Promise.resolve();
+        volume.ev.on("deviceVolumeChange", (id, value) => {
+            volumeTargets.set(id, value);
+            syncDevices();
         });
-        rawRegistry.setSetCallback("volume.output.default.muted", (b) => {
-            const { output } = findDefault();
-            if (output?.id !== undefined) volume.setDeviceMute(output.id, b);
-            return Promise.resolve();
-        });
-        rawRegistry.setSetCallback("volume.input.default.muted", (b) => {
-            const { input } = findDefault();
-            if (input?.id !== undefined) volume.setDeviceMute(input.id, b);
-            return Promise.resolve();
-        });
-    }
-    df();
-});
+        volume.ev.on("deviceMuteChange", syncDevices);
+        // 默认设备可能中途变化（插拔、连接蓝牙、手动切换），同步成新设备的状态
+        volume.ev.on("defaultDeviceChange", syncDevices);
+        volume.ev.on("streamAdd", syncStreams);
+        volume.ev.on("streamRemove", syncStreams);
+        volume.ev.on("streamVolumeChange", syncStreams);
+        volume.ev.on("streamMuteChange", syncStreams);
+
+        syncDevices();
+        syncStreams();
+    })
+    .catch((error) => console.warn("[volume] 初始化失败", error));
 
 /** 亮度键的目标值：连续按键时 API 内部会合并写入，这里保留最新目标避免读到旧值 */
 const brightnessTargets = new Map<string, number>();
@@ -12500,11 +12802,36 @@ tools.registerTool(
             showTip();
         });
 
+        // raw 只读观测；用户操作走 user 的 setSetCallback，落到 pactl
+        const outputVolume = rawRegistry.get("volume.output.default.volume");
+        const inputVolume = rawRegistry.get("volume.input.default.volume");
+        const outputMuted = rawRegistry.get("volume.output.default.muted");
+        const inputMuted = rawRegistry.get("volume.input.default.muted");
         const m = vVolume({
-            outputM: rawRegistry.get("volume.output.default.muted"),
-            inputM: rawRegistry.get("volume.input.default.muted"),
-            outputV: rawRegistry.get("volume.output.default.volume"),
-            inputV: rawRegistry.get("volume.input.default.volume"),
+            outputM: {
+                get: () => outputMuted.get(),
+                subscribe: (cb) => outputMuted.subscribe(cb),
+                getAndSubscribe: (cb) => outputMuted.getAndSubscribe(cb),
+                set: (value) => userRegistry.get("volume.output.default.setMuted").set?.(value) ?? Promise.resolve(),
+            },
+            inputM: {
+                get: () => inputMuted.get(),
+                subscribe: (cb) => inputMuted.subscribe(cb),
+                getAndSubscribe: (cb) => inputMuted.getAndSubscribe(cb),
+                set: (value) => userRegistry.get("volume.input.default.setMuted").set?.(value) ?? Promise.resolve(),
+            },
+            outputV: {
+                get: () => outputVolume.get(),
+                subscribe: (cb) => outputVolume.subscribe(cb),
+                getAndSubscribe: (cb) => outputVolume.getAndSubscribe(cb),
+                set: (value) => userRegistry.get("volume.output.default.setVolume").set?.(value) ?? Promise.resolve(),
+            },
+            inputV: {
+                get: () => inputVolume.get(),
+                subscribe: (cb) => inputVolume.subscribe(cb),
+                getAndSubscribe: (cb) => inputVolume.getAndSubscribe(cb),
+                set: (value) => userRegistry.get("volume.input.default.setVolume").set?.(value) ?? Promise.resolve(),
+            },
         });
 
         m.el.addInto(tipEl);
@@ -12844,6 +13171,13 @@ tools.registerTool(
     let fingerprintQueue: Promise<void> = Promise.resolve();
     let fingerprintHintText = "";
     let fingerprintHintVisible = false;
+    /** 锁屏之外的 registry/AI 请求；和锁屏共用同一个设备会话 */
+    let fingerprintExternal = false;
+    let fingerprintState: "idle" | "starting" | "verifying" | "matched" | "failed" | "done" | "unavailable" = "idle";
+    let fingerprintResult: string | undefined;
+    let fingerprintMatch = false;
+    let fingerprintDone = false;
+    let fingerprintError: string | undefined;
 
     /** fprintd/驱动异常时调用可能一直不返回，所有设备调用都要有超时，否则指纹队列会永久卡死 */
     const FINGERPRINT_CALL_TIMEOUT = 4000;
@@ -12872,6 +13206,7 @@ tools.registerTool(
         fingerprintHintVisible = show;
         clockFingerprintHint.set(text, show);
         passwordFingerprintHint.set(text, show);
+        fingerprintPublish?.();
     }
 
     /** 锁屏界面正在显示（时钟或密码视图），指纹才应该占用设备 */
@@ -12880,6 +13215,112 @@ tools.registerTool(
         const lockState = stateLock.getState();
         return lockState === "lock" || lockState === "passwd";
     }
+
+    /** 锁屏或 registry/AI 任一方需要会话；两者共用同一个 claim，match 广播给所有观察者 */
+    function fingerprintSessionActive() {
+        return fingerprintExternal || fingerprintScreenActive();
+    }
+
+    function publishFingerprint() {
+        rawRegistry.setData("fingerprint.verify", {
+            state: fingerprintState,
+            device: activeFingerprintDevice?.getPath(),
+            result: fingerprintResult,
+            match: fingerprintMatch,
+            done: fingerprintDone,
+            hint: fingerprintHintText,
+            error: fingerprintError,
+        });
+    }
+
+    const knownFingerprintPaths = new Set<string>();
+    async function publishFingerprintDevices() {
+        const api = myde.MSysApi.fingerprint;
+        if (!api) return;
+        let defaultPath: string | undefined;
+        try {
+            defaultPath = (await api.getDefaultDevice())?.getPath();
+        } catch {
+            // 没有默认设备
+        }
+        const ids: id<"fingerprint.devices[]">[] = [];
+        const alive = new Set<string>();
+        for (const device of api.getDevices()) {
+            const path = device.getPath();
+            alive.add(path);
+            const [name, scanType, numEnrollStages, enrolledFingers, fingerPresent, fingerNeeded] = await Promise.all([
+                device.getName().catch(() => ""),
+                device.getScanType().catch(() => ""),
+                device.getNumEnrollStages().catch(() => -1),
+                device.listEnrolledFingers("").catch(() => [] as string[]),
+                device.isFingerPresent().catch(() => false),
+                device.isFingerNeeded().catch(() => false),
+            ]);
+            rawRegistry.setData(rawRegistry.buildVarId("fingerprint.devices[]", [path]), {
+                id: path,
+                path,
+                name,
+                scanType,
+                numEnrollStages,
+                enrolledFingers,
+                fingerPresent,
+                fingerNeeded,
+                claimed: device.isClaimed(),
+                default: path === defaultPath,
+            });
+            ids.push(path as id<"fingerprint.devices[]">);
+        }
+        for (const path of knownFingerprintPaths) {
+            if (!alive.has(path)) rawRegistry.deleteData(`fingerprint.devices.${path}`);
+        }
+        knownFingerprintPaths.clear();
+        for (const path of alive) knownFingerprintPaths.add(path);
+        rawRegistry.setData("fingerprint.devices", ids);
+    }
+
+    async function refreshFingerprintDevices() {
+        try {
+            await myde.MSysApi.fingerprint?.refreshDevices();
+            fingerprintError = undefined;
+        } catch (error) {
+            fingerprintError = fingerprintErrorName(error) ?? String(error);
+        }
+        await publishFingerprintDevices();
+        publishFingerprint();
+    }
+
+    fingerprintPublish = publishFingerprint;
+    fingerprintRefresh = () => void refreshFingerprintDevices();
+    fingerprintRequest = () => {
+        fingerprintExternal = true;
+        // 已有会话时直接加入，不重置状态；match 会广播给所有观察者
+        if (fingerprintRunning || fingerprintStarting) {
+            publishFingerprint();
+            return;
+        }
+        clearFingerprintRetry();
+        setFingerprintHint("", false);
+        fingerprintResult = undefined;
+        fingerprintMatch = false;
+        fingerprintDone = false;
+        fingerprintError = undefined;
+        fingerprintState = fingerprintReady ? "verifying" : "starting";
+        publishFingerprint();
+        queueFingerprint(async () => {
+            await prepareFingerprint();
+            await startFingerprintVerify();
+        });
+    };
+    fingerprintStop = () => {
+        fingerprintExternal = false;
+        clearFingerprintRetry();
+        queueFingerprint(async () => {
+            await stopFingerprintVerify();
+            fingerprintDone = true;
+            fingerprintState = fingerprintMatch ? "matched" : "done";
+            publishFingerprint();
+        });
+    };
 
     function queueFingerprint(task: () => Promise<void>) {
         fingerprintQueue = fingerprintQueue.then(task, task).catch(() => {});
@@ -12905,6 +13346,14 @@ tools.registerTool(
         fingerprintUnlocking = false;
         fingerprintSetup = undefined;
         fingerprintFailureStreak = 0;
+        fingerprintState = "unavailable";
+        fingerprintResult = undefined;
+        fingerprintMatch = false;
+        fingerprintDone = false;
+        fingerprintError = error === undefined ? undefined : (fingerprintErrorName(error) ?? String(error));
+        for (const path of knownFingerprintPaths) rawRegistry.deleteData(`fingerprint.devices.${path}`);
+        knownFingerprintPaths.clear();
+        rawRegistry.setData("fingerprint.devices", []);
         setFingerprintHint("", false);
         myde.MSysApi.fingerprint?.destroy();
     }
@@ -12928,7 +13377,7 @@ tools.registerTool(
         fingerprintRetry = setTimeout(() => {
             fingerprintRetry = undefined;
             queueFingerprint(async () => {
-                if (!fingerprintScreenActive()) return;
+                if (!fingerprintSessionActive()) return;
                 await prepareFingerprint();
                 if (!fingerprintReady) {
                     scheduleFingerprintSetupRetry();
@@ -12940,23 +13389,40 @@ tools.registerTool(
     }
 
     async function setupFingerprint() {
-        if (fingerprintTestMode) return;
+        if (fingerprintTestMode) {
+            fingerprintState = "unavailable";
+            fingerprintError = "testMode";
+            publishFingerprint();
+            return;
+        }
         const api = myde.MSysApi.fingerprint;
         if (!api) return;
         try {
             await fingerprintCall("init", api.init());
             const device = await fingerprintCall("getDefaultDevice", api.getDefaultDevice());
-            if (!device) return;
-            const enrolled = await fingerprintCall("listEnrolledFingers", device.listEnrolledFingers(""));
-            if (enrolled.length === 0) return;
+            const enrolled = device ? await fingerprintCall("listEnrolledFingers", device.listEnrolledFingers("")) : [];
+            if (!device || enrolled.length === 0) {
+                fingerprintState = "unavailable";
+                fingerprintError = undefined;
+                publishFingerprint();
+                void publishFingerprintDevices();
+                return;
+            }
             activeFingerprintDevice?.off("verify-status", handleFingerprintVerifyStatus);
             device.on("verify-status", handleFingerprintVerifyStatus);
             activeFingerprintDevice = device;
             fingerprintReady = true;
             fingerprintSetupRetries = 0;
             fingerprintFailureStreak = 0;
+            fingerprintState = fingerprintRunning ? "verifying" : "idle";
+            fingerprintError = undefined;
             setFingerprintHint("触摸指纹传感器解锁");
+            publishFingerprint();
+            void publishFingerprintDevices();
         } catch (error) {
+            fingerprintState = "unavailable";
+            fingerprintError = fingerprintErrorName(error) ?? String(error);
+            publishFingerprint();
             if (!fingerprintSetupErrorLogged) {
                 fingerprintSetupErrorLogged = true;
                 console.log("[fingerprint] 不可用:", error);
@@ -12975,11 +13441,16 @@ tools.registerTool(
     async function startFingerprintVerify() {
         const device = activeFingerprintDevice;
         if (!device || !fingerprintReady || fingerprintRunning || fingerprintStarting) return;
-        if (!fingerprintScreenActive() || fingerprintUnlocking) return;
+        if (!fingerprintSessionActive() || fingerprintUnlocking) return;
         fingerprintStarting = true;
+        fingerprintDone = false;
+        fingerprintMatch = false;
+        fingerprintResult = undefined;
+        fingerprintState = "starting";
+        publishFingerprint();
         try {
             if (!device.isClaimed()) await fingerprintCall("claim", device.claim(""));
-            if (!fingerprintScreenActive()) {
+            if (!fingerprintSessionActive()) {
                 if (device.isClaimed()) {
                     await fingerprintCall("release", device.release()).catch((error) =>
                         console.warn("[fingerprint] 释放设备失败:", error),
@@ -12990,19 +13461,26 @@ tools.registerTool(
             // 先标记运行：手指已经放在传感器上时，fprintd 可能在方法返回前就发出状态信号
             fingerprintRunning = true;
             fingerprintVerifyActive = true;
+            fingerprintState = "verifying";
+            publishFingerprint();
             await fingerprintCall("verifyStart", device.verifyStart("any"));
             if (!fingerprintUnlocking && fingerprintScreenActive()) setFingerprintHint("触摸指纹传感器解锁");
         } catch (error) {
             fingerprintRunning = false;
             fingerprintVerifyActive = false;
             const name = fingerprintErrorName(error);
+            fingerprintState = "failed";
+            fingerprintResult = name;
+            fingerprintError = name ?? String(error);
+            fingerprintDone = true;
+            publishFingerprint();
             console.warn("[fingerprint] 启动验证失败:", error);
             if (device.isClaimed()) {
                 await fingerprintCall("release", device.release()).catch((releaseError) =>
                     console.warn("[fingerprint] 释放设备失败:", releaseError),
                 );
             }
-            if (!fingerprintScreenActive()) return;
+            if (!fingerprintSessionActive()) return;
             if (name === "AlreadyInUse") {
                 // 别的程序（登录管理器、sudo 等）正占着设备，稍后再试
                 scheduleFingerprintStart(3000);
@@ -13029,6 +13507,9 @@ tools.registerTool(
         fingerprintRunning = false;
         fingerprintVerifyActive = false;
         fingerprintUnlocking = false;
+        fingerprintDone = true;
+        fingerprintState = fingerprintMatch ? "matched" : "done";
+        publishFingerprint();
         if (!device) return;
         if (needsStop) {
             await fingerprintCall("verifyStop", device.verifyStop()).catch((error) =>
@@ -13040,6 +13521,7 @@ tools.registerTool(
                 console.warn("[fingerprint] 释放设备失败:", error),
             );
         }
+        publishFingerprint();
     }
 
     const FINGERPRINT_STATUS_TEXT: Record<string, string> = {
@@ -13054,14 +13536,22 @@ tools.registerTool(
     };
 
     function handleFingerprintVerifyStatus(status: { result: string; done: boolean }) {
-        if (!fingerprintRunning || fingerprintUnlocking || !fingerprintScreenActive()) return;
+        if (!fingerprintRunning || fingerprintUnlocking || !fingerprintSessionActive()) return;
+        fingerprintResult = status.result;
         if (status.result === "verify-match") {
             fingerprintUnlocking = true;
             fingerprintFailureStreak = 0;
+            fingerprintMatch = true;
+            fingerprintDone = true;
+            fingerprintState = "matched";
+            fingerprintExternal = false;
             setFingerprintHint("指纹验证成功");
             // 先解锁再停验证：fprintd 停止/释放慢或设备断开时不能把用户卡在锁屏
             queueFingerprint(stopFingerprintVerify);
-            if (!fingerprintScreenActive()) return;
+            if (!fingerprintScreenActive()) {
+                publishFingerprint();
+                return;
+            }
             clearLockPassword?.();
             stateLock.setState("out");
             return;
@@ -13072,19 +13562,33 @@ tools.registerTool(
             resetFingerprint("[fingerprint] 指纹设备已断开");
             return;
         }
-        if (!status.done) return;
+        if (!status.done) {
+            fingerprintState = "verifying";
+            publishFingerprint();
+            return;
+        }
         // 本次验证已结束（匹配失败或错误）：fprintd 仍需要 VerifyStop 才能开始下一次
         fingerprintRunning = false;
+        fingerprintMatch = false;
+        fingerprintDone = true;
+        fingerprintState = "failed";
+        publishFingerprint();
+        // 锁屏外的一次性请求失败后不自动重试，由调用方重新 request
+        if (!fingerprintScreenActive()) {
+            fingerprintExternal = false;
+            queueFingerprint(stopFingerprintVerify);
+            return;
+        }
         fingerprintFailureStreak++;
         queueFingerprint(async () => {
-            if (!fingerprintScreenActive() || !fingerprintReady) {
+            if (!fingerprintSessionActive() || !fingerprintReady) {
                 await stopFingerprintVerify();
                 return;
             }
             // 失败后保留 claim 快速重试；连续失败多次才释放重开，避免驱动长时间卡在同一会话
             const keepClaim = fingerprintFailureStreak < FINGERPRINT_FAST_RETRY_MAX;
             await stopFingerprintVerify(keepClaim);
-            if (!fingerprintScreenActive() || !fingerprintReady) return;
+            if (!fingerprintSessionActive() || !fingerprintReady) return;
             if (!keepClaim) fingerprintFailureStreak = 0;
             setFingerprintHint("触摸指纹传感器解锁");
             scheduleFingerprintStart(keepClaim ? 250 : 400);
@@ -14860,6 +15364,7 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
     /** 替换桌面看到的应用列表；启动台立即重建，开始菜单在首次展开时读取 */
     const setApps = (apps: DesktopApp[] | undefined) => {
         testApps = apps;
+        void refreshAppList();
         const launchpad = viewData.launchpadScreen;
         if (launchpad && launchpadContentEl) {
             launchpadContentEl.remove();
@@ -14875,6 +15380,8 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
     };
 
     (globalThis as Record<string, unknown>).__mydeTest = {
+        rawRegistry,
+        userRegistry,
         launchApp: (req: AppLaunchRequest) => launchApp(req),
         closeWindows: () => {
             for (const frame of [...clientWindowFrames.values()]) {

@@ -1,0 +1,77 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
+
+const entry = path.join(__dirname, "../../dist/index.js");
+const hasBuild = fs.existsSync(entry);
+const run = hasBuild ? it : it.skip;
+
+let desktop: DesktopRunner;
+
+describe("registry 列表", () => {
+    beforeAll(async () => {
+        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
+        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+    });
+
+    afterAll(async () => {
+        if (desktop) await desktop.close();
+    });
+
+    run("display.screens 写入 registry", { timeout: 60000 }, async () => {
+        await desktop.waitFor("__mydeTest.rawRegistry.peek('display.screens')?.length === 1", 10000);
+        const screen = await desktop.evaluate<{ id?: string; primary?: boolean }>(
+            "__mydeTest.rawRegistry.peek('display.screens.0')",
+        );
+        expect(screen.id).toBe("0");
+        expect(screen.primary).toBe(true);
+    });
+
+    run("app.list 随测试应用列表刷新", { timeout: 60000 }, async () => {
+        const apps = [
+            {
+                name: "Test App",
+                nameLocal: "Test App",
+                comment: "",
+                commentLocal: "",
+                icon: "",
+                exec: "true",
+                desktopFile: "test-app",
+            },
+            {
+                name: "Second App",
+                nameLocal: "Second App",
+                comment: "",
+                commentLocal: "",
+                icon: "",
+                exec: "true",
+                desktopFile: "second-app",
+            },
+        ];
+        await desktop.evaluate(`__mydeTest.setApps(${JSON.stringify(apps)})`);
+        await desktop.waitFor("__mydeTest.rawRegistry.peek('app.list')?.length === 2", 10000);
+        const app = await desktop.evaluate<{ id?: string; name?: string }>(
+            "__mydeTest.rawRegistry.peek('app.list.test-app')",
+        );
+        expect(app.id).toBe("test-app");
+        expect(app.name).toBe("Test App");
+    });
+
+    run("clipboard.list 是数组，fingerprint.verify 有初始状态", { timeout: 60000 }, async () => {
+        const clipboard = await desktop.evaluate<unknown>("__mydeTest.rawRegistry.peek('clipboard.list')");
+        expect(Array.isArray(clipboard)).toBe(true);
+        const verify = await desktop.evaluate<{ state?: string; match?: boolean }>(
+            "__mydeTest.rawRegistry.peek('fingerprint.verify')",
+        );
+        expect(typeof verify.state).toBe("string");
+        expect(verify.match).toBe(false);
+    });
+
+    run("user 动作通过 setSetCallback 执行", { timeout: 60000 }, async () => {
+        await desktop.evaluate("__mydeTest.userRegistry.get('app.refresh').set?.(true)");
+        await desktop.evaluate("__mydeTest.userRegistry.get('display.screens.0.setRefreshRate').set?.(60)");
+        await desktop.evaluate("__mydeTest.userRegistry.get('fingerprint.verify.request').set?.(true)");
+        await desktop.waitFor("__mydeTest.rawRegistry.peek('fingerprint.verify')?.state !== undefined", 5000);
+    });
+});
