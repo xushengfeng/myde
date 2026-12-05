@@ -850,6 +850,11 @@ const myId = connect.getId();
 const saved = connect.getSavedConnections();
 const active = connect.getActiveConnections();
 
+// 整体开关：关闭时断开所有活动连接并拒绝新连接
+connect.setEnabled(false);
+connect.setEnabled(true);
+
+// 单个设备
 await connect.connect("peer-device-id");
 await connect.disconnect("peer-device-id");
 connect.removeConnection("peer-device-id");

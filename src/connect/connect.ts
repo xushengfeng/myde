@@ -161,6 +161,8 @@ export class Connect extends EventEmitter<ConnectEvents> {
     private myId: PointDeviceId;
     private initialized = false;
     private initializedConnect = new WeakSet<SConnect>();
+    /** 整体互联开关；关闭时拒绝新连接并断开活动连接，配置和凭据保留 */
+    private enabled = true;
 
     constructor(op: {
         id?: string;
@@ -187,6 +189,20 @@ export class Connect extends EventEmitter<ConnectEvents> {
     /** 读取本机设备 id。没有时在构造阶段已经生成并保存。 */
     getId(): string {
         return this.myId;
+    }
+
+    isEnabled(): boolean {
+        return this.enabled;
+    }
+
+    /** 整体互联开关：关闭时拒绝新连接并断开当前活动连接；配置和凭据保留。 */
+    setEnabled(enabled: boolean): void {
+        if (this.enabled === enabled) return;
+        this.enabled = enabled;
+        if (enabled) return;
+        for (const connection of [...this.connection.values()]) {
+            if (connection.ready) connection.connect.disconnect();
+        }
     }
 
     /**
@@ -465,6 +481,10 @@ export class Connect extends EventEmitter<ConnectEvents> {
 
     private connectInit(connect: SConnect, trusted: boolean) {
         connect.on("connectRequest", (rq) => {
+            if (!this.enabled) {
+                rq.reject();
+                return;
+            }
             const entry = Array.from(this.connectionConfig).find(([_, config]) => config.to === rq.remoteDeviceId);
             if (!entry) {
                 rq.reject();
@@ -542,6 +562,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
 
     /** 用于不信任的渠道，如网络连接，需要PIN码配对 */
     async startPairing(op?: { remember?: boolean }): Promise<PairingSession> {
+        if (!this.enabled) throw new Error("Interconnect is disabled");
         const defaultRemember = op?.remember ?? true;
         const connectId = crypto.randomUUID();
         const adapter = this.adapter();
@@ -652,14 +673,23 @@ export class Connect extends EventEmitter<ConnectEvents> {
     }
 
     async connect(op: { targetId: string } | string) {
+        if (!this.enabled) throw new Error("Interconnect is disabled");
         const targetId = (typeof op === "string" ? op : op.targetId) as PointDeviceId;
-        const connection = this.connection.get(targetId);
         const config = this.connectionConfig.get(targetId);
-        if (!connection) {
-            throw new Error(`No connection for targetId: ${targetId}`);
+        if (!config) {
+            throw new Error(`No connection config for targetId: ${targetId}`);
         }
 
-        const credential = config?.credentialId ? this.cert.get(config.credentialId) : undefined;
+        let connection = this.connection.get(targetId);
+        if (!connection) {
+            // 断开时 initDataHandler 会删掉 connection；重连要重新建一条 SConnect
+            const created = await this.createConnect(config.from, config.to);
+            connection = { connect: created.connect, ready: false };
+            this.connection.set(targetId, connection);
+            this.connectInit(created.connect, created.trusted);
+        }
+
+        const credential = config.credentialId ? this.cert.get(config.credentialId) : undefined;
         const result = await connection.connect.tryConnect(
             credential
                 ? {
@@ -684,6 +714,10 @@ export class Connect extends EventEmitter<ConnectEvents> {
     private afterConnect(op: { targetId: PointDeviceId; connect: SConnect }) {
         const connect = op.connect;
         const targetId = op.targetId;
+        if (!this.enabled) {
+            connect.disconnect();
+            return;
+        }
         const wasReady = this.connection.get(targetId)?.ready === true;
         this.connection.set(targetId, {
             connect,
@@ -937,6 +971,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
         return this.globalMapHint.exportPairs();
     }
     async connect2(op: { targetId: string; remember?: boolean }) {
+        if (!this.enabled) throw new Error("Interconnect is disabled");
         const targetId = op.targetId as PointDeviceId;
         if (op.targetId === this.myId) return;
         if (this.connection.has(targetId)) return;

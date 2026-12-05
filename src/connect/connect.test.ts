@@ -270,6 +270,60 @@ describe("持久化", () => {
     });
 });
 
+describe("整体开关", () => {
+    it("断开后可以重新连接", async () => {
+        const m = await maps["2"]();
+        const a = m.get("A");
+        const b = m.get("B");
+        if (!a || !b) throw new Error("missing connect");
+        expect(a.isConnected("B")).toBe(true);
+        expect(b.isConnected("A")).toBe(true);
+
+        await a.disconnect("B");
+        await sleep(50);
+        expect(a.isConnected("B")).toBe(false);
+        expect(b.isConnected("A")).toBe(false);
+
+        await a.connect("B");
+        await sleep(80);
+        expect(a.isConnected("B")).toBe(true);
+        expect(b.isConnected("A")).toBe(true);
+    });
+
+    it("整体关闭后断开所有连接并拒绝新连接", async () => {
+        const m = await maps["2"]();
+        const a = m.get("A");
+        const b = m.get("B");
+        if (!a || !b) throw new Error("missing connect");
+
+        a.setEnabled(false);
+        await sleep(50);
+        expect(a.isEnabled()).toBe(false);
+        expect(a.isConnected("B")).toBe(false);
+        expect(b.isConnected("A")).toBe(false);
+        await expect(a.connect("B")).rejects.toThrow("Interconnect is disabled");
+
+        a.setEnabled(true);
+        await a.connect("B");
+        await sleep(80);
+        expect(a.isConnected("B")).toBe(true);
+        expect(b.isConnected("A")).toBe(true);
+    });
+
+    it("整体关闭时拒绝对方发起的连接", async () => {
+        const m = await maps["2"]();
+        const a = m.get("A");
+        const b = m.get("B");
+        if (!a || !b) throw new Error("missing connect");
+
+        b.setEnabled(false);
+        await sleep(50);
+        expect(a.isConnected("B")).toBe(false);
+        await expect(a.connect("B")).rejects.toThrow();
+        expect(a.isConnected("B")).toBe(false);
+    });
+});
+
 describe("connect", () => {
     describe("发送消息到指定目标，不限直连", () => {
         it("2点", async () => {

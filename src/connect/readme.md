@@ -63,6 +63,11 @@ const active = connect.getActiveConnections();
 const all = connect.getConnections();
 const map = connect.getGlobalMap();
 
+// 整体互联开关：断开所有活动连接并拒绝新连接；配置/凭据保留
+connect.setEnabled(false);
+connect.setEnabled(true);
+
+// 单个设备
 await connect.connect("peer-device-id");
 await connect.disconnect("peer-device-id");
 connect.removeConnection("peer-device-id");
@@ -75,6 +80,8 @@ await result.waitForPair();
 ```
 
 事件通过 `EventEmitter` 提供：`connection-added`、`connection-removed`、`connection-changed`、`connected`、`disconnected`、`id-changed`、`error`。
+
+桌面侧使用 `Connect` 而不是内部的 `SConnect`：`SConnect` 只代表一条连接的安全通道。整体开关用 `connect.setEnabled()`，单设备用 `connect.connect()` / `connect.disconnect()`。
 
 ## 应用层
 

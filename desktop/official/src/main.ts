@@ -10193,6 +10193,7 @@ function watchConnectedItems<K extends string, V extends { connected: boolean }>
 async function setConnectEnabled(enabled: boolean) {
     connectSetting.nset("enabled", enabled);
     rawRegistry.setData("connect.enabled", enabled);
+    connect.setEnabled(enabled);
     pushConnectLog({ level: "info", message: enabled ? "互联已启用" : "互联已关闭" });
     if (enabled) {
         try {
@@ -10212,10 +10213,6 @@ async function setConnectEnabled(enabled: boolean) {
         } catch (error) {
             pushConnectLog({ level: "error", message: `互联初始化失败：${connectErrorMessage(error)}` });
             console.error("connect init error", error);
-        }
-    } else {
-        for (const device of connect.getActiveConnections()) {
-            await disconnectDevice(device.targetId);
         }
     }
     updateConnectRegistry();
@@ -10548,9 +10545,7 @@ rawRegistry.setSetCallback("connect.enabled", async (enabled) => {
 });
 updateConnectRegistry();
 void subscribeConnect(updateConnectRegistry);
-if (getConnectEnabled()) {
-    void setConnectEnabled(true);
-}
+void setConnectEnabled(getConnectEnabled());
 
 MSysApi.blue
     .init()
