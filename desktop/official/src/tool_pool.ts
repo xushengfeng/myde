@@ -26,6 +26,8 @@ export interface ToolPoolOptions {
     toggleWifiAccessPoint?: (ap: RegistrySchema["wifi.accessPoints[]"]) => Promise<void>;
     /** 点击蓝牙设备行的动作：已连接时断开，否则连接 */
     toggleBlueDevice?: (device: RegistrySchema["blue.devices[]"]) => Promise<void>;
+    /** 本机设备 id；电量列表用它区分本机主电池和远端电池 */
+    localDeviceId?: string;
 }
 
 /**
@@ -70,7 +72,11 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
                 renderItem: (k) => {
                     const row = uBatteryRow("", 0);
                     const s = registry.get(k as "power.devices[]").getAndSubscribe((v) => {
-                        row.setValue(v.name, v.percentage);
+                        const remote =
+                            v.deviceId && (!op?.localDeviceId || v.deviceId !== op.localDeviceId)
+                                ? `${v.deviceId.slice(0, 8)} · `
+                                : "";
+                        row.setValue(`${remote}${v.name}`, v.percentage);
                     });
                     us.push(s);
                     return row.el;
@@ -78,8 +84,22 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
                 empty: "没有设备",
             });
 
+            let filterSeq = 0;
             const unsub = source.getAndSubscribe(async (ids) => {
-                container.setList(ids);
+                const current = ++filterSeq;
+                const visible: string[] = [];
+                for (const id of ids) {
+                    const value = await registry
+                        .get(id as "power.devices[]")
+                        .get()
+                        .catch(() => undefined);
+                    if (!value) continue;
+                    if (value.type && value.type !== "Battery" && value.type !== "Ups") continue;
+                    if (!value.name || value.name === "Unknown") continue;
+                    if (value.primary && (!op?.localDeviceId || value.deviceId === op.localDeviceId)) continue;
+                    visible.push(id);
+                }
+                if (current === filterSeq) container.setList(visible);
             });
             return {
                 id: "power.devices",

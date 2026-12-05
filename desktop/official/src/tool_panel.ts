@@ -360,8 +360,8 @@ export function createConnectPanel(registry: Registry<RegistrySchema>, op?: Tool
 }
 
 /** 电源弹窗 + registry 订阅：电量、充电、性能模式、设备列表 */
-export function createPowerPanel(registry: Registry<RegistrySchema>) {
-    const pool = createToolPool(registry);
+export function createPowerPanel(registry: Registry<RegistrySchema>, op?: ToolPoolOptions) {
+    const pool = createToolPool(registry, op);
     const panel = tPowerPanel({
         info: pool.powerBattery().el,
         profiles: pool.powerProfiles().el,

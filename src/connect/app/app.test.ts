@@ -98,6 +98,18 @@ describe("connect app", () => {
         expect(denied.error?.code).toBe("DENIED");
     });
 
+    it("临时消息只转发文本", async () => {
+        const { appA, appB } = await createPair();
+        const got = Promise.withResolvers<{ from: string; text: string; time: number }>();
+        appB.msg.onText((message) => got.resolve(message));
+        await appA.msg.send("B", "hello");
+        const message = await got.promise;
+        expect(message.from).toBe("A");
+        expect(message.text).toBe("hello");
+        expect(typeof message.time).toBe("number");
+        expect(appA.supports("B", "msg")).toBe(true);
+    });
+
     it("文件按 offset 拉取并支持续传", async () => {
         const { appA, appB } = await createPair();
         const data = pattern(300 * 1024);

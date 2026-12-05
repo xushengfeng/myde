@@ -8,6 +8,13 @@ import type { WallpaperSlot } from "./wallpaper";
 
 export type ImePanelPreeditMode = "auto" | "always" | "never";
 
+/** 互联设备发来的临时文本消息；只在内存里保留。 */
+export type ConnectMessage = {
+    from: string;
+    text: string;
+    time: number;
+};
+
 /** 设置窗口的内容只通过这组读写函数接触设置，窗口外壳由桌面负责 */
 export type SettingsContentOptions = {
     getIconTheme(): string;
@@ -81,6 +88,10 @@ export type SettingsContentOptions = {
     listConnectDevices(): ConnectConnection[];
     forgetConnectDevice(targetId: string): void;
     setConnectRemember(targetId: string, remember: boolean): void;
+    connectDevice(targetId: string): Promise<void>;
+    disconnectDevice(targetId: string): Promise<void>;
+    sendConnectMessage(targetId: string, text: string): Promise<void>;
+    subscribeConnectMessages(callback: (message: ConnectMessage) => void): () => void;
     createConnectPairing(): Promise<PairingSession>;
     subscribeConnect(callback: () => void): () => void;
     /** 重新载入桌面界面；不会重启 myde 进程，也不影响 myde-wrap */
@@ -481,8 +492,188 @@ export type SettingsContent = {
     dispose: () => void;
 };
 
+type ConnectChatEntry = {
+    mine: boolean;
+    text: string;
+    time: number;
+};
+
+/** 临时消息只在本机内存里保留，页面卸载后消失。 */
+const connectChats = new Map<string, ConnectChatEntry[]>();
+const connectChatListeners = new Map<string, Set<() => void>>();
+
+function connectDeviceName(device: ConnectConnection) {
+    return device.remoteDeviceName === "unknown" ? device.targetId : device.remoteDeviceName;
+}
+
+function appendConnectChat(targetId: string, entry: ConnectChatEntry) {
+    const list = connectChats.get(targetId) ?? [];
+    list.push(entry);
+    if (list.length > 200) list.splice(0, list.length - 200);
+    connectChats.set(targetId, list);
+    for (const listener of connectChatListeners.get(targetId) ?? []) listener();
+}
+
+function formatConnectChatTime(time: number) {
+    const date = new Date(time);
+    const pad = (value: number) => String(value).padStart(2, "0");
+    return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function openConnectMessageDialog(op: SettingsContentOptions, device: ConnectConnection) {
+    const overlay = view().style({
+        position: "absolute",
+        inset: "0",
+        zIndex: "30",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        pointerEvents: "none",
+    });
+    const card = view("y").style({
+        width: "380px",
+        maxWidth: "calc(100% - 24px)",
+        maxHeight: "calc(100% - 24px)",
+        boxSizing: "border-box",
+        padding: "16px",
+        gap: "8px",
+        borderRadius: "14px",
+        background: "#fafafa",
+        boxShadow: "0 18px 60px #00000044",
+        color: "#111",
+        fontFamily: "sans-serif",
+        pointerEvents: "auto",
+    });
+
+    const messageList = view("y").style({
+        gap: "6px",
+        maxHeight: "320px",
+        minHeight: "120px",
+        overflowY: "auto",
+        boxSizing: "border-box",
+    });
+    const status = txt("").style({ fontSize: "11px", minHeight: "14px", color: "#c33" });
+    const messageInput = dialogField(input("text").attr({ placeholder: "输入临时消息" }));
+    const sendButton = dialogButton("发送", true);
+    const closeButton = dialogButton("关闭");
+
+    let closed = false;
+    const render = () => {
+        messageList.clear();
+        const messages = connectChats.get(device.targetId) ?? [];
+        if (messages.length === 0) {
+            messageList.add(
+                txt("还没有消息。临时消息不会被保存，断开连接后丢失。").style({
+                    fontSize: "12px",
+                    opacity: "0.5",
+                    lineHeight: "1.5",
+                }),
+            );
+        }
+        for (const message of messages) {
+            const row = view("x").style({
+                justifyContent: message.mine ? "flex-end" : "flex-start",
+            });
+            row.add(
+                view("y")
+                    .style({
+                        maxWidth: "78%",
+                        padding: "6px 9px",
+                        gap: "2px",
+                        borderRadius: "10px",
+                        background: message.mine ? "#00aaff" : "#ffffff",
+                        color: message.mine ? "#fff" : "#111",
+                        fontSize: "13px",
+                        lineHeight: "1.4",
+                        overflowWrap: "anywhere",
+                        boxShadow: message.mine ? "none" : "0 1px 2px #00000014",
+                    })
+                    .add([
+                        txt(message.text),
+                        txt(formatConnectChatTime(message.time)).style({
+                            fontSize: "10px",
+                            opacity: "0.6",
+                            alignSelf: "flex-end",
+                        }),
+                    ]),
+            );
+            messageList.add(row);
+        }
+        messageList.el.scrollTop = messageList.el.scrollHeight;
+    };
+
+    const listener = () => render();
+    const listeners = connectChatListeners.get(device.targetId) ?? new Set<() => void>();
+    listeners.add(listener);
+    connectChatListeners.set(device.targetId, listeners);
+
+    function close() {
+        if (closed) return;
+        closed = true;
+        listeners.delete(listener);
+        if (listeners.size === 0) connectChatListeners.delete(device.targetId);
+        window.removeEventListener("pointerdown", onOutside, true);
+        overlay.remove();
+    }
+    function onOutside(e: PointerEvent) {
+        if (!card.el.contains(e.target as Node)) close();
+    }
+    window.addEventListener("pointerdown", onOutside, true);
+
+    const send = async () => {
+        const text = messageInput.gv.trim();
+        if (!text) return;
+        sendButton.attr({ disabled: true });
+        status.sv("");
+        try {
+            await op.sendConnectMessage(device.targetId, text);
+            messageInput.sv("");
+            appendConnectChat(device.targetId, { mine: true, text, time: Date.now() });
+        } catch (error) {
+            status.sv(error instanceof Error ? error.message : String(error));
+        } finally {
+            sendButton.attr({ disabled: false });
+        }
+    };
+    sendButton.on("click", () => void send());
+    messageInput.on("keydown", (event) => {
+        if (event.isComposing || event.key !== "Enter") return;
+        event.preventDefault();
+        void send();
+    });
+    closeButton.on("click", close);
+
+    render();
+    card.add([
+        txt(`与 ${connectDeviceName(device)} 对话`).style({
+            ...gTextStyle.title,
+            fontSize: "17px",
+            color: gTextStyle.color.primary,
+        }),
+        txt("临时消息只在本机内存里保留，不会写入聊天记录。").style({
+            fontSize: "11px",
+            opacity: "0.6",
+        }),
+        messageList,
+        view("x").style({ gap: "6px", alignItems: "center" }).add([messageInput, sendButton]),
+        status,
+        view("x").style({ justifyContent: "flex-end" }).add(closeButton),
+    ]);
+    overlay.add(card).addInto(op.modalHost);
+    messageInput.el.focus();
+}
+
 export function createSettingsContent(op: SettingsContentOptions): SettingsContent {
     let sectionCleanup: (() => void) | undefined;
+    const connectMessageCleanup = op.connectAvailable
+        ? op.subscribeConnectMessages((message) => {
+              appendConnectChat(message.from, {
+                  mine: false,
+                  text: message.text,
+                  time: message.time,
+              });
+          })
+        : undefined;
     const sections: Section[] = [
         {
             id: "appearance",
@@ -878,12 +1069,58 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                     }
                     const devices = op.listConnectDevices();
                     if (devices.length === 0) {
-                        list.add(txt("还没有记忆设备。").style({ opacity: "0.6" }));
+                        list.add(txt("还没有设备。").style({ opacity: "0.6" }));
                         return;
                     }
+                    const actionButton = (label: string) =>
+                        button(txt(label)).style({
+                            padding: "4px 9px",
+                            borderRadius: "7px",
+                            border: "1px solid #00000020",
+                            background: "#fff",
+                            cursor: "pointer",
+                            fontSize: "11px",
+                            flexShrink: "0",
+                        });
                     for (const device of devices) {
-                        const name = device.remoteDeviceName === "unknown" ? device.targetId : device.remoteDeviceName;
-                        const status = device.connected ? "已连接" : device.remembered ? "已记忆" : "临时";
+                        const name = connectDeviceName(device);
+                        const statusText = device.connected ? "已连接" : device.remembered ? "已记忆" : "临时";
+                        const statusDot = view().style({
+                            width: "7px",
+                            height: "7px",
+                            borderRadius: "50%",
+                            flexShrink: "0",
+                            background: device.connected ? "#22c55e" : "#9ca3af",
+                        });
+                        const actions = view("x").style({ gap: "6px", flexShrink: "0", alignItems: "center" });
+
+                        if (device.connected) {
+                            actions.add(actionButton("消息").on("click", () => openConnectMessageDialog(op, device)));
+                        }
+
+                        const toggleButton = actionButton(device.connected ? "断开" : "连接");
+                        if (!device.connected && !op.getConnectEnabled()) toggleButton.attr({ disabled: true });
+                        toggleButton.on("click", async () => {
+                            toggleButton.attr({ disabled: true });
+                            try {
+                                if (device.connected) await op.disconnectDevice(device.targetId);
+                                else await op.connectDevice(device.targetId);
+                            } catch (error) {
+                                console.warn("connect: toggle device failed", device.targetId, error);
+                            } finally {
+                                toggleButton.attr({ disabled: false });
+                                renderList();
+                            }
+                        });
+                        actions.add(toggleButton);
+
+                        actions.add(
+                            actionButton(device.remembered ? "忘记" : "移除").on("click", () => {
+                                op.forgetConnectDevice(device.targetId);
+                                renderList();
+                            }),
+                        );
+
                         const row = view("x")
                             .style({
                                 alignItems: "center",
@@ -905,21 +1142,10 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                                             overflowWrap: "anywhere",
                                         }),
                                     ]),
-                                txt(status).style({ fontSize: "12px", opacity: "0.7", flexShrink: "0" }),
-                                button(txt("忘记"))
-                                    .style({
-                                        padding: "5px 10px",
-                                        borderRadius: "7px",
-                                        border: "1px solid #00000020",
-                                        background: "#fff",
-                                        cursor: "pointer",
-                                        fontSize: "12px",
-                                        flexShrink: "0",
-                                    })
-                                    .on("click", () => {
-                                        op.forgetConnectDevice(device.targetId);
-                                        renderList();
-                                    }),
+                                view("x")
+                                    .style({ alignItems: "center", gap: "5px", flexShrink: "0" })
+                                    .add([statusDot, txt(statusText).style({ fontSize: "12px", opacity: "0.7" })]),
+                                actions,
                             ]);
                         list.add(row);
                     }
@@ -1088,6 +1314,7 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
         dispose: () => {
             sectionCleanup?.();
             sectionCleanup = undefined;
+            connectMessageCleanup?.();
         },
     };
 }

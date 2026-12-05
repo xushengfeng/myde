@@ -8,6 +8,7 @@ export {
     type FileSink,
     type FileSource,
 } from "./file";
+export { type AppTextMessage, type IncomingTextMessage, MsgProtocol } from "./msg";
 export {
     APP_PROTOCOL_VERSION,
     APP_SERVER_NAME,

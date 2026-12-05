@@ -17,6 +17,8 @@ export interface ClipboardItem {
     seat: string;
     time: number;
     kind: ClipboardItemKind;
+    /** 来自互联设备时记录设备 id；本地复制为空 */
+    origin?: string;
 }
 
 export interface ClipboardAddOptions {
@@ -25,6 +27,8 @@ export interface ClipboardAddOptions {
     time?: number;
     /** 缺省为应用复制 */
     kind?: ClipboardItemKind;
+    /** 来自互联设备时记录设备 id */
+    origin?: string;
 }
 
 export interface ClipboardStation {
@@ -139,6 +143,7 @@ export function initClipboard(server: WaylandServer): ClipboardStation {
             seat: op.seat ?? "seat0",
             time: op.time ?? Date.now(),
             kind: op.kind ?? "clipboard",
+            origin: op.origin,
         };
         items.unshift(item);
         lastId = item.id;

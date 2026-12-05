@@ -53,6 +53,7 @@ import {
     WHEEL_SEQUENCE_DELAY,
     WHEEL_STEP,
 } from "./input_evdev";
+import { createInterconnectBridge, mergeRemoteIds, type SharedListKey } from "./interconnect";
 import { latinVariants } from "./latin";
 import { createPerfLog, type PerfLog } from "./perf_log";
 import { createLidPowerPolicy } from "./policies";
@@ -5734,6 +5735,13 @@ function openSettingsWindow() {
                 listConnectDevices,
                 forgetConnectDevice,
                 setConnectRemember: (targetId, remember) => connect.setRemember(targetId, remember),
+                connectDevice: async (targetId) => {
+                    await ensureConnectInited();
+                    await connect.connect(targetId);
+                },
+                disconnectDevice: (targetId) => connect.disconnect(targetId),
+                sendConnectMessage: (targetId, text) => interconnectBridge.sendMessage(targetId, text),
+                subscribeConnectMessages: (callback) => interconnectBridge.onMessage(callback),
                 createConnectPairing,
                 subscribeConnect,
                 restartDesktop: async () => {
@@ -8325,6 +8333,12 @@ function getConnectEnabled() {
     return connectSetting.nget("enabled") ?? true;
 }
 
+async function ensureConnectInited() {
+    if (connectInited) return;
+    await connect.init();
+    connectInited = true;
+}
+
 // @ts-expect-error
 window.dy = () => dyj电源键.fire();
 
@@ -8379,6 +8393,7 @@ function publishClipboard() {
             time: item.time,
             kind: item.kind,
             size: item.size,
+            origin: item.origin,
         });
         userRegistry.setSetCallback(userRegistry.buildVarId("clipboard.list[].copy", [itemId]), async (value) => {
             if (value) clipboard?.copy(itemId);
@@ -8393,7 +8408,7 @@ function publishClipboard() {
     }
     knownClipboardIds.clear();
     for (const itemId of alive) knownClipboardIds.add(itemId);
-    rawRegistry.setData("clipboard.list", ids);
+    publishList("clipboard.list", ids);
 }
 
 // 客户端开始拖拽 → 自动展开中转站弹窗，作为拖拽落点；结束时收起拖拽态
@@ -9896,6 +9911,12 @@ const userRegistry = new Registry<RegistrySchema>();
 // hub 的权威状态
 const storeRegistry = new Registry<RegistrySchema>();
 
+/** 本地 publisher 发布 list 时保留互联远端 id，避免把远端条目冲掉 */
+function publishList(key: SharedListKey, ids: readonly string[]): void {
+    const current = rawRegistry.peek(key as keyof RegistrySchema & string) as string[] | undefined;
+    rawRegistry.setData(key as keyof RegistrySchema & string, mergeRemoteIds(current, ids) as never);
+}
+
 // 只记录 lid/profile 的 raw 事件，避免 time.second 之类刷满历史
 const hub = createHub({
     raw: rawRegistry,
@@ -9948,7 +9969,6 @@ function updateConnectRegistry() {
     rawRegistry.setData("connect.id", connect.getId());
     const devices = connect
         .getConnections()
-        .filter((device) => device.remembered || device.connected)
         .sort((a, b) => Number(b.connected) - Number(a.connected) || a.targetId.localeCompare(b.targetId));
     const ids: id<"connect.devices[]">[] = [];
     for (const device of devices) {
@@ -10071,10 +10091,7 @@ async function setConnectEnabled(enabled: boolean) {
     rawRegistry.setData("connect.enabled", enabled);
     if (enabled) {
         try {
-            if (!connectInited) {
-                await connect.init();
-                connectInited = true;
-            }
+            await ensureConnectInited();
             for (const device of connect.getSavedConnections()) {
                 void connect.connect(device.targetId).catch((error) => {
                     console.warn("connect: auto connect failed", device.targetId, error);
@@ -10169,32 +10186,46 @@ MSysApi.power
             registry.setData("power.battery", batteryPercentage);
             registry.setData("power.battery.charging", batteryCharging);
             registry.setData("power.battery.present", batteryPath !== undefined);
+            // raw 不再按主电池过滤；只补 primary 标记，UI 决定是否重复显示
+            for (const device of power.getDevices()) {
+                const id = `power.devices.${device.path}` as "power.devices[]";
+                const current = registry.peek(id);
+                if (!current) continue;
+                const primary = device.path === batteryPath;
+                const deviceId = connect.getId();
+                if (current.primary === primary && current.deviceId === deviceId) continue;
+                registry.setData(id, { ...current, primary, deviceId });
+            }
         };
 
         const updateDeviceList = async () => {
             const ids: RegistrySchema["power.devices"] = [];
             for (const device of power.getDevices()) {
-                // 第一条 L2 已经显示这台设备的电量，设备列表不再重复
-                if (device.path === batteryPath) continue;
-                if ((await getDeviceType(device)) === "Unknown") continue;
-                const name = deviceNames.get(device.path);
-                if (!name || name === "Unknown") continue;
                 ids.push(`power.devices.${device.path}` as id<"power.devices[]">);
             }
             if (ids.length === deviceIds.length && ids.every((value, index) => value === deviceIds[index])) return;
             deviceIds = ids;
-            registry.setData("power.devices", ids);
+            publishList("power.devices", ids);
         };
 
         const updateDevice = async (device: powerDevice) => {
             const model = (await device.getModel()).trim();
             const name = model || "Unknown";
             deviceNames.set(device.path, name);
+            const type = await getDeviceType(device);
             const percentage = await device.getPercentage();
             const status = await device.getState();
 
             const id = `power.devices.${device.path}` as "power.devices[]";
-            registry.setData(id, { name, percentage, status });
+            registry.setData(id, {
+                name,
+                percentage,
+                status,
+                type,
+                path: device.path,
+                primary: device.path === batteryPath,
+                deviceId: connect.getId(),
+            });
         };
 
         const watchDevice = (device: powerDevice) => {
@@ -10463,6 +10494,7 @@ MSysApi.blue
 
 type NotificationEntry = NotificationData & { closed: boolean; reason: number; time: number };
 const notifications = new Map<string, NotificationEntry>();
+let deleteNotificationLocal: ((uid: string) => Promise<void>) | undefined;
 
 MSysApi.notification
     .init()
@@ -10471,7 +10503,7 @@ MSysApi.notification
         const notification = MSysApi.notification;
 
         const setList = () => {
-            registry.setData("notification.list", Array.from(notifications.keys()) as id<"notification.list[]">[]);
+            publishList("notification.list", Array.from(notifications.keys()));
         };
 
         const setItem = (entry: NotificationEntry) => {
@@ -10497,6 +10529,16 @@ MSysApi.notification
             setList();
         };
 
+        deleteNotificationLocal = async (key) => {
+            const item = notifications.get(key);
+            if (!item) return;
+            // 活动通知先按“用户关闭”关闭；历史项只从面板移除
+            if (!item.closed) {
+                await notification.close(item.id, 2).catch(() => undefined);
+            }
+            removeNotification(key);
+        };
+
         notification.on("new", (n) => {
             const key = String(n.id);
             const entry: NotificationEntry = { ...n, closed: false, reason: 0, time: Date.now() };
@@ -10504,13 +10546,7 @@ MSysApi.notification
             setList();
             setItem(entry);
             registry.setSetCallback(`notification.list.${key}.delete` as "notification.list[].delete", async () => {
-                const item = notifications.get(key);
-                if (!item) return;
-                // 活动通知先按“用户关闭”关闭；历史项只从面板移除
-                if (!item.closed) {
-                    await notification.close(item.id, 2).catch(() => undefined);
-                }
-                removeNotification(key);
+                await deleteNotificationLocal?.(key);
             });
         });
 
@@ -10535,14 +10571,14 @@ MSysApi.media
         const media = MSysApi.media;
         const registry = rawRegistry;
 
-        registry.setData("media.list", Array.from(mediaControl.keys()) as id<"media.list[]">[]);
+        publishList("media.list", Array.from(mediaControl.keys()));
 
         media.on("new-player", async (p) => {
             const serverName = p.getServerName();
             const oldTimer = mediaTimers.get(serverName);
             if (oldTimer) clearInterval(oldTimer);
             mediaControl.add(serverName);
-            registry.setData("media.list", Array.from(mediaControl.keys()) as id<"media.list[]">[]);
+            publishList("media.list", Array.from(mediaControl.keys()));
             async function setData() {
                 registry.setData(registry.buildVarId("media.list[]", [serverName]), {
                     artist: await p.artist(),
@@ -10597,7 +10633,7 @@ MSysApi.media
             mediaTimers.delete(name);
             mediaControl.delete(name);
             mediaPlaying.delete(name);
-            registry.setData("media.list", Array.from(mediaControl.keys()) as id<"media.list[]">[]);
+            publishList("media.list", Array.from(mediaControl.keys()));
         });
     })
     .catch((e) => console.error("media player init error", e));
@@ -10866,7 +10902,7 @@ MSysApi.brightness
                 brightnessTargets.set(display.id, display.brightness);
                 ids.push(display.id as id<"brightness.displays[]">);
             }
-            rawRegistry.setData("brightness.displays", ids);
+            publishList("brightness.displays", ids);
             console.log("[brightness] ready, displays =", MSysApi.brightness.getDisplays());
         };
 
@@ -10882,6 +10918,72 @@ MSysApi.brightness
         syncDisplays();
     })
     .catch((e) => console.warn("[brightness] init error", e));
+
+const interconnectBridge = createInterconnectBridge({
+    connect,
+    raw: rawRegistry,
+    user: userRegistry,
+    actions: {
+        async notificationDelete(uid) {
+            await deleteNotificationLocal?.(uid);
+        },
+        media(uid, action, value) {
+            const player = MSysApi.media.getPlayers().find((item) => item.getServerName() === uid);
+            if (!player) return;
+            if (action === "play") {
+                if (value) void player.play();
+                else void player.pause();
+            } else if (action === "next") {
+                void player.next();
+            } else if (action === "previous") {
+                void player.previous();
+            } else if (action === "currentTime" && typeof value === "number") {
+                void player.setCurrentTime(value);
+            }
+        },
+        brightness(uid, value) {
+            void MSysApi.brightness.setBrightness(uid, value).catch((error) => {
+                console.warn("[interconnect] set brightness failed", uid, error);
+            });
+        },
+        clipboardRead(uid, mime) {
+            return clipboard?.items.find((item) => item.id === uid)?.bytes.get(mime);
+        },
+        async clipboardApply(mimes, bytes, origin) {
+            if (!clipboard) return undefined;
+            const item = await clipboard.add(mimes, async (mime) => bytes.get(mime) ?? null, {
+                appid: origin.slice(0, 8),
+                kind: "clipboard",
+                origin,
+            });
+            if (!item) return undefined;
+            clipboard.copy(item.id);
+            return item.id;
+        },
+        clipboardCopy(uid) {
+            clipboard?.copy(uid);
+        },
+        clipboardRemove(uid) {
+            clipboard?.remove(uid);
+        },
+        clipboardOrigin(uid) {
+            return clipboard?.items.find((item) => item.id === uid)?.origin;
+        },
+    },
+});
+/** connect 工具注册后填入，用于在没有打开设置窗口时提示临时消息 */
+let showConnectMessageToast: ((from: string, text: string) => void) | undefined;
+const interconnectMessageCleanup = interconnectBridge.onMessage((message) => {
+    showConnectMessageToast?.(message.from, message.text);
+});
+window.addEventListener(
+    "beforeunload",
+    () => {
+        interconnectMessageCleanup();
+        interconnectBridge.dispose();
+    },
+    { once: true },
+);
 
 // UI 对象池
 const uipool = {
@@ -12446,7 +12548,7 @@ tools.registerTool(
         });
 
         // 弹出框显示详情
-        const panel = createPowerPanel(rawRegistry);
+        const panel = createPowerPanel(rawRegistry, { localDeviceId: connect.getId() });
         panel.el.addInto(tipEl);
         onTipVisibleChange(panel.setVisible);
 
@@ -12616,6 +12718,7 @@ tools.registerTool(
                 if (device.connected) {
                     await connect.disconnect(device.id);
                 } else {
+                    await ensureConnectInited();
                     await connect.connect(device.id);
                 }
             },
@@ -12625,6 +12728,14 @@ tools.registerTool(
 
         const notify = (title: string, detail: string) => {
             showToast(uStatusToast({ icon: "connect", title, detail }), { duration: 3200, key: "connect" });
+        };
+        showConnectMessageToast = (from, text) => {
+            const connection = connect.getConnection(from);
+            const name = connection && connection.remoteDeviceName !== "unknown" ? connection.remoteDeviceName : from;
+            showToast(uStatusToast({ icon: "connect", title: `来自 ${name} 的消息`, detail: text }), {
+                duration: 6000,
+                key: "connect-message",
+            });
         };
         watchConnectedItems({
             list: rawRegistry.get("connect.devices"),

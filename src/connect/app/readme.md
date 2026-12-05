@@ -11,6 +11,8 @@ const PROTOCOL_VERSIONS = {
     reg: 1,
     file: 1,
     video: 1,
+    clipboard: 1,
+    msg: 1,
 } as const;
 ```
 
@@ -21,7 +23,7 @@ const PROTOCOL_VERSIONS = {
 ```ts
 {
     serverName: "myde.app",
-    protocol: "reg" | "file" | "video",
+    protocol: "reg" | "file" | "video" | "clipboard" | "msg",
     v: 1,
     type: string,
     data?: unknown,
@@ -33,6 +35,8 @@ const PROTOCOL_VERSIONS = {
 - `reg`：通用 send/request；类似 registry 的状态转发还没接入。
 - `file`：文件 offer、文件流。
 - `video`：视频订阅、control、视频流。
+- `clipboard`：剪贴板字节流；元数据走 reg。
+- `msg`：临时文本消息；只经 connect 转发，不保存、不补发。
 
 ## 基本用法
 
@@ -56,6 +60,17 @@ app.onRequest("reg", "add", (request) => {
 });
 const result = await app.request("peer", "reg", "add", { a: 1, b: 2 });
 ```
+
+## 临时消息
+
+```ts
+await app.msg.send("peer", "你好");
+const off = app.msg.onText((message) => {
+    console.log(message.from, message.text, message.time);
+});
+```
+
+`msg` 只承载一次性文本，不进入 registry、不写磁盘，也不会为断线期间的消息补发。
 
 ## 文件
 

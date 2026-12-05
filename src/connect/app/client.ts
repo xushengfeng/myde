@@ -11,6 +11,7 @@
 
 import { AnyTarget, Connect } from "../connect";
 import { FileProtocol } from "./file";
+import { MsgProtocol } from "./msg";
 import {
     APP_PROTOCOL_VERSION,
     APP_SERVER_NAME,
@@ -67,6 +68,7 @@ const DEFAULT_HELLO_TIMEOUT = 10000;
 export class AppClient {
     readonly file: FileProtocol;
     readonly video: VideoProtocol;
+    readonly msg: MsgProtocol;
     readonly streams: StreamHub;
 
     private readonly myId: string;
@@ -74,6 +76,7 @@ export class AppClient {
     private readonly requestHandlers = new Map<string, RequestHandler>();
     private readonly peers = new Map<string, AppPeer>();
     private readonly pending = new Map<string, PendingRequest>();
+    private readonly peerHandlers = new Set<(targetId: string) => void>();
     private readonly helloWaiters = new Map<string, HelloWaiter>();
     private readonly helloRequests = new Set<string>();
     private readonly cleanups: Array<() => void> = [];
@@ -99,6 +102,7 @@ export class AppClient {
         });
         this.file = new FileProtocol(this);
         this.video = new VideoProtocol(this);
+        this.msg = new MsgProtocol(this);
 
         this.cleanups.push(
             connect.addHandler((args) => {
@@ -181,6 +185,12 @@ export class AppClient {
 
     getPeer(targetId: string): AppPeer | undefined {
         return this.peers.get(targetId);
+    }
+
+    /** 第一次完成 hello 时通知；用于在新节点就绪后补发快照。 */
+    onPeer(handler: (targetId: string) => void): () => void {
+        this.peerHandlers.add(handler);
+        return () => this.peerHandlers.delete(handler);
     }
 
     /** 订阅、拉流前统一检查目标是否支持该协议版本。 */
@@ -292,8 +302,14 @@ export class AppClient {
             reg: Number(hello.versions.reg),
             file: Number(hello.versions.file),
             video: Number(hello.versions.video),
+            clipboard: Number(hello.versions.clipboard),
+            msg: Number(hello.versions.msg),
         };
+        const existed = this.peers.has(targetId);
         this.peers.set(targetId, { versions, capabilities: hello.capabilities });
+        if (!existed) {
+            for (const handler of this.peerHandlers) handler(targetId);
+        }
         const waiter = this.helloWaiters.get(targetId);
         if (waiter && !waiter.settled) {
             waiter.settled = true;
@@ -393,7 +409,7 @@ export class AppClient {
         }
 
         if (json.stream) {
-            if (protocol === "file" || protocol === "video") {
+            if (protocol === "file" || protocol === "video" || protocol === "clipboard") {
                 this.streams.handle(protocol as StreamProtocol, json.stream as StreamFrame, bins, meta);
             }
             return;

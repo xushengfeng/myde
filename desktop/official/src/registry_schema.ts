@@ -22,6 +22,14 @@ export interface RegistrySchema {
             | "Pending charge"
             | "Pending discharge"
             | "Unknown";
+        /** UPower 设备类型；UI 层据此过滤 */
+        type?: string;
+        /** 设备 path；本地唯一定位 */
+        path?: string;
+        /** 是否是本机主电池；UI 层决定是否在设备列表里重复显示 */
+        primary?: boolean;
+        /** 本机设备 id 或互联来源设备 id */
+        deviceId?: string;
     };
     "power.profiles": id<"power.profiles[]">[];
     "power.profiles[]": {
@@ -178,6 +186,8 @@ export interface RegistrySchema {
         time: number;
         kind: "clipboard" | "drag";
         size: number;
+        /** 来自互联设备时记录设备 id */
+        origin?: string;
     };
     /** user 动作 */
     "clipboard.list[].copy": boolean;
