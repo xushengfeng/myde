@@ -276,7 +276,7 @@ export class display extends EventEmitter<Record<string, [DisplayMessage]>> {
             {
                 screen_index: screenIndex,
                 rect,
-                transforms: transform,
+                transform,
             },
             "RenderedToScreen",
         );

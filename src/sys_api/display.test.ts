@@ -47,6 +47,23 @@ describe("display", () => {
         await expect(second).resolves.toEqual(secondScreens);
     });
 
+    it("renderToScreen 使用 wrap 的 transform 字段", async () => {
+        const { instance, sent, receive } = createDisplay();
+
+        const rendered = instance.renderToScreen(0, { x: 0, y: 0, width: 800, height: 600 }, { rotation: 90 });
+        const message = JSON.parse(sent[0].subarray(4).toString("utf8"));
+        expect(message).toMatchObject({
+            type: "RenderToScreen",
+            screen_index: 0,
+            rect: { x: 0, y: 0, width: 800, height: 600 },
+            transform: { rotation: 90 },
+        });
+        expect(message).not.toHaveProperty("transforms");
+
+        receive({ type: "RenderedToScreen", screen_index: 0 });
+        await expect(rendered).resolves.toBeUndefined();
+    });
+
     it("Error 会拒绝所有等待中的请求", async () => {
         const { instance, receive } = createDisplay();
 
