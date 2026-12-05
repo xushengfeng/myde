@@ -20,3 +20,6 @@ minimumReleaseAgeExclude:
 onlyBuiltDependencies:
   - '@biomejs/biome'
   - electron
+
+patchedDependencies:
+  myde-remote-connect@0.0.5: patches/myde-remote-connect@0.0.5.patch

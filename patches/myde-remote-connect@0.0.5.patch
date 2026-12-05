@@ -1,0 +1,233 @@
+diff --git a/dist/peerjs_adapter.js b/dist/peerjs_adapter.js
+index f3e9610fdc21e9ea303da34493ebce3d93b6a91d..0ce8e74e297581d07384eeddb37004757315ee05 100644
+--- a/dist/peerjs_adapter.js
++++ b/dist/peerjs_adapter.js
+@@ -1,5 +1,20 @@
+ import Peer from "peerjs";
+ //#region peerjs_adapter.ts
++function peerErrorMessage(err) {
++	const type = err && err.type;
++	switch (type) {
++		case "peer-unavailable": return "对方不在线或设备 ID 不可达";
++		case "disconnected": return "信令服务器已断开";
++		case "network": return "与信令服务器的连接中断";
++		case "server-error": return "信令服务器错误";
++		case "socket-error": return "信令服务器连接错误";
++		case "socket-closed": return "信令服务器连接已关闭";
++		case "webrtc":
++		case "negotiation-failed": return "WebRTC 连接失败";
++		case "connection-closed": return "连接已关闭";
++		default: return err instanceof Error || err && err.message ? err.message : String(err);
++	}
++}
+ var PeerjsAdapter = class {
+ 	constructor(options, supportNativeEncryption = true) {
+ 		this.options = options;
+@@ -9,6 +24,8 @@ var PeerjsAdapter = class {
+ 		this.messageHandler = null;
+ 		this.closeHandler = null;
+ 		this.errorHandler = null;
++		this.reconnectTimer = null;
++		this.reconnectAttempts = 0;
+ 	}
+ 	get trustIdentity() {
+ 		return false;
+@@ -18,19 +35,24 @@ var PeerjsAdapter = class {
+ 			this.peer = new Peer(myId, { debug: this.options?.debug ?? 0 });
+ 			this.peer.on("open", (id) => {
+ 				console.log(`PeerJS initialized with ID: ${id}`);
++				this.reconnectAttempts = 0;
++				this.clearReconnectTimer();
+ 				resolve();
+ 			});
+ 			this.peer.on("error", (err) => {
+ 				console.error("PeerJS error:", err);
+-				if (this.errorHandler) this.errorHandler(new Error(err.message));
++				if (this.errorHandler) this.errorHandler(new Error(peerErrorMessage(err)));
+ 				reject(err);
+ 			});
+ 			this.peer.on("disconnected", () => {
+-				console.log("PeerJS disconnected");
+-				if (this.closeHandler) this.closeHandler();
++				console.log("PeerJS disconnected, reconnecting");
++				this.scheduleReconnect();
++				if (!this.connection || !this.connection.open) {
++					if (this.closeHandler) this.closeHandler();
++				}
+ 			});
+ 			this.peer.on("connection", (conn) => {
+-				if (this.connection) {
++				if (this.connection && this.connection.open) {
+ 					console.warn("Already have an active connection, rejecting new connection from", conn.peer);
+ 					conn.close();
+ 					return;
+@@ -41,26 +63,69 @@ var PeerjsAdapter = class {
+ 	}
+ 	async connect(id) {
+ 		if (!this.peer) throw new Error("PeerJS not initialized. Call init() first.");
+-		if (this.connection && this.connection.peer === id) return;
++		const peer = this.peer;
++		if (peer.destroyed) throw new Error("PeerJS peer destroyed");
++		if (this.connection && this.connection.peer === id && this.connection.open) return;
++		if (this.connection && this.connection.peer === id && !this.connection.open) this.connection = null;
++		await this.ensureOpen(peer);
+ 		return new Promise((resolve, reject) => {
+-			const peer = this.peer;
+-			if (!peer) {
+-				reject(/* @__PURE__ */ new Error("PeerJS not initialized"));
++			let conn;
++			try {
++				conn = peer.connect(id, {
++					reliable: true,
++					serialization: "binary"
++				});
++			} catch (error) {
++				reject(error);
+ 				return;
+ 			}
+-			const conn = peer.connect(id, {
+-				reliable: true,
+-				serialization: "binary"
+-			});
+-			conn.on("open", () => {
+-				this.setupConnection(conn);
+-				resolve();
+-			});
+-			conn.on("error", (err) => {
++			if (!conn || typeof conn.on !== "function") {
++				reject(/* @__PURE__ */ new Error("PeerJS 无法建立数据连接：信令服务器未连接"));
++				return;
++			}
++			let settled = false;
++			let timer;
++			const finish = (fn) => {
++				if (settled) return;
++				settled = true;
++				if (timer) clearTimeout(timer);
++				if (typeof conn.off === "function") {
++					conn.off("open", onOpen);
++					conn.off("error", onError);
++					conn.off("close", onClose);
++				}
++				if (typeof peer.off === "function") peer.off("error", onPeerError);
++				fn();
++			};
++			const onOpen = () => {
++				finish(() => {
++					this.setupConnection(conn);
++					resolve();
++				});
++			};
++			const onError = (err) => {
+ 				console.error("Connection error:", err);
+-				if (this.errorHandler) this.errorHandler(new Error(String(err)));
+-				reject(err);
+-			});
++				if (this.errorHandler) this.errorHandler(new Error(peerErrorMessage(err)));
++				finish(() => reject(new Error(peerErrorMessage(err))));
++			};
++			const onClose = () => {
++				finish(() => reject(/* @__PURE__ */ new Error("PeerJS 数据连接在打开前关闭")));
++			};
++			const onPeerError = (err) => {
++				const type = err?.type;
++				if (type !== "peer-unavailable" && type !== "disconnected" && type !== "network" && type !== "server-error") return;
++				finish(() => reject(new Error(peerErrorMessage(err))));
++			};
++			timer = setTimeout(() => {
++				try {
++					conn.close();
++				} catch {}
++				finish(() => reject(/* @__PURE__ */ new Error("PeerJS 数据连接超时")));
++			}, 3e4);
++			conn.on("open", onOpen);
++			conn.on("error", onError);
++			conn.on("close", onClose);
++			peer.on("error", onPeerError);
+ 		});
+ 	}
+ 	async send(data) {
+@@ -78,8 +143,9 @@ var PeerjsAdapter = class {
+ 	}
+ 	close() {
+ 		if (this.connection) {
+-			this.connection.close();
++			const connection = this.connection;
+ 			this.connection = null;
++			connection.close();
+ 		}
+ 	}
+ 	onMessage(handler) {
+@@ -91,6 +157,60 @@ var PeerjsAdapter = class {
+ 	onError(handler) {
+ 		this.errorHandler = handler;
+ 	}
++	clearReconnectTimer() {
++		if (this.reconnectTimer) {
++			clearTimeout(this.reconnectTimer);
++			this.reconnectTimer = null;
++		}
++	}
++	scheduleReconnect() {
++		if (!this.peer || this.peer.destroyed || this.reconnectTimer) return;
++		const delay = Math.min(3e4, 1e3 * 2 ** Math.min(this.reconnectAttempts, 4));
++		this.reconnectAttempts += 1;
++		this.reconnectTimer = setTimeout(() => {
++			this.reconnectTimer = null;
++			const peer = this.peer;
++			if (!peer || peer.destroyed || !peer.disconnected) return;
++			try {
++				peer.reconnect();
++			} catch (error) {
++				console.warn("PeerJS reconnect failed:", error);
++				if (peer.disconnected) this.scheduleReconnect();
++			}
++		}, delay);
++	}
++	async ensureOpen(peer, timeout = 15e3) {
++		if (peer.open) return;
++		if (peer.destroyed) throw new Error("PeerJS peer destroyed");
++		await new Promise((resolve, reject) => {
++			let settled = false;
++			let timer;
++			const finish = (fn) => {
++				if (settled) return;
++				settled = true;
++				if (timer) clearTimeout(timer);
++				if (typeof peer.off === "function") {
++					peer.off("open", onOpen);
++					peer.off("error", onError);
++				}
++				fn();
++			};
++			const onOpen = () => finish(resolve);
++			const onError = (err) => finish(() => reject(err));
++			timer = setTimeout(() => finish(() => reject(/* @__PURE__ */ new Error("PeerJS 信令服务器重连超时"))), timeout);
++			peer.on("open", onOpen);
++			peer.on("error", onError);
++			if (peer.disconnected) {
++				this.clearReconnectTimer();
++				try {
++					peer.reconnect();
++				} catch (error) {
++					if (peer.open) finish(resolve);
++					else finish(() => reject(error));
++				}
++			}
++		});
++	}
+ 	setupConnection(conn) {
+ 		this.connection = conn;
+ 		conn.on("data", (data) => {
+@@ -102,8 +222,9 @@ var PeerjsAdapter = class {
+ 		});
+ 		conn.on("close", () => {
+ 			console.log("Connection closed");
+-			this.connection = null;
+-			if (this.closeHandler) this.closeHandler();
++			const current = this.connection === conn;
++			if (current) this.connection = null;
++			if (current && this.closeHandler) this.closeHandler();
+ 		});
+ 		conn.on("error", (err) => {
+ 			console.error("Connection error:", err);

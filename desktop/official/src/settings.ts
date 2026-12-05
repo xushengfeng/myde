@@ -514,7 +514,7 @@ const connectChats = new Map<string, ConnectChatEntry[]>();
 const connectChatListeners = new Map<string, Set<() => void>>();
 
 function connectDeviceName(device: ConnectConnection) {
-    return device.remoteDeviceName === "unknown" ? device.targetId : device.remoteDeviceName;
+    return device.remoteDeviceName === "unknown" ? "未命名设备" : device.remoteDeviceName;
 }
 
 function appendConnectChat(targetId: string, entry: ConnectChatEntry) {
