@@ -75,3 +75,7 @@ await result.waitForPair();
 ```
 
 事件通过 `EventEmitter` 提供：`connection-added`、`connection-removed`、`connection-changed`、`connected`、`disconnected`、`id-changed`、`error`。
+
+## 应用层
+
+connect 之上的应用层封装在 `app/`：协议版本统一、send/request、可靠流、文件和视频接口。见 [`app/readme.md`](app/readme.md)。

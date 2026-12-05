@@ -1,0 +1,160 @@
+# connect 应用层
+
+`src/connect/app` 是 connect 之上的应用层封装。connect 只负责路由和字节；这里定义应用消息、协议版本、可靠流，以及文件和视频接口。
+
+## 协议版本
+
+连接建立后交换一次 `hello`，只统一版本：
+
+```ts
+const PROTOCOL_VERSIONS = {
+    reg: 1,
+    file: 1,
+    video: 1,
+} as const;
+```
+
+版本不一致时该协议直接不可用，不做字段级降级。文件 offset/hash、视频 codec/分辨率/码率等具体参数在订阅时协商。
+
+## 消息信封
+
+```ts
+{
+    serverName: "myde.app",
+    protocol: "reg" | "file" | "video",
+    v: 1,
+    type: string,
+    data?: unknown,
+    stream?: StreamFrame,
+    _?: { messageId, sourceId, path, ... } // connect 路由
+}
+```
+
+- `reg`：通用 send/request；类似 registry 的状态转发还没接入。
+- `file`：文件 offer、文件流。
+- `video`：视频订阅、control、视频流。
+
+## 基本用法
+
+```ts
+import { createAppClient } from "./app";
+
+const app = createAppClient(connect, {
+    capabilities: {
+        videoCodecs: [{ codec: "raw", hardware: false }],
+    },
+});
+
+// send
+await app.send("peer", "reg", "ping", { value: 1 });
+app.on("reg", "ping", (event) => {});
+
+// request / response
+app.onRequest("reg", "add", (request) => {
+    const { a, b } = request.data as { a: number; b: number };
+    return { ok: true, data: a + b };
+});
+const result = await app.request("peer", "reg", "add", { a: 1, b: 2 });
+```
+
+## 文件
+
+源注册 `FileSource`，接收方用 transferId + offset 拉取：
+
+```ts
+appB.file.register({
+    transferId: "file-1",
+    size,
+    read(offset, length) {
+        return readFileChunk(offset, length);
+    },
+});
+
+await appB.file.offer("A", { transferId: "file-1", name: "a.bin", size });
+
+await appA.file.pull(
+    "B",
+    { transferId: "file-1", offset: 0 },
+    {
+        async open(meta) {},
+        async write(offset, chunk) {},
+        async close(meta) {},
+        abort(reason) {},
+    },
+);
+```
+
+- `offset` 是文件位置，用于续传；流的字节 offset 仍从 0 开始。
+- `write` 写盘完成后才 resolve，流层随后 ack。
+- 远端只能拉已经注册/offer 的 `transferId`，不能传任意路径。
+
+## 视频
+
+接收方订阅一次，源按自己的节奏 push：
+
+```ts
+appB.video.onRequest(async (from, options) => {
+    return {
+        accept(options) {
+            return { codec: options.codec, width: 1280, height: 720, fps: 30, bitrate: 2_000_000, epoch: 1 };
+        },
+        start(options, sink) {
+            let stopped = false;
+            void (async () => {
+                for await (const frame of capture(options)) {
+                    if (stopped) return;
+                    if (!sink.writable) continue; // 编码前跳过，不能丢已编码帧
+                    await sink.write(frame);
+                }
+            })();
+            return () => {
+                stopped = true;
+            };
+        },
+        requestKeyframe() {},
+        setQuality(op) {},
+        pause() {},
+        resume() {},
+    } satisfies VideoSource;
+});
+
+const sub = await appA.video.subscribe(
+    "B",
+    { windowId: "w1", codec: "raw", maxFps: 30, maxBitrate: 2_000_000 },
+    {
+        configure(meta) {},
+        async write(frame) {},
+        close() {},
+    },
+);
+
+sub.requestKeyframe();
+sub.setQuality({ maxFps: 15 });
+sub.pause();
+sub.resume();
+sub.close();
+```
+
+- 源用 `sink.writable` / `sink.onDrain` 决定是否继续编码；已编码帧不能丢。
+- `requestKeyframe`、`setQuality`、`pause`、`resume` 是普通 control 消息，不占数据流窗口。
+- `epoch` 变化表示分辨率/编码配置变了，接收方应重建解码器。
+
+## 流层
+
+`StreamHub` 提供可靠有序流：
+
+```
+open -> accept/reject -> data -> ack -> end/cancel
+```
+
+- 每个流有独立 ack 窗口；`write` 在窗口满时等待。
+- 接收方 `onData` 完成后才 ack；async handler 天然形成背压。
+- 只有可靠模式，没有 latest/自动丢帧。
+- 文件/视频共用同一条底层有序通道；peer 级优先级调度还没做。
+
+## 还没做
+
+- `reg` 的 set/remove/batch/ref 状态转发（等 registry 方案确定）。
+- 接入官方桌面/hub。
+- peer 级带宽预算和文件/视频优先级调度。
+- 文件 hash 校验和更完整的断点续传 UI。

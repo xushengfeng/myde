@@ -869,7 +869,13 @@ export class Connect extends EventEmitter<ConnectEvents> {
             this.sendTo({ targetId: [meta.sourceId], json: result.json, bins: result.bins });
         });
     }
-    async sendTo(op: { targetId: TargetId[] | AnyTargetType; json: any; bins?: ArrayBuffer[] }) {
+    async sendTo(op: {
+        targetId: TargetId[] | AnyTargetType;
+        json: any;
+        bins?: ArrayBuffer[];
+        /** 单目标找不到路径时抛错，不回退广播。应用层字节流必须为 true。 */
+        strict?: boolean;
+    }) {
         if (op.targetId.length === 1) {
             const targetId = op.targetId[0];
             const path = this.globalMapHint.findPath(this.myId, targetId) as TargetId[];
@@ -889,6 +895,8 @@ export class Connect extends EventEmitter<ConnectEvents> {
                     targetId: nextHop as PointDeviceId,
                     message: this.build(json, op.bins ?? []),
                 });
+            } else if (op.strict) {
+                throw new Error(`No path to targetId: ${targetId}`);
             } else {
                 console.warn(`No next hop found for targetId: ${targetId}`);
                 await this.sendMessageToAll({ message: this.build(json, op.bins ?? []) });
