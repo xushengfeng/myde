@@ -42,10 +42,22 @@ interface DisplayMessage {
     [key: string]: unknown;
 }
 
+interface PendingRequest {
+    resolve: (value: unknown) => void;
+    reject: (reason: Error) => void;
+    timer?: ReturnType<typeof setTimeout>;
+}
+
 export class display extends EventEmitter<Record<string, [DisplayMessage]>> {
     private socket: USocket | null = null;
-    private pendingRequests: Map<string, { resolve: (value: unknown) => void; reject: (reason: Error) => void }> =
-        new Map();
+    /**
+     * 每个响应类型一条队列。
+     *
+     * wrap 的响应只带 `type`、没有请求 id，同一类型可以同时有多个请求在飞
+     * （例如加载时的 `getScreens` 和屏幕信息同步）。响应在连接上按请求顺序
+     * 返回，所以按类型 FIFO 对应即可，不能用单个槽位互相覆盖。
+     */
+    private pendingRequests = new Map<string, PendingRequest[]>();
     private buffer: ArrayBuffer = new ArrayBuffer(0);
     private type: "desktop" | "window" = "window";
     private features = new Set<string>();
@@ -159,17 +171,22 @@ export class display extends EventEmitter<Record<string, [DisplayMessage]>> {
         }
 
         if (type === "Error") {
-            // Reject all pending requests on error
-            for (const [id, pending] of this.pendingRequests) {
-                this.pendingRequests.delete(id);
-                pending.reject(new Error(data.message as string));
+            // Error 不带请求 id，无法对应到具体请求，只能全部拒绝
+            const error = new Error(data.message as string);
+            for (const list of this.pendingRequests.values()) {
+                for (const pending of list) {
+                    if (pending.timer !== undefined) clearTimeout(pending.timer);
+                    pending.reject(error);
+                }
             }
+            this.pendingRequests.clear();
         } else {
-            // Resolve the pending request registered under this response type
-            // (see sendWithResponse: pendingRequests is keyed by responseType).
-            const pending = this.pendingRequests.get(type);
+            // 同类型响应按请求顺序返回（见 sendWithResponse），取队列最前面的请求
+            const list = this.pendingRequests.get(type);
+            const pending = list?.shift();
+            if (list && list.length === 0) this.pendingRequests.delete(type);
             if (pending) {
-                this.pendingRequests.delete(type);
+                if (pending.timer !== undefined) clearTimeout(pending.timer);
                 if (type === "Screens") {
                     pending.resolve(data.screens as Screen[]);
                 } else if (type === "InputState") {
@@ -215,32 +232,29 @@ export class display extends EventEmitter<Record<string, [DisplayMessage]>> {
 
     private sendWithResponse(type: string, data: object, responseType: string): Promise<unknown> {
         return new Promise((resolve, reject) => {
-            const pending = {
-                resolve: (value: unknown) => {
-                    clearTimeout(timer);
-                    resolve(value);
-                },
-                reject: (reason: Error) => {
-                    clearTimeout(timer);
-                    reject(reason);
-                },
-            };
-            this.pendingRequests.set(responseType, pending);
-
-            // Timeout after 5 seconds
-            const timer = setTimeout(() => {
-                // Only reject if this request is still the pending one
-                if (this.pendingRequests.get(responseType) === pending) {
-                    this.pendingRequests.delete(responseType);
-                    pending.reject(new Error(`Request timeout: ${type}`));
-                }
+            const pending: PendingRequest = { resolve, reject };
+            pending.timer = setTimeout(() => {
+                const list = this.pendingRequests.get(responseType);
+                if (!list) return;
+                const index = list.indexOf(pending);
+                if (index === -1) return;
+                list.splice(index, 1);
+                if (list.length === 0) this.pendingRequests.delete(responseType);
+                reject(new Error(`Request timeout: ${type}`));
             }, 5000);
+
+            const list = this.pendingRequests.get(responseType) ?? [];
+            list.push(pending);
+            this.pendingRequests.set(responseType, list);
 
             try {
                 this.send({ type, ...data });
             } catch (error) {
-                this.pendingRequests.delete(responseType);
-                pending.reject(error instanceof Error ? error : new Error(String(error)));
+                const index = list.indexOf(pending);
+                if (index !== -1) list.splice(index, 1);
+                if (list.length === 0) this.pendingRequests.delete(responseType);
+                if (pending.timer !== undefined) clearTimeout(pending.timer);
+                reject(error instanceof Error ? error : new Error(String(error)));
             }
         });
     }
