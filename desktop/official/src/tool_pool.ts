@@ -94,8 +94,13 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
                         .get()
                         .catch(() => undefined);
                     if (!value) continue;
-                    if (value.type && value.type !== "Battery" && value.type !== "Ups") continue;
-                    if (!value.name || value.name === "Unknown") continue;
+                    if (value.type === "Line Power") continue;
+                    const typeUnknown = !value.type || value.type === "Unknown";
+                    const nameUnknown = !value.name || value.name === "Unknown" || value.name === "未知设备";
+                    if (typeUnknown && nameUnknown) {
+                        const looksLikeBattery = value.percentage > 0 || (value.status && value.status !== "Unknown");
+                        if (!looksLikeBattery) continue;
+                    }
                     if (value.primary && (!op?.localDeviceId || value.deviceId === op.localDeviceId)) continue;
                     visible.push(id);
                 }

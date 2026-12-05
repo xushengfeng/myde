@@ -1085,8 +1085,17 @@ export class ConnectMap {
     // todo 防止拥挤
 }
 
+function stringifyJson(json: unknown): string {
+    // JSON.rawJSON 让 bigint 以 JSON 数字写出；没有该 API 时退化为字符串，至少不中断广播
+    const rawJSON = (JSON as unknown as { rawJSON?: (text: string) => unknown }).rawJSON;
+    return JSON.stringify(json, (_key, value) => {
+        if (typeof value !== "bigint") return value;
+        return rawJSON ? rawJSON(value.toString()) : value.toString();
+    });
+}
+
 export function buildMessage(json: any, bins?: ArrayBuffer[]): ArrayBuffer {
-    const jsonStr = JSON.stringify(json);
+    const jsonStr = stringifyJson(json);
     const jsonBytes = textEncoder.encode(jsonStr);
     const bin = [jsonBytes, ...(bins ?? [])];
     const totalLength = bin.reduce((sum, b) => sum + b.byteLength + 4, 0);

@@ -9983,7 +9983,7 @@ const storeRegistry = new Registry<RegistrySchema>();
 /** 本地 publisher 发布 list 时保留互联远端 id，避免把远端条目冲掉 */
 function publishList(key: SharedListKey, ids: readonly string[]): void {
     const current = rawRegistry.peek(key as keyof RegistrySchema & string) as string[] | undefined;
-    rawRegistry.setData(key as keyof RegistrySchema & string, mergeRemoteIds(current, ids) as never);
+    rawRegistry.setData(key as keyof RegistrySchema & string, mergeRemoteIds(current, ids, key) as never);
 }
 
 // 只记录 lid/profile 的 raw 事件，避免 time.second 之类刷满历史
@@ -10292,12 +10292,12 @@ MSysApi.power
             let batteryCharging = false;
             let selectedPath: string | undefined;
             for (const device of power.getDevices()) {
-                const type = await getDeviceType(device);
+                const type = await getDeviceType(device).catch(() => "Unknown");
                 if (type !== "Battery" && type !== "Ups") continue;
-                if (!(await device.getPowerSupply())) continue;
+                if (!(await device.getPowerSupply().catch(() => false))) continue;
                 selectedPath = device.path;
-                batteryPercentage = await device.getPercentage();
-                batteryCharging = await device.isCharging();
+                batteryPercentage = await device.getPercentage().catch(() => 0);
+                batteryCharging = await device.isCharging().catch(() => false);
                 break;
             }
             batteryPath = selectedPath;
@@ -10327,12 +10327,15 @@ MSysApi.power
         };
 
         const updateDevice = async (device: powerDevice) => {
-            const model = (await device.getModel()).trim();
-            const name = model || "Unknown";
+            const type = await getDeviceType(device).catch(() => "Unknown");
+            const model = await device
+                .getModel()
+                .catch(() => "")
+                .then((value) => value.trim());
+            const name = model || (type !== "Unknown" ? type : "未知设备");
             deviceNames.set(device.path, name);
-            const type = await getDeviceType(device);
-            const percentage = await device.getPercentage();
-            const status = await device.getState();
+            const percentage = await device.getPercentage().catch(() => 0);
+            const status = await device.getState().catch(() => "Unknown" as const);
 
             const id = `power.devices.${device.path}` as "power.devices[]";
             registry.setData(id, {
@@ -12589,9 +12592,15 @@ tools.registerTool(
 
         const media = mMedia({
             map: async (k) => {
+                const playKey = rawRegistry.buildVarId("media.list[].play", [k]);
+                const play = rawRegistry.get(playKey);
                 return {
                     data: rawRegistry.get(rawRegistry.buildVarId("media.list[]", [k])),
-                    play: rawRegistry.get(rawRegistry.buildVarId("media.list[].play", [k])),
+                    play: {
+                        ...play,
+                        // 点击时再取 registry set，远端动作回调晚注册也能生效
+                        set: (value: boolean) => rawRegistry.get(playKey).set?.(value) ?? Promise.resolve(),
+                    },
                     currentTime: rawRegistry.get(rawRegistry.buildVarId("media.list[].currentTime", [k])),
                     next: () => rawRegistry.get(rawRegistry.buildVarId("media.list[].next", [k])).set?.(true),
                     previous: () => rawRegistry.get(rawRegistry.buildVarId("media.list[].previous", [k])).set?.(true),

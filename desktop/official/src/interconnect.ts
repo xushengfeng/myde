@@ -54,10 +54,28 @@ export function parseRemoteId(id: string): { deviceId: string; uid: string } | u
 }
 
 /** 本地 publisher 用：保留当前 list 里的远端 id，避免把远端条目冲掉。 */
-export function mergeRemoteIds<T extends string>(current: readonly T[] | undefined, localIds: readonly T[]): T[] {
-    const remote = (current ?? []).filter((id) => isRemoteId(id));
+export function mergeRemoteIds<T extends string>(
+    current: readonly T[] | undefined,
+    localIds: readonly T[],
+    list?: SharedListKey,
+): T[] {
+    const remote = (current ?? []).filter((id) => (list ? isRemoteListEntry(list, id) : isRemoteId(id)));
     const localSet = new Set(localIds);
     return [...localIds, ...remote.filter((id) => !localSet.has(id))];
+}
+
+/** power.devices 的 list 项是完整 item key，其它 list 是裸 uid。 */
+export function isRemoteListEntry(list: SharedListKey, entry: string): boolean {
+    if (isRemoteId(entry)) return true;
+    if (list === "power.devices") {
+        const prefix = `${list}.`;
+        return entry.startsWith(prefix) && isRemoteId(entry.slice(prefix.length));
+    }
+    return false;
+}
+
+export function remoteListEntry(list: SharedListKey, id: string): string {
+    return list === "power.devices" ? `${list}.${id}` : id;
 }
 
 export interface InterconnectActions {
@@ -143,7 +161,7 @@ export class InterconnectBridge {
         this.app = createAppClient(op.connect);
         for (const list of SHARED_LISTS) {
             const current = this.peekList(list);
-            this.shadow.set(list, new Set(current));
+            this.shadow.set(list, new Set(current.map((entry) => this.listUid(list, entry))));
         }
 
         this.cleanups.push(
@@ -182,7 +200,17 @@ export class InterconnectBridge {
 
     /** 本地 publisher 用：保留远端 id。 */
     merge(key: SharedListKey, localIds: string[]): string[] {
-        return mergeRemoteIds(this.peekList(key), localIds);
+        return mergeRemoteIds(this.peekList(key), localIds, key);
+    }
+
+    /** list 项统一成 uid；power.devices 的项本身是完整 item key。 */
+    private listUid(list: SharedListKey, entry: string): string {
+        const prefix = `${list}.`;
+        return list === "power.devices" && entry.startsWith(prefix) ? entry.slice(prefix.length) : entry;
+    }
+
+    private listEntry(list: SharedListKey, uid: string): string {
+        return remoteListEntry(list, uid);
     }
 
     /** 发送一条临时文本消息；不写 registry，也不持久化。 */
@@ -221,7 +249,7 @@ export class InterconnectBridge {
             await this.app.ensurePeer(targetId);
             if (!this.app.supports(targetId, "reg")) return;
             for (const list of SHARED_LISTS) {
-                const ids = this.peekList(list);
+                const ids = this.peekList(list).map((entry) => this.listUid(list, entry));
                 const snapshotIds =
                     list === "clipboard.list"
                         ? ids.filter((uid) => !isRemoteId(uid) && !this.isSuppressedLocal(list, uid)).slice(0, 1)
@@ -264,7 +292,9 @@ export class InterconnectBridge {
     }
 
     private onListChange(list: SharedListKey, value: unknown): void {
-        const next = new Set(Array.isArray(value) ? (value as string[]) : []);
+        const next = new Set(
+            (Array.isArray(value) ? (value as string[]) : []).map((entry) => this.listUid(list, entry)),
+        );
         const prev = this.shadow.get(list) ?? new Set<string>();
         this.shadow.set(list, next);
 
@@ -334,6 +364,7 @@ export class InterconnectBridge {
             if (!uid) return undefined;
             if (list === "notification.list" && uid.endsWith(".delete")) return undefined;
             if (list === "clipboard.list" && (uid.endsWith(".copy") || uid.endsWith(".delete"))) return undefined;
+            if (list === "brightness.displays" && uid.endsWith(".brightness")) return undefined;
             if (
                 list === "media.list" &&
                 (uid.endsWith(".play") ||
@@ -360,9 +391,10 @@ export class InterconnectBridge {
                 if (uid && !isRemoteId(uid)) return { list: "media.list", uid, delay: 1000, field: "time" };
             }
         }
-        const brightnessPrefix = "brightness.displays[].brightness.";
-        if (key.startsWith(brightnessPrefix)) {
-            const uid = key.slice(brightnessPrefix.length);
+        const brightnessPrefix = "brightness.displays.";
+        const brightnessSuffix = ".brightness";
+        if (key.startsWith(brightnessPrefix) && key.endsWith(brightnessSuffix)) {
+            const uid = key.slice(brightnessPrefix.length, -brightnessSuffix.length);
             if (uid && !isRemoteId(uid)) return { list: "brightness.displays", uid, delay: 100, field: "brightness" };
         }
         return undefined;
@@ -381,7 +413,7 @@ export class InterconnectBridge {
         if (list === "brightness.displays") {
             return {
                 ...valueObject(value),
-                brightness: this.peekRaw(`brightness.displays[].brightness.${uid}`),
+                brightness: this.peekRaw(`brightness.displays.${uid}.brightness`),
             };
         }
         return value;
@@ -466,6 +498,8 @@ export class InterconnectBridge {
     }
 
     private applyRemoteAdd(list: SharedListKey, id: string, value: unknown): void {
+        // 先注册动作，再写 item/list：UI 在 list 更新时就会取绑定，晚注册会拿到 set: undefined
+        this.registerActions(list, id);
         const key = `${list}.${id}`;
         this.apply(() => {
             if (!sameValue(this.peekRaw(key), value)) this.setRaw(key, value);
@@ -473,7 +507,6 @@ export class InterconnectBridge {
             this.ensureMember(list, id);
         });
         this.shadow.get(list)?.add(id);
-        this.registerActions(list, id);
     }
 
     private applyRemoteUpdate(list: SharedListKey, id: string, value: unknown): void {
@@ -481,11 +514,11 @@ export class InterconnectBridge {
             this.applyRemoteAdd(list, id, value);
             return;
         }
+        this.registerActions(list, id);
         this.apply(() => {
             if (!sameValue(this.peekRaw(`${list}.${id}`), value)) this.setRaw(`${list}.${id}`, value);
             this.setCompanions(list, id, value);
         });
-        this.registerActions(list, id);
     }
 
     private applyRemoteRemove(list: SharedListKey, id: string): void {
@@ -497,7 +530,8 @@ export class InterconnectBridge {
             }
         }
         this.apply(() => {
-            const current = this.peekList(list).filter((item) => item !== id);
+            const entry = this.listEntry(list, id);
+            const current = this.peekList(list).filter((item) => item !== id && item !== entry);
             this.setRaw(list, current);
             this.deleteRaw(`${list}.${id}`);
             this.deleteCompanions(list, id);
@@ -538,9 +572,10 @@ export class InterconnectBridge {
     }
 
     private ensureMember(list: SharedListKey, id: string): void {
+        const entry = this.listEntry(list, id);
         const current = this.peekList(list);
-        if (current.includes(id)) return;
-        this.setRaw(list, [...current, id]);
+        if (current.includes(entry)) return;
+        this.setRaw(list, [...current, entry]);
     }
 
     private setCompanions(list: SharedListKey, id: string, value: unknown): void {
@@ -552,7 +587,7 @@ export class InterconnectBridge {
         if (list === "brightness.displays") {
             const data = valueObject(value);
             if ("brightness" in data) {
-                this.setRaw(`brightness.displays[].brightness.${id}`, data.brightness);
+                this.setRaw(`brightness.displays.${id}.brightness`, data.brightness);
             }
         }
     }
@@ -563,7 +598,7 @@ export class InterconnectBridge {
             this.deleteRaw(`media.list.${id}.currentTime`);
         }
         if (list === "brightness.displays") {
-            this.deleteRaw(`brightness.displays[].brightness.${id}`);
+            this.deleteRaw(`brightness.displays.${id}.brightness`);
         }
     }
 
