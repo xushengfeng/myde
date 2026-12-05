@@ -1,14 +1,15 @@
 /**
- * 互联桥：把 registry 的变化 diff 成 add/remove/update，再通过 connect 应用层发送。
+ * 互联桥：raw（本地观测）→ hub（diff、广播、远端应用）→ user（UI 统一读取）。
  *
- * 这一版先做 diff，不引入 registry collection API：
- * - 本地 list 仍是派生视图，local publisher 用 mergeRemoteIds 保留远端 id；
- * - 远端条目 id 形如 `remote:<deviceId>/<uid>`；
- * - 字节类数据（剪贴板）仍走 stream，不进 registry。
+ * 本地 publisher 只写 raw，远端条目只写 user：
+ * - raw 里永远没有 `remote:` 条目；
+ * - user 的同步列表是「本地列表 + 远端条目」的合并结果；
+ * - 每个 collection 的 id 约定集中在 adapter 里，桥不再判断具体列表。
  */
 
 import { type AppClient, createAppClient, type StreamRequest } from "../../../src/connect/app";
 import { AnyTarget, type Connect } from "../../../src/connect/connect";
+import type { Hub } from "./hub";
 import type { Registry } from "./registry";
 import type { RegistrySchema } from "./registry_schema";
 
@@ -29,6 +30,9 @@ export const SHARED_LISTS: SharedListKey[] = [
 
 const REMOTE_PREFIX = "remote:";
 const CLIPBOARD_CHUNK = 256 * 1024;
+
+const SHARED_KEY = /^raw\.(notification\.list|media\.list|clipboard\.list|brightness\.displays|power\.devices)(\..*)?$/;
+const USER_WRITE = /^user\./;
 
 export function isRemoteId(id: string): boolean {
     return id.startsWith(REMOTE_PREFIX);
@@ -53,30 +57,107 @@ export function parseRemoteId(id: string): { deviceId: string; uid: string } | u
     }
 }
 
-/** 本地 publisher 用：保留当前 list 里的远端 id，避免把远端条目冲掉。 */
-export function mergeRemoteIds<T extends string>(
-    current: readonly T[] | undefined,
-    localIds: readonly T[],
-    list?: SharedListKey,
-): T[] {
-    const remote = (current ?? []).filter((id) => (list ? isRemoteListEntry(list, id) : isRemoteId(id)));
-    const localSet = new Set(localIds);
-    return [...localIds, ...remote.filter((id) => !localSet.has(id))];
-}
-
-/** power.devices 的 list 项是完整 item key，其它 list 是裸 uid。 */
-export function isRemoteListEntry(list: SharedListKey, entry: string): boolean {
-    if (isRemoteId(entry)) return true;
-    if (list === "power.devices") {
-        const prefix = `${list}.`;
-        return entry.startsWith(prefix) && isRemoteId(entry.slice(prefix.length));
-    }
-    return false;
-}
-
+/** 远端 id 在 user 列表里可能是完整 item key（power.devices），由 adapter 决定。 */
 export function remoteListEntry(list: SharedListKey, id: string): string {
     return list === "power.devices" ? `${list}.${id}` : id;
 }
+
+export interface CollectionCompanion {
+    field: string;
+    /** item key 后缀，如 `.play` */
+    suffix: string;
+    delay: number;
+}
+
+export interface CollectionAdapter {
+    key: SharedListKey;
+    /** 本地 list 项 → uid */
+    uidOf(entry: string): string;
+    /** 本地 uid → list 项 */
+    entryOf(uid: string): string;
+    /** uid → item key */
+    itemKey(uid: string): string;
+    /** item key → uid；不是本 collection item 时返回 undefined */
+    matchItem(key: string): string | undefined;
+    /** companion key → uid 和延迟；不是 companion 时返回 undefined */
+    matchCompanion(key: string): { uid: string; field: string; delay: number } | undefined;
+    /** 随 item 一起同步的伴随键 */
+    companions: CollectionCompanion[];
+    /** 排名/时间字段 */
+    order(value: unknown): number | undefined;
+}
+
+function createAdapter(config: {
+    key: SharedListKey;
+    /** power.devices 的 list 项是完整 item key */
+    fullEntry?: boolean;
+    companions?: CollectionCompanion[];
+    /** 只用于动作、不随 item 同步的后缀 */
+    actions?: string[];
+}): CollectionAdapter {
+    const prefix = `${config.key}.`;
+    const companions = config.companions ?? [];
+    const actionSuffixes = [...(config.actions ?? []), ...companions.map((item) => item.suffix)];
+    const uidOf = (entry: string) => {
+        if (!config.fullEntry) return entry;
+        return entry.startsWith(prefix) ? entry.slice(prefix.length) : entry;
+    };
+    return {
+        key: config.key,
+        uidOf,
+        entryOf: (uid) => (config.fullEntry ? `${prefix}${uid}` : uid),
+        itemKey: (uid) => `${prefix}${uid}`,
+        matchItem(key) {
+            if (!key.startsWith(prefix)) return undefined;
+            const uid = key.slice(prefix.length);
+            if (!uid) return undefined;
+            for (const suffix of actionSuffixes) {
+                if (uid.endsWith(suffix)) return undefined;
+            }
+            return uid;
+        },
+        matchCompanion(key) {
+            for (const companion of companions) {
+                if (!key.startsWith(prefix) || !key.endsWith(companion.suffix)) continue;
+                const uid = key.slice(prefix.length, -companion.suffix.length);
+                if (uid) return { uid, field: companion.field, delay: companion.delay };
+            }
+            return undefined;
+        },
+        companions,
+        order(value) {
+            const time = valueObject(value).time;
+            return typeof time === "number" ? time : undefined;
+        },
+    };
+}
+
+export const ADAPTERS: Record<SharedListKey, CollectionAdapter> = {
+    "notification.list": createAdapter({
+        key: "notification.list",
+        actions: [".delete"],
+    }),
+    "media.list": createAdapter({
+        key: "media.list",
+        companions: [
+            { field: "play", suffix: ".play", delay: 100 },
+            { field: "currentTime", suffix: ".currentTime", delay: 1000 },
+        ],
+        actions: [".next", ".previous"],
+    }),
+    "clipboard.list": createAdapter({
+        key: "clipboard.list",
+        actions: [".copy", ".delete"],
+    }),
+    "brightness.displays": createAdapter({
+        key: "brightness.displays",
+        companions: [{ field: "brightness", suffix: ".brightness", delay: 100 }],
+    }),
+    "power.devices": createAdapter({
+        key: "power.devices",
+        fullEntry: true,
+    }),
+};
 
 export interface InterconnectActions {
     notificationDelete(uid: string): void | Promise<void>;
@@ -100,7 +181,7 @@ type WireOp =
     | { op: "update"; list: SharedListKey; id: string; value: unknown; ts: number }
     | { op: "action"; list: SharedListKey; id: string; action: string; value?: unknown; ts: number };
 
-type CompanionKey = { list: SharedListKey; uid: string; delay: number; field: string };
+type RemoteMeta = { order?: number; seq: number };
 
 function isSharedList(value: unknown): value is SharedListKey {
     return typeof value === "string" && SHARED_LIST_SET.has(value as SharedListKey);
@@ -122,6 +203,11 @@ function sameValue(a: unknown, b: unknown): boolean {
     }
 }
 
+function sameList(a: readonly string[] | undefined, b: readonly string[]): boolean {
+    if (!a || a.length !== b.length) return false;
+    return a.every((value, index) => value === b[index]);
+}
+
 function concat(parts: Uint8Array[]): Uint8Array {
     let size = 0;
     for (const part of parts) size += part.byteLength;
@@ -134,34 +220,63 @@ function concat(parts: Uint8Array[]): Uint8Array {
     return out;
 }
 
+/**
+ * 桥的读写都经过 hub：
+ * - 读 raw（本地观测）；
+ * - 写 user（UI 统一展示）；
+ * - 动作回调仍按 key 注册在 user 上。
+ */
 export class InterconnectBridge {
     private readonly app: AppClient;
     private readonly myId: string;
-    private readonly shadow = new Map<SharedListKey, Set<string>>();
-    private readonly pendingItems = new Map<string, unknown>();
-    private readonly pendingAdds = new Map<string, SharedListKey>();
+    private readonly scope: ReturnType<Hub["scope"]>;
+    private readonly localEntries = new Map<SharedListKey, string[]>();
+    private readonly local = new Map<SharedListKey, Set<string>>();
+    private readonly remote = new Map<SharedListKey, Map<string, RemoteMeta>>();
+    private readonly announced = new Map<SharedListKey, Set<string>>();
     private readonly updateTimers = new Map<string, ReturnType<typeof setTimeout>>();
     private readonly remoteClipboardLocal = new Map<string, string>();
     private readonly materializing = new Map<string, Promise<void>>();
     private readonly synced = new Set<string>();
     private readonly syncing = new Set<string>();
     private readonly cleanups: Array<() => void> = [];
-    private applying = 0;
+    private remoteSeq = 0;
     private disposed = false;
 
     constructor(
         private readonly op: {
             connect: Connect;
-            raw: Registry<RegistrySchema>;
+            hub: Hub;
             user: Registry<RegistrySchema>;
             actions: InterconnectActions;
         },
     ) {
         this.myId = op.connect.getId();
         this.app = createAppClient(op.connect);
-        for (const list of SHARED_LISTS) {
-            const current = this.peekList(list);
-            this.shadow.set(list, new Set(current.map((entry) => this.listUid(list, entry))));
+        this.scope = op.hub.scope("interconnect", {
+            reads: [SHARED_KEY],
+            writes: [USER_WRITE],
+        });
+
+        for (const adapter of SHARED_LISTS.map((key) => ADAPTERS[key])) {
+            this.localEntries.set(adapter.key, []);
+            this.local.set(adapter.key, new Set());
+            this.remote.set(adapter.key, new Map());
+            this.announced.set(adapter.key, new Set());
+            this.seedLocal(adapter);
+        }
+
+        for (const adapter of SHARED_LISTS.map((key) => ADAPTERS[key])) {
+            this.cleanups.push(
+                this.scope.on(`raw.${adapter.key}`, (value) => {
+                    this.onLocalList(adapter, value);
+                }),
+            );
+            this.cleanups.push(
+                this.scope.on(`raw.${adapter.key}.*`, (value, event) => {
+                    this.onLocalKey(adapter, event.key, value);
+                }),
+            );
         }
 
         this.cleanups.push(
@@ -179,11 +294,6 @@ export class InterconnectBridge {
         );
         this.cleanups.push(this.app.streams.onRequest("clipboard", (rq) => this.handleClipboardRequest(rq)));
         this.cleanups.push(
-            op.raw.onAny((key, value) => {
-                this.onRaw(key, value);
-            }),
-        );
-        this.cleanups.push(
             op.connect.on("connected", (targetId) => {
                 void this.syncTo(targetId);
             }),
@@ -196,21 +306,6 @@ export class InterconnectBridge {
         );
 
         for (const targetId of this.targets()) void this.syncTo(targetId);
-    }
-
-    /** 本地 publisher 用：保留远端 id。 */
-    merge(key: SharedListKey, localIds: string[]): string[] {
-        return mergeRemoteIds(this.peekList(key), localIds, key);
-    }
-
-    /** list 项统一成 uid；power.devices 的项本身是完整 item key。 */
-    private listUid(list: SharedListKey, entry: string): string {
-        const prefix = `${list}.`;
-        return list === "power.devices" && entry.startsWith(prefix) ? entry.slice(prefix.length) : entry;
-    }
-
-    private listEntry(list: SharedListKey, uid: string): string {
-        return remoteListEntry(list, uid);
     }
 
     /** 发送一条临时文本消息；不写 registry，也不持久化。 */
@@ -229,6 +324,7 @@ export class InterconnectBridge {
         for (const cleanup of this.cleanups.splice(0)) cleanup();
         for (const timer of this.updateTimers.values()) clearTimeout(timer);
         this.updateTimers.clear();
+        this.scope.dispose();
         this.app.dispose();
     }
 
@@ -242,28 +338,204 @@ export class InterconnectBridge {
         return [...set];
     }
 
+    // ========== 本地 raw → user ==========
+
+    private seedLocal(adapter: CollectionAdapter): void {
+        const entries = this.peekRawList(adapter.key);
+        this.localEntries.set(adapter.key, [...entries]);
+        const uids = new Set(entries.map((entry) => adapter.uidOf(entry)));
+        this.local.set(adapter.key, uids);
+        this.announced.set(adapter.key, new Set(uids));
+        for (const uid of uids) {
+            this.mirrorLocalItem(adapter, uid);
+            this.mirrorLocalCompanions(adapter, uid);
+        }
+        this.refreshUserList(adapter);
+    }
+
+    private onLocalKey(adapter: CollectionAdapter, key: string, value: unknown): void {
+        if (this.disposed) return;
+        const companion = adapter.matchCompanion(key);
+        if (companion) {
+            this.onLocalCompanion(adapter, companion, value);
+            return;
+        }
+        const uid = adapter.matchItem(key);
+        if (uid !== undefined) this.onLocalItem(adapter, uid, value);
+    }
+
+    private onLocalList(adapter: CollectionAdapter, value: unknown): void {
+        if (this.disposed) return;
+        const entries = Array.isArray(value) ? (value as string[]) : [];
+        const next = new Set(entries.map((entry) => adapter.uidOf(entry)));
+        const prev = this.local.get(adapter.key) ?? new Set<string>();
+        const announced = this.announced.get(adapter.key) ?? new Set<string>();
+
+        this.localEntries.set(adapter.key, [...entries]);
+        this.local.set(adapter.key, next);
+
+        for (const uid of next) {
+            if (prev.has(uid)) continue;
+            this.mirrorLocalItem(adapter, uid);
+            this.mirrorLocalCompanions(adapter, uid);
+            const item = this.peekRaw(adapter.itemKey(uid));
+            if (item === undefined) continue;
+            announced.add(uid);
+            this.broadcastAdd(adapter, uid, this.collectItem(adapter, uid, item));
+        }
+
+        for (const uid of prev) {
+            if (next.has(uid)) continue;
+            announced.delete(uid);
+            this.deleteUser(adapter.itemKey(uid));
+            this.deleteUserCompanions(adapter, uid);
+            this.broadcastRemove(adapter, uid);
+        }
+
+        this.refreshUserList(adapter);
+    }
+
+    private onLocalItem(adapter: CollectionAdapter, uid: string, value: unknown): void {
+        if (this.disposed) return;
+        const local = this.local.get(adapter.key) ?? new Set<string>();
+        const announced = this.announced.get(adapter.key) ?? new Set<string>();
+
+        if (value === undefined) {
+            this.deleteUser(adapter.itemKey(uid));
+            this.deleteUserCompanions(adapter, uid);
+            if (!local.has(uid)) return;
+            this.removeLocalUid(adapter, uid);
+            announced.delete(uid);
+            this.broadcastRemove(adapter, uid);
+            return;
+        }
+
+        this.setUserItem(adapter, uid, value);
+        this.mirrorLocalCompanions(adapter, uid);
+        if (!local.has(uid)) return;
+        if (!announced.has(uid)) {
+            announced.add(uid);
+            this.broadcastAdd(adapter, uid, this.collectItem(adapter, uid, value));
+            return;
+        }
+        this.scheduleUpdate(adapter, uid, 50, "meta");
+    }
+
+    private onLocalCompanion(
+        adapter: CollectionAdapter,
+        companion: { uid: string; field: string; delay: number },
+        value: unknown,
+    ): void {
+        if (this.disposed) return;
+        const key = `${adapter.key}.${companion.uid}${this.companionSuffix(adapter, companion.field)}`;
+        if (value === undefined) this.deleteUser(key);
+        else this.setUser(key, value);
+
+        const local = this.local.get(adapter.key) ?? new Set<string>();
+        const announced = this.announced.get(adapter.key) ?? new Set<string>();
+        if (!local.has(companion.uid) || !announced.has(companion.uid)) return;
+        this.scheduleUpdate(adapter, companion.uid, companion.delay, companion.field);
+    }
+
+    private mirrorLocalItem(adapter: CollectionAdapter, uid: string): void {
+        const value = this.peekRaw(adapter.itemKey(uid));
+        if (value !== undefined) this.setUserItem(adapter, uid, value);
+    }
+
+    private mirrorLocalCompanions(adapter: CollectionAdapter, uid: string): void {
+        for (const companion of adapter.companions) {
+            const key = `${adapter.key}.${uid}${companion.suffix}`;
+            const value = this.peekRaw(key);
+            if (value === undefined) {
+                this.deleteUser(key);
+                continue;
+            }
+            this.setUser(key, value);
+        }
+    }
+
+    private removeLocalUid(adapter: CollectionAdapter, uid: string): void {
+        const local = this.local.get(adapter.key);
+        local?.delete(uid);
+        const entries = this.localEntries.get(adapter.key);
+        if (entries) {
+            this.localEntries.set(
+                adapter.key,
+                entries.filter((entry) => adapter.uidOf(entry) !== uid),
+            );
+        }
+        this.refreshUserList(adapter);
+    }
+
+    // ========== user 合并与写入 ==========
+
+    private refreshUserList(adapter: CollectionAdapter): void {
+        const entries = [...(this.localEntries.get(adapter.key) ?? [])];
+        const remote = this.remote.get(adapter.key);
+        if (remote) {
+            const sorted = [...remote.entries()].sort((a, b) => {
+                const orderA = a[1].order ?? Number.NEGATIVE_INFINITY;
+                const orderB = b[1].order ?? Number.NEGATIVE_INFINITY;
+                if (orderA !== orderB) return orderA - orderB;
+                return a[1].seq - b[1].seq;
+            });
+            for (const [id] of sorted) entries.push(remoteListEntry(adapter.key, id));
+        }
+        if (sameList(this.op.user.peek(adapter.key), entries)) return;
+        this.setUser(adapter.key, entries);
+    }
+
+    private setUser(key: string, value: unknown): void {
+        this.scope.set(`user.${key}`, value);
+    }
+
+    private deleteUser(key: string): void {
+        if (!this.op.user.has(key)) return;
+        this.scope.delete(`user.${key}`);
+    }
+
+    private setUserItem(adapter: CollectionAdapter, uid: string, value: unknown): void {
+        const key = adapter.itemKey(uid);
+        if (sameValue(this.op.user.peek(key as keyof RegistrySchema & string), value)) return;
+        this.setUser(key, value);
+    }
+
+    private deleteUserCompanions(adapter: CollectionAdapter, uid: string): void {
+        for (const companion of adapter.companions) {
+            this.deleteUser(`${adapter.key}.${uid}${companion.suffix}`);
+        }
+    }
+
+    private companionSuffix(adapter: CollectionAdapter, field: string): string {
+        return adapter.companions.find((item) => item.field === field)?.suffix ?? `.${field}`;
+    }
+
+    // ========== 远端 → user ==========
+
     private async syncTo(targetId: string): Promise<void> {
         if (this.disposed || this.synced.has(targetId) || this.syncing.has(targetId)) return;
         this.syncing.add(targetId);
         try {
             await this.app.ensurePeer(targetId);
             if (!this.app.supports(targetId, "reg")) return;
-            for (const list of SHARED_LISTS) {
-                const ids = this.peekList(list).map((entry) => this.listUid(list, entry));
-                const snapshotIds =
-                    list === "clipboard.list"
-                        ? ids.filter((uid) => !isRemoteId(uid) && !this.isSuppressedLocal(list, uid)).slice(0, 1)
-                        : ids;
-                for (const uid of snapshotIds) {
-                    if (isRemoteId(uid) || this.isSuppressedLocal(list, uid)) continue;
-                    const value = this.collectItem(list, uid);
+            for (const adapter of SHARED_LISTS.map((key) => ADAPTERS[key])) {
+                const uids = this.peekRawList(adapter.key).map((entry) => adapter.uidOf(entry));
+                const snapshot =
+                    adapter.key === "clipboard.list"
+                        ? uids
+                              .filter((uid) => !isRemoteId(uid) && !this.isSuppressedLocal(adapter.key, uid))
+                              .slice(0, 1)
+                        : uids;
+                for (const uid of snapshot) {
+                    if (isRemoteId(uid) || this.isSuppressedLocal(adapter.key, uid)) continue;
+                    const value = this.collectItem(adapter, uid);
                     if (value === undefined) continue;
                     await this.app.send(targetId, "reg", "collection", {
                         op: "add",
-                        list,
+                        list: adapter.key,
                         id: makeRemoteId(this.myId, uid),
                         value,
-                        order: this.orderOf(value),
+                        order: adapter.order(value),
                         ts: Date.now(),
                     } satisfies WireOp);
                 }
@@ -276,267 +548,80 @@ export class InterconnectBridge {
         }
     }
 
-    private onRaw(key: string, value: unknown): void {
-        if (this.disposed || this.applying > 0) return;
-        if (isSharedList(key)) {
-            this.onListChange(key, value);
-            return;
-        }
-        const item = this.matchItemKey(key);
-        if (item) {
-            this.onItemChange(item.list, item.uid, value);
-            return;
-        }
-        const companion = this.matchCompanionKey(key);
-        if (companion) this.scheduleUpdate(companion.list, companion.uid, companion.delay, companion.field);
-    }
-
-    private onListChange(list: SharedListKey, value: unknown): void {
-        const next = new Set(
-            (Array.isArray(value) ? (value as string[]) : []).map((entry) => this.listUid(list, entry)),
-        );
-        const prev = this.shadow.get(list) ?? new Set<string>();
-        this.shadow.set(list, next);
-
-        for (const uid of next) {
-            if (prev.has(uid) || isRemoteId(uid)) continue;
-            const itemKey = `${list}.${uid}`;
-            if (this.isSuppressedLocal(list, uid)) {
-                this.pendingItems.delete(itemKey);
-                continue;
-            }
-            if (this.pendingItems.has(itemKey) || this.op.raw.has(itemKey)) {
-                const item = this.pendingItems.get(itemKey) ?? this.peekRaw(itemKey);
-                this.pendingItems.delete(itemKey);
-                this.broadcastAdd(list, uid, this.collectItem(list, uid, item));
-            } else {
-                this.pendingAdds.set(itemKey, list);
-            }
-        }
-
-        for (const uid of prev) {
-            if (next.has(uid)) continue;
-            this.pendingAdds.delete(`${list}.${uid}`);
-            this.pendingItems.delete(`${list}.${uid}`);
-            if (list === "clipboard.list") {
-                for (const [remoteId, localId] of this.remoteClipboardLocal) {
-                    if (localId === uid) this.remoteClipboardLocal.delete(remoteId);
-                }
-            }
-            this.apply(() => {
-                this.deleteRaw(`${list}.${uid}`);
-                this.deleteCompanions(list, uid);
-            });
-            this.broadcastRemove(list, uid);
-        }
-    }
-
-    private onItemChange(list: SharedListKey, uid: string, value: unknown): void {
-        if (isRemoteId(uid)) return;
-        const itemKey = `${list}.${uid}`;
-        if (value === undefined) {
-            this.pendingAdds.delete(itemKey);
-            this.pendingItems.delete(itemKey);
-            const shadow = this.shadow.get(list);
-            if (shadow?.has(uid)) {
-                shadow.delete(uid);
-                this.broadcastRemove(list, uid);
-            }
-            return;
-        }
-        if (this.pendingAdds.has(itemKey)) {
-            this.pendingAdds.delete(itemKey);
-            this.broadcastAdd(list, uid, this.collectItem(list, uid, value));
-            return;
-        }
-        if (this.shadow.get(list)?.has(uid)) {
-            this.scheduleUpdate(list, uid, 50, "meta");
-        } else {
-            this.pendingItems.set(itemKey, value);
-        }
-    }
-
-    private matchItemKey(key: string): { list: SharedListKey; uid: string } | undefined {
-        for (const list of SHARED_LISTS) {
-            const prefix = `${list}.`;
-            if (!key.startsWith(prefix)) continue;
-            const uid = key.slice(prefix.length);
-            if (!uid) return undefined;
-            if (list === "notification.list" && uid.endsWith(".delete")) return undefined;
-            if (list === "clipboard.list" && (uid.endsWith(".copy") || uid.endsWith(".delete"))) return undefined;
-            if (list === "brightness.displays" && uid.endsWith(".brightness")) return undefined;
-            if (
-                list === "media.list" &&
-                (uid.endsWith(".play") ||
-                    uid.endsWith(".next") ||
-                    uid.endsWith(".previous") ||
-                    uid.endsWith(".currentTime"))
-            ) {
-                return undefined;
-            }
-            return { list, uid };
-        }
-        return undefined;
-    }
-
-    private matchCompanionKey(key: string): CompanionKey | undefined {
-        const mediaPrefix = "media.list.";
-        if (key.startsWith(mediaPrefix)) {
-            if (key.endsWith(".play")) {
-                const uid = key.slice(mediaPrefix.length, -".play".length);
-                if (uid && !isRemoteId(uid)) return { list: "media.list", uid, delay: 100, field: "play" };
-            }
-            if (key.endsWith(".currentTime")) {
-                const uid = key.slice(mediaPrefix.length, -".currentTime".length);
-                if (uid && !isRemoteId(uid)) return { list: "media.list", uid, delay: 1000, field: "time" };
-            }
-        }
-        const brightnessPrefix = "brightness.displays.";
-        const brightnessSuffix = ".brightness";
-        if (key.startsWith(brightnessPrefix) && key.endsWith(brightnessSuffix)) {
-            const uid = key.slice(brightnessPrefix.length, -brightnessSuffix.length);
-            if (uid && !isRemoteId(uid)) return { list: "brightness.displays", uid, delay: 100, field: "brightness" };
-        }
-        return undefined;
-    }
-
-    private collectItem(list: SharedListKey, uid: string, base?: unknown): unknown {
-        const value = base ?? this.peekRaw(`${list}.${uid}`);
-        if (value === undefined) return undefined;
-        if (list === "media.list") {
-            return {
-                ...valueObject(value),
-                play: this.peekRaw(`media.list.${uid}.play`),
-                currentTime: this.peekRaw(`media.list.${uid}.currentTime`),
-            };
-        }
-        if (list === "brightness.displays") {
-            return {
-                ...valueObject(value),
-                brightness: this.peekRaw(`brightness.displays.${uid}.brightness`),
-            };
-        }
-        return value;
-    }
-
-    private broadcastAdd(list: SharedListKey, uid: string, value: unknown): void {
-        if (value === undefined || this.isSuppressedLocal(list, uid)) return;
-        this.broadcast({
-            op: "add",
-            list,
-            id: makeRemoteId(this.myId, uid),
-            value,
-            order: this.orderOf(value),
-            ts: Date.now(),
-        });
-    }
-
-    private broadcastUpdate(list: SharedListKey, uid: string): void {
-        if (this.isSuppressedLocal(list, uid)) return;
-        const value = this.collectItem(list, uid);
-        if (value === undefined) return;
-        this.broadcast({
-            op: "update",
-            list,
-            id: makeRemoteId(this.myId, uid),
-            value,
-            ts: Date.now(),
-        });
-    }
-
-    private broadcastRemove(list: SharedListKey, uidOrId: string): void {
-        const id = isRemoteId(uidOrId) ? uidOrId : makeRemoteId(this.myId, uidOrId);
-        this.broadcast({ op: "remove", list, id, ts: Date.now() });
-    }
-
-    private broadcast(wire: WireOp): void {
-        if (this.disposed) return;
-        void this.app
-            .send(AnyTarget, "reg", "collection", wire)
-            .catch((error: unknown) => console.warn("[interconnect] broadcast failed", error));
-    }
-
-    private scheduleUpdate(list: SharedListKey, uid: string, delay: number, field: string): void {
-        const key = `${list}:${uid}:${field}`;
-        if (this.updateTimers.has(key)) return;
-        const timer = setTimeout(() => {
-            this.updateTimers.delete(key);
-            if (this.disposed) return;
-            this.broadcastUpdate(list, uid);
-        }, delay);
-        this.updateTimers.set(key, timer);
-    }
-
     private async onWire(wire: WireOp): Promise<void> {
         if (this.disposed || !isSharedList(wire.list)) return;
+        const adapter = ADAPTERS[wire.list];
         const parsed = parseRemoteId(wire.id);
         if (!parsed) return;
 
         if (wire.op === "add") {
             if (parsed.deviceId === this.myId) return;
-            this.applyRemoteAdd(wire.list, wire.id, wire.value);
-            if (wire.list === "clipboard.list") void this.materializeRemoteClipboard(wire.id);
+            this.applyRemoteAdd(adapter, wire.id, wire.value);
+            if (adapter.key === "clipboard.list") void this.materializeRemoteClipboard(wire.id);
             return;
         }
         if (wire.op === "update") {
             if (parsed.deviceId === this.myId) return;
-            this.applyRemoteUpdate(wire.list, wire.id, wire.value);
+            this.applyRemoteUpdate(adapter, wire.id, wire.value);
             return;
         }
         if (wire.op === "remove") {
             if (parsed.deviceId === this.myId) {
-                await this.applyLocalRemove(wire.list, parsed.uid);
+                await this.applyLocalRemove(adapter.key, parsed.uid);
             } else {
-                this.applyRemoteRemove(wire.list, wire.id);
+                this.applyRemoteRemove(adapter, wire.id);
             }
             return;
         }
         if (wire.op === "action") {
             if (parsed.deviceId !== this.myId) return;
-            await this.applyLocalAction(wire.list, parsed.uid, wire.action, wire.value);
+            await this.applyLocalAction(adapter.key, parsed.uid, wire.action, wire.value);
         }
     }
 
-    private applyRemoteAdd(list: SharedListKey, id: string, value: unknown): void {
-        // 先注册动作，再写 item/list：UI 在 list 更新时就会取绑定，晚注册会拿到 set: undefined
-        this.registerActions(list, id);
-        const key = `${list}.${id}`;
-        this.apply(() => {
-            if (!sameValue(this.peekRaw(key), value)) this.setRaw(key, value);
-            this.setCompanions(list, id, value);
-            this.ensureMember(list, id);
-        });
-        this.shadow.get(list)?.add(id);
+    private applyRemoteAdd(adapter: CollectionAdapter, id: string, value: unknown): void {
+        // 先注册动作，再写 item/list：UI 在 list 更新时就会取绑定
+        this.registerActions(adapter, id);
+        this.setUserItem(adapter, id, value);
+        this.setRemoteCompanions(adapter, id, value);
+        const remote = this.remote.get(adapter.key);
+        if (remote) {
+            const previous = remote.get(id);
+            remote.set(id, {
+                order: adapter.order(value) ?? previous?.order,
+                seq: previous?.seq ?? ++this.remoteSeq,
+            });
+        }
+        this.refreshUserList(adapter);
     }
 
-    private applyRemoteUpdate(list: SharedListKey, id: string, value: unknown): void {
-        if (!this.op.raw.has(`${list}.${id}`)) {
-            this.applyRemoteAdd(list, id, value);
+    private applyRemoteUpdate(adapter: CollectionAdapter, id: string, value: unknown): void {
+        if (!this.op.user.has(adapter.itemKey(id))) {
+            this.applyRemoteAdd(adapter, id, value);
             return;
         }
-        this.registerActions(list, id);
-        this.apply(() => {
-            if (!sameValue(this.peekRaw(`${list}.${id}`), value)) this.setRaw(`${list}.${id}`, value);
-            this.setCompanions(list, id, value);
-        });
+        this.registerActions(adapter, id);
+        this.setUserItem(adapter, id, value);
+        this.setRemoteCompanions(adapter, id, value);
+        const meta = this.remote.get(adapter.key)?.get(id);
+        if (meta) {
+            meta.order = adapter.order(value) ?? meta.order;
+        }
+        this.refreshUserList(adapter);
     }
 
-    private applyRemoteRemove(list: SharedListKey, id: string): void {
-        if (list === "clipboard.list") {
+    private applyRemoteRemove(adapter: CollectionAdapter, id: string): void {
+        if (adapter.key === "clipboard.list") {
             const localId = this.remoteClipboardLocal.get(id);
             if (localId) {
                 this.remoteClipboardLocal.delete(id);
                 this.op.actions.clipboardRemove(localId);
             }
         }
-        this.apply(() => {
-            const entry = this.listEntry(list, id);
-            const current = this.peekList(list).filter((item) => item !== id && item !== entry);
-            this.setRaw(list, current);
-            this.deleteRaw(`${list}.${id}`);
-            this.deleteCompanions(list, id);
-        });
-        this.shadow.get(list)?.delete(id);
+        this.remote.get(adapter.key)?.delete(id);
+        this.deleteUser(adapter.itemKey(id));
+        this.deleteUserCompanions(adapter, id);
+        this.refreshUserList(adapter);
     }
 
     private async applyLocalRemove(list: SharedListKey, uid: string): Promise<void> {
@@ -571,46 +656,22 @@ export class InterconnectBridge {
         }
     }
 
-    private ensureMember(list: SharedListKey, id: string): void {
-        const entry = this.listEntry(list, id);
-        const current = this.peekList(list);
-        if (current.includes(entry)) return;
-        this.setRaw(list, [...current, entry]);
-    }
-
-    private setCompanions(list: SharedListKey, id: string, value: unknown): void {
-        if (list === "media.list") {
-            const data = valueObject(value);
-            if ("play" in data) this.setRaw(`media.list.${id}.play`, data.play);
-            if ("currentTime" in data) this.setRaw(`media.list.${id}.currentTime`, data.currentTime);
-        }
-        if (list === "brightness.displays") {
-            const data = valueObject(value);
-            if ("brightness" in data) {
-                this.setRaw(`brightness.displays.${id}.brightness`, data.brightness);
-            }
+    private setRemoteCompanions(adapter: CollectionAdapter, id: string, value: unknown): void {
+        const data = valueObject(value);
+        for (const companion of adapter.companions) {
+            if (!(companion.field in data)) continue;
+            this.setUser(`${adapter.key}.${id}${companion.suffix}`, data[companion.field]);
         }
     }
 
-    private deleteCompanions(list: SharedListKey, id: string): void {
-        if (list === "media.list") {
-            this.deleteRaw(`media.list.${id}.play`);
-            this.deleteRaw(`media.list.${id}.currentTime`);
-        }
-        if (list === "brightness.displays") {
-            this.deleteRaw(`brightness.displays.${id}.brightness`);
-        }
-    }
-
-    private registerActions(list: SharedListKey, id: string): void {
-        const registry = list === "clipboard.list" ? this.op.user : this.op.raw;
+    private registerActions(adapter: CollectionAdapter, id: string): void {
         const send = (action: string, value?: unknown) => {
             const parsed = parseRemoteId(id);
             if (!parsed) return Promise.resolve();
             return this.app
                 .send(parsed.deviceId, "reg", "collection", {
                     op: "action",
-                    list,
+                    list: adapter.key,
                     id,
                     action,
                     value,
@@ -619,31 +680,35 @@ export class InterconnectBridge {
                 .catch((error: unknown) => console.warn("[interconnect] action failed", error));
         };
 
-        if (list === "notification.list") {
-            registry.setSetCallback(`notification.list.${id}.delete` as "notification.list[].delete", () =>
+        if (adapter.key === "notification.list") {
+            this.op.user.setSetCallback(`notification.list.${id}.delete` as "notification.list[].delete", () =>
                 send("delete"),
             );
             return;
         }
-        if (list === "clipboard.list") {
-            registry.setSetCallback(`clipboard.list.${id}.copy` as "clipboard.list[].copy", async () => {
+        if (adapter.key === "clipboard.list") {
+            this.op.user.setSetCallback(`clipboard.list.${id}.copy` as "clipboard.list[].copy", async () => {
                 await this.copyRemoteClipboard(id);
             });
-            registry.setSetCallback(`clipboard.list.${id}.delete` as "clipboard.list[].delete", () => send("delete"));
+            this.op.user.setSetCallback(`clipboard.list.${id}.delete` as "clipboard.list[].delete", () =>
+                send("delete"),
+            );
             return;
         }
-        if (list === "media.list") {
-            registry.setSetCallback(`media.list.${id}.play` as "media.list[].play", (_value) => send("play", _value));
-            registry.setSetCallback(`media.list.${id}.next` as "media.list[].next", () => send("next"));
-            registry.setSetCallback(`media.list.${id}.previous` as "media.list[].previous", () => send("previous"));
-            registry.setSetCallback(`media.list.${id}.currentTime` as "media.list[].currentTime", (value) =>
+        if (adapter.key === "media.list") {
+            this.op.user.setSetCallback(`media.list.${id}.play` as "media.list[].play", (_value) =>
+                send("play", _value),
+            );
+            this.op.user.setSetCallback(`media.list.${id}.next` as "media.list[].next", () => send("next"));
+            this.op.user.setSetCallback(`media.list.${id}.previous` as "media.list[].previous", () => send("previous"));
+            this.op.user.setSetCallback(`media.list.${id}.currentTime` as "media.list[].currentTime", (value) =>
                 send("currentTime", value),
             );
             return;
         }
-        if (list === "brightness.displays") {
-            registry.setSetCallback(
-                this.op.raw.buildVarId("brightness.displays[].brightness", [id]) as "brightness.displays[].brightness",
+        if (adapter.key === "brightness.displays") {
+            this.op.user.setSetCallback(
+                `brightness.displays.${id}.brightness` as "brightness.displays[].brightness",
                 (value) => send("brightness", value),
             );
         }
@@ -667,7 +732,7 @@ export class InterconnectBridge {
         const task = (async () => {
             const parsed = parseRemoteId(id);
             if (!parsed) return;
-            const value = valueObject(this.peekRaw(`clipboard.list.${id}`));
+            const value = valueObject(this.op.user.peek(`clipboard.list.${id}` as "clipboard.list[]"));
             const mimes = Array.isArray(value.mimes) ? value.mimes.filter((mime) => typeof mime === "string") : [];
             if (mimes.length === 0) return;
             try {
@@ -736,42 +801,82 @@ export class InterconnectBridge {
         return list === "clipboard.list" && !!this.op.actions.clipboardOrigin(uid);
     }
 
-    private orderOf(value: unknown): number | undefined {
-        const data = valueObject(value);
-        const time = data.time;
-        return typeof time === "number" ? time : undefined;
-    }
+    // ========== 广播 ==========
 
-    private apply(fn: () => void): void {
-        this.applying += 1;
-        try {
-            fn();
-        } finally {
-            this.applying -= 1;
+    private collectItem(adapter: CollectionAdapter, uid: string, base?: unknown): unknown {
+        const value = base ?? this.peekRaw(adapter.itemKey(uid));
+        if (value === undefined) return undefined;
+        const data = { ...valueObject(value) };
+        for (const companion of adapter.companions) {
+            const field = this.peekRaw(`${adapter.key}.${uid}${companion.suffix}`);
+            if (field !== undefined) data[companion.field] = field;
         }
+        return data;
     }
 
-    private peekList(list: SharedListKey): string[] {
+    private broadcastAdd(adapter: CollectionAdapter, uid: string, value: unknown): void {
+        if (value === undefined || this.isSuppressedLocal(adapter.key, uid)) return;
+        this.broadcast({
+            op: "add",
+            list: adapter.key,
+            id: makeRemoteId(this.myId, uid),
+            value,
+            order: adapter.order(value),
+            ts: Date.now(),
+        });
+    }
+
+    private broadcastUpdate(adapter: CollectionAdapter, uid: string): void {
+        if (this.isSuppressedLocal(adapter.key, uid)) return;
+        const value = this.collectItem(adapter, uid);
+        if (value === undefined) return;
+        this.broadcast({
+            op: "update",
+            list: adapter.key,
+            id: makeRemoteId(this.myId, uid),
+            value,
+            ts: Date.now(),
+        });
+    }
+
+    private broadcastRemove(adapter: CollectionAdapter, uidOrId: string): void {
+        const id = isRemoteId(uidOrId) ? uidOrId : makeRemoteId(this.myId, uidOrId);
+        this.broadcast({ op: "remove", list: adapter.key, id, ts: Date.now() });
+    }
+
+    private broadcast(wire: WireOp): void {
+        if (this.disposed) return;
+        void this.app
+            .send(AnyTarget, "reg", "collection", wire)
+            .catch((error: unknown) => console.warn("[interconnect] broadcast failed", error));
+    }
+
+    private scheduleUpdate(adapter: CollectionAdapter, uid: string, delay: number, field: string): void {
+        const key = `${adapter.key}:${uid}:${field}`;
+        if (this.updateTimers.has(key)) return;
+        const timer = setTimeout(() => {
+            this.updateTimers.delete(key);
+            if (this.disposed) return;
+            this.broadcastUpdate(adapter, uid);
+        }, delay);
+        this.updateTimers.set(key, timer);
+    }
+
+    // ========== 读写辅助 ==========
+
+    private peekRawList(list: SharedListKey): string[] {
         const value = this.peekRaw(list);
         return Array.isArray(value) ? (value as string[]) : [];
     }
 
     private peekRaw(key: string): unknown {
-        return this.op.raw.peek(key as keyof RegistrySchema & string);
-    }
-
-    private setRaw(key: string, value: unknown): void {
-        this.op.raw.setData(key as keyof RegistrySchema & string, value as never);
-    }
-
-    private deleteRaw(key: string): void {
-        this.op.raw.deleteData(key as keyof RegistrySchema & string);
+        return this.op.hub.raw.get(key);
     }
 }
 
 export function createInterconnectBridge(op: {
     connect: Connect;
-    raw: Registry<RegistrySchema>;
+    hub: Hub;
     user: Registry<RegistrySchema>;
     actions: InterconnectActions;
 }): InterconnectBridge {

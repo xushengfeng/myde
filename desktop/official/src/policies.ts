@@ -1,5 +1,8 @@
 import type { Hub, Scope } from "./hub";
 
+/** 本地 raw → user 的 UI 镜像 scope；这个来源写 user 只代表展示值，不是用户操作。 */
+export const UI_MIRROR_SCOPE = "ui.mirror";
+
 /** hub 上的全部策略；新增策略直接加在这个文件里。 */
 
 export interface LidPowerPolicyOptions {
@@ -70,7 +73,9 @@ export function createLidPowerPolicy(hub: Hub, options: LidPowerPolicyOptions = 
     });
 
     // 合盖期间用户改 profile：本次不再恢复旧值，也不再接管
-    scope.on("user.power.profile", () => {
+    scope.on("user.power.profile", (_value, event) => {
+        // ui.mirror 写的是 raw 的展示镜像，不代表用户操作
+        if (event.origin === UI_MIRROR_SCOPE) return;
         if (scope.raw.get<boolean>("power.lidClosed") === true) {
             mem.set("userOverride", true);
         }

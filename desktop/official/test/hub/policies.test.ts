@@ -41,6 +41,18 @@ describe("lid power policy", () => {
         expect(hub.get("power.profile")).toBe("performance");
     });
 
+    it("ignores the ui.mirror copy of the raw profile", () => {
+        const { raw, hub } = setup({ profile: "balanced" });
+        raw.setData("power.lidClosed", true);
+
+        // ui.mirror 把 daemon 回报的 profile 写进 user，不应被当成用户改过
+        const mirror = hub.scope("ui.mirror", { writes: ["user.power.profile"] });
+        mirror.set("user.power.profile", "power-saver");
+
+        raw.setData("power.lidClosed", false);
+        expect(hub.store.get("power.profile")).toBe("balanced");
+    });
+
     it("does not stomp another policy that changed the profile while closed", () => {
         const { raw, hub } = setup({ profile: "balanced" });
         raw.setData("power.lidClosed", true);

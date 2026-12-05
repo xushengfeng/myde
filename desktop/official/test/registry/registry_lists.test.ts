@@ -68,6 +68,25 @@ describe("registry 列表", () => {
         expect(verify.match).toBe(false);
     });
 
+    run("同步 collection 从 raw 镜像到 user", { timeout: 60000 }, async () => {
+        await desktop.waitFor("__mydeTest.userRegistry.peek('clipboard.list') !== undefined", 10000);
+        const clipboard = await desktop.evaluate<unknown>("__mydeTest.userRegistry.peek('clipboard.list')");
+        expect(Array.isArray(clipboard)).toBe(true);
+        expect(await desktop.evaluate("__mydeTest.userRegistry.peek('clipboard.list').length")).toBe(
+            await desktop.evaluate("__mydeTest.rawRegistry.peek('clipboard.list').length"),
+        );
+    });
+
+    run("UI 本地键从 raw 镜像到 user", { timeout: 60000 }, async () => {
+        await desktop.waitFor(
+            "__mydeTest.userRegistry.peek('time.hour') === __mydeTest.rawRegistry.peek('time.hour')",
+            10000,
+        );
+        expect(await desktop.evaluate("__mydeTest.userRegistry.peek('connect.enabled')")).toBe(
+            await desktop.evaluate("__mydeTest.rawRegistry.peek('connect.enabled')"),
+        );
+    });
+
     run("user 动作通过 setSetCallback 执行", { timeout: 60000 }, async () => {
         await desktop.evaluate("__mydeTest.userRegistry.get('app.refresh').set?.(true)");
         await desktop.evaluate("__mydeTest.userRegistry.get('display.screens.0.setRefreshRate').set?.(60)");

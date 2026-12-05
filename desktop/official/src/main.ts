@@ -53,10 +53,10 @@ import {
     WHEEL_SEQUENCE_DELAY,
     WHEEL_STEP,
 } from "./input_evdev";
-import { createInterconnectBridge, mergeRemoteIds, type SharedListKey } from "./interconnect";
+import { createInterconnectBridge } from "./interconnect";
 import { latinVariants } from "./latin";
 import { createPerfLog, type PerfLog } from "./perf_log";
-import { createLidPowerPolicy } from "./policies";
+import { createLidPowerPolicy, UI_MIRROR_SCOPE } from "./policies";
 import { createPolkitDialog } from "./polkit_dialog";
 import { type BindingSource, Registry } from "./registry";
 import type { id, RegistrySchema } from "./registry_schema";
@@ -8477,7 +8477,7 @@ function publishClipboard() {
     }
     knownClipboardIds.clear();
     for (const itemId of alive) knownClipboardIds.add(itemId);
-    publishList("clipboard.list", ids);
+    rawRegistry.setData("clipboard.list", ids);
 }
 
 // 客户端开始拖拽 → 自动展开中转站弹窗，作为拖拽落点；结束时收起拖拽态
@@ -9980,19 +9980,75 @@ const userRegistry = new Registry<RegistrySchema>();
 // hub 的权威状态
 const storeRegistry = new Registry<RegistrySchema>();
 
-/** 本地 publisher 发布 list 时保留互联远端 id，避免把远端条目冲掉 */
-function publishList(key: SharedListKey, ids: readonly string[]): void {
-    const current = rawRegistry.peek(key as keyof RegistrySchema & string) as string[] | undefined;
-    rawRegistry.setData(key as keyof RegistrySchema & string, mergeRemoteIds(current, ids, key) as never);
-}
-
 // 只记录 lid/profile 的 raw 事件，避免 time.second 之类刷满历史
 const hub = createHub({
     raw: rawRegistry,
     user: userRegistry,
     store: storeRegistry,
-    record: ({ source, key }) => source !== "raw" || key === "power.lidClosed" || key === "power.profile",
+    record: ({ source, key }) =>
+        (source !== "raw" || key === "power.lidClosed" || key === "power.profile") &&
+        !(source === "user" && key.startsWith("time.")),
 });
+
+/** UI 展示统一读 user；这些仍由本地 adapter 写入 raw 的 UI 键镜像到 user */
+const UI_MIRROR_KEYS = [
+    "time.hour",
+    "time.minute",
+    "time.second",
+    "time.year",
+    "time.month",
+    "time.day",
+    "time.weekday",
+    "power.battery",
+    "power.battery.charging",
+    "power.battery.present",
+    "power.profile",
+    "wifi.enabled",
+    "connect.id",
+    "connect.enabled",
+    "blue.power",
+    "volume.output.default.volume",
+    "volume.output.default.muted",
+    "volume.input.default.volume",
+    "volume.input.default.muted",
+] as const;
+const UI_MIRROR_LISTS = [
+    "tray.list",
+    "power.profiles",
+    "wifi.accessPoints",
+    "connect.devices",
+    "blue.devices",
+] as const;
+const UI_MIRROR_KEY_SET = new Set<string>(UI_MIRROR_KEYS);
+
+const uiMirror = hub.scope(UI_MIRROR_SCOPE, {
+    reads: [/^raw\./],
+    writes: ["user.*"],
+});
+
+function mirrorUiKey(key: string, value: unknown): void {
+    if (value === undefined) {
+        if (uiMirror.user.has(key)) uiMirror.delete(`user.${key}`);
+        return;
+    }
+    uiMirror.set(`user.${key}`, value);
+}
+
+function isUiMirrorKey(key: string): boolean {
+    if (UI_MIRROR_KEY_SET.has(key)) return true;
+    return UI_MIRROR_LISTS.some((list) => key.startsWith(`${list}.`));
+}
+
+for (const key of UI_MIRROR_KEYS) {
+    uiMirror.on(`raw.${key}`, (value) => mirrorUiKey(key, value));
+}
+for (const list of UI_MIRROR_LISTS) {
+    uiMirror.on(`raw.${list}`, (value) => mirrorUiKey(list, value));
+    uiMirror.on(`raw.${list}.*`, (value, event) => mirrorUiKey(event.key, value));
+}
+for (const key of rawRegistry.keys()) {
+    if (isUiMirrorKey(key)) mirrorUiKey(key, rawRegistry.peek(key as keyof RegistrySchema & string));
+}
 
 createLidPowerPolicy(hub);
 installActionCallbacks();
@@ -10317,8 +10373,8 @@ MSysApi.power
             for (const device of power.getDevices()) {
                 ids.push(`power.devices.${device.path}` as id<"power.devices[]">);
             }
-            // 设备列表变化频繁度低；不缓存比较，避免增删事件交错时漏掉移除
-            publishList("power.devices", ids);
+            // 设备列表变化频繁度低；每次写入由 hub 与 shadow 比较
+            registry.setData("power.devices", ids);
         };
 
         const updateDevice = async (device: powerDevice) => {
@@ -10365,8 +10421,6 @@ MSysApi.power
             deviceNames.delete(path);
             await updateBattery();
             await updateDeviceList();
-            // 列表广播正常时桥已经删掉了 item；这里兜底，确保桥至少能从 item 删除广播 remove
-            registry.deleteData(`power.devices.${path}` as "power.devices[]");
         });
 
         for (const device of power.getDevices()) {
@@ -10412,7 +10466,7 @@ MSysApi.powerProfiles
         };
 
         profiles.on("changed", (active) => rawRegistry.setData("power.profile", active));
-        rawRegistry.setSetCallback("power.profile", async (name) => {
+        userRegistry.setSetCallback("power.profile", async (name) => {
             try {
                 hub.userSet("power.profile", name);
                 await profiles.setActiveProfile(name);
@@ -10516,7 +10570,7 @@ MSysApi.network
         };
 
         registry.setData("wifi.enabled", await network.isWirelessEnabled());
-        registry.setSetCallback("wifi.enabled", (v) => network.setWirelessEnabled(v));
+        userRegistry.setSetCallback("wifi.enabled", (v) => network.setWirelessEnabled(v));
 
         network.on("changed", (changed) => {
             if ("WirelessEnabled" in changed) {
@@ -10540,7 +10594,7 @@ MSysApi.network
     .catch((e) => console.error("network init error", e));
 
 rawRegistry.setData("connect.enabled", getConnectEnabled());
-rawRegistry.setSetCallback("connect.enabled", async (enabled) => {
+userRegistry.setSetCallback("connect.enabled", async (enabled) => {
     await setConnectEnabled(enabled);
 });
 updateConnectRegistry();
@@ -10586,7 +10640,7 @@ MSysApi.blue
         };
 
         registry.setData("blue.power", await blue.isPowered());
-        registry.setSetCallback("blue.power", (v) => blue.setPowered(v));
+        userRegistry.setSetCallback("blue.power", (v) => blue.setPowered(v));
 
         blue.on("adapter-changed", (changed) => {
             if ("Powered" in changed) {
@@ -10619,7 +10673,7 @@ MSysApi.notification
         const notification = MSysApi.notification;
 
         const setList = () => {
-            publishList("notification.list", Array.from(notifications.keys()));
+            registry.setData("notification.list", Array.from(notifications.keys()) as id<"notification.list[]">[]);
         };
 
         const setItem = (entry: NotificationEntry) => {
@@ -10661,7 +10715,7 @@ MSysApi.notification
             notifications.set(key, entry);
             setList();
             setItem(entry);
-            registry.setSetCallback(`notification.list.${key}.delete` as "notification.list[].delete", async () => {
+            userRegistry.setSetCallback(`notification.list.${key}.delete` as "notification.list[].delete", async () => {
                 await deleteNotificationLocal?.(key);
             });
         });
@@ -10687,28 +10741,43 @@ MSysApi.media
         const media = MSysApi.media;
         const registry = rawRegistry;
 
-        publishList("media.list", Array.from(mediaControl.keys()));
+        registry.setData("media.list", Array.from(mediaControl.keys()) as id<"media.list[]">[]);
 
         media.on("new-player", async (p) => {
             const serverName = p.getServerName();
             const oldTimer = mediaTimers.get(serverName);
             if (oldTimer) clearInterval(oldTimer);
+            const itemKey = registry.buildVarId("media.list[]", [serverName]);
+            const playKey = registry.buildVarId("media.list[].play", [serverName]);
+            const currentTimeKey = registry.buildVarId("media.list[].currentTime", [serverName]);
+
+            // 动作回调先注册，UI 拿到 list/item 后能立刻控制
+            userRegistry.setSetCallback(registry.buildVarId("media.list[].next", [serverName]), () => {
+                p.next();
+                return Promise.resolve();
+            });
+            userRegistry.setSetCallback(registry.buildVarId("media.list[].previous", [serverName]), () => {
+                p.previous();
+                return Promise.resolve();
+            });
+            userRegistry.setSetCallback(playKey, (v) => {
+                if (v) p.play();
+                else p.pause();
+                return Promise.resolve();
+            });
+            userRegistry.setSetCallback(currentTimeKey, (v) => {
+                p.setCurrentTime(v);
+                return Promise.resolve();
+            });
+
             mediaControl.add(serverName);
-            publishList("media.list", Array.from(mediaControl.keys()));
+            registry.setData("media.list", Array.from(mediaControl.keys()) as id<"media.list[]">[]);
             async function setData() {
-                registry.setData(registry.buildVarId("media.list[]", [serverName]), {
+                registry.setData(itemKey, {
                     artist: await p.artist(),
                     cover: await p.artCover(),
                     duration: await p.duration(),
                     title: await p.title(),
-                });
-                registry.setSetCallback(registry.buildVarId("media.list[].next", [serverName]), () => {
-                    p.next();
-                    return Promise.resolve();
-                });
-                registry.setSetCallback(registry.buildVarId("media.list[].previous", [serverName]), () => {
-                    p.previous();
-                    return Promise.resolve();
                 });
             }
             setData();
@@ -10719,28 +10788,19 @@ MSysApi.media
 
             const paused = await p.paused();
             mediaPlaying.set(serverName, !paused);
-            registry.setData(registry.buildVarId("media.list[].play", [serverName]), !paused);
+            registry.setData(playKey, !paused);
             p.onStatusChange(async () => {
                 const paused = await p.paused();
                 mediaPlaying.set(serverName, !paused);
-                registry.setData(registry.buildVarId("media.list[].play", [serverName]), !paused);
-            });
-            registry.setSetCallback(registry.buildVarId("media.list[].play", [serverName]), (v) => {
-                if (v) p.play();
-                else p.pause();
-                return Promise.resolve();
+                registry.setData(playKey, !paused);
             });
 
             const timer = setInterval(() => {
                 p.getCurrentTime().then((v) => {
-                    registry.setData(registry.buildVarId("media.list[].currentTime", [serverName]), v);
+                    registry.setData(currentTimeKey, v);
                 });
             }, 100);
             mediaTimers.set(serverName, timer);
-            registry.setSetCallback(registry.buildVarId("media.list[].currentTime", [serverName]), (v) => {
-                p.setCurrentTime(v);
-                return Promise.resolve();
-            });
         });
 
         media.on("remove-player", (name) => {
@@ -10749,7 +10809,7 @@ MSysApi.media
             mediaTimers.delete(name);
             mediaControl.delete(name);
             mediaPlaying.delete(name);
-            publishList("media.list", Array.from(mediaControl.keys()));
+            registry.setData("media.list", Array.from(mediaControl.keys()) as id<"media.list[]">[]);
         });
     })
     .catch((e) => console.error("media player init error", e));
@@ -10790,7 +10850,7 @@ MSysApi.tray.init().then(async () => {
         item.ev.on("changed", () => {
             void updateData();
         });
-        rawRegistry.setSetCallback(rawRegistry.buildVarId("tray.list[].active", [k]), () => {
+        userRegistry.setSetCallback(userRegistry.buildVarId("tray.list[].active", [k]), () => {
             item.activate();
             return Promise.resolve();
         });
@@ -11012,13 +11072,13 @@ MSysApi.brightness
                     writable: display.writable,
                 });
                 rawRegistry.setData(brightnessId, display.brightness);
-                rawRegistry.setSetCallback(brightnessId, async (value) => {
+                userRegistry.setSetCallback(brightnessId, async (value) => {
                     await MSysApi.brightness.setBrightness(display.id, value);
                 });
                 brightnessTargets.set(display.id, display.brightness);
                 ids.push(display.id as id<"brightness.displays[]">);
             }
-            publishList("brightness.displays", ids);
+            rawRegistry.setData("brightness.displays", ids);
             console.log("[brightness] ready, displays =", MSysApi.brightness.getDisplays());
         };
 
@@ -11037,7 +11097,7 @@ MSysApi.brightness
 
 const interconnectBridge = createInterconnectBridge({
     connect,
-    raw: rawRegistry,
+    hub,
     user: userRegistry,
     actions: {
         async notificationDelete(uid) {
@@ -11104,7 +11164,7 @@ window.addEventListener(
 // UI 对象池
 const uipool = {
     "brightness.displays": () => {
-        const source = rawRegistry.get("brightness.displays");
+        const source = userRegistry.get("brightness.displays");
         const grid = uBrightnessList();
         const sliders = new Map<string, { el: ElType<HTMLElement>; unsubscribe: () => void }>();
 
@@ -11120,8 +11180,8 @@ const uipool = {
                 const mapKey = key as string;
                 if (sliders.has(mapKey)) continue;
 
-                const brightnessKey = rawRegistry.buildVarId("brightness.displays[].brightness", [key]);
-                const brightnessSource = rawRegistry.get(brightnessKey);
+                const brightnessKey = userRegistry.buildVarId("brightness.displays[].brightness", [key]);
+                const brightnessSource = userRegistry.get(brightnessKey);
                 const setBrightness = MUtils.throttle((v: number) => {
                     brightnessSource.set?.(v * 100)?.catch((error) => {
                         console.warn("[brightness] 设置亮度失败", key, error);
@@ -11132,8 +11192,8 @@ const uipool = {
                     onEnd: () => setBrightness.flush(),
                 });
 
-                const itemKey = rawRegistry.buildVarId("brightness.displays[]", [key]);
-                const unsubItem = rawRegistry.get(itemKey).getAndSubscribe((v) => {
+                const itemKey = userRegistry.buildVarId("brightness.displays[]", [key]);
+                const unsubItem = userRegistry.get(itemKey).getAndSubscribe((v) => {
                     slider.el.style({
                         opacity: v.writable ? "1" : "0.5",
                         pointerEvents: v.writable ? "auto" : "none",
@@ -12159,14 +12219,14 @@ tools.registerTool(
         const hh = view();
         const mm = view();
         clockEl.add([hh, nNumber(":"), mm]);
-        rawRegistry.get("time.hour").getAndSubscribe((v) => {
+        userRegistry.get("time.hour").getAndSubscribe((v) => {
             hh.clear().add(nNumber(v.toString().padStart(2, "0")));
         });
-        rawRegistry.get("time.minute").getAndSubscribe((v) => {
+        userRegistry.get("time.minute").getAndSubscribe((v) => {
             mm.clear().add(nNumber(v.toString().padStart(2, "0")));
         });
 
-        const panel = createClockPanel(rawRegistry);
+        const panel = createClockPanel(userRegistry);
         panel.el.addInto(tipEl);
         clockEl.on("click", () => {
             showTip({ state: "show", anchorEl: clockEl.el });
@@ -12587,25 +12647,19 @@ tools.registerTool(
 
         const media = mMedia({
             map: async (k) => {
-                const playKey = rawRegistry.buildVarId("media.list[].play", [k]);
-                const play = rawRegistry.get(playKey);
                 return {
-                    data: rawRegistry.get(rawRegistry.buildVarId("media.list[]", [k])),
-                    play: {
-                        ...play,
-                        // 点击时再取 registry set，远端动作回调晚注册也能生效
-                        set: (value: boolean) => rawRegistry.get(playKey).set?.(value) ?? Promise.resolve(),
-                    },
-                    currentTime: rawRegistry.get(rawRegistry.buildVarId("media.list[].currentTime", [k])),
-                    next: () => rawRegistry.get(rawRegistry.buildVarId("media.list[].next", [k])).set?.(true),
-                    previous: () => rawRegistry.get(rawRegistry.buildVarId("media.list[].previous", [k])).set?.(true),
+                    data: userRegistry.get(userRegistry.buildVarId("media.list[]", [k])),
+                    play: userRegistry.get(userRegistry.buildVarId("media.list[].play", [k])),
+                    currentTime: userRegistry.get(userRegistry.buildVarId("media.list[].currentTime", [k])),
+                    next: () => userRegistry.get(userRegistry.buildVarId("media.list[].next", [k])).set?.(true),
+                    previous: () => userRegistry.get(userRegistry.buildVarId("media.list[].previous", [k])).set?.(true),
                 };
             },
         });
 
         media.el.addInto(tipEl);
 
-        rawRegistry.get("media.list").getAndSubscribe((ids) => media.setList(ids));
+        userRegistry.get("media.list").getAndSubscribe((ids) => media.setList(ids));
 
         return btn;
     },
@@ -12616,28 +12670,30 @@ tools.registerTool(
     "tray",
     ({ tipEl, showTip }) => {
         const el = view("x").style({ alignItems: "center" });
-        rawRegistry.get("tray.list").getAndSubscribe(async (ids) => {
+        userRegistry.get("tray.list").getAndSubscribe(async (ids) => {
             el.clear();
             for (const id of ids) {
                 const icon = view().addInto(el);
                 const menuEl = tTrayMenu({
                     click: () => {
-                        rawRegistry.get(rawRegistry.buildVarId("tray.list[].active", [id])).set?.(true);
+                        userRegistry.get(userRegistry.buildVarId("tray.list[].active", [id])).set?.(true);
                     },
                     clickItem: () => {
                         showTip({ state: "hide", anchorEl: icon.el });
                     },
                 });
 
-                rawRegistry
-                    .get(rawRegistry.buildVarId("tray.list[]", [id]))
+                userRegistry
+                    .get(userRegistry.buildVarId("tray.list[]", [id]))
                     .get()
                     .then((data) => {
                         image(data.icon, data.title)
                             .style({ width: "24px", height: "24px", objectFit: "cover" })
                             .addInto(icon);
                         icon.on("click", async () => {
-                            const menu = await rawRegistry.get(rawRegistry.buildVarId("tray.list[].menu", [id])).get();
+                            const menu = await userRegistry
+                                .get(userRegistry.buildVarId("tray.list[].menu", [id]))
+                                .get();
                             if (!menu) return;
                             menuEl.setTree(menu);
                             pack(tipEl).clear();
@@ -12664,13 +12720,15 @@ tools.registerTool(
         el.add(batteryIndicator.el);
 
         let batteryPercentage = 0;
-        rawRegistry.get("power.battery").getAndSubscribe((v) => {
+        userRegistry.get("power.battery").getAndSubscribe((v) => {
             batteryPercentage = v;
             batteryIndicator.sv("value", v / 100);
         });
 
         // 弹出框显示详情
-        const panel = createPowerPanel(rawRegistry, { localDeviceId: connect.getId() });
+        const panel = createPowerPanel(userRegistry, {
+            localDeviceId: connect.getId(),
+        });
         panel.el.addInto(tipEl);
         onTipVisibleChange(panel.setVisible);
 
@@ -12735,7 +12793,7 @@ tools.registerTool(
 
         // 充电状态变化：插拔电源、充满后停止充电
         let lastCharging: boolean | undefined;
-        rawRegistry.get("power.battery.charging").getAndSubscribe((charging) => {
+        userRegistry.get("power.battery.charging").getAndSubscribe((charging) => {
             const changed = lastCharging !== undefined && lastCharging !== charging;
             lastCharging = charging;
             if (!changed) return;
@@ -12801,7 +12859,7 @@ tools.registerTool(
         const notify = (title: string, detail: string) => {
             showToast(uStatusToast({ icon: "wifi", title, detail }), { duration: 3200, key: "network" });
         };
-        const panel = createWifiPanel(rawRegistry, {
+        const panel = createWifiPanel(userRegistry, {
             toggleWifiAccessPoint: async (ap) => {
                 const device = MSysApi.network.getWifiDevices()[0];
                 if (!device) return;
@@ -12813,8 +12871,8 @@ tools.registerTool(
         onTipVisibleChange(panel.setVisible);
 
         watchConnectedItems({
-            list: rawRegistry.get("wifi.accessPoints"),
-            item: (key) => rawRegistry.get(key as "wifi.accessPoints[]"),
+            list: userRegistry.get("wifi.accessPoints"),
+            item: (key) => userRegistry.get(key as "wifi.accessPoints[]"),
             label: (value) => value.ssid,
             onConnect: (ssid) => notify("Wi-Fi 已连接", ssid),
             onDisconnect: (ssid) => notify("Wi-Fi 已断开", ssid),
@@ -12835,7 +12893,7 @@ tools.registerTool(
         const el = view("x")
             .style({ alignItems: "center" })
             .add(getIconXEl("connect", { size: 20, width: 24, height: 24 }).el);
-        const panel = createConnectPanel(rawRegistry, {
+        const panel = createConnectPanel(userRegistry, {
             toggleConnectDevice: async (device) => {
                 if (device.connected) {
                     await disconnectDevice(device.id);
@@ -12859,8 +12917,8 @@ tools.registerTool(
             });
         };
         watchConnectedItems({
-            list: rawRegistry.get("connect.devices"),
-            item: (key) => rawRegistry.get(key as "connect.devices[]"),
+            list: userRegistry.get("connect.devices"),
+            item: (key) => userRegistry.get(key as "connect.devices[]"),
             label: (value) => value.name,
             onAdded: (name) => notify("新互联设备", name),
             onConnect: (name) => notify("互联已连接", name),
@@ -12885,7 +12943,7 @@ tools.registerTool(
         const notify = (title: string, detail: string) => {
             showToast(uStatusToast({ icon: "blue", title, detail }), { duration: 3200, key: "blue" });
         };
-        const panel = createBluePanel(rawRegistry, {
+        const panel = createBluePanel(userRegistry, {
             toggleBlueDevice: async (device) => {
                 let target: blueDevice | undefined;
                 for (const candidate of MSysApi.blue.getDevices()) {
@@ -12908,8 +12966,8 @@ tools.registerTool(
         onTipVisibleChange(panel.setVisible);
 
         watchConnectedItems({
-            list: rawRegistry.get("blue.devices"),
-            item: (key) => rawRegistry.get(key as "blue.devices[]"),
+            list: userRegistry.get("blue.devices"),
+            item: (key) => userRegistry.get(key as "blue.devices[]"),
             label: (value) => value.name,
             onAdded: (name) => notify("发现蓝牙设备", name),
             onConnect: (name) => notify("蓝牙已连接", name),
@@ -12934,17 +12992,17 @@ tools.registerTool(
 
         const nl = nNotiList({
             map: async (id) => {
-                const x = await rawRegistry.get(`notification.list.${id}` as "notification.list[]").get();
+                const x = await userRegistry.get(`notification.list.${id}` as "notification.list[]").get();
                 return {
                     ...x,
                     delete: () => {
-                        rawRegistry.get(`notification.list.${id}.delete` as "notification.list[].delete")?.set?.(true);
+                        userRegistry.get(`notification.list.${id}.delete` as "notification.list[].delete")?.set?.(true);
                     },
                 };
             },
         });
 
-        rawRegistry.get("notification.list").getAndSubscribe((ids) => {
+        userRegistry.get("notification.list").getAndSubscribe((ids) => {
             nl.setList(ids);
         });
 
@@ -12963,7 +13021,7 @@ tools.registerTool(
         // 每条通知单独订阅，replaces_id 复用同一个 id 时也能再次提示
         const itemUnsubs = new Map<string, () => void>();
         let seeded = false;
-        rawRegistry.get("notification.list").getAndSubscribe((ids) => {
+        userRegistry.get("notification.list").getAndSubscribe((ids) => {
             const keep = new Set(ids.map((id) => String(id)));
             for (const [key, unsubscribe] of [...itemUnsubs]) {
                 if (keep.has(key)) continue;
@@ -12976,7 +13034,7 @@ tools.registerTool(
                 if (itemUnsubs.has(key)) continue;
                 const suppressFirst = !seeded;
                 let firstValue = true;
-                const unsubscribe = rawRegistry
+                const unsubscribe = userRegistry
                     .get(`notification.list.${key}` as "notification.list[]")
                     .getAndSubscribe((value) => {
                         const isFirstValue = firstValue;
@@ -13035,10 +13093,10 @@ tools.registerTool(
         });
 
         // raw 只读观测；用户操作走 user 的 setSetCallback，落到 pactl
-        const outputVolume = rawRegistry.get("volume.output.default.volume");
-        const inputVolume = rawRegistry.get("volume.input.default.volume");
-        const outputMuted = rawRegistry.get("volume.output.default.muted");
-        const inputMuted = rawRegistry.get("volume.input.default.muted");
+        const outputVolume = userRegistry.get("volume.output.default.volume");
+        const inputVolume = userRegistry.get("volume.input.default.volume");
+        const outputMuted = userRegistry.get("volume.output.default.muted");
+        const inputMuted = userRegistry.get("volume.input.default.muted");
         const m = vVolume({
             outputM: {
                 get: () => outputMuted.get(),
@@ -13079,25 +13137,25 @@ tools.registerTool(
         let lastOutputM: boolean | undefined;
         let lastInputV: number | undefined;
         let lastInputM: boolean | undefined;
-        rawRegistry.get("volume.output.default.volume").getAndSubscribe((value) => {
+        userRegistry.get("volume.output.default.volume").getAndSubscribe((value) => {
             const changed = lastOutputV !== undefined && lastOutputV !== value;
             lastOutputV = value;
             state.outputV = value;
             if (changed) notify("output");
         });
-        rawRegistry.get("volume.output.default.muted").getAndSubscribe((value) => {
+        userRegistry.get("volume.output.default.muted").getAndSubscribe((value) => {
             const changed = lastOutputM !== undefined && lastOutputM !== value;
             lastOutputM = value;
             state.outputM = value;
             if (changed) notify("output");
         });
-        rawRegistry.get("volume.input.default.volume").getAndSubscribe((value) => {
+        userRegistry.get("volume.input.default.volume").getAndSubscribe((value) => {
             const changed = lastInputV !== undefined && lastInputV !== value;
             lastInputV = value;
             state.inputV = value;
             if (changed) notify("input");
         });
-        rawRegistry.get("volume.input.default.muted").getAndSubscribe((value) => {
+        userRegistry.get("volume.input.default.muted").getAndSubscribe((value) => {
             const changed = lastInputM !== undefined && lastInputM !== value;
             lastInputM = value;
             state.inputM = value;
@@ -13120,7 +13178,7 @@ tools.registerTool(
         displays.el.addInto(tipEl);
 
         const toastUnsubs = new Map<string, () => void>();
-        rawRegistry.get("brightness.displays").getAndSubscribe((ids) => {
+        userRegistry.get("brightness.displays").getAndSubscribe((ids) => {
             const keep = new Set(ids.map((id) => String(id)));
             for (const [key, unsub] of [...toastUnsubs]) {
                 if (keep.has(key)) continue;
@@ -13131,7 +13189,7 @@ tools.registerTool(
                 const key = String(id);
                 if (toastUnsubs.has(key)) continue;
                 let lastValue: number | undefined;
-                const brightness = rawRegistry.get(rawRegistry.buildVarId("brightness.displays[].brightness", [key]));
+                const brightness = userRegistry.get(userRegistry.buildVarId("brightness.displays[].brightness", [key]));
                 const unsub = brightness.getAndSubscribe((value) => {
                     const changed = lastValue !== undefined && lastValue !== value;
                     lastValue = value;
@@ -13161,22 +13219,22 @@ tools.registerTool(
     const hh = view();
     const mm = view();
     clockEl.add([hh, nNumber(":", { fontSize: 120 }), mm]);
-    rawRegistry.get("time.year").getAndSubscribe((v) => {
+    userRegistry.get("time.year").getAndSubscribe((v) => {
         y.clear().add(nNumber(v.toString()));
     });
-    rawRegistry.get("time.month").getAndSubscribe((v) => {
+    userRegistry.get("time.month").getAndSubscribe((v) => {
         m.clear().add(nNumber(v.toString()));
     });
-    rawRegistry.get("time.day").getAndSubscribe((v) => {
+    userRegistry.get("time.day").getAndSubscribe((v) => {
         d.clear().add(nNumber(v.toString()));
     });
-    rawRegistry.get("time.weekday").getAndSubscribe((v) => {
+    userRegistry.get("time.weekday").getAndSubscribe((v) => {
         w.clear().add(nNumber(v.toString()));
     });
-    rawRegistry.get("time.hour").getAndSubscribe((v) => {
+    userRegistry.get("time.hour").getAndSubscribe((v) => {
         hh.clear().add(nNumber(v.toString().padStart(2, "0"), { fontSize: 120 }));
     });
-    rawRegistry.get("time.minute").getAndSubscribe((v) => {
+    userRegistry.get("time.minute").getAndSubscribe((v) => {
         mm.clear().add(nNumber(v.toString().padStart(2, "0"), { fontSize: 120 }));
     });
     const lockWallpaper = wallpaper.bind("lock", image(defaultWallpaperSrc, "wallpaper")).style({
