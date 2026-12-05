@@ -62,7 +62,7 @@ import { type BindingSource, Registry } from "./registry";
 import type { id, RegistrySchema } from "./registry_schema";
 import { ScreenManager } from "./screen";
 import { type SearchAiHandler, SearchEngine, type SearchProvider, type SearchResult, scoreLatin } from "./search";
-import { createSettingsContent, type ImePanelPreeditMode } from "./settings";
+import { type ConnectLogEntry, createSettingsContent, type ImePanelPreeditMode } from "./settings";
 import { createBluePanel, createClockPanel, createConnectPanel, createPowerPanel, createWifiPanel } from "./tool_panel";
 import {
     aLineText,
@@ -5735,13 +5735,13 @@ function openSettingsWindow() {
                 listConnectDevices,
                 forgetConnectDevice,
                 setConnectRemember: (targetId, remember) => connect.setRemember(targetId, remember),
-                connectDevice: async (targetId) => {
-                    await ensureConnectInited();
-                    await connect.connect(targetId);
-                },
-                disconnectDevice: (targetId) => connect.disconnect(targetId),
+                connectDevice,
+                disconnectDevice,
                 sendConnectMessage: (targetId, text) => interconnectBridge.sendMessage(targetId, text),
                 subscribeConnectMessages: (callback) => interconnectBridge.onMessage(callback),
+                getConnectLog: () => connectLogs,
+                subscribeConnectLog,
+                clearConnectLog,
                 createConnectPairing,
                 subscribeConnect,
                 restartDesktop: async () => {
@@ -8339,6 +8339,75 @@ async function ensureConnectInited() {
     connectInited = true;
 }
 
+const CONNECT_LOG_LIMIT = 200;
+const connectLogs: ConnectLogEntry[] = [];
+const connectLogListeners = new Set<() => void>();
+
+function connectLabel(targetId?: string): string {
+    if (!targetId) return "互联";
+    const connection = connect.getConnection(targetId);
+    const name = connection?.remoteDeviceName;
+    return name && name !== "unknown" ? name : targetId;
+}
+
+function pushConnectLog(entry: Omit<ConnectLogEntry, "time"> & { time?: number }): void {
+    connectLogs.push({
+        time: entry.time ?? Date.now(),
+        level: entry.level,
+        targetId: entry.targetId,
+        message: entry.message,
+    });
+    if (connectLogs.length > CONNECT_LOG_LIMIT) {
+        connectLogs.splice(0, connectLogs.length - CONNECT_LOG_LIMIT);
+    }
+    for (const listener of connectLogListeners) listener();
+}
+
+function subscribeConnectLog(callback: () => void): () => void {
+    connectLogListeners.add(callback);
+    return () => connectLogListeners.delete(callback);
+}
+
+function clearConnectLog(): void {
+    connectLogs.length = 0;
+    for (const listener of connectLogListeners) listener();
+}
+
+function connectErrorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+}
+
+async function connectDevice(targetId: string): Promise<void> {
+    const label = connectLabel(targetId);
+    pushConnectLog({ level: "info", targetId, message: `正在连接 ${label}` });
+    try {
+        await ensureConnectInited();
+        await connect.connect(targetId);
+    } catch (error) {
+        pushConnectLog({
+            level: "error",
+            targetId,
+            message: `连接 ${label} 失败：${connectErrorMessage(error)}`,
+        });
+        throw error;
+    }
+}
+
+async function disconnectDevice(targetId: string): Promise<void> {
+    const label = connectLabel(targetId);
+    pushConnectLog({ level: "info", targetId, message: `正在断开 ${label}` });
+    try {
+        await connect.disconnect(targetId);
+    } catch (error) {
+        pushConnectLog({
+            level: "error",
+            targetId,
+            message: `断开 ${label} 失败：${connectErrorMessage(error)}`,
+        });
+        throw error;
+    }
+}
+
 // @ts-expect-error
 window.dy = () => dyj电源键.fire();
 
@@ -9998,6 +10067,41 @@ function subscribeConnect(callback: () => void) {
     };
 }
 
+connect.on("connection-added", (connection) => {
+    pushConnectLog({
+        level: "info",
+        targetId: connection.targetId,
+        message: `发现连接 ${connectLabel(connection.targetId)}`,
+    });
+});
+connect.on("connection-removed", (targetId) => {
+    pushConnectLog({
+        level: "info",
+        targetId,
+        message: `移除连接 ${connectLabel(targetId)}`,
+    });
+});
+connect.on("connected", (targetId) => {
+    pushConnectLog({
+        level: "info",
+        targetId,
+        message: `已连接 ${connectLabel(targetId)}`,
+    });
+});
+connect.on("disconnected", (targetId) => {
+    pushConnectLog({
+        level: "info",
+        targetId,
+        message: `已断开 ${connectLabel(targetId)}`,
+    });
+});
+connect.on("id-changed", (id) => {
+    pushConnectLog({ level: "info", message: `本机 ID 已更新：${id}` });
+});
+connect.on("error", (error) => {
+    pushConnectLog({ level: "error", message: `连接错误：${connectErrorMessage(error)}` });
+});
+
 /** myde-dbus 的 PropertiesChanged 值仍是变体内容数组（如 [false]），兼容直接给标量的实现 */
 function changedBool(value: unknown) {
     return (Array.isArray(value) ? value[0] : value) === true;
@@ -10089,26 +10193,40 @@ function watchConnectedItems<K extends string, V extends { connected: boolean }>
 async function setConnectEnabled(enabled: boolean) {
     connectSetting.nset("enabled", enabled);
     rawRegistry.setData("connect.enabled", enabled);
+    pushConnectLog({ level: "info", message: enabled ? "互联已启用" : "互联已关闭" });
     if (enabled) {
         try {
             await ensureConnectInited();
             for (const device of connect.getSavedConnections()) {
+                const label = connectLabel(device.targetId);
+                pushConnectLog({ level: "info", targetId: device.targetId, message: `自动连接 ${label}` });
                 void connect.connect(device.targetId).catch((error) => {
+                    pushConnectLog({
+                        level: "error",
+                        targetId: device.targetId,
+                        message: `自动连接 ${label} 失败：${connectErrorMessage(error)}`,
+                    });
                     console.warn("connect: auto connect failed", device.targetId, error);
                 });
             }
         } catch (error) {
+            pushConnectLog({ level: "error", message: `互联初始化失败：${connectErrorMessage(error)}` });
             console.error("connect init error", error);
         }
     } else {
         for (const device of connect.getActiveConnections()) {
-            await connect.disconnect(device.targetId);
+            await disconnectDevice(device.targetId);
         }
     }
     updateConnectRegistry();
 }
 
 function forgetConnectDevice(targetId: string) {
+    pushConnectLog({
+        level: "info",
+        targetId,
+        message: `忘记连接 ${connectLabel(targetId)}`,
+    });
     connect.removeConnection(targetId);
     updateConnectRegistry();
 }
@@ -12716,10 +12834,9 @@ tools.registerTool(
         const panel = createConnectPanel(rawRegistry, {
             toggleConnectDevice: async (device) => {
                 if (device.connected) {
-                    await connect.disconnect(device.id);
+                    await disconnectDevice(device.id);
                 } else {
-                    await ensureConnectInited();
-                    await connect.connect(device.id);
+                    await connectDevice(device.id);
                 }
             },
         });

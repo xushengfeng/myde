@@ -15,6 +15,14 @@ export type ConnectMessage = {
     time: number;
 };
 
+/** 设置里展示的连接日志；时间、级别和可能的设备。 */
+export type ConnectLogEntry = {
+    time: number;
+    level: "info" | "error";
+    targetId?: string;
+    message: string;
+};
+
 /** 设置窗口的内容只通过这组读写函数接触设置，窗口外壳由桌面负责 */
 export type SettingsContentOptions = {
     getIconTheme(): string;
@@ -92,6 +100,9 @@ export type SettingsContentOptions = {
     disconnectDevice(targetId: string): Promise<void>;
     sendConnectMessage(targetId: string, text: string): Promise<void>;
     subscribeConnectMessages(callback: (message: ConnectMessage) => void): () => void;
+    getConnectLog(): ConnectLogEntry[];
+    subscribeConnectLog(callback: () => void): () => void;
+    clearConnectLog(): void;
     createConnectPairing(): Promise<PairingSession>;
     subscribeConnect(callback: () => void): () => void;
     /** 重新载入桌面界面；不会重启 myde 进程，也不影响 myde-wrap */
@@ -1061,6 +1072,52 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
             name: "互联",
             build: () => {
                 const list = view("y").style({ gap: "6px" });
+                const pending = new Map<string, "connect" | "disconnect">();
+                const logList = view("y").style({
+                    gap: "3px",
+                    maxHeight: "150px",
+                    overflowY: "auto",
+                    padding: "6px 8px",
+                    borderRadius: px(sSize2.radius1),
+                    background: "#00000008",
+                    fontFamily: "monospace",
+                    fontSize: "11px",
+                    lineHeight: "1.45",
+                });
+                const renderLog = () => {
+                    logList.clear();
+                    const entries = op.getConnectLog();
+                    if (entries.length === 0) {
+                        logList.add(txt("暂无连接日志。").style({ opacity: "0.5" }));
+                        return;
+                    }
+                    for (const entry of [...entries].reverse()) {
+                        const date = new Date(entry.time);
+                        const pad = (value: number) => String(value).padStart(2, "0");
+                        logList.add(
+                            view("x")
+                                .style({ gap: "6px", alignItems: "flex-start" })
+                                .add([
+                                    txt(
+                                        `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`,
+                                    ).style({ opacity: "0.55", flexShrink: "0" }),
+                                    txt(entry.message).style({
+                                        overflowWrap: "anywhere",
+                                        userSelect: "text",
+                                        ...(entry.level === "error" ? { color: "#c33" } : {}),
+                                    }),
+                                ]),
+                        );
+                    }
+                };
+                const clearLogButton = dialogButton("清空").style({
+                    padding: "4px 9px",
+                    fontSize: "11px",
+                    flexShrink: "0",
+                });
+                clearLogButton.on("click", () => op.clearConnectLog());
+                renderLog();
+
                 const renderList = () => {
                     list.clear();
                     if (!op.connectAvailable) {
@@ -1082,16 +1139,29 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                             fontSize: "11px",
                             flexShrink: "0",
                         });
+                    const logs = op.getConnectLog();
                     for (const device of devices) {
                         const name = connectDeviceName(device);
-                        const statusText = device.connected ? "已连接" : device.remembered ? "已记忆" : "临时";
+                        const pendingAction = pending.get(device.targetId);
+                        const statusText = pendingAction
+                            ? pendingAction === "connect"
+                                ? "连接中…"
+                                : "断开中…"
+                            : device.connected
+                              ? "已连接"
+                              : device.remembered
+                                ? "已记忆"
+                                : "临时";
                         const statusDot = view().style({
                             width: "7px",
                             height: "7px",
                             borderRadius: "50%",
                             flexShrink: "0",
-                            background: device.connected ? "#22c55e" : "#9ca3af",
+                            background: pendingAction ? "#f59e0b" : device.connected ? "#22c55e" : "#9ca3af",
                         });
+                        const lastLog = [...logs].reverse().find((entry) => entry.targetId === device.targetId);
+                        const lastError =
+                            !device.connected && !pendingAction && lastLog?.level === "error" ? lastLog : undefined;
                         const actions = view("x").style({ gap: "6px", flexShrink: "0", alignItems: "center" });
 
                         if (device.connected) {
@@ -1102,13 +1172,15 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                         if (!device.connected && !op.getConnectEnabled()) toggleButton.attr({ disabled: true });
                         toggleButton.on("click", async () => {
                             toggleButton.attr({ disabled: true });
+                            pending.set(device.targetId, device.connected ? "disconnect" : "connect");
+                            renderList();
                             try {
                                 if (device.connected) await op.disconnectDevice(device.targetId);
                                 else await op.connectDevice(device.targetId);
                             } catch (error) {
                                 console.warn("connect: toggle device failed", device.targetId, error);
                             } finally {
-                                toggleButton.attr({ disabled: false });
+                                pending.delete(device.targetId);
                                 renderList();
                             }
                         });
@@ -1141,6 +1213,16 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                                             userSelect: "text",
                                             overflowWrap: "anywhere",
                                         }),
+                                        ...(lastError
+                                            ? [
+                                                  txt(lastError.message).style({
+                                                      fontSize: "11px",
+                                                      color: "#c33",
+                                                      lineHeight: "1.4",
+                                                      overflowWrap: "anywhere",
+                                                  }),
+                                              ]
+                                            : []),
                                     ]),
                                 view("x")
                                     .style({ alignItems: "center", gap: "5px", flexShrink: "0" })
@@ -1158,7 +1240,15 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                 if (!op.connectAvailable) addButton.attr({ disabled: true });
 
                 renderList();
-                sectionCleanup = op.subscribeConnect(renderList);
+                const offConnect = op.subscribeConnect(renderList);
+                const offLog = op.subscribeConnectLog(() => {
+                    renderLog();
+                    renderList();
+                });
+                sectionCleanup = () => {
+                    offConnect();
+                    offLog();
+                };
 
                 return view("y")
                     .style({ gap: px(sSize2.padding + 8) })
@@ -1189,6 +1279,25 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                         view("y")
                             .style({ gap: "6px" })
                             .add([txt("设备").style({ ...gTextStyle.strong, color: gTextStyle.color.primary }), list]),
+                        view("y")
+                            .style({ gap: "6px" })
+                            .add([
+                                view("x")
+                                    .style({ alignItems: "center", gap: px(sSize2.padding) })
+                                    .add([
+                                        txt("连接日志").style({
+                                            ...gTextStyle.strong,
+                                            color: gTextStyle.color.primary,
+                                        }),
+                                        txt("最近 200 条连接状态和错误。").style({
+                                            fontSize: "11px",
+                                            opacity: "0.5",
+                                            flexGrow: "1",
+                                        }),
+                                        clearLogButton,
+                                    ]),
+                                logList,
+                            ]),
                     ]);
             },
         },
