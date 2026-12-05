@@ -72,6 +72,7 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
                 renderItem: (k) => {
                     const row = uBatteryRow("", 0);
                     const s = registry.get(k as "power.devices[]").getAndSubscribe((v) => {
+                        if (!v) return;
                         const remote =
                             v.deviceId && (!op?.localDeviceId || v.deviceId !== op.localDeviceId)
                                 ? `${v.deviceId.slice(0, 8)} · `
@@ -84,15 +85,10 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
                 empty: "没有设备",
             });
 
-            let filterSeq = 0;
-            const unsub = source.getAndSubscribe(async (ids) => {
-                const current = ++filterSeq;
+            const unsub = source.getAndSubscribe((ids) => {
                 const visible: string[] = [];
                 for (const id of ids) {
-                    const value = await registry
-                        .get(id as "power.devices[]")
-                        .get()
-                        .catch(() => undefined);
+                    const value = registry.peek(id as "power.devices[]");
                     if (!value) continue;
                     if (value.type === "Line Power") continue;
                     const typeUnknown = !value.type || value.type === "Unknown";
@@ -104,7 +100,7 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
                     if (value.primary && (!op?.localDeviceId || value.deviceId === op.localDeviceId)) continue;
                     visible.push(id);
                 }
-                if (current === filterSeq) container.setList(visible);
+                container.setList(visible);
             });
             return {
                 id: "power.devices",

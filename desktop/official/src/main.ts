@@ -10274,7 +10274,6 @@ MSysApi.power
         const deviceTypes = new Map<string, string>();
         const deviceNames = new Map<string, string>();
         let batteryPath: string | undefined;
-        let deviceIds: RegistrySchema["power.devices"] = [];
 
         const getDeviceType = async (device: powerDevice) => {
             const cached = deviceTypes.get(device.path);
@@ -10318,8 +10317,7 @@ MSysApi.power
             for (const device of power.getDevices()) {
                 ids.push(`power.devices.${device.path}` as id<"power.devices[]">);
             }
-            if (ids.length === deviceIds.length && ids.every((value, index) => value === deviceIds[index])) return;
-            deviceIds = ids;
+            // 设备列表变化频繁度低；不缓存比较，避免增删事件交错时漏掉移除
             publishList("power.devices", ids);
         };
 
@@ -10367,6 +10365,8 @@ MSysApi.power
             deviceNames.delete(path);
             await updateBattery();
             await updateDeviceList();
+            // 列表广播正常时桥已经删掉了 item；这里兜底，确保桥至少能从 item 删除广播 remove
+            registry.deleteData(`power.devices.${path}` as "power.devices[]");
         });
 
         for (const device of power.getDevices()) {

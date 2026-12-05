@@ -254,6 +254,34 @@ describe("interconnect bridge", () => {
         expect(rawB.peek(remoteKey as "power.devices[]")).toEqual(device);
     });
 
+    it("power.devices 设备移除会同步", async () => {
+        const { rawA, rawB } = await createPair();
+        const path = "/org/freedesktop/UPower/devices/headset";
+        const localKey = `power.devices.${path}`;
+        const remoteKey = `power.devices.remote:A/${encodeURIComponent(path)}`;
+        const device = {
+            name: "Headset",
+            percentage: 60,
+            status: "Discharging" as const,
+            type: "Headset",
+            path,
+            primary: false,
+            deviceId: "A",
+        };
+
+        rawA.setData(localKey as "power.devices[]", device);
+        rawA.setData("power.devices", [localKey] as never);
+        await waitFor(() => {
+            const ids = rawB.peek("power.devices") as string[] | undefined;
+            return ids?.includes(remoteKey) ?? false;
+        });
+
+        rawA.setData("power.devices", [] as never);
+        await waitFor(() => {
+            const ids = rawB.peek("power.devices") as string[] | undefined;
+            return !(ids?.includes(remoteKey) ?? false) && !rawB.has(remoteKey);
+        });
+    });
     it("建立桥之前已有的通知也能快照到新节点", async () => {
         const existing = { ...notification, title: "before bridge" };
         const { rawB } = await createPair(actions, actions, (rawA) => {
