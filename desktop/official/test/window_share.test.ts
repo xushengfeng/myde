@@ -1,21 +1,8 @@
-import { LoopbackAdapterManager } from "myde-remote-connect/loopback_adapter_manager";
 import { describe, expect, it } from "vitest";
 import { createAppClient } from "../../../src/connect/app";
-import { Connect } from "../../../src/connect/connect";
+import { createConnectPair, sleep, waitFor } from "../../../src/connect/test_utils";
 import type { WaylandServer, WindowInfo } from "../../../src/wayland";
 import { createWindowShareHub } from "../src/window_share";
-
-async function sleep(ms: number) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitFor(check: () => boolean, timeout = 3000): Promise<void> {
-    const start = Date.now();
-    while (!check()) {
-        if (Date.now() - start > timeout) throw new Error("waitFor timeout");
-        await sleep(10);
-    }
-}
 
 class FakeServer {
     readonly windowsInfo = new Map<string, WindowInfo>();
@@ -66,27 +53,7 @@ function windowInfo(handle: string, title: string): WindowInfo {
 }
 
 async function createPair() {
-    const manager = new LoopbackAdapterManager();
-    const a = new Connect({ id: "A", adapter: () => manager.newAdapter() });
-    const b = new Connect({ id: "B", adapter: () => manager.newAdapter() });
-    a.setConnectionConfig({
-        targetId: Connect.pointDeviceId("B"),
-        from: Connect.pointId("A-B"),
-        to: Connect.pointId("B-A"),
-        remoteDeviceName: "设备 B",
-        cert: "",
-    });
-    b.setConnectionConfig({
-        targetId: Connect.pointDeviceId("A"),
-        from: Connect.pointId("B-A"),
-        to: Connect.pointId("A-B"),
-        remoteDeviceName: "设备 A",
-        cert: "",
-    });
-    await a.init();
-    await b.init();
-    await a.connect({ targetId: "B" });
-    await sleep(50);
+    const { a, b } = await createConnectPair({ nameA: "设备 A", nameB: "设备 B" });
 
     const serverA = new FakeServer();
     const serverB = new FakeServer();

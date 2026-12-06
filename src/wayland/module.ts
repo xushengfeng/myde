@@ -619,11 +619,6 @@ export interface WindowRecord {
      * 只影响该窗口的 `wl_surface.frame` 回调节奏，不进 WindowInfo。
      */
     frameRate?: number;
-    /**
-     * 桌面通过 `window.setScale` 指定的窗口缩放覆盖值；`undefined` 跟随输出缩放。
-     * 用于把窗口"移到"另一块缩放不同的远端显示器时，让客户端按新密度重绘。
-     */
-    scale?: number;
 }
 
 export interface WindowsApi {
@@ -655,8 +650,6 @@ export interface WindowsApi {
     startMove(id: WaylandWinId): void;
     setMaximized(id: WaylandWinId, maximized: boolean): void;
     setFullscreen(id: WaylandWinId, fullscreen: boolean): void;
-    /** 设置/清除窗口缩放覆盖值（`null` 跟随输出缩放） */
-    setScale(id: WaylandWinId, scale: number | null): void;
 }
 
 export interface CursorApi {

@@ -1,4 +1,5 @@
 import { defineModule, type ModuleCtx, type SurfaceId, type WaylandObjectId2 } from "../../module";
+import { preferredFractionalScaleValue, surfaceScale } from "../core/wayland";
 
 /**
  * fractional-scale-v1
@@ -24,8 +25,7 @@ declare module "../../module" {
 
 /** 协议里 scale 的分母固定为 120；surface 有 `window.setScale` 覆盖值时优先用它。 */
 function preferredScale(ctx: ModuleCtx, surface: SurfaceId): number {
-    const scale = ctx.domain.output.scaleOverrides.get(surface) ?? ctx.client.output().scale;
-    return Math.max(1, Math.round(scale * 120));
+    return preferredFractionalScaleValue(surfaceScale(ctx, surface));
 }
 
 function removeByObject(ctx: ModuleCtx, objectId: WaylandObjectId2<"wp_fractional_scale_v1">): void {

@@ -6,10 +6,7 @@ import { describe, expect, it } from "vitest";
 import { AnyTarget, buildMessage, Connect, ConnectMap, type PairResult, parseMessage } from "./connect";
 import { FileConnectStorage } from "./file_storage";
 import { MemoryConnectStorage } from "./storage";
-
-async function sleep(ms: number) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-}
+import { sleep } from "./test_utils";
 
 async function buildMap(map: [p1: string, p2: string][]) {
     const adapterManager = new LoopbackAdapterManager();

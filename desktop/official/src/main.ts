@@ -2452,9 +2452,7 @@ class ViewData {
                     if (slot.el.dataset.windowScreen !== screen.id) slot.data({ "window-screen": screen.id });
                     slot.el.toggleAttribute("data-pinned-window", screen.pinned === true);
                     applyScreenTransform(slot, screen.pinned && pinnedTransform ? pinnedTransform : screen.visual);
-                    // 远端窗口的遮罩卡片要能浮在同屏其他窗口之上
-                    const masked = remoteMaskedWindows.has(stackId);
-                    slot.style({ zIndex: `${masked ? 5000 + order : slotBase + 1 + order}` });
+                    slot.style({ zIndex: `${slotBase + 1 + order}` });
                     order++;
                 }
             }
@@ -3383,30 +3381,33 @@ addStyle({
     "[data-content-fade] canvas": {
         opacity: "var(--content-fade-opacity, 1)",
     },
-    // 服务端装饰：只有标题栏有底色/模糊；内容区域保持透明，允许客户端透明窗口露出壁纸
-    "[data-client-frame][data-decorated]": {
+    // 服务端装饰：阴影/圆角和标题栏都属于 content，不再挂在 frame 外壳上
+    "[data-frame-content][data-decorated]": {
         boxShadow: gShadowStyle.window,
         borderRadius: "calc(var(--window-radius, 18px) * var(--desktop-ui-scale, 1))",
     },
-    "[data-client-frame][data-decorated][data-active]": {
+    "[data-client-frame][data-active] [data-frame-content][data-decorated]": {
         boxShadow: "0 16px 48px #00000044",
     },
-    // 最大化窗口与工作区边缘齐平：无圆角、无外阴影
-    "[data-client-frame][data-decorated][data-maximized]": {
-        borderRadius: "0",
-        boxShadow: "none",
+    "[data-internal-window] [data-frame-content][data-decorated][data-active]": {
+        boxShadow: "0 16px 48px #00000044",
     },
-    "[data-client-frame][data-decorated][data-maximized] [data-client-titlebar]": {
+    // 最大化的内容与工作区边缘齐平：无圆角、无外阴影。客户端窗口和远端窗口共用同一规则
+    "[data-frame-content][data-decorated][data-maximized]": {
+        borderRadius: "0",
+        boxShadow: "none !important",
+    },
+    "[data-frame-content][data-decorated][data-maximized] [data-client-titlebar]": {
         borderTopLeftRadius: "0",
         borderTopRightRadius: "0",
     },
     // 只给根 surface 的画布做底部圆角；popup/subsurface 的 canvas 层级更深，不会被选中
-    "[data-client-frame][data-decorated] > [id] > div > canvas": {
+    "[data-frame-content][data-decorated] > [id] > div > canvas": {
         borderBottomLeftRadius: "calc(var(--window-radius, 18px) * var(--desktop-ui-scale, 1))",
         borderBottomRightRadius: "calc(var(--window-radius, 18px) * var(--desktop-ui-scale, 1))",
     },
     // 必须和上面的根画布选择器同结构：否则普通状态的圆角选择器特异性更高，最大化仍会保留底部圆角
-    "[data-client-frame][data-decorated][data-maximized] > [id] > div > canvas": {
+    "[data-frame-content][data-decorated][data-maximized] > [id] > div > canvas": {
         borderBottomLeftRadius: "0",
         borderBottomRightRadius: "0",
     },
@@ -3414,11 +3415,15 @@ addStyle({
     "[data-client-frame] [data-client-titlebar]": {
         display: "none !important",
     },
-    "[data-client-frame][data-decorated] [data-client-titlebar]": {
+    "[data-frame-content][data-decorated] [data-client-titlebar]": {
         display: "flex !important",
         // 标题栏自己的顶部圆角要单独处理，否则最大化时 frame 直角了、标题栏还是圆的
         borderTopLeftRadius: "var(--window-radius, 18px)",
         borderTopRightRadius: "var(--window-radius, 18px)",
+    },
+    // 远端窗口没有客户端自绘标题栏时，内容里的通用标题栏不占位
+    "[data-internal-window] [data-frame-content]:not([data-decorated]) [data-client-titlebar]": {
+        display: "none !important",
     },
     // 桌面自建的内部窗口没有标题栏，关闭按钮同样随预览进度隐藏
     "[data-internal-window] [data-desktop-ui='window-control']": {
@@ -3935,6 +3940,32 @@ type ClientImageTransition = {
     gear?: AnimationGear<{ a: number }>;
 };
 
+/**
+ * 一个窗口的内容：服务端装饰外壳（标题栏、阴影、圆角）和主体（xdg / canvas）拼在一起。
+ * 无服务端装饰时就是客户端自己的 xdg / canvas。以后启动 mask、远端 canvas、
+ * 远端 mask 都作为不同的 content 换进 frame。
+ */
+type FrameMode = "normal" | "maximized" | "fullscreen";
+
+type ClientFrameContent = {
+    /** 整个内容根，铺满 frame */
+    el: ElType<HTMLElement>;
+    /** 主体：用于尺寸测量和盒动画拉伸 */
+    body: HTMLElement;
+    /** 服务端装饰的标题栏；无装饰时不存在 */
+    titlebar?: ElType<HTMLElement>;
+    /** 标题栏部件；内容切换时同步到 frame 的快捷字段 */
+    header?: ElType<HTMLElement>;
+    icon?: ElType<HTMLElement>;
+    title?: ElType<HTMLElement>;
+    controls?: ElType<HTMLElement>[];
+    maximizeIcon?: ElType<HTMLElement>;
+    restoreIcon?: ElType<HTMLElement>;
+    /** 内容自己的装饰标记；缺省跟随 frame.decorated */
+    decorated?: boolean;
+    dispose?(): void;
+};
+
 type ClientWindowFrame = {
     /** 全局窗口身份；父子关系/命中测试按它查 */
     handle: WinHandle;
@@ -3942,8 +3973,10 @@ type ClientWindowFrame = {
     header: ElType<HTMLElement>;
     icon: ElType<HTMLElement>;
     title: ElType<HTMLElement>;
-    /** 客户端内容元素（render 的 xdg surface） */
-    content: HTMLElement;
+    /** 当前内容（装饰外壳 + 主体） */
+    content: ClientFrameContent;
+    /** 主体元素（render 的 xdg surface），尺寸和拉伸以它为准 */
+    body: HTMLElement;
     /** 标题栏右上角的窗口控制按钮（最大化/恢复、关闭） */
     controls: ElType<HTMLElement>[];
     maximizeIcon: ElType<HTMLElement>;
@@ -4006,6 +4039,21 @@ const clientWindowFrames = new Map<WinHandle, ClientWindowFrame>();
 const clientFrameByRenderId = new Map<string, ClientWindowFrame>();
 /** 上一次标题栏点击（没有拖动）；用于在没有原生 dblclick 的合成输入下判断双击 */
 let lastTitlebarClick: { handle: WinHandle; time: number; x: number; y: number } | undefined;
+
+function isTitlebarDoubleClick(handle: WinHandle, x: number, y: number): boolean {
+    const last = lastTitlebarClick;
+    return (
+        last !== undefined &&
+        last.handle === handle &&
+        performance.now() - last.time <= TITLEBAR_DOUBLE_CLICK_MS &&
+        Math.abs(x - last.x) <= TITLEBAR_CLICK_MOVE_TOLERANCE &&
+        Math.abs(y - last.y) <= TITLEBAR_CLICK_MOVE_TOLERANCE
+    );
+}
+
+function recordTitlebarClick(handle: WinHandle, x: number, y: number): void {
+    lastTitlebarClick = { handle, time: performance.now(), x, y };
+}
 
 // ── 父子窗口 ──────────────────────────────────────────────────────────────────────────
 // 官方桌面「一屏一窗口」：顶层窗口各占一个虚拟屏，子窗口（对话框）不再占屏，
@@ -4445,7 +4493,8 @@ function applyWindowModal(winid: MWinId, modal: boolean): void {
  * 退出全屏时要按「恢复后的状态」算内容尺寸，此时 frame.fullscreen 可能还是 true。
  */
 function decoratedTitlebarPx(frame: ClientWindowFrame) {
-    return frame.decorated ? Math.round(CLIENT_TITLEBAR_HEIGHT * uiScale) : 0;
+    const decorated = frame.content.decorated ?? frame.decorated;
+    return decorated ? Math.round(CLIENT_TITLEBAR_HEIGHT * uiScale) : 0;
 }
 
 /** 标题栏占用的视觉高度；全屏和未协商服务端装饰时为 0 */
@@ -4478,16 +4527,21 @@ function updateClientFrameControls(frame: ClientWindowFrame) {
 function syncClientFrameMaximized(frame: ClientWindowFrame, maximized: boolean) {
     frame.maximized = maximized;
     frame.el.el.toggleAttribute("data-maximized", maximized);
+    // 装饰属于 content：最大化时由 content 自己收掉圆角/阴影，远端窗口也走同一条规则
+    frame.content.el.el.toggleAttribute("data-maximized", maximized && !frame.fullscreen);
     frame.maximizeIcon.style({ display: maximized ? "none" : "flex" });
     frame.restoreIcon.style({ display: maximized ? "flex" : "none" });
     updateClientFrameControls(frame);
 }
 
 function applyClientFrameChrome(frame: ClientWindowFrame) {
-    frame.el.el.toggleAttribute("data-decorated", frame.decorated && !frame.fullscreen);
+    // 服务端装饰属于 content：阴影/圆角/标题栏都挂在内容根上，不挂在 frame 外壳上
+    const decorated = frame.content.decorated ?? frame.decorated;
+    frame.content.el.el.toggleAttribute("data-decorated", decorated && !frame.fullscreen);
+    frame.content.el.el.toggleAttribute("data-maximized", frame.maximized && !frame.fullscreen);
     frame.el.el.toggleAttribute("data-fullscreen", frame.fullscreen);
     // 标题栏高度变化只在这里写一次；surface 尺寸回调只改 frame 宽高，不动内容布局
-    frame.content.style.top = `${titlebarPx(frame)}px`;
+    frame.body.style.top = `${titlebarPx(frame)}px`;
 }
 
 /**
@@ -4497,11 +4551,11 @@ function applyClientFrameChrome(frame: ClientWindowFrame) {
  */
 /** 内部 xdg surface DOM 的显示尺寸；渲染层写进去的 CSS 尺寸带小数，比 offset 更准 */
 function frameContentDisplaySize(frame: ClientWindowFrame) {
-    const styleWidth = Number.parseFloat(frame.content.style.width);
-    const styleHeight = Number.parseFloat(frame.content.style.height);
+    const styleWidth = Number.parseFloat(frame.body.style.width);
+    const styleHeight = Number.parseFloat(frame.body.style.height);
     return {
-        width: styleWidth > 0 ? styleWidth : frame.content.offsetWidth,
-        height: styleHeight > 0 ? styleHeight : frame.content.offsetHeight,
+        width: styleWidth > 0 ? styleWidth : frame.body.offsetWidth,
+        height: styleHeight > 0 ? styleHeight : frame.body.offsetHeight,
     };
 }
 
@@ -4523,6 +4577,8 @@ function framePaintedContentSize(frame: ClientWindowFrame) {
  * `allowAnimate=false` 用于手动缩放收尾，避免把手动结果再接一段自动动画。
  */
 function applyFrameSurfaceSize(frame: ClientWindowFrame, width?: number, height?: number, allowAnimate = true) {
+    // 被远端占用的窗口：本地 frame 由 mask 自己管，源客户端的尺寸变化不能带动它
+    if (sourceMasks.has(frame.handle)) return;
     if (width !== undefined) frame.surfaceWidth = Math.max(1, width);
     if (height !== undefined) frame.surfaceHeight = Math.max(1, height);
     if (width === undefined && height === undefined) {
@@ -4605,6 +4661,8 @@ function currentFrameBox(frame: ClientWindowFrame): LaunchRect | undefined {
  * 用 transform 缩放（GPU），不重排、不重栅格大 buffer，也不需要裁切/溢出处理。
  */
 function writeFrameBox(frame: ClientWindowFrame, left: number, top: number, width: number, height: number) {
+    // mask 替换后，正在跑的盒动画也不能继续写本地 frame
+    if (sourceMasks.has(frame.handle)) return;
     const w = Math.max(1, width);
     const h = Math.max(1, height);
     frame.el.style({ left: `${left}px`, top: `${top}px`, width: `${w}px`, height: `${h}px` });
@@ -4615,8 +4673,8 @@ function writeFrameBox(frame: ClientWindowFrame, left: number, top: number, widt
     const cw = painted.width;
     const ch = painted.height;
     // 内容基准 left=0、top=bar；origin 在左上角，缩放后正好铺满盒
-    frame.content.style.transformOrigin = "0 0";
-    frame.content.style.transform = `scale(${w / cw}, ${Math.max(1, h - bar) / ch})`;
+    frame.body.style.transformOrigin = "0 0";
+    frame.body.style.transform = `scale(${w / cw}, ${Math.max(1, h - bar) / ch})`;
     // 旧内容快照和 content 用同一块内容区，各自按自己的自然尺寸拉伸
     const ghost = frame.ghost;
     if (ghost) {
@@ -4737,8 +4795,8 @@ function settleFrameContentStretch(frame: ClientWindowFrame) {
     const bar = titlebarPx(frame);
     const painted = framePaintedContentSize(frame);
     if (Math.abs(painted.width - box.width) <= 0.5 && Math.abs(painted.height - (box.height - bar)) <= 0.5) {
-        frame.content.style.transform = "";
-        frame.content.style.transformOrigin = "";
+        frame.body.style.transform = "";
+        frame.body.style.transformOrigin = "";
         return;
     }
     writeFrameBox(frame, box.left, box.top, box.width, box.height);
@@ -4766,10 +4824,10 @@ function retimeFrameBox(frame: ClientWindowFrame, duration?: number) {
 /** 结束盒动画：撤掉预览，回到真实尺寸并恢复自动居中 */
 function releaseFrameBox(frame: ClientWindowFrame) {
     frame.boxGear = undefined;
-    frame.content.removeAttribute("data-resize-preview");
-    frame.content.style.removeProperty("--resize-preview-width");
-    frame.content.style.removeProperty("--resize-preview-height");
-    frame.content.style.left = "0px";
+    frame.body.removeAttribute("data-resize-preview");
+    frame.body.style.removeProperty("--resize-preview-width");
+    frame.body.style.removeProperty("--resize-preview-height");
+    frame.body.style.left = "0px";
     applyClientFrameChrome(frame);
     applyFrameSurfaceSize(frame, undefined, undefined, false);
     // 启动途中进入全屏：启动盒动画是按窗口中心收缩的，收尾时要把全屏窗口钉回输出左上角
@@ -4851,14 +4909,14 @@ function applyImageOpacity(frame: ClientWindowFrame, image: ClientImageTransitio
     frame.ghost?.el.style({ opacity: `${ghostOpacity}` });
     // 只淡化 canvas，别碰 content 自身：blur 层需要在整个过渡里常驻
     const surfaceOpacity = contentOpacityForGhost(ghostOpacity, image.alphaFrom, image.alphaTo);
-    frame.content.style.setProperty("--content-fade-opacity", `${surfaceOpacity}`);
-    if (surfaceOpacity < 0.999) frame.content.setAttribute("data-content-fade", "");
-    else frame.content.removeAttribute("data-content-fade");
+    frame.body.style.setProperty("--content-fade-opacity", `${surfaceOpacity}`);
+    if (surfaceOpacity < 0.999) frame.body.setAttribute("data-content-fade", "");
+    else frame.body.removeAttribute("data-content-fade");
 }
 
 function clearImageContentFade(frame: ClientWindowFrame) {
-    frame.content.removeAttribute("data-content-fade");
-    frame.content.style.removeProperty("--content-fade-opacity");
+    frame.body.removeAttribute("data-content-fade");
+    frame.body.style.removeProperty("--content-fade-opacity");
 }
 
 /** 开始图像过渡：先显示 ghost，等目标尺寸的 buffer 到了再进入淡化 */
@@ -5031,7 +5089,7 @@ function finishFrameLayoutTransition(frame: ClientWindowFrame) {
     if (!frame.layoutGear) return;
     frame.layoutGear = undefined;
     frame.layoutTarget = undefined;
-    frame.content.style.left = "0px";
+    frame.body.style.left = "0px";
     applyClientFrameChrome(frame);
     applyFrameSurfaceSize(frame, undefined, undefined, false);
     if (frame.layoutPausedCentering) {
@@ -5069,6 +5127,8 @@ function setClientFrameLayout(
     contentHeight: number,
     opts: { fullscreen?: boolean; animate?: boolean } = {},
 ) {
+    // mask 替换期间本地 frame 的位置/尺寸只由 mask 自己写
+    if (sourceMasks.has(frame.handle)) return;
     const fullscreen = opts.fullscreen ?? false;
     const animate = opts.animate !== false && !frame.layoutGear && canAnimateFrameLayout(frame);
     // 已有图像过渡时复用它，不抓新快照：抓的也只是客户端 surface，接不上正在混合的画面
@@ -5076,9 +5136,9 @@ function setClientFrameLayout(
     frame.fullscreen = fullscreen;
     const width = Math.max(1, contentWidth);
     const height = Math.max(1, contentHeight);
-    frame.content.style.left = "0px";
-    frame.content.style.width = `${width}px`;
-    frame.content.style.height = `${height}px`;
+    frame.body.style.left = "0px";
+    frame.body.style.width = `${width}px`;
+    frame.body.style.height = `${height}px`;
     applyClientFrameChrome(frame);
     const bar = titlebarPx(frame);
     frame.surfaceWidth = width;
@@ -5129,6 +5189,7 @@ function setClientFrameLayout(
 }
 
 function setClientFramePosition(frame: ClientWindowFrame, left: number, top: number) {
+    if (sourceMasks.has(frame.handle)) return;
     // 整框动画中的位置也是动画目标的一部分：直接写内联位置会先跳到终点，下一帧又被打回动画值
     if (frame.layoutGear && frame.layoutTarget) {
         if (Math.abs(frame.layoutTarget.left - left) > 0.01 || Math.abs(frame.layoutTarget.top - top) > 0.01) {
@@ -5171,6 +5232,7 @@ function beginClientFrameMove(
     handle: WinHandle,
     e: PointerEvent,
     onClick?: (up: PointerEvent) => void,
+    onMoved?: () => void,
 ) {
     viewData.focusWin(handle);
     windowCenterManager.pauseCentering(handle);
@@ -5221,7 +5283,8 @@ function beginClientFrameMove(
     }
     function onPointerUp(ev: PointerEvent) {
         cleanup();
-        if (!dragged) onClick?.(ev);
+        if (dragged) onMoved?.();
+        else onClick?.(ev);
     }
     function onPointerCancel() {
         cleanup();
@@ -5309,18 +5372,176 @@ function createTitlebarControl(content: ElType<HTMLElement> | { el: HTMLElement 
     return btn;
 }
 
-/** 标题栏、图标、窗口按钮：挂到已有的 frame 元素上，窗口的 handle 由调用方决定 */
-function buildFrameChrome(frame: ClientWindowFrame, handle: string) {
-    const title = txt("").style({
-        flex: "1",
-        minWidth: "0",
-        overflow: "hidden",
-        whiteSpace: "nowrap",
-        textOverflow: "ellipsis",
-        ...gTextStyle.subtitle,
-        color: gTextStyle.color.primary,
-        userSelect: "none",
+type ClientTitlebarParts = {
+    header: ElType<HTMLDivElement>;
+    title: ElType<HTMLElement>;
+    maximize: ElType<HTMLElement>;
+    close: ElType<HTMLElement>;
+    maximizeIcon: ElType<HTMLElement>;
+    restoreIcon: ElType<HTMLElement>;
+    setMaximized(maximized: boolean): void;
+};
+
+/**
+ * 客户端样式的标题栏：图标 + 标题 + 最大化/恢复 + 关闭。
+ * 真实客户端窗口和远端镜像共用；拖动和双击策略由调用方接在 header 上。
+ */
+function createClientTitlebar(op: {
+    title: string;
+    icon?: HTMLElement | { el: HTMLElement };
+    headerStyle: Parameters<ElType<HTMLElement>["style"]>[0];
+    titleStyle: Parameters<ElType<HTMLElement>["style"]>[0];
+    onToggleMaximize(): void;
+    onClose(): void;
+}): ClientTitlebarParts {
+    const title = txt(op.title).style(op.titleStyle);
+    const close = createTitlebarControl(getIconXEl("cross", { size: 12 }), op.onClose).data({
+        "client-titlebar-close": "",
+        "client-control": "close",
     });
+    const maximizeIcon = createMaximizeGlyph();
+    const restoreIcon = createRestoreGlyph();
+    restoreIcon.style({ display: "none" });
+    const maximize = createTitlebarControl(
+        view()
+            .style({ display: "flex", alignItems: "center", justifyContent: "center" })
+            .add([maximizeIcon, restoreIcon]),
+        op.onToggleMaximize,
+    ).data({ "client-control": "maximize" });
+    const header = view("x")
+        .data({ "client-titlebar": "" })
+        .style({ alignItems: "center", gap: "6px", boxSizing: "border-box", cursor: "default", ...op.headerStyle })
+        .add([...(op.icon ? [op.icon] : []), title, maximize, close]);
+    return {
+        header,
+        title,
+        maximize,
+        close,
+        maximizeIcon,
+        restoreIcon,
+        setMaximized: (maximized) => {
+            maximizeIcon.style({ display: maximized ? "none" : "flex" });
+            restoreIcon.style({ display: maximized ? "flex" : "none" });
+        },
+    };
+}
+
+type ClientFrameContentParts = ClientFrameContent & {
+    titlebar: ElType<HTMLElement>;
+    header: ElType<HTMLElement>;
+    icon: ElType<HTMLElement>;
+    title: ElType<HTMLElement>;
+    controls: ElType<HTMLElement>[];
+    maximizeIcon: ElType<HTMLElement>;
+    restoreIcon: ElType<HTMLElement>;
+};
+
+const CLIENT_FRAME_TITLEBAR_STYLE: Parameters<ElType<HTMLElement>["style"]>[0] = {
+    height: `${CLIENT_TITLEBAR_HEIGHT}px`,
+    padding: "0 14px",
+    flexShrink: "0",
+    borderBottom: "1px solid #00000012",
+    background: "rgba(245, 245, 245, 0.97)",
+    backdropFilter: "blur(18px)",
+    fontFamily: "sans-serif",
+    minWidth: "0",
+};
+
+const CLIENT_FRAME_TITLE_STYLE: Parameters<ElType<HTMLElement>["style"]>[0] = {
+    ...gTextStyle.subtitle,
+    flex: "1",
+    minWidth: "0",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    color: gTextStyle.color.primary,
+    userSelect: "none",
+};
+
+/**
+ * 客户端样式的内容：标题栏 + 阴影/圆角 + 主体。本地 xdg 和远端 canvas 共用，
+ * 区别只在布局：本地是浮层（正文自己定位），远端是标题栏和 canvas 的纵向排列。
+ * `decorated` 为空时由 frame 的装饰状态决定，本地窗口在切换 content 时仍能跟随。
+ */
+function createClientFrameContent(op: {
+    title: string;
+    icon: ElType<HTMLElement>;
+    body: HTMLElement;
+    layout: "overlay" | "column";
+    decorated?: boolean;
+    onToggleMaximize(): void;
+    onClose(): void;
+    onTitlebarPointerDown?(e: PointerEvent): void;
+}): ClientFrameContentParts {
+    const bar = createClientTitlebar({
+        title: op.title,
+        icon: op.icon,
+        headerStyle:
+            op.layout === "overlay"
+                ? {
+                      ...CLIENT_FRAME_TITLEBAR_STYLE,
+                      position: "absolute",
+                      left: "0",
+                      top: "0",
+                      // 用 transform 而不是 zoom：zoom 下百分比宽度/命中区的视觉尺寸会缩水，
+                      // 高缩放时标题栏按钮会整体向左偏移。宽度先除回缩放倍率，再整体放大。
+                      width: "calc(100% / var(--desktop-ui-scale, 1))",
+                      transform: "scale(var(--desktop-ui-scale, 1))",
+                      transformOrigin: "top left",
+                      zIndex: "6",
+                  }
+                : CLIENT_FRAME_TITLEBAR_STYLE,
+        titleStyle: CLIENT_FRAME_TITLE_STYLE,
+        onToggleMaximize: op.onToggleMaximize,
+        onClose: op.onClose,
+    });
+    bar.header.data({ "desktop-ui": "client-titlebar" });
+    op.onTitlebarPointerDown && bar.header.on("pointerdown", op.onTitlebarPointerDown);
+
+    op.body.setAttribute("data-frame-body", "");
+    const root = view("y").data({ "frame-content": "" });
+    if (op.layout === "overlay") {
+        root.style({
+            position: "absolute",
+            left: "0",
+            top: "0",
+            width: "100%",
+            height: "100%",
+            boxSizing: "border-box",
+        });
+    } else {
+        root.style({
+            position: "relative",
+            width: "100%",
+            height: "100%",
+            display: "flex",
+            flexDirection: "column",
+            boxSizing: "border-box",
+            // 远端窗口没有 popup；由内容根自己裁圆角，外壳不再提供装饰
+            overflow: "hidden",
+        });
+    }
+    if (op.decorated) root.el.toggleAttribute("data-decorated", true);
+    root.add([bar.header, op.body]);
+    return {
+        el: root,
+        body: op.body,
+        titlebar: bar.header,
+        header: bar.header,
+        icon: op.icon,
+        title: bar.title,
+        controls: [bar.maximize, bar.close],
+        maximizeIcon: bar.maximizeIcon,
+        restoreIcon: bar.restoreIcon,
+        decorated: op.decorated,
+    };
+}
+
+/**
+ * 本地窗口内容：服务端装饰（标题栏/阴影/圆角）和 xdg surface 拼成一个 content。
+ * 无服务端装饰时标题栏仍存在但由样式表隐藏，主体铺满整个 content。
+ */
+function createLocalFrameContent(frame: ClientWindowFrame, handle: string, body: HTMLElement): ClientFrameContent {
     const icon = view().style({
         width: "18px",
         height: "18px",
@@ -5330,79 +5551,153 @@ function buildFrameChrome(frame: ClientWindowFrame, handle: string) {
         justifyContent: "center",
         overflow: "hidden",
     });
-    const close = createTitlebarControl(getIconXEl("cross", { size: 12 }), () =>
-        server.server.notify("window.close", handle),
-    ).data({ "client-titlebar-close": "", "client-control": "close" });
-
-    const maximizeIcon = createMaximizeGlyph();
-    const restoreIcon = createRestoreGlyph();
-    restoreIcon.style({ display: "none" });
-    const maximize = createTitlebarControl(
-        view()
-            .style({ display: "flex", alignItems: "center", justifyContent: "center" })
-            .add([maximizeIcon, restoreIcon]),
-        () => {
+    return createClientFrameContent({
+        title: "",
+        icon,
+        body,
+        layout: "overlay",
+        onToggleMaximize: () => {
             viewData.focusWin(handle);
             toggleMaximizeWindow(handle);
         },
-    ).data({ "client-control": "maximize" });
+        onClose: () => server.server.notify("window.close", handle),
+        onTitlebarPointerDown: (e) => {
+            if (e.button !== 0) return;
+            const doubleClick = isTitlebarDoubleClick(handle, e.clientX, e.clientY);
+            lastTitlebarClick = undefined;
+            if ((e.target as HTMLElement).closest("button, input, select, textarea")) return;
+            e.stopPropagation();
+            if (doubleClick) {
+                viewData.focusWin(handle);
+                toggleMaximizeWindow(handle);
+                return;
+            }
+            beginClientFrameMove(frame, handle, e, (up) => recordTitlebarClick(handle, up.clientX, up.clientY));
+        },
+    });
+}
 
-    const header = view("x")
-        .data({ "desktop-ui": "client-titlebar", "client-titlebar": "" })
+/** 替换 frame 的内容；旧内容从 DOM 摘掉但不销毁，便于远端 mask 之后恢复 */
+function setFrameContent(frame: ClientWindowFrame, content: ClientFrameContent, keepOld = false): void {
+    if (!keepOld) frame.content.el.remove();
+    frame.content = content;
+    frame.body = content.body;
+    frame.header = content.header ?? view();
+    frame.icon = content.icon ?? view();
+    frame.title = content.title ?? txt("");
+    frame.controls = content.controls ?? [];
+    frame.maximizeIcon = content.maximizeIcon ?? view();
+    frame.restoreIcon = content.restoreIcon ?? view();
+    frame.el.add(content.el);
+    applyClientFrameChrome(frame);
+}
+
+/**
+ * 远端 mask 的内容：自己的标题栏 + 居中卡片。它替换本地 content，
+ * 移动/最大化/恢复只改本地 frame，不回写源客户端。
+ */
+function createRemoteMaskContent(
+    frame: ClientWindowFrame,
+    state: SourceWindowMask,
+    onTakeBack: () => void,
+): { content: ClientFrameContent; title: ElType<HTMLElement>; detail: ElType<HTMLElement> } {
+    const icon = view()
+        .style({ width: "18px", height: "18px", flexShrink: "0", display: "flex", alignItems: "center" })
+        .add(getIconXEl("connect", { size: 18, width: 20, height: 20 }));
+    const heading = txt("窗口已移到新显示器").style({
+        color: "#ffffff",
+        fontSize: "17px",
+        lineHeight: "24px",
+        fontWeight: "600",
+    });
+    const detail = txt("").style({
+        color: "#c9d1dd",
+        fontSize: "12px",
+        lineHeight: "18px",
+        maxWidth: "100%",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap",
+    });
+    const note = txt("源窗口已按远端显示器的尺寸和缩放重绘，本地画面暂时替换；断开后窗口会回到这里。").style({
+        color: "#9aa6b6",
+        fontSize: "12px",
+        lineHeight: "18px",
+    });
+    const takeBack = button("断开并取回窗口").style({
+        marginTop: "8px",
+        padding: "10px 18px",
+        border: "none",
+        borderRadius: "10px",
+        background: "#ffffff",
+        color: "#111111",
+        fontSize: "13px",
+        cursor: "pointer",
+    });
+    takeBack.on("click", (e) => {
+        e.stopPropagation();
+        onTakeBack();
+    });
+    const card = view("y")
+        .data({ "desktop-ui": "remote-source-mask-card" })
+        .style({
+            width: "min(420px, calc((100% - 48px) / var(--desktop-ui-scale, 1)))",
+            zoom: "var(--desktop-ui-scale, 1)",
+            padding: "26px",
+            borderRadius: "20px",
+            background: "rgba(24, 28, 36, 0.94)",
+            boxShadow: "0 24px 80px #00000066",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            gap: "10px",
+            textAlign: "center",
+            boxSizing: "border-box",
+        })
+        .add([heading, detail, note, takeBack]);
+
+    const body = view()
         .style({
             position: "absolute",
             left: "0",
             top: "0",
-            // 用 transform 而不是 zoom：zoom 下百分比宽度/命中区的视觉尺寸会缩水，
-            // 高缩放时标题栏按钮会整体向左偏移。宽度先除回缩放倍率，再整体放大。
-            width: "calc(100% / var(--desktop-ui-scale, 1))",
-            height: `${CLIENT_TITLEBAR_HEIGHT}px`,
-            transform: "scale(var(--desktop-ui-scale, 1))",
-            transformOrigin: "top left",
+            display: "flex",
             alignItems: "center",
-            gap: "6px",
-            paddingLeft: "14px",
-            paddingRight: "14px",
+            justifyContent: "center",
             boxSizing: "border-box",
-            borderBottom: "1px solid #00000012",
-            background: "rgba(245, 245, 245, 0.97)",
-            backdropFilter: "blur(18px)",
-            zIndex: "6",
-            cursor: "default",
-            fontFamily: "sans-serif",
+            padding: "24px",
+            background: "rgba(12, 15, 20, 0.82)",
+            backdropFilter: "blur(12px)",
         })
-        .add([icon, title, maximize, close]);
-
-    header.on("pointerdown", (e) => {
-        if (e.button !== 0) return;
-        const last = lastTitlebarClick;
-        lastTitlebarClick = undefined;
-        if ((e.target as HTMLElement).closest("button, input, select, textarea")) return;
-        e.stopPropagation();
-        const now = performance.now();
-        const doubleClick =
-            last !== undefined &&
-            last.handle === handle &&
-            now - last.time <= TITLEBAR_DOUBLE_CLICK_MS &&
-            Math.abs(e.clientX - last.x) <= TITLEBAR_CLICK_MOVE_TOLERANCE &&
-            Math.abs(e.clientY - last.y) <= TITLEBAR_CLICK_MOVE_TOLERANCE;
-        if (doubleClick) {
-            viewData.focusWin(handle);
-            toggleMaximizeWindow(handle);
-            return;
-        }
-        beginClientFrameMove(frame, handle, e, (up) => {
-            lastTitlebarClick = { handle, time: performance.now(), x: up.clientX, y: up.clientY };
-        });
+        .add(card);
+    const content = createClientFrameContent({
+        title: "",
+        icon,
+        body: body.el,
+        layout: "overlay",
+        decorated: true,
+        onToggleMaximize: () => toggleMaskMode(state.windowId),
+        onClose: onTakeBack,
+        onTitlebarPointerDown: (e) => {
+            if (e.button !== 0) return;
+            const doubleClick = isTitlebarDoubleClick(state.windowId, e.clientX, e.clientY);
+            lastTitlebarClick = undefined;
+            if ((e.target as HTMLElement).closest("button, input, select, textarea")) return;
+            e.stopPropagation();
+            if (doubleClick) {
+                toggleMaskMode(state.windowId);
+                return;
+            }
+            beginClientFrameMove(
+                frame,
+                state.windowId,
+                e,
+                (up) => recordTitlebarClick(state.windowId, up.clientX, up.clientY),
+                () => updateMaskNormalBox(state.windowId),
+            );
+        },
     });
-
-    frame.header = header;
-    frame.icon = icon;
-    frame.title = title;
-    frame.controls = [maximize, close];
-    frame.maximizeIcon = maximizeIcon;
-    frame.restoreIcon = restoreIcon;
-    frame.el.add(header);
+    return { content, title: content.title, detail };
 }
 
 function createClientWindowFrame(info: WindowInfo, content: HTMLElement): ClientWindowFrame {
@@ -5420,7 +5715,8 @@ function createClientWindowFrame(info: WindowInfo, content: HTMLElement): Client
         header: view(),
         icon: view(),
         title: txt(""),
-        content,
+        content: { el: view(), body: content },
+        body: content,
         controls: [],
         maximizeIcon: view(),
         restoreIcon: view(),
@@ -5434,8 +5730,7 @@ function createClientWindowFrame(info: WindowInfo, content: HTMLElement): Client
         paintedWidth: 1,
         paintedHeight: 1,
     };
-    buildFrameChrome(frame, info.handle);
-    el.add(content);
+    setFrameContent(frame, createLocalFrameContent(frame, info.handle, content));
     updateClientFrameInfo(frame, info);
     applyClientFrameChrome(frame);
     syncClientFrameMaximized(frame, info.states.maximized);
@@ -5483,7 +5778,8 @@ function createPendingWindowFrame(
         header: view(),
         icon: view(),
         title: txt(name || appid || ""),
-        content: mask.panel.el,
+        content: { el: mask.panel, body: mask.panel.el },
+        body: mask.panel.el,
         controls: [],
         maximizeIcon: view(),
         restoreIcon: view(),
@@ -5553,7 +5849,9 @@ type InternalWindowOptions = {
     onRequestClose?: () => void;
     /** 全局预览卡片上关闭按钮的行为；缺省和普通关闭一致 */
     onOverviewClose?: () => void;
-    build(host: { inner: ElType<HTMLDivElement>; close: () => void }): InternalWindowContent;
+    /** 已有内容（远端窗口镜像）：标题栏和主体都已经拼好，内部窗口只提供外壳 */
+    content?: ClientFrameContent;
+    build?(host: { inner: ElType<HTMLDivElement>; close: () => void }): InternalWindowContent;
     /** 关闭前调用，例如取消尚未结束的文件选择请求 */
     onClose?(): void;
     /** 窗口完全回收后调用，例如显示下一个排队请求 */
@@ -5616,28 +5914,6 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
     });
     clip.add(inner);
 
-    const headerTitle = txt(op.title).style({
-        ...gTextStyle.title,
-        flex: "1",
-        minWidth: "0",
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-        whiteSpace: "nowrap",
-    });
-    const header = view("x")
-        .data({ "internal-window-header": "" })
-        .style({
-            height: `${INTERNAL_WINDOW_HEADER_HEIGHT}px`,
-            alignItems: "center",
-            gap: "10px",
-            padding: "0 46px 0 16px",
-            flexShrink: "0",
-            borderBottom: "1px solid #00000012",
-            boxSizing: "border-box",
-            minWidth: "0",
-        })
-        .add([...(op.icon ? [op.icon] : []), headerTitle]);
-
     function closeWindow() {
         const entry = internalWindows.get(op.id);
         if (!entry) return;
@@ -5656,7 +5932,8 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
         op.onClosed?.();
     }
 
-    const content = op.build({ inner, close: closeWindow });
+    const prebuilt = op.content;
+    const content: InternalWindowContent = prebuilt ?? op.build?.({ inner, close: closeWindow }) ?? { el: view() };
     const requestClose = op.onRequestClose ?? closeWindow;
 
     const closeBtn = createWindowCloseButton({
@@ -5671,57 +5948,81 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
 
     // 远端窗口镜像：标题栏改成和客户端窗口一致的样子，最大化/恢复按钮也一致
     let setMaximized: ((maximized: boolean) => void) | undefined;
-    if (op.clientTitlebar) {
-        const maximizeIcon = createMaximizeGlyph();
-        const restoreIcon = createRestoreGlyph();
-        restoreIcon.style({ display: "none" });
-        const maximize = createTitlebarControl(
-            view()
-                .style({ display: "flex", alignItems: "center", justifyContent: "center" })
-                .add([maximizeIcon, restoreIcon]),
-            () => op.onToggleMaximize?.(),
-        ).data({ "client-control": "maximize" });
-        const close = createTitlebarControl(getIconXEl("cross", { size: 12 }), () => requestClose()).data({
-            "client-titlebar-close": "",
-            "client-control": "close",
-        });
-        header.style({
-            height: `${CLIENT_TITLEBAR_HEIGHT}px`,
-            gap: "6px",
-            padding: "0 14px",
-            background: "rgba(245, 245, 245, 0.97)",
-            backdropFilter: "blur(18px)",
-            cursor: "default",
-        });
-        headerTitle.style({ ...gTextStyle.subtitle, flex: "1", minWidth: "0" });
-        header.add([maximize, close]);
+    let header: ElType<HTMLElement>;
+    if (prebuilt) {
+        header = prebuilt.titlebar ?? view();
+        const maximizeIcon = prebuilt.maximizeIcon;
+        const restoreIcon = prebuilt.restoreIcon;
         setMaximized = (maximized) => {
-            maximizeIcon.style({ display: maximized ? "none" : "flex" });
-            restoreIcon.style({ display: maximized ? "flex" : "none" });
+            maximizeIcon?.style({ display: maximized ? "none" : "flex" });
+            restoreIcon?.style({ display: maximized ? "flex" : "none" });
         };
+    } else if (op.clientTitlebar) {
+        const bar = createClientTitlebar({
+            title: op.title,
+            icon: op.icon,
+            headerStyle: CLIENT_FRAME_TITLEBAR_STYLE,
+            titleStyle: CLIENT_FRAME_TITLE_STYLE,
+            onToggleMaximize: () => op.onToggleMaximize?.(),
+            onClose: () => requestClose(),
+        });
+        header = bar.header;
+        setMaximized = bar.setMaximized;
+    } else {
+        const headerTitle = txt(op.title).style({
+            ...gTextStyle.title,
+            flex: "1",
+            minWidth: "0",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+        });
+        header = view("x")
+            .style({
+                height: `${INTERNAL_WINDOW_HEADER_HEIGHT}px`,
+                alignItems: "center",
+                gap: "10px",
+                padding: "0 46px 0 16px",
+                flexShrink: "0",
+                borderBottom: "1px solid #00000012",
+                boxSizing: "border-box",
+                minWidth: "0",
+            })
+            .add([...(op.icon ? [op.icon] : []), headerTitle]);
+    }
+    header.data({ "internal-window-header": "" });
+
+    // 预构建内容自带装饰（标题栏/圆角/阴影）；内部窗口外壳只提供槽和缩放热区
+    if (prebuilt) {
+        root.style({ background: "transparent", backdropFilter: "none", boxShadow: "none", borderRadius: "0" });
+        clip.style({ borderRadius: "0", overflow: "visible" });
     }
 
     const setActive = (active: boolean) => {
+        if (prebuilt) {
+            prebuilt.el.el.toggleAttribute("data-active", active);
+            return;
+        }
         root.style({ boxShadow: active ? "0 16px 48px #00000044" : "0 12px 40px #0000002a" });
     };
     setActive(false);
 
-    inner.add([...(op.header === false ? [] : [header]), content.el, ...(op.closeButton === false ? [] : [closeBtn])]);
+    if (prebuilt) {
+        inner.add([prebuilt.el, ...(op.closeButton === false ? [] : [closeBtn])]);
+    } else {
+        inner.add([
+            ...(op.header === false ? [] : [header]),
+            content.el,
+            ...(op.closeButton === false ? [] : [closeBtn]),
+        ]);
+    }
     root.on("pointerdown", () => viewData.focusWin(op.id));
 
     // 标题栏拖动。拖动后暂停自动居中，避免父容器变化时把窗口拽回中间。
     header.on("pointerdown", (e) => {
         if ((e.target as HTMLElement).closest("button, input, select, textarea")) return;
         if (op.clientTitlebar && op.onToggleMaximize && e.button === 0) {
-            const last = lastTitlebarClick;
-            const now = performance.now();
-            if (
-                last !== undefined &&
-                last.handle === op.id &&
-                now - last.time <= TITLEBAR_DOUBLE_CLICK_MS &&
-                Math.abs(e.clientX - last.x) <= TITLEBAR_CLICK_MOVE_TOLERANCE &&
-                Math.abs(e.clientY - last.y) <= TITLEBAR_CLICK_MOVE_TOLERANCE
-            ) {
+            if (isTitlebarDoubleClick(op.id, e.clientX, e.clientY)) {
                 e.preventDefault();
                 lastTitlebarClick = undefined;
                 op.onToggleMaximize();
@@ -5755,7 +6056,7 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
             window.removeEventListener("pointerup", cleanup);
             window.removeEventListener("pointercancel", cleanup);
             if (!moved && op.clientTitlebar && op.onToggleMaximize) {
-                lastTitlebarClick = { handle: op.id, time: performance.now(), x: startX, y: startY };
+                recordTitlebarClick(op.id, startX, startY);
             }
         }
         window.addEventListener("pointermove", onPointerMove);
@@ -7802,9 +8103,9 @@ function attachWindowToLaunch(state: PendingLaunch, info: WindowInfo, winEl: HTM
     clientWindowFrames.set(info.handle, frame);
     clientFrameByRenderId.set(info.renderId, frame);
 
-    frame.content = winEl;
-    buildFrameChrome(frame, info.handle);
-    frame.el.add(winEl);
+    frame.body = winEl;
+    // 启动 mask 还要做首帧淡出，保留成兄弟节点，等内容替换完成后再由 launch 自己移除
+    setFrameContent(frame, createLocalFrameContent(frame, info.handle, winEl), true);
     updateClientFrameInfo(frame, info);
     applyClientFrameChrome(frame);
     syncClientFrameMaximized(frame, info.states.maximized);
@@ -7947,7 +8248,7 @@ function pointerHits(p: { x: number; y: number; target?: EventTarget | null }): 
         // 只有当前虚拟屏接收指针；相邻屏在滑动动画中也可能进入视口
         if (!viewData.isCurrentWin(info.handle)) continue;
         // 被远端显示器占用的源窗口由遮罩接管，本地指针不要穿透到客户端
-        if (remoteMaskedWindows.has(info.handle)) continue;
+        if (sourceMasks.has(info.handle)) continue;
         // 模态对话框挡住的父窗口（及祖先）不接收指针
         if (hasModalChild(info.handle)) continue;
         // 每个客户端只处理第一个命中的窗口；子窗口按 depth 排在父窗口前面
@@ -8553,6 +8854,8 @@ render.on({
     onXdgSurfaceSize: (xdgId, width, height) => {
         const frame = clientFrameByRenderId.get(xdgId);
         if (!frame) return;
+        // 源窗口被远端占用时内容已替换成 mask：源客户端按远端尺寸重绘不能带动本地 frame
+        if (sourceMasks.has(frame.handle)) return;
         // 记录真正画出来的尺寸；目标尺寸可能已经先写了，但拉伸要等这一帧
         frame.paintedWidth = Math.max(1, width);
         frame.paintedHeight = Math.max(1, height);
@@ -8665,6 +8968,8 @@ function reconfigureMaximizedWindows() {
         let hasFullscreen = false;
         const available = availableStageSize();
         for (const info of server.server.windows.list()) {
+            // 远端占用的窗口按远端显示器重排，本地可用区变化不参与
+            if (sourceMasks.has(info.handle)) continue;
             if (info.states.fullscreen) {
                 hasFullscreen = true;
                 continue;
@@ -8814,11 +9119,32 @@ const appliedState = new Map<
 >();
 /** 全屏时临时暂停居中的窗口；退出时只恢复这些，不打断用户手动拖动后的状态 */
 const fullscreenCenteringPaused = new Set<WinHandle>();
+type SourceMaskEntry = {
+    frame: ClientWindowFrame;
+    /** 被替换掉的本地内容；取回时原样换回来 */
+    localContent: ClientFrameContent;
+    /** 进入远端前的本地外框/主体尺寸和状态 */
+    box: { left: number; top: number; width: number; height: number };
+    surface: { width: number; height: number };
+    /** 从最大化/全屏恢复时用的普通尺寸；普通窗口和上面相同 */
+    normalBox: { left: number; top: number; width: number; height: number };
+    normalSurface: { width: number; height: number };
+    decorated: boolean;
+    maximized: boolean;
+    fullscreen: boolean;
+    wasPaused: boolean;
+    mode: FrameMode;
+    deviceName: string;
+    title: ElType<HTMLElement>;
+    detail: ElType<HTMLElement>;
+    setMode(next: FrameMode): void;
+};
+
 /**
- * 正在远端显示器上使用的源窗口。尺寸由接收方通过 window:move 指定，
- * 本机桌面不能再按自己的可用区重排，否则两边会来回抢 setSize。
+ * 正在远端显示器上使用的源窗口 → 本地 mask 内容。frame 的位置/尺寸由 mask 自己管，
+ * 源客户端按远端显示器重排时不再带动本地 frame；这个 Map 同时是“该窗口是否被远端占用”的唯一判断。
  */
-const remoteMaskedWindows = new Set<WinHandle>();
+const sourceMasks = new Map<string, SourceMaskEntry>();
 
 /** 进入全屏：暂停自动居中，避免可用区变化时把铺满的窗口移到偏移位置 */
 function pauseCenteringForFullscreen(handle: WinHandle) {
@@ -8981,7 +9307,7 @@ server.server.on("window.closed", (wid) => {
 
 server.server.on("window.startMove", (wid) => {
     // 远端显示器上的窗口：拖动由接收方移动镜像，源端本机不能跟着本地鼠标走
-    if (remoteMaskedWindows.has(wid)) return;
+    if (sourceMasks.has(wid)) return;
     const frame = clientWindowFrames.get(wid);
     if (!frame) return;
     const movingFrame = frame;
@@ -9049,6 +9375,30 @@ server.server.on("window.changed", (info) => {
         applyWindowModal(info.handle, info.modal);
     }
     const frame = clientWindowFrames.get(info.handle);
+    // 远端显示器占用的窗口：本地 content 已被 mask 替换，只更新快照和 mask 标题，
+    // 不再让源客户端的尺寸/装饰/状态改动驱动本地 frame。
+    const mask = sourceMasks.get(info.handle);
+    if (mask) {
+        const title = `${mask.deviceName} · ${info.title || "未命名窗口"}`;
+        mask.title.sv(title);
+        mask.detail.sv(title);
+        // 远端把窗口切到最大化/全屏时，先按切换前的尺寸记下恢复点，
+        // 本地取回时 restoreClientFrame 才能回到原来的大小
+        if (
+            frame &&
+            ((info.states.maximized && !applied.maximized && !applied.fullscreen) ||
+                (info.states.fullscreen && !applied.fullscreen && !applied.maximized))
+        ) {
+            rememberFrameRestoreState(frame, info);
+        }
+        applied.fullscreen = info.states.fullscreen;
+        applied.maximized = info.states.maximized;
+        applied.w = info.rect.w;
+        applied.h = info.rect.h;
+        applied.scale = info.scale;
+        return;
+    }
+
     if (frame) {
         updateClientFrameInfo(frame, info);
         syncClientFrameMaximized(frame, info.states.maximized && !info.states.fullscreen);
@@ -9059,28 +9409,6 @@ server.server.on("window.changed", (info) => {
     if (frame && decorationChanged) {
         frame.decorated = info.decorated;
         applyClientFrameChrome(frame);
-    }
-
-    // 远端显示器占用的窗口：尺寸/状态由接收方决定，本地只更新快照，不按本机可用区重排
-    if (remoteMaskedWindows.has(info.handle)) {
-        if (frame && applied) {
-            // 远端把窗口切到最大化/全屏时，先按切换前的尺寸记下恢复点，
-            // 本地取回时 restoreClientFrame 才能回到原来的大小
-            if (
-                (info.states.maximized && !applied.maximized && !applied.fullscreen) ||
-                (info.states.fullscreen && !applied.fullscreen && !applied.maximized)
-            ) {
-                rememberFrameRestoreState(frame, info);
-            }
-        }
-        if (applied) {
-            applied.fullscreen = info.states.fullscreen;
-            applied.maximized = info.states.maximized;
-            applied.w = info.rect.w;
-            applied.h = info.rect.h;
-            applied.scale = info.scale;
-        }
-        return;
     }
 
     // 全屏状态变化（由客户端发起）：窗口铺满整块输出，工具栏随之避让
@@ -9734,10 +10062,13 @@ function syncViewportSize() {
         Math.max(1, rect.height - wino.t - wino.b),
     );
     viewData.setStageSize(rect.width, rect.height);
-    // 最大化/全屏的远端镜像跟随新的可用区
+    // 最大化/全屏的远端镜像和 mask 跟随新的可用区
     for (const mirror of remoteMirrorByWindowId.values()) {
         mirror.syncFullscreen();
         mirror.syncMaximized();
+    }
+    for (const mask of sourceMasks.values()) {
+        if (mask.mode !== "normal") mask.setMode(mask.mode);
     }
     vkb?.relayout();
 }
@@ -11322,9 +11653,6 @@ const windowShare = createWindowShareHub({
     },
 });
 
-/** 内部窗口 id → 远端窗口 key，键盘事件按它转发 */
-const remoteWindowKeys = new Map<string, string>();
-const remotePullInstances = new Map<string, { close(): void }>();
 const remoteStripCards = new Map<
     string,
     {
@@ -11436,7 +11764,7 @@ function refreshRemoteStrip(): void {
         card.offFrame();
         card.el.remove();
         remoteStripCards.delete(key);
-        remotePullInstances.get(key)?.close();
+        remoteMirrors.get(key)?.handle.close();
     }
     for (const remote of targets.values()) {
         let card = remoteStripCards.get(remote.key);
@@ -11451,10 +11779,11 @@ function refreshRemoteStrip(): void {
 }
 
 /** 拉取后的远端窗口：本地镜像 + "新显示器"尺寸同步 */
+type MirrorMode = "normal" | "maximized" | "fullscreen";
+
 type RemoteMirror = {
     key: string;
-    remote: RemoteWindow;
-    id: string;
+    handle: InternalWindowHandle;
     el: ElType<HTMLDivElement>;
     header: HTMLElement | null;
     display: RemoteDisplay;
@@ -11522,6 +11851,7 @@ function pullRemoteWindow(key: string): void {
     let frameSize = { w: remote.window.width, h: remote.window.height };
     let canvas: HTMLCanvasElement | undefined;
     let contentRoot: ElType<HTMLDivElement> | undefined;
+    let contentEl: ElType<HTMLElement> | undefined;
     let handle: InternalWindowHandle | undefined;
     let resizeObserver: ResizeObserver | undefined;
     let syncTimer: ReturnType<typeof setTimeout> | undefined;
@@ -11581,7 +11911,7 @@ function pullRemoteWindow(key: string): void {
         }, 90);
     };
 
-    const applyLayout = (mode: "normal" | "maximized" | "fullscreen") => {
+    const applyLayout = (mode: MirrorMode) => {
         if (!mirror) return;
         let left = 0;
         let top = 0;
@@ -11614,6 +11944,9 @@ function pullRemoteWindow(key: string): void {
         });
         if (mirror.header) mirror.header.style.display = mode === "fullscreen" ? "none" : "flex";
         mirror.el.el.toggleAttribute("data-fullscreen", mode === "fullscreen");
+        // 远端窗口的装饰属于 content：最大化/全屏和本地窗口一样收掉圆角/阴影
+        contentEl?.el.toggleAttribute("data-decorated", remote.window.decorated && mode !== "fullscreen");
+        contentEl?.el.toggleAttribute("data-maximized", mode === "maximized");
         for (const control of mirror.el.el.querySelectorAll<HTMLElement>("[data-desktop-ui='window-control']")) {
             control.style.display = mode === "fullscreen" ? "none" : "flex";
         }
@@ -11630,130 +11963,167 @@ function pullRemoteWindow(key: string): void {
         };
     };
 
+    /**
+     * 镜像窗口的唯一模式切换入口。进入最大化/全屏前记下普通尺寸，
+     * 从全屏退出到最大化时保留最大化的记忆；动画只跟着全屏走。
+     */
+    const setMode = (
+        next: MirrorMode,
+        options: { animate: boolean; preserveMaximized?: boolean } = { animate: false },
+    ) => {
+        if (!mirror) return;
+        const previous: MirrorMode = mirror.fullscreen ? "fullscreen" : mirror.maximized ? "maximized" : "normal";
+        if (previous === next) return;
+        if (next !== "normal" && previous === "normal") {
+            saveLayout();
+            windowCenterManager.pauseCentering(id);
+        }
+        mirror.fullscreen = next === "fullscreen";
+        mirror.maximized =
+            next === "maximized" || (next === "fullscreen" && options.preserveMaximized === true && mirror.maximized);
+        handle?.setMaximized?.(mirror.maximized);
+        applyLayout(next);
+        syncFullscreenChrome(options.animate);
+    };
+
+    const toggleMaximize = () => {
+        if (!mirror) return;
+        if (mirror.maximized || mirror.fullscreen) mirror.restoreLayout();
+        else mirror.maximize();
+    };
+
+    const remoteContent: ClientFrameContent = (() => {
+        const body = view().style({
+            position: "relative",
+            flex: "1",
+            minHeight: "0",
+            background: "#1b2028",
+        });
+        contentRoot = body;
+        const canvasEl = ele("canvas").style({
+            width: "100%",
+            height: "100%",
+            display: "block",
+            objectFit: "contain",
+        });
+        canvasEl.addInto(body);
+        canvas = canvasEl.el;
+        const hint = txt("正在拉取窗口…")
+            .style({
+                position: "absolute",
+                left: "50%",
+                top: "50%",
+                transform: "translate(-50%, -50%)",
+                color: "#ffffff",
+                fontSize: "13px",
+                textShadow: "0 1px 3px #00000088",
+                pointerEvents: "none",
+            })
+            .addInto(body);
+
+        const remotePoint = (e: PointerEvent) => {
+            const c = canvas;
+            if (!c || frameSize.w <= 0 || frameSize.h <= 0) return undefined;
+            const rect = c.getBoundingClientRect();
+            const scale = Math.min(rect.width / frameSize.w, rect.height / frameSize.h);
+            if (!Number.isFinite(scale) || scale <= 0) return undefined;
+            const shownW = frameSize.w * scale;
+            const shownH = frameSize.h * scale;
+            const x = e.clientX - (rect.left + (rect.width - shownW) / 2);
+            const y = e.clientY - (rect.top + (rect.height - shownH) / 2);
+            if (x < 0 || y < 0 || x > shownW || y > shownH) return undefined;
+            return {
+                x: (x / scale / frameSize.w) * remote.window.width,
+                y: (y / scale / frameSize.h) * remote.window.height,
+            };
+        };
+
+        let pointerDown = false;
+        let lastPoint: { x: number; y: number } | undefined;
+        canvasEl.on("pointerdown", (e) => {
+            if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
+            const point = remotePoint(e);
+            if (!point) return;
+            pointerDown = true;
+            lastPoint = point;
+            canvas?.setPointerCapture(e.pointerId);
+            viewData.focusWin(id);
+            windowShare.input(key, { type: "pointer", phase: "down", ...point, button: e.button });
+            e.preventDefault();
+        });
+        canvasEl.on("pointermove", (e) => {
+            const point = remotePoint(e);
+            if (!point) return;
+            lastPoint = point;
+            windowShare.input(key, {
+                type: "pointer",
+                phase: "move",
+                ...point,
+                button: pointerDown ? e.button : 0,
+            });
+        });
+        const releasePointer = (e: PointerEvent) => {
+            const point = remotePoint(e) ?? lastPoint;
+            if (point) windowShare.input(key, { type: "pointer", phase: "up", ...point, button: e.button });
+            lastPoint = undefined;
+            pointerDown = false;
+            if (canvas?.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+        };
+        canvasEl.on("pointerup", releasePointer);
+        canvasEl.on("pointercancel", releasePointer);
+        canvasEl.on("wheel", (e) => {
+            e.preventDefault();
+            const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? window.innerHeight : 1;
+            windowShare.input(key, {
+                type: "scroll",
+                deltaX: e.deltaX * unit,
+                deltaY: e.deltaY * unit,
+                source: "wheel",
+            });
+        });
+
+        const showFrame = (frame: RemoteWindowFrame) => {
+            canvasEl.el.width = frame.width;
+            canvasEl.el.height = frame.height;
+            frameSize = { w: frame.width, h: frame.height };
+            drawRemoteFrame(canvasEl.el, frame);
+            hint.style({ display: "none" });
+        };
+        const initial = windowShare.getFrame(key);
+        if (initial) showFrame(initial);
+        offFrame = windowShare.onFrame((frame) => {
+            if (frame.key === key) showFrame(frame);
+        });
+
+        const icon = view()
+            .style({ width: "18px", height: "18px", flexShrink: "0", display: "flex", alignItems: "center" })
+            .add(getIconXEl("connect", { size: 18, width: 20, height: 20 }));
+        const content = createClientFrameContent({
+            title: `${remote.deviceName} · ${remote.window.title}`,
+            icon,
+            body: body.el,
+            layout: "column",
+            decorated: remote.window.decorated,
+            onToggleMaximize: toggleMaximize,
+            onClose: requestClose,
+        });
+        contentEl = content.el;
+        return { ...content, dispose: () => offFrame() };
+    })();
+
     handle = openInternalWindow({
         id,
         title: `${remote.deviceName} · ${remote.window.title}`,
         icon: getIconXEl("connect", { size: 18, width: 20, height: 20 }),
         width: startW,
         height: startH + headerLogical,
-        header: remote.window.decorated,
+        header: false,
         closeButton: false,
         clientTitlebar: remote.window.decorated,
-        onToggleMaximize: () => {
-            if (!mirror) return;
-            if (mirror.maximized || mirror.fullscreen) mirror.restoreLayout();
-            else mirror.maximize();
-        },
+        onToggleMaximize: toggleMaximize,
         onRequestClose: requestClose,
         onOverviewClose: requestClose,
-        build: () => {
-            const root = view().style({
-                position: "relative",
-                width: "100%",
-                flex: "1",
-                minHeight: "0",
-                background: "#1b2028",
-            });
-            contentRoot = root;
-            const canvasEl = ele("canvas").style({
-                width: "100%",
-                height: "100%",
-                display: "block",
-                objectFit: "contain",
-            });
-            canvasEl.addInto(root);
-            canvas = canvasEl.el;
-            const hint = txt("正在拉取窗口…")
-                .style({
-                    position: "absolute",
-                    left: "50%",
-                    top: "50%",
-                    transform: "translate(-50%, -50%)",
-                    color: "#ffffff",
-                    fontSize: "13px",
-                    textShadow: "0 1px 3px #00000088",
-                    pointerEvents: "none",
-                })
-                .addInto(root);
-
-            const remotePoint = (e: PointerEvent) => {
-                const c = canvas;
-                if (!c || frameSize.w <= 0 || frameSize.h <= 0) return undefined;
-                const rect = c.getBoundingClientRect();
-                const scale = Math.min(rect.width / frameSize.w, rect.height / frameSize.h);
-                if (!Number.isFinite(scale) || scale <= 0) return undefined;
-                const shownW = frameSize.w * scale;
-                const shownH = frameSize.h * scale;
-                const x = e.clientX - (rect.left + (rect.width - shownW) / 2);
-                const y = e.clientY - (rect.top + (rect.height - shownH) / 2);
-                if (x < 0 || y < 0 || x > shownW || y > shownH) return undefined;
-                return {
-                    x: (x / scale / frameSize.w) * remote.window.width,
-                    y: (y / scale / frameSize.h) * remote.window.height,
-                };
-            };
-
-            let pointerDown = false;
-            let lastPoint: { x: number; y: number } | undefined;
-            canvasEl.on("pointerdown", (e) => {
-                if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
-                const point = remotePoint(e);
-                if (!point) return;
-                pointerDown = true;
-                lastPoint = point;
-                canvas?.setPointerCapture(e.pointerId);
-                viewData.focusWin(id);
-                windowShare.input(key, { type: "pointer", phase: "down", ...point, button: e.button });
-                e.preventDefault();
-            });
-            canvasEl.on("pointermove", (e) => {
-                const point = remotePoint(e);
-                if (!point) return;
-                lastPoint = point;
-                windowShare.input(key, {
-                    type: "pointer",
-                    phase: "move",
-                    ...point,
-                    button: pointerDown ? e.button : 0,
-                });
-            });
-            const releasePointer = (e: PointerEvent) => {
-                const point = remotePoint(e) ?? lastPoint;
-                if (point) windowShare.input(key, { type: "pointer", phase: "up", ...point, button: e.button });
-                lastPoint = undefined;
-                pointerDown = false;
-                if (canvas?.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
-            };
-            canvasEl.on("pointerup", releasePointer);
-            canvasEl.on("pointercancel", releasePointer);
-            canvasEl.on("wheel", (e) => {
-                e.preventDefault();
-                const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? window.innerHeight : 1;
-                windowShare.input(key, {
-                    type: "scroll",
-                    deltaX: e.deltaX * unit,
-                    deltaY: e.deltaY * unit,
-                    source: "wheel",
-                });
-            });
-
-            const showFrame = (frame: RemoteWindowFrame) => {
-                canvasEl.el.width = frame.width;
-                canvasEl.el.height = frame.height;
-                frameSize = { w: frame.width, h: frame.height };
-                drawRemoteFrame(canvasEl.el, frame);
-                hint.style({ display: "none" });
-            };
-            const initial = windowShare.getFrame(key);
-            if (initial) showFrame(initial);
-            offFrame = windowShare.onFrame((frame) => {
-                if (frame.key === key) showFrame(frame);
-            });
-            return {
-                el: root,
-                dispose: () => offFrame(),
-            };
-        },
+        content: remoteContent,
         onClose: () => {
             if (syncTimer !== undefined) clearTimeout(syncTimer);
             resizeObserver?.disconnect();
@@ -11764,8 +12134,6 @@ function pullRemoteWindow(key: string): void {
             }
             remoteMirrorByWindowId.delete(id);
             remoteMirrors.delete(key);
-            remoteWindowKeys.delete(id);
-            remotePullInstances.delete(key);
             windowShare.release(key);
         },
     });
@@ -11778,8 +12146,7 @@ function pullRemoteWindow(key: string): void {
     const rootEl = handle.el as ElType<HTMLDivElement>;
     mirror = {
         key,
-        remote,
-        id,
+        handle,
         el: rootEl,
         header: rootEl.el.querySelector<HTMLElement>("[data-internal-window-header]"),
         display,
@@ -11792,49 +12159,16 @@ function pullRemoteWindow(key: string): void {
             height: rootEl.el.offsetHeight,
         },
         maximize: () => {
-            if (mirror.fullscreen) {
-                mirror.fullscreen = false;
-                mirror.maximized = true;
-                handle?.setMaximized?.(true);
-                applyLayout("maximized");
-                syncFullscreenChrome();
-                return;
-            }
-            if (mirror.maximized) return;
-            saveLayout();
-            windowCenterManager.pauseCentering(id);
-            mirror.maximized = true;
-            handle?.setMaximized?.(true);
-            applyLayout("maximized");
-            syncFullscreenChrome(false);
+            setMode("maximized", { animate: mirror.fullscreen });
         },
         restoreLayout: () => {
-            if (mirror.fullscreen) {
-                mirror.fullscreen = false;
-                applyLayout(mirror.maximized ? "maximized" : "normal");
-                handle?.setMaximized?.(mirror.maximized);
-                syncFullscreenChrome();
-                return;
-            }
-            if (!mirror.maximized) return;
-            mirror.maximized = false;
-            handle?.setMaximized?.(false);
-            applyLayout("normal");
-            syncFullscreenChrome(false);
+            setMode(mirror.fullscreen && mirror.maximized ? "maximized" : "normal", {
+                animate: mirror.fullscreen,
+            });
         },
         toggleFullscreen: () => {
-            if (mirror.fullscreen) {
-                mirror.fullscreen = false;
-                applyLayout(mirror.maximized ? "maximized" : "normal");
-                handle?.setMaximized?.(mirror.maximized);
-                syncFullscreenChrome();
-                return;
-            }
-            if (!mirror.maximized) saveLayout();
-            windowCenterManager.pauseCentering(id);
-            mirror.fullscreen = true;
-            applyLayout("fullscreen");
-            syncFullscreenChrome();
+            const next: MirrorMode = mirror.fullscreen ? (mirror.maximized ? "maximized" : "normal") : "fullscreen";
+            setMode(next, { animate: true, preserveMaximized: true });
         },
         syncFullscreen: () => {
             if (!mirror.fullscreen) return;
@@ -11857,46 +12191,12 @@ function pullRemoteWindow(key: string): void {
             applyLayout("maximized");
         },
         applyState: (state) => {
-            if (state.fullscreen) {
-                if (!mirror.fullscreen) {
-                    if (!mirror.maximized) saveLayout();
-                    windowCenterManager.pauseCentering(id);
-                    mirror.fullscreen = true;
-                    mirror.maximized = false;
-                    applyLayout("fullscreen");
-                    syncFullscreenChrome();
-                }
-                return;
-            }
-            if (state.maximized) {
-                if (!mirror.maximized || mirror.fullscreen) {
-                    if (!mirror.maximized && !mirror.fullscreen) saveLayout();
-                    windowCenterManager.pauseCentering(id);
-                    mirror.fullscreen = false;
-                    mirror.maximized = true;
-                    handle?.setMaximized?.(true);
-                    applyLayout("maximized");
-                    syncFullscreenChrome();
-                }
-                return;
-            }
-            if (mirror.fullscreen || mirror.maximized) {
-                mirror.fullscreen = false;
-                mirror.maximized = false;
-                handle?.setMaximized?.(false);
-                applyLayout("normal");
-                syncFullscreenChrome(false);
-            }
+            const next: MirrorMode = state.fullscreen ? "fullscreen" : state.maximized ? "maximized" : "normal";
+            setMode(next, { animate: state.fullscreen || state.maximized });
         },
         beginMove: () => {
             // 客户端自绘标题栏的拖动通过 window.startMove 转发过来；本地移动镜像窗口
-            if (mirror.maximized || mirror.fullscreen) {
-                mirror.maximized = false;
-                mirror.fullscreen = false;
-                handle?.setMaximized?.(false);
-                applyLayout("normal");
-                syncFullscreenChrome(false);
-            }
+            if (mirror.maximized || mirror.fullscreen) setMode("normal", { animate: false });
             const el = mirror.el.el;
             windowCenterManager.pauseCentering(id);
             const viewScale = Math.max(0.01, viewData.screenOf(id)?.visual.scale ?? 1);
@@ -11953,129 +12253,213 @@ function pullRemoteWindow(key: string): void {
     });
 
     createOverviewWindowUnsubscribeButton(handle.close).addInto(handle.el);
-    remoteWindowKeys.set(id, key);
-    remotePullInstances.set(key, handle);
 }
 
-type SourceMaskEntry = {
-    /** 只盖住源窗口本身的暗层 */
-    overlay: ElType<HTMLElement>;
-    /** 放卡片的整屏透明层；不遮挡同屏其他窗口 */
-    host: ElType<HTMLElement>;
-    detail: ElType<HTMLElement>;
-};
+/** 远端 mask 的模式切换只改本地 frame，不向源客户端发 maximize/setSize。 */
+function applyRemoteMaskMode(entry: SourceMaskEntry, next: FrameMode): void {
+    const frame = entry.frame;
+    frame.fullscreen = next === "fullscreen";
+    frame.maximized = next === "maximized";
+    const bar = titlebarPx(frame);
+    let left = entry.normalBox.left;
+    let top = entry.normalBox.top;
+    let contentWidth = entry.normalSurface.width;
+    let contentHeight = entry.normalSurface.height;
+    if (next === "fullscreen") {
+        const out = fullOutputSize();
+        left = 0;
+        top = 0;
+        contentWidth = out.width;
+        contentHeight = out.height;
+    } else if (next === "maximized") {
+        const area = availableStageSize();
+        left = area.x;
+        top = area.y;
+        contentWidth = area.width;
+        contentHeight = Math.max(1, area.height - bar);
+    }
+    frame.el.style({
+        left: `${Math.round(left)}px`,
+        top: `${Math.round(top)}px`,
+        width: `${Math.round(contentWidth)}px`,
+        height: `${Math.round(contentHeight + bar)}px`,
+        maxWidth: "none",
+        maxHeight: "none",
+    });
+    pack(frame.body).style({
+        left: "0px",
+        width: `${Math.round(contentWidth)}px`,
+        height: `${Math.round(contentHeight)}px`,
+    });
+    frame.surfaceWidth = contentWidth;
+    frame.surfaceHeight = contentHeight;
+    syncClientFrameMaximized(frame, frame.maximized);
+    applyClientFrameChrome(frame);
+    entry.mode = next;
+    syncFullscreenChrome();
+}
 
-const sourceMasks = new Map<string, SourceMaskEntry>();
+function toggleMaskMode(windowId: string): void {
+    const entry = sourceMasks.get(windowId);
+    if (!entry) return;
+    entry.setMode(entry.mode === "normal" ? "maximized" : "normal");
+}
+
+/** mask 普通状态下拖动后，新的位置就是下次最大化/恢复的落点 */
+function updateMaskNormalBox(windowId: string): void {
+    const entry = sourceMasks.get(windowId);
+    if (entry?.mode !== "normal") return;
+    const frame = entry.frame;
+    entry.normalBox = {
+        left: frame.el.el.offsetLeft,
+        top: frame.el.el.offsetTop,
+        width: frame.el.el.offsetWidth,
+        height: frame.el.el.offsetHeight,
+    };
+    entry.normalSurface = { width: frame.surfaceWidth, height: frame.surfaceHeight };
+}
+
+/** mask 只能占用本机可用区；源窗口被远端放大后留下的外框也要收回来 */
+function clampMaskLayout(
+    frame: ClientWindowFrame,
+    box: { left: number; top: number; width: number; height: number },
+    surface: { width: number; height: number },
+) {
+    const area = availableStageSize();
+    const bar = decoratedTitlebarPx(frame);
+    const width = Math.max(1, Math.min(surface.width, area.width));
+    const height = Math.max(1, Math.min(surface.height, Math.max(1, area.height - bar)));
+    const outerWidth = width;
+    const outerHeight = height + bar;
+    return {
+        box: {
+            left: Math.min(Math.max(box.left, area.x), Math.max(area.x, area.x + area.width - outerWidth)),
+            top: Math.min(Math.max(box.top, area.y), Math.max(area.y, area.y + area.height - outerHeight)),
+            width: outerWidth,
+            height: outerHeight,
+        },
+        surface: { width, height },
+    };
+}
 
 /**
- * 源窗口被远端显示器占用：只遮住这个窗口，同屏其他窗口保持可见。
- * 断开卡片放在虚拟屏中央，源窗口被放大到超出屏幕时也始终可点。
- * 源窗口内容已按远端尺寸/缩放重绘，本地不直接显示。
+ * 源窗口被远端显示器占用：把本地 content 换成 mask content，不改被替换的渲染窗口。
+ * mask 自带标题栏和卡片，移动/最大化/恢复只作用于本地 frame。
  */
 function showSourceMask(state: SourceWindowMask): void {
     const existing = sourceMasks.get(state.windowId);
     if (existing) {
-        existing.detail.sv(`${state.deviceName} · ${state.title}`);
+        const title = `${state.deviceName} · ${state.title}`;
+        existing.deviceName = state.deviceName;
+        existing.title.sv(title);
+        existing.detail.sv(title);
         return;
     }
-    const winEl = windowElement(state.windowId);
-    const slot = winEl ? windowSlots.get(winEl) : undefined;
-    if (!winEl || !slot) return;
-    remoteMaskedWindows.add(state.windowId);
-
-    const icon = getIconXEl("connect", { size: 30, width: 34, height: 34 });
-    icon.el.style.filter = "invert(1)";
-    const heading = txt("窗口已移到新显示器").style({
-        color: "#ffffff",
-        fontSize: "17px",
-        lineHeight: "24px",
-        fontWeight: "600",
-    });
-    const detail = txt(`${state.deviceName} · ${state.title}`).style({
-        color: "#c9d1dd",
-        fontSize: "12px",
-        lineHeight: "18px",
-        maxWidth: "100%",
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-        whiteSpace: "nowrap",
-    });
-    const note = txt("源窗口已按远端显示器的尺寸和缩放重绘，本地画面暂时遮住；断开后窗口会回到这里。").style({
-        color: "#9aa6b6",
-        fontSize: "12px",
-        lineHeight: "18px",
-    });
-    const takeBack = button("断开并取回窗口").style({
-        marginTop: "8px",
-        padding: "10px 18px",
-        border: "none",
-        borderRadius: "10px",
-        background: "#ffffff",
-        color: "#111111",
-        fontSize: "13px",
-        cursor: "pointer",
-    });
-    takeBack.on("click", (e) => {
-        e.stopPropagation();
-        windowShare.takeBackSource(state.windowId);
-    });
-
-    const card = view("y")
-        .data({ "desktop-ui": "remote-source-mask-card" })
-        .style({
-            width: "min(420px, calc((100vw - 48px) / var(--desktop-ui-scale, 1)))",
-            zoom: "var(--desktop-ui-scale, 1)",
-            padding: "26px",
-            borderRadius: "20px",
-            background: "rgba(24, 28, 36, 0.94)",
-            boxShadow: "0 24px 80px #00000066",
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            gap: "10px",
-            textAlign: "center",
-            boxSizing: "border-box",
-        })
-        .add([icon, heading, detail, note, takeBack]);
-
-    // 暗层只覆盖源窗口；窗口被远端放大后不会盖住同屏其他窗口
-    const overlay = view().data({ "desktop-ui": "remote-source-mask" }).style({
-        position: "absolute",
-        inset: "0",
-        // 高于窗口内容和标题栏按钮，低于全局预览的关闭/置顶按钮
-        zIndex: "15",
-        borderRadius: "inherit",
-        background: "rgba(12, 15, 20, 0.82)",
-        backdropFilter: "blur(12px)",
-        boxSizing: "border-box",
-    });
-    overlay.addInto(pack(winEl));
-
-    const host = view().style({
-        position: "absolute",
-        inset: "0",
-        zIndex: "4001",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        pointerEvents: "none",
-        boxSizing: "border-box",
-    });
-    host.add(card);
-    host.addInto(slot);
-    sourceMasks.set(state.windowId, { overlay, host, detail });
-    // 抬起这个窗口的槽，遮罩卡片不被同屏其他窗口盖住
-    viewData.renderWindowSlots();
+    const frame = clientWindowFrames.get(state.windowId);
+    if (!frame) return;
+    const localContent = frame.content;
+    const rawBox = {
+        left: frame.el.el.offsetLeft,
+        top: frame.el.el.offsetTop,
+        width: frame.el.el.offsetWidth,
+        height: frame.el.el.offsetHeight,
+    };
+    const rawSurface = { width: frame.surfaceWidth, height: frame.surfaceHeight };
+    // 全屏是本地主动状态，保留整块输出；最大化/普通窗口都收进可用区
+    const initial = frame.fullscreen
+        ? { box: rawBox, surface: rawSurface }
+        : clampMaskLayout(frame, rawBox, rawSurface);
+    const box = initial.box;
+    const surface = initial.surface;
+    let normalBox = box;
+    let normalSurface = surface;
+    if ((frame.maximized || frame.fullscreen) && frame.restoreSize) {
+        const applied = appliedState.get(state.windowId);
+        const contentScale = applied?.scale ?? (uiScale > 0 ? uiScale : 1);
+        const width = Math.max(1, frame.restoreSize.width * contentScale);
+        const height = Math.max(1, frame.restoreSize.height * contentScale);
+        const bar = decoratedTitlebarPx(frame);
+        const position = frame.restorePosition;
+        let left: number;
+        let top: number;
+        if (position) {
+            left = position.left;
+            top = position.top;
+        } else {
+            const area = availableStageSize();
+            left = area.x + Math.max(0, (area.width - width) / 2);
+            top = area.y + Math.max(0, (area.height - (height + bar)) / 2);
+        }
+        const normal = clampMaskLayout(frame, { left, top, width, height: height + bar }, { width, height });
+        normalBox = normal.box;
+        normalSurface = normal.surface;
+    }
+    const decorated = frame.decorated;
+    const maximized = frame.maximized;
+    const fullscreen = frame.fullscreen;
+    const wasPaused = windowCenterManager.isPaused(state.windowId);
+    windowCenterManager.pauseCentering(state.windowId);
+    const mask = createRemoteMaskContent(frame, state, () => windowShare.takeBackSource(state.windowId));
+    const entry: SourceMaskEntry = {
+        frame,
+        localContent,
+        box,
+        surface,
+        normalBox,
+        normalSurface,
+        decorated,
+        maximized,
+        fullscreen,
+        wasPaused,
+        mode: fullscreen ? "fullscreen" : maximized ? "maximized" : "normal",
+        deviceName: state.deviceName,
+        title: mask.title,
+        detail: mask.detail,
+        setMode: (next) => applyRemoteMaskMode(entry, next),
+    };
+    const title = `${state.deviceName} · ${state.title}`;
+    entry.title.sv(title);
+    entry.detail.sv(title);
+    sourceMasks.set(state.windowId, entry);
+    setFrameContent(frame, mask.content);
+    entry.setMode(entry.mode);
 }
 
 function hideSourceMask(windowId: string): void {
-    remoteMaskedWindows.delete(windowId);
     const entry = sourceMasks.get(windowId);
     if (!entry) return;
     sourceMasks.delete(windowId);
-    entry.overlay.remove();
-    entry.host.remove();
-    viewData.renderWindowSlots();
+    const frame = entry.frame;
+    if (!clientWindowFrames.has(windowId)) return;
+    const moved =
+        frame.el.el.offsetLeft !== entry.box.left ||
+        frame.el.el.offsetTop !== entry.box.top ||
+        frame.el.el.offsetWidth !== entry.box.width ||
+        frame.el.el.offsetHeight !== entry.box.height;
+    frame.decorated = entry.decorated;
+    frame.maximized = entry.maximized;
+    frame.fullscreen = entry.fullscreen;
+    setFrameContent(frame, entry.localContent);
+    frame.surfaceWidth = entry.surface.width;
+    frame.surfaceHeight = entry.surface.height;
+    frame.el.style({
+        left: `${entry.box.left}px`,
+        top: `${entry.box.top}px`,
+        width: `${entry.box.width}px`,
+        height: `${entry.box.height}px`,
+        maxWidth: "none",
+        maxHeight: "none",
+    });
+    pack(frame.body).style({
+        left: "0px",
+        width: `${entry.surface.width}px`,
+        height: `${entry.surface.height}px`,
+    });
+    frame.boxTarget = { width: entry.surface.width, height: entry.surface.height + titlebarPx(frame) };
+    syncClientFrameMaximized(frame, frame.maximized);
+    applyClientFrameChrome(frame);
+    if (!entry.wasPaused && !moved) windowCenterManager.resumeCentering(windowId);
+    syncFullscreenChrome(false);
 }
 
 windowShare.onMask((state) => {
@@ -12083,7 +12467,7 @@ windowShare.onMask((state) => {
     else hideSourceMask(state.windowId);
 });
 windowShare.onTakeback((key) => {
-    remotePullInstances.get(key)?.close();
+    remoteMirrors.get(key)?.handle.close();
 });
 windowShare.onRemoteMove((key) => {
     remoteMirrors.get(key)?.beginMove();
@@ -15326,6 +15710,7 @@ const lastFullscreenBox = new Map<WinHandle, string>();
 function currentScreenFullscreen() {
     const winid = viewData.currentWinId();
     if (winid !== undefined && remoteMirrorByWindowId.get(winid)?.fullscreen) return true;
+    if (winid !== undefined && sourceMasks.get(winid)?.mode === "fullscreen") return true;
     return winid !== undefined && server.server.windows.get(winid)?.states.fullscreen === true;
 }
 
@@ -15339,6 +15724,8 @@ function syncFullscreenWindowBoxes() {
     const out = fullOutputSize();
     for (const info of server.server.windows.list()) {
         if (!info.states.fullscreen) continue;
+        // mask 替换的窗口不跟源窗口的全屏状态重排
+        if (sourceMasks.has(info.handle)) continue;
         const frame = clientWindowFrames.get(info.handle);
         if (!frame) continue;
         setClientFrameLayout(frame, out.width, out.height, { fullscreen: true });
@@ -15454,6 +15841,11 @@ function toggleMaximizeWindow(winid = viewData.focusHandle) {
         else mirror.maximize();
         return;
     }
+    const mask = sourceMasks.get(winid);
+    if (mask) {
+        mask.setMode(mask.mode === "maximized" ? "normal" : "maximized");
+        return;
+    }
     if (isInternalWindow(winid)) return;
     const info = server.server.windows.get(winid);
     const frame = clientWindowFrames.get(winid);
@@ -15499,6 +15891,11 @@ function toggleFullscreen(winid = viewData.focusHandle) {
     const mirror = remoteMirrorByWindowId.get(winid);
     if (mirror) {
         mirror.toggleFullscreen();
+        return;
+    }
+    const mask = sourceMasks.get(winid);
+    if (mask) {
+        mask.setMode(mask.mode === "fullscreen" ? "normal" : "fullscreen");
         return;
     }
     if (isInternalWindow(winid)) return;
@@ -15583,6 +15980,11 @@ function maximizeFocusWindow(winid = viewData.focusHandle) {
         mirror.maximize();
         return;
     }
+    const mask = sourceMasks.get(winid);
+    if (mask) {
+        if (mask.mode === "normal") mask.setMode("maximized");
+        return;
+    }
     if (isInternalWindow(winid)) return;
     const state = focusedWindowState(winid);
     if (!state || state.maximized || state.fullscreen) return;
@@ -15595,6 +15997,11 @@ function restoreFocusWindow(winid = viewData.focusHandle) {
     const mirror = remoteMirrorByWindowId.get(winid);
     if (mirror) {
         mirror.restoreLayout();
+        return;
+    }
+    const mask = sourceMasks.get(winid);
+    if (mask) {
+        if (mask.mode !== "normal") mask.setMode("normal");
         return;
     }
     if (isInternalWindow(winid)) return;
@@ -15782,7 +16189,8 @@ body.on("keydown", (e) => {
     }
     // 启动器和内部窗口自己处理 DOM 键盘事件，不转发给 Wayland 客户端
     if (isLauncherInputFocused()) return;
-    const remoteKey = viewData.focusHandle ? remoteWindowKeys.get(viewData.focusHandle) : undefined;
+    const remoteKey =
+        viewData.focusHandle === undefined ? undefined : remoteMirrorByWindowId.get(viewData.focusHandle)?.key;
     if (remoteKey) {
         e.preventDefault();
         windowShare.input(remoteKey, {
@@ -15794,7 +16202,7 @@ body.on("keydown", (e) => {
     }
     if (isInternalWindow(viewData.focusHandle)) return;
     const handle = viewData.focusHandle;
-    if (handle === undefined || remoteMaskedWindows.has(handle)) return;
+    if (handle === undefined || sourceMasks.has(handle)) return;
     if (ime?.handleKeyDown(e)) {
         e.preventDefault();
         return;
@@ -15826,7 +16234,8 @@ body.on("keyup", (e) => {
         e.preventDefault();
         return;
     }
-    const remoteKey = viewData.focusHandle ? remoteWindowKeys.get(viewData.focusHandle) : undefined;
+    const remoteKey =
+        viewData.focusHandle === undefined ? undefined : remoteMirrorByWindowId.get(viewData.focusHandle)?.key;
     if (remoteKey) {
         e.preventDefault();
         windowShare.input(remoteKey, {
@@ -15838,7 +16247,7 @@ body.on("keyup", (e) => {
     }
     if (isInternalWindow(viewData.focusHandle)) return;
     const handle = viewData.focusHandle;
-    if (handle === undefined || remoteMaskedWindows.has(handle)) return;
+    if (handle === undefined || sourceMasks.has(handle)) return;
     if (ime?.handleKeyUp(e)) {
         e.preventDefault();
         return;
@@ -15871,6 +16280,8 @@ function applyUiScale(scale: number) {
     for (const [handle, frame] of clientWindowFrames) {
         const info = server.server.windows.get(handle);
         if (!info || info.states.maximized || info.states.fullscreen) continue;
+        // mask 替换的窗口由 mask 自己排，源窗口的缩放变化不带动它
+        if (sourceMasks.has(handle)) continue;
         applyClientFrameChrome(frame);
         // 还没有客户端几何（首帧之前是 0×0）时保持当前外框，不能按 0 摆成 1×1
         if (frame.decorated || info.rect.w <= 0 || info.rect.h <= 0) applyFrameSurfaceSize(frame);
@@ -16765,6 +17176,34 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
             viewData.placeWindow(handle, screenId, x, y),
         toggleMaximize: (handle: WinHandle) => toggleMaximizeWindow(handle),
         toggleFullscreen: (handle: WinHandle) => toggleFullscreen(handle),
+        // 模拟远端显示器驱动源客户端改尺寸/状态，验证本地 mask 不被带动
+        setSourceWindowSize: (handle: WinHandle, width: number, height: number) =>
+            server.server.notify("window.setSize", handle, { width, height }),
+        maximizeSourceWindow: (handle: WinHandle, width: number, height: number) =>
+            server.server.notify("window.maximize", handle, { width, height }),
+        showRemoteMask: (handle: WinHandle, deviceName = "设备 A", title = "远端窗口") =>
+            showSourceMask({
+                windowId: handle,
+                deviceId: "test-device",
+                deviceName,
+                title,
+                display: { width: 800, height: 600, scale: 1, maximized: false, fullscreen: false },
+                active: true,
+            }),
+        hideRemoteMask: (handle: WinHandle) => hideSourceMask(handle),
+        addRemoteTestWindow: (window: {
+            id: string;
+            title: string;
+            appid: string;
+            decorated: boolean;
+            width: number;
+            height: number;
+            scale: number;
+        }) => {
+            windowShare.addTestRemoteWindow("test-device", window);
+            pullRemoteWindow(`test-device/${window.id}`);
+        },
+        closeInternalWindow: (id: string) => internalWindows.get(id)?.close(),
         touchpadFeed,
         touchpadDetach: () => {
             testTouchpad?.dispose();

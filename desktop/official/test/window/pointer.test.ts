@@ -430,11 +430,7 @@ describe("鼠标窗口操作", () => {
             const started = performance.now();
             const tick = () => {
                 const frame = document.querySelector("[data-client-frame]");
-                const content = frame
-                    ? [...frame.children].find(
-                          (el) => el.id && !el.hasAttribute("data-desktop-ui") && !el.hasAttribute("data-client-titlebar"),
-                      )
-                    : null;
+                const content = frame?.querySelector("[data-frame-body]") ?? null;
                 const ghostEl = frame
                     ? ([...frame.children].find((el) => el.tagName === "CANVAS") ?? null)
                     : null;
@@ -496,11 +492,7 @@ describe("鼠标窗口操作", () => {
 
         const final = await desktop.evaluate<{ ghost: number; opacity: number | null; w: number }>(`(() => {
             const frame = document.querySelector("[data-client-frame]");
-            const content = frame
-                ? [...frame.children].find(
-                      (el) => el.id && !el.hasAttribute("data-desktop-ui") && !el.hasAttribute("data-client-titlebar"),
-                  )
-                : null;
+            const content = frame?.querySelector("[data-frame-body]") ?? null;
             const surface = content?.querySelector("canvas") ?? null;
             return {
                 ghost: frame ? [...frame.children].filter((el) => el.tagName === "CANVAS").length : 0,

@@ -1,45 +1,15 @@
 import { LoopbackAdapterManager } from "myde-remote-connect/loopback_adapter_manager";
 import { describe, expect, it } from "vitest";
 import { Connect } from "../connect";
+import { createConnectPair, waitFor } from "../test_utils";
 import type { EncodedFrame, FileSink, FileSource, VideoQuality, VideoSink, VideoSource } from "./index";
 import { createAppClient } from "./index";
 import { fail, ok, PROTOCOL_VERSIONS } from "./protocol";
 
-async function sleep(ms: number) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitFor(check: () => boolean, timeout = 3000): Promise<void> {
-    const start = Date.now();
-    while (!check()) {
-        if (Date.now() - start > timeout) throw new Error("waitFor timeout");
-        await sleep(10);
-    }
-}
-
 async function createPair() {
-    const manager = new LoopbackAdapterManager();
-    const a = new Connect({ id: "A", adapter: () => manager.newAdapter() });
-    const b = new Connect({ id: "B", adapter: () => manager.newAdapter() });
-    a.setConnectionConfig({
-        targetId: Connect.pointDeviceId("B"),
-        from: Connect.pointId("A-B"),
-        to: Connect.pointId("B-A"),
-        remoteDeviceName: "B",
-        cert: "",
-    });
-    b.setConnectionConfig({
-        targetId: Connect.pointDeviceId("A"),
-        from: Connect.pointId("B-A"),
-        to: Connect.pointId("A-B"),
-        remoteDeviceName: "A",
-        cert: "",
-    });
-
+    const { a, b } = await createConnectPair();
     const appA = createAppClient(a);
     const appB = createAppClient(b);
-    await a.init();
-    await b.init();
 
     const connected = (connect: Connect, targetId: string) =>
         new Promise<void>((resolve) => {
@@ -54,7 +24,6 @@ async function createPair() {
             });
         });
 
-    await a.connect({ targetId: "B" });
     await Promise.all([connected(a, "B"), connected(b, "A")]);
     await Promise.all([appA.ensurePeer("B"), appB.ensurePeer("A")]);
 

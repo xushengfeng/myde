@@ -71,7 +71,7 @@ async function startSampler() {
             const loop = () => {
                 const frame = document.querySelector("[data-client-frame]:not([data-pending-frame])");
                 if (!frame) return;
-                const content = frame.querySelector(":scope > [id]");
+                const content = frame.querySelector("[data-frame-body]");
                 const canvas = content?.querySelector("canvas");
                 const phase = frame.hasAttribute("data-fullscreen")
                     ? "fullscreen"
@@ -212,7 +212,7 @@ describe("全屏动画", () => {
         const contentStyle = await desktop.evaluate<{ transform: string; fading: boolean; opacity: number }>(`
             (() => {
                 const frame = document.querySelector("[data-client-window='${handle}']");
-                const content = frame?.querySelector(":scope > [id]");
+                const content = frame?.querySelector("[data-frame-body]");
                 const canvas = content?.querySelector("canvas");
                 const opacity = canvas ? Number.parseFloat(getComputedStyle(canvas).opacity) : 1;
                 return {
@@ -278,7 +278,7 @@ describe("全屏动画", () => {
         await sleep(400);
         await desktop.waitFor(
             `(() => {
-                const content = document.querySelector("[data-client-frame] > [id]");
+                const content = document.querySelector("[data-client-frame] [data-frame-body]");
                 return !!content && [...content.querySelectorAll("div")].some(
                     (el) => getComputedStyle(el).backdropFilter !== "none",
                 );
@@ -299,7 +299,7 @@ describe("全屏动画", () => {
                 const loop = () => {
                     const frame = document.querySelector("[data-client-frame]:not([data-pending-frame])");
                     if (!frame) return;
-                    const content = frame.querySelector(":scope > [id]");
+                    const content = frame.querySelector("[data-frame-body]");
                     const canvas = content?.querySelector("canvas");
                     const ghost = [...frame.children].find((el) => el instanceof HTMLCanvasElement) ?? null;
                     const blur = content

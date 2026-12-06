@@ -40,9 +40,7 @@ const collectExpr = `(() => {
     const panel = document.querySelector("[data-desktop-ui='pending-frame']");
     const frame = document.querySelector("[data-client-window]");
     const frameEl = document.querySelector("[data-client-frame]");
-    const contentEl = frameEl
-        ? [...frameEl.children].find((el) => el.id && !el.hasAttribute("data-desktop-ui") && !el.hasAttribute("data-client-titlebar"))
-        : null;
+    const contentEl = frameEl?.querySelector("[data-frame-body]") ?? null;
     const handle = frame?.getAttribute("data-client-window");
     const painted = !!state.windows.find((w) => w.handle === handle)?.painted;
     const toRect = (el) => {
@@ -362,15 +360,13 @@ describe("应用启动槽", () => {
                 const frame = document.querySelector("[data-client-window='${win.handle}']");
                 if (!frame) return { background: "missing", decorated: false, titlebar: "missing" };
                 const bar = frame.querySelector("[data-client-titlebar]");
-                const content = [...frame.children].find(
-                    (el) => el.id && !el.hasAttribute("data-desktop-ui") && !el.hasAttribute("data-client-titlebar"),
-                );
+                const content = frame.querySelector("[data-frame-body]");
                 const f = frame.getBoundingClientRect();
                 const b = bar?.getBoundingClientRect();
                 const c = content?.getBoundingClientRect();
                 return {
                     background: getComputedStyle(frame).backgroundColor,
-                    decorated: frame.hasAttribute("data-decorated"),
+                    decorated: frame.querySelector("[data-frame-content]")?.hasAttribute("data-decorated") ?? false,
                     titlebar: bar ? getComputedStyle(bar).display : "missing",
                     bar: b ? b.height : 0,
                     gap: c
@@ -404,7 +400,7 @@ describe("应用启动槽", () => {
                 const bar = frame.querySelector("[data-client-titlebar]");
                 return {
                     background: getComputedStyle(frame).backgroundColor,
-                    decorated: frame.hasAttribute("data-decorated"),
+                    decorated: frame.querySelector("[data-frame-content]")?.hasAttribute("data-decorated") ?? false,
                     titlebar: bar ? getComputedStyle(bar).display : "missing",
                 };
             })()`,

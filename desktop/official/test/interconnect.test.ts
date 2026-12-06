@@ -1,22 +1,9 @@
-import { LoopbackAdapterManager } from "myde-remote-connect/loopback_adapter_manager";
 import { describe, expect, it } from "vitest";
-import { Connect } from "../../../src/connect/connect";
+import { createConnectPair, sleep, waitFor } from "../../../src/connect/test_utils";
 import { createHub, type Hub } from "../src/hub";
 import { createInterconnectBridge, type InterconnectActions } from "../src/interconnect";
 import { Registry } from "../src/registry";
 import type { RegistrySchema } from "../src/registry_schema";
-
-async function sleep(ms: number) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitFor(check: () => boolean, timeout = 3000): Promise<void> {
-    const start = Date.now();
-    while (!check()) {
-        if (Date.now() - start > timeout) throw new Error("waitFor timeout");
-        await sleep(10);
-    }
-}
 
 const actions: InterconnectActions = {
     notificationDelete() {},
@@ -40,27 +27,7 @@ async function createPair(
     actionsB: InterconnectActions = actions,
     beforeBridge?: (rawA: Registry<RegistrySchema>, rawB: Registry<RegistrySchema>) => void,
 ) {
-    const manager = new LoopbackAdapterManager();
-    const a = new Connect({ id: "A", adapter: () => manager.newAdapter() });
-    const b = new Connect({ id: "B", adapter: () => manager.newAdapter() });
-    a.setConnectionConfig({
-        targetId: Connect.pointDeviceId("B"),
-        from: Connect.pointId("A-B"),
-        to: Connect.pointId("B-A"),
-        remoteDeviceName: "B",
-        cert: "",
-    });
-    b.setConnectionConfig({
-        targetId: Connect.pointDeviceId("A"),
-        from: Connect.pointId("B-A"),
-        to: Connect.pointId("A-B"),
-        remoteDeviceName: "A",
-        cert: "",
-    });
-    await a.init();
-    await b.init();
-    await a.connect({ targetId: "B" });
-    await sleep(50);
+    const { a, b } = await createConnectPair();
 
     const rawA = new Registry<RegistrySchema>();
     const rawB = new Registry<RegistrySchema>();

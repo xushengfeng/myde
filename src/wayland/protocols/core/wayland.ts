@@ -241,6 +241,24 @@ function enterBoundOutputs(ctx: ModuleCtx, surface: SurfaceId) {
     }
 }
 
+/**
+ * 单个 surface 的有效缩放：桌面用 `window.setScale` 设置的覆盖值优先，
+ * 否则跟随输出缩放。core、xdg-shell、fractional-scale 共用这一份换算。
+ */
+export function surfaceScale(ctx: ModuleCtx, surface: SurfaceId): number {
+    return ctx.domain.output.scaleOverrides.get(surface) ?? ctx.client.output().scale;
+}
+
+/** `wl_surface.preferred_buffer_scale` 的整数值（只认整数的客户端用）。 */
+export function preferredBufferScaleFactor(scale: number): number {
+    return integerScale(scale);
+}
+
+/** `wp_fractional_scale_v1.preferred_scale` 的值，分母固定为 120。 */
+export function preferredFractionalScaleValue(scale: number): number {
+    return Math.max(1, Math.round(scale * 120));
+}
+
 /** 整数 scale：向客户端建议的 buffer 倍率，向上取整保证不损失像素。 */
 function integerScale(scale: number): number {
     return Math.max(1, Math.ceil(scale - 1e-9));
@@ -274,10 +292,10 @@ function sendOutputState(outputId: WaylandObjectId2<"wl_output">, output: Output
  * 通知 surface 的输出缩放偏好。
  * 支持分数的客户端会从 wp_fractional_scale_v1 拿到精确值；这里给只认整数的客户端。
  */
-function sendPreferredScale(ctx: ModuleCtx, surface: SurfaceId, output: OutputInfo, send: ModuleCtx["send"]) {
+function sendPreferredScale(ctx: ModuleCtx, surface: SurfaceId, send: ModuleCtx["send"]) {
     const version = ctx.objects.getOption(surface)?.version ?? 0;
     if (version < 6) return;
-    const factor = integerScale(ctx.domain.output.scaleOverrides.get(surface) ?? output.scale);
+    const factor = preferredBufferScaleFactor(surfaceScale(ctx, surface));
     send(surface, "wl_surface.preferred_buffer_scale", { factor });
     send(surface, "wl_surface.preferred_buffer_transform", {
         transform: getEnumValue("wl_output.transform", "normal"),
@@ -2181,7 +2199,7 @@ export const waylandCoreModule = defineModule({
             }
             for (const surface of ctx.domain.output.surfaces) {
                 if (!ctx.objects.has(surface)) continue;
-                sendPreferredScale(ctx, surface, output, ctx.sendNow);
+                sendPreferredScale(ctx, surface, ctx.sendNow);
             }
         },
     },
@@ -2216,7 +2234,7 @@ export const waylandCoreModule = defineModule({
                 sendOutputState(outputId, ctx.client.output(), ctx.send);
                 for (const surface of ctx.domain.output.surfaces) {
                     ctx.send(surface, "wl_surface.enter", { output: outputId });
-                    sendPreferredScale(ctx, surface, ctx.client.output(), ctx.send);
+                    sendPreferredScale(ctx, surface, ctx.send);
                 }
             },
         },
@@ -2261,7 +2279,7 @@ export const waylandCoreModule = defineModule({
             ctx.core.surface.addWlSurface(surfaceId);
             ctx.domain.output.surfaces.add(surfaceId);
             enterBoundOutputs(ctx, surfaceId);
-            sendPreferredScale(ctx, surfaceId, ctx.client.output(), ctx.send);
+            sendPreferredScale(ctx, surfaceId, ctx.send);
         },
         "wl_compositor.create_region"(msg, ctx) {
             ctx.objects.setData(msg.args.id, { rects: [] });

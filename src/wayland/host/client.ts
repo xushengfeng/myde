@@ -741,6 +741,14 @@ export class WaylandClient implements Client {
         return this.ctx.domain.windows.get(winId)?.title ?? "";
     }
 
+    /** 窗口缩放覆盖值；`undefined` 跟随输出缩放（`WindowInfo.scale` 用） */
+    windowScale(winId: WaylandWinId): number | undefined {
+        const xdgSurfaceId = this.windowXdgSurface(winId);
+        if (xdgSurfaceId === undefined) return undefined;
+        const surface = this.ctx.domain.xdgSurface.getXdgSurface(xdgSurfaceId).surface;
+        return this.ctx.domain.output.scaleOverrides.get(surface);
+    }
+
     /**
      * 窗口最近一帧的缩略图。
      * `contentOnly` 去掉 shadow/装饰，只保留 `xdg_surface.set_window_geometry` 声明的窗口内容区。

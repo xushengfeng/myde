@@ -495,7 +495,7 @@ class WaylandServer {
             decorated: record?.decorated ?? false,
             title: record?.title ?? "",
             rect: entry.client.windowRect(entry.winId) ?? { x: 0, y: 0, w: 0, h: 0 },
-            scale: record?.scale ?? this.output.scale,
+            scale: entry.client.windowScale(entry.winId) ?? this.output.scale,
             states: {
                 activated: record?.actived ?? false,
                 maximized: record?.maximized ?? false,

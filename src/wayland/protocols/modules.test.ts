@@ -121,14 +121,11 @@ describe("桌面命令（actions）", () => {
         expect(action, "xdg-shell 未声明 window.setScale").toBeDefined();
         const overrides = new Map<SurfaceId, number>();
         const sent: { id: number; event: string; args: Record<string, unknown> }[] = [];
-        let stored: number | null | undefined;
+        const emitted: string[] = [];
         const ctx = {
             domain: {
                 windows: {
                     get: () => ({}),
-                    setScale: (_id: WaylandWinId, scale: number | null) => {
-                        stored = scale;
-                    },
                 },
                 xdgSurface: {
                     getXdgSurfaceByToplevel: () => 200,
@@ -138,13 +135,16 @@ describe("桌面命令（actions）", () => {
                 fractionalScale: { bySurface: new Map<SurfaceId, number>([[100 as SurfaceId, 300]]) },
             },
             objects: { getOption: () => ({ version: 6 }), has: () => true },
-            client: { output: () => ({ scale: 1 }) },
+            client: {
+                output: () => ({ scale: 1 }),
+                emit: (event: string) => emitted.push(event),
+            },
             sendNow: (id: number, event: string, args: Record<string, unknown>) => sent.push({ id, event, args }),
         } as unknown as ModuleCtx;
 
         action?.({ winId: 1 as WaylandWinId, args: [1.5] }, ctx);
-        expect(stored).toBe(1.5);
         expect(overrides.get(100 as SurfaceId)).toBe(1.5);
+        expect(emitted).toEqual(["windowScale"]);
         expect(sent.map((item) => item.event)).toEqual([
             "wl_surface.preferred_buffer_scale",
             "wp_fractional_scale_v1.preferred_scale",
@@ -152,10 +152,16 @@ describe("桌面命令（actions）", () => {
         expect(sent[0]?.args).toMatchObject({ factor: 2 });
         expect(sent[1]?.args).toMatchObject({ scale: 180 });
 
+        // 相同覆盖值不重复下发 preferred scale，也不触发 window.changed
         sent.length = 0;
+        emitted.length = 0;
+        action?.({ winId: 1 as WaylandWinId, args: [1.5] }, ctx);
+        expect(sent).toEqual([]);
+        expect(emitted).toEqual([]);
+
         action?.({ winId: 1 as WaylandWinId, args: [null] }, ctx);
-        expect(stored).toBeNull();
         expect(overrides.has(100 as SurfaceId)).toBe(false);
+        expect(emitted).toEqual(["windowScale"]);
         expect(sent[0]?.args).toMatchObject({ factor: 1 });
         expect(sent[1]?.args).toMatchObject({ scale: 120 });
     });

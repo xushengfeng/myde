@@ -13,7 +13,12 @@ import {
 import type { renderTools } from "../../render_tools";
 import { getEnumValue, waylandObjectId } from "../../utils/wayland-proto";
 import { getRectKeyPoint } from "../../utils/xdg";
-import type { wlSurfaceData } from "../core/wayland";
+import {
+    preferredBufferScaleFactor,
+    preferredFractionalScaleValue,
+    surfaceScale,
+    type wlSurfaceData,
+} from "../core/wayland";
 
 /**
  * xdg-shell
@@ -348,8 +353,6 @@ export interface WindowsSink {
     fullscreened(id: WaylandWinId): void;
     unfullscreened(id: WaylandWinId): void;
     titleChanged(id: WaylandWinId, title: string): void;
-    /** `window.setScale` 改变窗口缩放覆盖值 */
-    scaleChanged(id: WaylandWinId): void;
 }
 
 /**
@@ -519,16 +522,6 @@ export class WindowsStore {
         }
         if (fullscreen) this.#sink.fullscreened(id);
         else this.#sink.unfullscreened(id);
-    }
-
-    /** 桌面指定窗口缩放覆盖值；`null` 清除，跟随输出缩放 */
-    setScale(id: WaylandWinId, scale: number | null): void {
-        const w = this.#wins.get(id);
-        if (w === undefined) return;
-        const next = scale === null ? undefined : Math.max(0.1, scale);
-        if (w.scale === next) return;
-        w.scale = next;
-        this.#sink.scaleChanged(id);
     }
 }
 
@@ -1153,7 +1146,6 @@ export const xdgShellModule = defineModule({
                 fullscreened: (wid) => ctx.client.emit("windowFullscreen", wid),
                 unfullscreened: (wid) => ctx.client.emit("windowUnFullscreen", wid),
                 titleChanged: (wid, title) => ctx.client.emit("title", wid, title),
-                scaleChanged: (wid) => ctx.client.emit("windowScale", wid),
             }),
     },
     /** 原先是 core `wl_registry.bind` 里的硬编码分支（带 TODO），现在走通用的 onBind */
@@ -1514,28 +1506,32 @@ export const xdgShellModule = defineModule({
         },
         /** 窗口缩放覆盖值；只推 preferred scale，不改全局输出 */
         "window.setScale": (msg, ctx) => {
-            const win = ctx.domain.windows.get(msg.winId);
-            if (win === undefined) return;
-            const scale = msg.args[0];
-            ctx.domain.windows.setScale(msg.winId, scale);
+            if (ctx.domain.windows.get(msg.winId) === undefined) return;
             const surface = mainSurface(ctx, msg.winId);
             if (surface === null) return;
-            const effective = scale === null ? ctx.client.output().scale : Math.max(0.1, scale);
-            // 记到输出域：之后输出缩放变化时 sendPreferredScale / fractional 仍按覆盖值发
+            const input = msg.args[0];
+            if (input !== null && !Number.isFinite(input)) return;
+            const scale = input === null ? null : Math.max(0.1, input);
+            const current = ctx.domain.output.scaleOverrides.get(surface);
+            if (scale === null ? current === undefined : current === scale) return;
+            // 覆盖值只存一份：core 的 sendPreferredScale、fractional-scale 和
+            // host 的 WindowInfo.scale 都从这里读，不再另存窗口记录。
             if (scale === null) ctx.domain.output.scaleOverrides.delete(surface);
-            else ctx.domain.output.scaleOverrides.set(surface, effective);
+            else ctx.domain.output.scaleOverrides.set(surface, scale);
+            const effective = surfaceScale(ctx, surface);
             const version = ctx.objects.getOption(surface)?.version ?? 0;
             if (version >= 6) {
                 ctx.sendNow(surface, "wl_surface.preferred_buffer_scale", {
-                    factor: Math.max(1, Math.round(effective)),
+                    factor: preferredBufferScaleFactor(effective),
                 });
             }
             const fractional = ctx.domain.fractionalScale?.bySurface.get(surface);
             if (fractional !== undefined && ctx.objects.has(fractional)) {
                 ctx.sendNow(fractional, "wp_fractional_scale_v1.preferred_scale", {
-                    scale: Math.max(1, Math.round(effective * 120)),
+                    scale: preferredFractionalScaleValue(effective),
                 });
             }
+            ctx.client.emit("windowScale", msg.winId);
         },
         "window.maximize": (msg, ctx) => {
             const win = ctx.domain.windows.get(msg.winId);
