@@ -61,7 +61,8 @@ export interface RemoteWindowFrame {
     windowId: string;
     width: number;
     height: number;
-    image: ImageData;
+    /** 解码后的画布（首选，可直接 drawImage）或 raw 帧的 ImageData */
+    image: ImageData | OffscreenCanvas;
 }
 
 /**
@@ -109,7 +110,7 @@ type StreamEntry = {
     windowId: string;
     generation: number;
     subscription?: VideoSubscription;
-    latest?: { image: ImageData; width: number; height: number };
+    latest?: { image: ImageData | OffscreenCanvas; width: number; height: number };
 };
 
 const HIGH_QUALITY: VideoOptions = {
@@ -121,7 +122,13 @@ const HIGH_QUALITY: VideoOptions = {
     maxWidth: 4096,
     maxHeight: 2304,
     keyframeIntervalMs: 1500,
+    // 4 MiB 的默认窗口在 8 Mbps 下会积压约 4 秒画面；视频只保留约半秒的发送窗口，
+    // 解码跟不上时尽早让源端等待，而不是把延迟堆在接收端。
+    window: 500_000,
 };
+
+/** 接收端允许领先解码的帧数；超过后 `write` 不 resolve，流层就不会 ack。 */
+const MAX_DECODE_QUEUE = 2;
 
 function clamp(value: number, min: number, max: number) {
     return Math.min(max, Math.max(min, value));
@@ -655,6 +662,8 @@ export class WindowShareHub {
         let paused = false;
         let epoch = 1;
         let stopped = false;
+        /** 下一个编码帧强制关键帧；接收方解码错误或新订阅时置位 */
+        let forceKeyframe = true;
         let codec: "vp8" | "raw" = "raw";
         let bitrate = Math.max(200_000, options.maxBitrate || 4_000_000);
 
@@ -697,12 +706,12 @@ export class WindowShareHub {
             },
             start: (_op, sink) => {
                 stopped = false;
+                forceKeyframe = true;
                 const keyframeInterval = Math.max(500, options.keyframeIntervalMs ?? 2000) * 1000;
                 let encoder: VideoEncoder | undefined;
                 let encodedWidth = 0;
                 let encodedHeight = 0;
                 let lastKeyframe = -Infinity;
-                let forceKeyframe = true;
                 let chunks: { data: Uint8Array; keyframe: boolean; timestamp: number }[] = [];
 
                 const configureEncoder = (width: number, height: number) => {
@@ -753,11 +762,22 @@ export class WindowShareHub {
 
                 const loop = async () => {
                     while (!stopped) {
+                        if (!this.op.server.windows.get(options.windowId)) {
+                            // 源窗口已经没了：主动 end，接收方不必再等下一帧或等到窗口列表刷新
+                            try {
+                                await sink.end?.();
+                            } catch {
+                                // 对端可能已经断开
+                            }
+                            stopped = true;
+                            encoder?.close();
+                            encoder = undefined;
+                            return;
+                        }
                         if (paused) {
                             await sleep(50);
                             continue;
                         }
-                        if (!this.op.server.windows.get(options.windowId)) return;
                         if (!sink.writable) {
                             await new Promise<void>((resolve) => {
                                 const timer = setTimeout(() => {
@@ -815,7 +835,9 @@ export class WindowShareHub {
                         await sleep(Math.max(0, 1000 / maxFps - elapsed));
                     }
                 };
-                void loop();
+                void loop().catch((error: unknown) => {
+                    if (!stopped) console.warn("[window-share] video loop failed", error);
+                });
                 return () => {
                     stopped = true;
                     encoder?.close();
@@ -838,9 +860,16 @@ export class WindowShareHub {
             },
             resume() {
                 paused = false;
+                // 暂停期间编码器没有输出，恢复后从关键帧重新开始，避免接收方等 delta 帧
+                forceKeyframe = true;
                 epoch++;
             },
-            requestKeyframe() {},
+            requestKeyframe() {
+                forceKeyframe = true;
+            },
+            feedback(data) {
+                if (data?.needsKeyframe) forceKeyframe = true;
+            },
         } satisfies VideoSource;
     }
 
@@ -991,18 +1020,74 @@ export class WindowShareHub {
         let decoder: VideoDecoder | undefined;
         let decodeCanvas: OffscreenCanvas | undefined;
         let decodeCtx: OffscreenCanvasRenderingContext2D | undefined;
+        /**
+         * 已送进解码器但还没输出的帧数。流层要等 `write` 完成才 ack，
+         * 所以这里必须等解码真正消化，不能把“进解码队列”当成已接收。
+         */
+        let pending = 0;
+        const waiters = new Set<() => void>();
+        let lastFeedbackAt = 0;
+        let lastOutputAt = performance.now();
+        let decodedFrames = 0;
+        let needsKeyframe = false;
 
-        const emitImage = (image: ImageData) => {
+        const wakeWaiters = () => {
+            const list = [...waiters];
+            waiters.clear();
+            for (const fn of list) fn();
+        };
+        const releasePending = () => {
+            if (pending > 0) pending--;
+            wakeWaiters();
+        };
+        const waitDecodeRoom = async () => {
+            while (pending >= MAX_DECODE_QUEUE) {
+                await new Promise<void>((resolve) => {
+                    let done = false;
+                    const finish = () => {
+                        if (done) return;
+                        done = true;
+                        clearTimeout(timer);
+                        waiters.delete(finish);
+                        resolve();
+                    };
+                    // 解码器异常/关闭时也要能解除等待，避免流永远不 ack
+                    const timer = setTimeout(finish, 1000);
+                    waiters.add(finish);
+                });
+                if (pending >= MAX_DECODE_QUEUE && performance.now() - lastOutputAt > 1500) {
+                    // 解码器长时间没有输出，通常说明丢了关键帧或解码卡住；要求源端重发关键帧
+                    needsKeyframe = true;
+                    sendFeedback(true);
+                    entry.subscription?.requestKeyframe();
+                }
+            }
+        };
+        const sendFeedback = (force = false) => {
+            const subscription = entry.subscription;
+            if (!subscription) return;
+            const now = performance.now();
+            if (!force && now - lastFeedbackAt < 500) return;
+            lastFeedbackAt = now;
+            subscription.feedback({
+                decodeQueue: decoder?.decodeQueueSize ?? 0,
+                decodedSeq: decodedFrames,
+                needsKeyframe: needsKeyframe || undefined,
+            });
+            needsKeyframe = false;
+        };
+
+        const emitFrame = (image: ImageData | OffscreenCanvas, frameWidth: number, frameHeight: number) => {
             if (this.streams.get(entry.key) !== entry || entry.generation !== generation) return;
-            entry.latest = { image, width: image.width, height: image.height };
+            entry.latest = { image, width: frameWidth, height: frameHeight };
             const remote = this.windows.get(entry.key);
             if (!remote) return;
             const payload: RemoteWindowFrame = {
                 key: entry.key,
                 deviceId: entry.deviceId,
                 windowId: remote.window.id,
-                width: image.width,
-                height: image.height,
+                width: frameWidth,
+                height: frameHeight,
                 image,
             };
             for (const listener of this.frameListeners) listener(payload);
@@ -1014,6 +1099,52 @@ export class WindowShareHub {
             decodeCtx = decodeCanvas.getContext("2d") ?? undefined;
         };
 
+        const openDecoder = () => {
+            if (typeof VideoDecoder === "undefined") {
+                console.warn("[window-share] VideoDecoder unavailable", codec);
+                return;
+            }
+            decoder?.close();
+            pending = 0;
+            lastOutputAt = performance.now();
+            wakeWaiters();
+            decoder = new VideoDecoder({
+                output: (frame) => {
+                    try {
+                        if (this.streams.get(entry.key) !== entry || entry.generation !== generation) return;
+                        const frameWidth = Math.max(1, frame.displayWidth);
+                        const frameHeight = Math.max(1, frame.displayHeight);
+                        ensureDecodeCanvas(frameWidth, frameHeight);
+                        if (!decodeCtx || !decodeCanvas) return;
+                        decodeCtx.drawImage(frame, 0, 0, frameWidth, frameHeight);
+                        decodedFrames++;
+                        lastOutputAt = performance.now();
+                        // 直接共享 OffscreenCanvas，由界面 drawImage；不做 getImageData 全帧回读，
+                        // 否则每帧几次 MB 的主线程拷贝会阻塞光标和输入。
+                        emitFrame(decodeCanvas, frameWidth, frameHeight);
+                    } finally {
+                        frame.close();
+                        releasePending();
+                    }
+                },
+                error: (error) => {
+                    console.warn("[window-share] decode failed", error);
+                    needsKeyframe = true;
+                    pending = 0;
+                    wakeWaiters();
+                    decoder = undefined;
+                    sendFeedback(true);
+                    entry.subscription?.requestKeyframe();
+                },
+            });
+            decoder.configure({
+                codec,
+                codedWidth: width,
+                codedHeight: height,
+                optimizeForLatency: true,
+            });
+        };
+
         return {
             configure: (meta) => {
                 width = meta.width;
@@ -1021,34 +1152,10 @@ export class WindowShareHub {
                 codec = meta.codec;
                 decoder?.close();
                 decoder = undefined;
+                pending = 0;
+                wakeWaiters();
                 if (codec === "raw") return;
-                if (typeof VideoDecoder === "undefined") {
-                    console.warn("[window-share] VideoDecoder unavailable", codec);
-                    return;
-                }
-                decoder = new VideoDecoder({
-                    output: (frame) => {
-                        if (this.streams.get(entry.key) !== entry || entry.generation !== generation) {
-                            frame.close();
-                            return;
-                        }
-                        const frameWidth = Math.max(1, frame.displayWidth);
-                        const frameHeight = Math.max(1, frame.displayHeight);
-                        ensureDecodeCanvas(frameWidth, frameHeight);
-                        if (decodeCtx) {
-                            decodeCtx.drawImage(frame, 0, 0, frameWidth, frameHeight);
-                            emitImage(decodeCtx.getImageData(0, 0, frameWidth, frameHeight));
-                        }
-                        frame.close();
-                    },
-                    error: (error) => console.warn("[window-share] decode failed", error),
-                });
-                decoder.configure({
-                    codec,
-                    codedWidth: meta.width,
-                    codedHeight: meta.height,
-                    optimizeForLatency: true,
-                });
+                openDecoder();
             },
             write: async (frame) => {
                 if (this.streams.get(entry.key) !== entry || entry.generation !== generation) return;
@@ -1057,20 +1164,17 @@ export class WindowShareHub {
                     if (!image) return;
                     width = image.width;
                     height = image.height;
-                    emitImage(image);
+                    emitFrame(image, image.width, image.height);
                     return;
                 }
-                if (!decoder) return;
                 if (frame.width && frame.height && (frame.width !== width || frame.height !== height)) {
                     width = frame.width;
                     height = frame.height;
-                    decoder.configure({
-                        codec,
-                        codedWidth: width,
-                        codedHeight: height,
-                        optimizeForLatency: true,
-                    });
+                    openDecoder();
                 }
+                if (!decoder) openDecoder();
+                if (!decoder) return;
+                pending++;
                 try {
                     decoder.decode(
                         new EncodedVideoChunk({
@@ -1081,9 +1185,15 @@ export class WindowShareHub {
                     );
                 } catch (error) {
                     console.warn("[window-share] decode enqueue failed", error);
+                    releasePending();
+                    return;
                 }
+                if (pending > 1) sendFeedback();
+                await waitDecodeRoom();
             },
             close: () => {
+                pending = 0;
+                wakeWaiters();
                 decoder?.close();
                 decoder = undefined;
                 if (this.streams.get(entry.key) === entry && entry.generation === generation) {

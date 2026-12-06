@@ -93,6 +93,8 @@ export interface VideoSourceSink {
     readonly writable: boolean;
     onDrain(fn: () => void): () => void;
     write(frame: EncodedFrame): Promise<void>;
+    /** 源端主动结束流（窗口关闭/不再提供帧），接收方会收到 end 而不是一直等下一帧 */
+    end?(): Promise<void>;
 }
 
 export interface VideoQuality {
@@ -324,6 +326,7 @@ export class VideoProtocol {
                     return out.writable;
                 },
                 onDrain: (fn) => out.onDrain(fn),
+                end: () => out.end(),
                 write: async (frame) => {
                     await out.write(frame.data, {
                         frameId: frame.frameId,

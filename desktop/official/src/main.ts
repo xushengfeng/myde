@@ -11650,15 +11650,49 @@ const remoteStripCards = new Map<
     }
 >();
 
-function drawRemoteFrame(canvas: HTMLCanvasElement, frame: RemoteWindowFrame): void {
-    if (canvas.width !== frame.width || canvas.height !== frame.height) {
-        canvas.width = frame.width;
-        canvas.height = frame.height;
+function drawRemoteFrame(
+    canvas: HTMLCanvasElement,
+    frame: RemoteWindowFrame,
+    maxSize?: { width: number; height: number },
+): void {
+    let width = frame.width;
+    let height = frame.height;
+    if (maxSize && (width > maxSize.width || height > maxSize.height)) {
+        const scale = Math.min(maxSize.width / width, maxSize.height / height);
+        width = Math.max(1, Math.round(width * scale));
+        height = Math.max(1, Math.round(height * scale));
+    }
+    if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
     }
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    ctx.putImageData(frame.image, 0, 0);
+    if (frame.image instanceof ImageData) {
+        if (frame.image.width === canvas.width && frame.image.height === canvas.height) {
+            ctx.putImageData(frame.image, 0, 0);
+        } else {
+            // raw 回退帧尺寸和画布不一致时先放进临时画布再缩放；复用画布避免每帧分配
+            if (
+                !rawFrameCanvas ||
+                rawFrameCanvas.width !== frame.image.width ||
+                rawFrameCanvas.height !== frame.image.height
+            ) {
+                rawFrameCanvas = new OffscreenCanvas(frame.image.width, frame.image.height);
+            }
+            rawFrameCanvas.getContext("2d")?.putImageData(frame.image, 0, 0);
+            ctx.drawImage(rawFrameCanvas, 0, 0, canvas.width, canvas.height);
+        }
+        return;
+    }
+    // 解码画布直接 drawImage，避免每帧 getImageData/putImageData 全帧回读
+    ctx.drawImage(frame.image, 0, 0, canvas.width, canvas.height);
 }
+
+const REMOTE_THUMBNAIL_MAX = { width: 320, height: 200 };
+
+/** raw 回退帧缩放到缩略图时复用的中转画布 */
+let rawFrameCanvas: OffscreenCanvas | undefined;
 
 function updateOverviewRemoteInset(): void {
     const next = windowShare.list().length > 0 ? OVERVIEW_REMOTE_STRIP_HEIGHT : 0;
@@ -11731,12 +11765,12 @@ function createRemoteStripCard(remote: RemoteWindow) {
 
     const initial = windowShare.getFrame(remote.key);
     if (initial) {
-        drawRemoteFrame(canvas.el, initial);
+        drawRemoteFrame(canvas.el, initial, REMOTE_THUMBNAIL_MAX);
         empty.style({ display: "none" });
     }
     const offFrame = windowShare.onFrame((frame) => {
         if (frame.key !== remote.key) return;
-        drawRemoteFrame(canvas.el, frame);
+        drawRemoteFrame(canvas.el, frame, REMOTE_THUMBNAIL_MAX);
         empty.style({ display: "none" });
     });
     return { el, device, title, canvas: canvas.el, empty, offFrame };
