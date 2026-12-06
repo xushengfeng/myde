@@ -79,8 +79,8 @@ const off = app.msg.onText((message) => {
 `window` 协议承载顶层窗口列表和输入，元数据不进入 registry：
 
 - 源端广播 `window:list`：`{ windows: [{ id, title, appid, decorated, width, height }] }`
-- 接收端发 `window:input`：`{ window, event }`，event 是 `pointer` / `scroll` / `key`
-- 预览帧走 video 协议，源端用 `windows.preview()` 按 raw 帧发送
+- 接收端发 `window:input`：`{ window, event }`，event 是 `pointer` / `scroll` / `key` / `close`
+- 预览帧走 video 协议，源端用 `windows.preview()` 取帧，优先用 WebCodecs `VideoEncoder` 编成 VP8；不可用时回退 raw
 - 窗口列表在窗口创建、变化、关闭和 peer 就绪时更新
 
 ## 文件

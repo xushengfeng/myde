@@ -140,6 +140,10 @@ describe("window share", () => {
         await waitFor(() => serverA.notifications.some((item) => item.key === "input.key"));
         expect(serverA.notifications.find((item) => item.key === "input.key")?.args[1]).toBe(30);
 
+        hubB.closeRemote(remote.key);
+        await waitFor(() => serverA.notifications.some((item) => item.key === "window.close"));
+        expect(serverA.notifications.find((item) => item.key === "window.close")?.args[0]).toBe("w1");
+
         hubA.dispose();
         hubB.dispose();
     });

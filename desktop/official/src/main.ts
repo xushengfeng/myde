@@ -939,8 +939,6 @@ class ViewData {
     private pinnedCardMix = 0;
     private pinnedCardTarget = false;
     private launcher?: LauncherController;
-    /** 全局预览进度变化；窗口共享条和远程预览订阅跟着开关 */
-    onOverviewProgress?: (progress: number) => void;
 
     private usedSeq = 0;
     private nextId = 1;
@@ -2479,7 +2477,6 @@ class ViewData {
         this.syncWindowFrameRates();
         this.launcher?.setLevel(this.levelValue, this.launcherRoute);
         this.launcher?.setRemoteProgress(this.overviewProgress);
-        this.onOverviewProgress?.(this.overviewProgress);
         this.applyPanel();
         windowEl.el.toggleAttribute("data-overview", this.overview);
         windowEl.el.style.setProperty("--overview-close-opacity", `${this.overviewProgress}`);
@@ -5526,6 +5523,14 @@ type InternalWindowOptions = {
     parent?: MWinId;
     /** 模态：挡住父窗口的指针/滚动/键盘，直到本窗口关闭 */
     modal?: boolean;
+    /** 是否显示桌面绘制的标题栏；客户端自绘装饰的窗口应设为 false */
+    header?: boolean;
+    /** 是否显示桌面绘制的关闭按钮；客户端自绘装饰的窗口由内容自己的按钮关闭 */
+    closeButton?: boolean;
+    /** 普通关闭按钮的行为；缺省直接关闭内部窗口 */
+    onRequestClose?: () => void;
+    /** 全局预览卡片上关闭按钮的行为；缺省和普通关闭一致 */
+    onOverviewClose?: () => void;
     build(host: { inner: ElType<HTMLDivElement>; close: () => void }): InternalWindowContent;
     /** 关闭前调用，例如取消尚未结束的文件选择请求 */
     onClose?(): void;
@@ -5626,10 +5631,11 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
     }
 
     const content = op.build({ inner, close: closeWindow });
+    const requestClose = op.onRequestClose ?? closeWindow;
 
     const closeBtn = createWindowCloseButton({
         size: 24,
-        onClick: closeWindow,
+        onClick: requestClose,
     }).style({
         position: "absolute",
         top: "12px",
@@ -5642,7 +5648,7 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
     };
     setActive(false);
 
-    inner.add([header, content.el, closeBtn]);
+    inner.add([...(op.header === false ? [] : [header]), content.el, ...(op.closeButton === false ? [] : [closeBtn])]);
     root.on("pointerdown", () => viewData.focusWin(op.id));
 
     // 标题栏拖动。拖动后暂停自动居中，避免父容器变化时把窗口拽回中间。
@@ -5681,14 +5687,14 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
         el: root,
         title: op.title,
         setActive,
-        close: closeWindow,
+        close: requestClose,
         dispose: content.dispose,
     });
     addWindow(screen, root.el, op.id, parent === undefined);
     addResizeHandles(root.el, op.id, false);
     // 子窗口不在总览里单独成卡，关闭按钮由父窗口那张卡负责
     if (parent === undefined) {
-        createOverviewWindowCloseButton(closeWindow).addInto(root.el);
+        createOverviewWindowCloseButton(op.onOverviewClose ?? closeWindow).addInto(root.el);
         createOverviewWindowPinButton(op.id).addInto(root.el);
     } else placeChildWindow(op.id, true);
     viewData.focusWin(op.id);
@@ -11278,7 +11284,7 @@ function createRemoteStripCard(remote: RemoteWindow) {
         display: "block",
         objectFit: "contain",
     });
-    const empty = txt("连接中…")
+    const empty = txt("点击拉取")
         .style({
             position: "absolute",
             left: "50%",
@@ -11337,21 +11343,31 @@ function pullRemoteWindow(key: string): void {
     }
 
     const contentMaxW = Math.min(1280, Math.max(420, window.innerWidth * 0.72));
-    const contentMaxH = Math.max(260, Math.min(820, window.innerHeight * 0.68) - 48);
+    const headerHeight = remote.window.decorated ? 48 : 0;
+    const contentMaxH = Math.max(260, Math.min(820, window.innerHeight * 0.68) - headerHeight);
     const fit = fitRect({ w: remote.window.width, h: remote.window.height }, contentMaxW, contentMaxH);
     const width = fit.w;
-    const height = fit.h + 48;
+    const height = fit.h + headerHeight;
 
     let offFrame = () => {};
     let frameSize = { w: remote.window.width, h: remote.window.height };
     let canvas: HTMLCanvasElement | undefined;
+    let handle: InternalWindowHandle | undefined;
+    const requestClose = () => {
+        windowShare.closeRemote(key);
+        handle?.close();
+    };
 
-    const handle = openInternalWindow({
+    handle = openInternalWindow({
         id,
         title: `${remote.deviceName} · ${remote.window.title}`,
         icon: getIconXEl("connect", { size: 18, width: 20, height: 20 }),
         width,
         height,
+        header: remote.window.decorated,
+        closeButton: remote.window.decorated,
+        onRequestClose: requestClose,
+        onOverviewClose: requestClose,
         build: () => {
             const root = view().style({
                 position: "relative",
@@ -11477,9 +11493,6 @@ windowShare.onChange(() => {
     refreshRemoteStrip();
     updateOverviewRemoteInset();
 });
-viewData.onOverviewProgress = (progress) => {
-    windowShare.setOverviewActive(progress > 0.01);
-};
 refreshRemoteStrip();
 updateOverviewRemoteInset();
 

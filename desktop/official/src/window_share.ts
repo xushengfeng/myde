@@ -2,7 +2,8 @@
  * 窗口共享：把本机顶层窗口的列表和 preview 帧发给已连接设备。
  *
  * - 窗口列表和输入走 `window` 协议；
- * - 预览直接复用 Wayland server 的 `windows.preview()`，通过 video 的 raw 帧传输；
+ * - 预览直接复用 Wayland server 的 `windows.preview()`，优先用 WebCodecs 编成 VP8 帧，
+ *   不支持时回退 raw；
  * - 远端窗口不写入 raw/user registry，合并和订阅状态都在这里维护。
  */
 
@@ -42,7 +43,8 @@ export type SharedWindowInput =
           value120Y?: number;
           stop?: boolean;
       }
-    | { type: "key"; code: number; state: "pressed" | "released" };
+    | { type: "key"; code: number; state: "pressed" | "released" }
+    | { type: "close" };
 
 export interface RemoteWindow {
     /** `${deviceId}/${windowId}` */
@@ -64,34 +66,23 @@ export interface RemoteWindowFrame {
 type WindowListMessage = { windows: SharedWindowInfo[] };
 type WindowInputMessage = { window: string; event: SharedWindowInput };
 
-type StreamTier = "low" | "high";
-
 type StreamEntry = {
     key: string;
     deviceId: string;
     windowId: string;
-    tier: StreamTier;
     generation: number;
     subscription?: VideoSubscription;
     latest?: { image: ImageData; width: number; height: number };
 };
 
-const LOW_QUALITY: VideoOptions = {
-    windowId: "",
-    codec: "raw",
-    maxFps: 2,
-    maxBitrate: 0,
-    maxWidth: 480,
-    maxHeight: 320,
-};
-
 const HIGH_QUALITY: VideoOptions = {
     windowId: "",
-    codec: "raw",
+    codec: "vp8",
     maxFps: 15,
-    maxBitrate: 0,
+    maxBitrate: 4_000_000,
     maxWidth: 1280,
     maxHeight: 960,
+    keyframeIntervalMs: 2000,
 };
 
 function clamp(value: number, min: number, max: number) {
@@ -110,6 +101,23 @@ function fitSize(width: number, height: number, maxWidth?: number, maxHeight?: n
         width: Math.max(1, Math.round(width * scale)),
         height: Math.max(1, Math.round(height * scale)),
     };
+}
+
+async function chooseCodec(width: number, height: number, bitrate: number, framerate: number): Promise<"vp8" | "raw"> {
+    if (typeof VideoEncoder === "undefined") return "raw";
+    try {
+        const support = await VideoEncoder.isConfigSupported({
+            codec: "vp8",
+            width,
+            height,
+            bitrate,
+            framerate,
+            latencyMode: "realtime",
+        });
+        return support.supported ? "vp8" : "raw";
+    } catch {
+        return "raw";
+    }
 }
 
 function toImageData(frame: EncodedFrame, fallbackWidth: number, fallbackHeight: number): ImageData | undefined {
@@ -132,7 +140,6 @@ export class WindowShareHub {
     private readonly frameListeners = new Set<(frame: RemoteWindowFrame) => void>();
     private readonly pulled = new Set<string>();
     private readonly cleanups: Array<() => void> = [];
-    private overviewActive = false;
     private pushTimer: ReturnType<typeof setTimeout> | undefined;
     private disposed = false;
 
@@ -228,15 +235,6 @@ export class WindowShareHub {
         return () => this.frameListeners.delete(handler);
     }
 
-    setOverviewActive(active: boolean): void {
-        if (this.overviewActive === active) return;
-        this.overviewActive = active;
-        for (const window of this.windows.values()) {
-            if (active || this.pulled.has(window.key)) this.ensureStream(window.key);
-            else if (!this.pulled.has(window.key)) this.closeStream(window.key);
-        }
-    }
-
     pull(key: string): RemoteWindow | undefined {
         const window = this.windows.get(key);
         if (!window) return undefined;
@@ -247,8 +245,18 @@ export class WindowShareHub {
 
     release(key: string): void {
         if (!this.pulled.delete(key)) return;
-        if (!this.overviewActive) this.closeStream(key);
-        else this.ensureStream(key);
+        this.closeStream(key);
+    }
+
+    closeRemote(key: string): void {
+        const window = this.windows.get(key);
+        if (!window) return;
+        void this.op.app
+            .send(window.deviceId, "window", "input", {
+                window: window.window.id,
+                event: { type: "close" },
+            } satisfies WindowInputMessage)
+            .catch((error: unknown) => console.warn("[window-share] close remote failed", error));
     }
 
     input(key: string, event: SharedWindowInput): void {
@@ -332,6 +340,8 @@ export class WindowShareHub {
         let paused = false;
         let epoch = 1;
         let stopped = false;
+        let codec: "vp8" | "raw" = "raw";
+        let bitrate = Math.max(200_000, options.maxBitrate || 4_000_000);
 
         const capture = () => {
             const preview = this.op.server.windows.preview(options.windowId, { contentOnly: true });
@@ -347,32 +357,85 @@ export class WindowShareHub {
                 ctx.drawImage(preview, 0, 0, preview.width, preview.height, 0, 0, size.width, size.height);
                 source = canvas;
             }
-            const ctx = source.getContext("2d");
-            if (!ctx) return undefined;
-            const image = ctx.getImageData(0, 0, size.width, size.height);
-            return { image, width: size.width, height: size.height };
+            return { source, width: size.width, height: size.height };
         };
 
         return {
-            accept: (op) => {
+            accept: async (op) => {
                 const preview = this.op.server.windows.preview(options.windowId, { contentOnly: true });
-                const width = preview?.width ?? info.rect.w;
-                const height = preview?.height ?? info.rect.h;
+                const width = preview && preview.width > 1 ? preview.width : info.rect.w;
+                const height = preview && preview.height > 1 ? preview.height : info.rect.h;
                 const size = fitSize(width, height, op.maxWidth ?? 1280, op.maxHeight ?? 960);
                 maxFps = clamp(op.maxFps || 15, 1, 60);
                 maxWidth = op.maxWidth ?? 1280;
                 maxHeight = op.maxHeight ?? 960;
+                bitrate = Math.max(200_000, op.maxBitrate || 4_000_000);
+                codec = await chooseCodec(size.width, size.height, bitrate, maxFps);
                 return {
-                    codec: "raw",
+                    codec,
                     width: size.width,
                     height: size.height,
                     fps: maxFps,
-                    bitrate: 0,
+                    bitrate: codec === "vp8" ? bitrate : 0,
                     epoch,
                 };
             },
             start: (_op, sink) => {
                 stopped = false;
+                const keyframeInterval = Math.max(500, options.keyframeIntervalMs ?? 2000) * 1000;
+                let encoder: VideoEncoder | undefined;
+                let encodedWidth = 0;
+                let encodedHeight = 0;
+                let lastKeyframe = -Infinity;
+                let forceKeyframe = true;
+                let chunks: { data: Uint8Array; keyframe: boolean; timestamp: number }[] = [];
+
+                const configureEncoder = (width: number, height: number) => {
+                    encoder?.close();
+                    chunks = [];
+                    encoder = new VideoEncoder({
+                        output: (chunk) => {
+                            const data = new Uint8Array(chunk.byteLength);
+                            chunk.copyTo(data);
+                            chunks.push({ data, keyframe: chunk.type === "key", timestamp: chunk.timestamp });
+                        },
+                        error: (error) => console.warn("[window-share] encode failed", error),
+                    });
+                    encoder.configure({
+                        codec: "vp8",
+                        width,
+                        height,
+                        bitrate,
+                        framerate: maxFps,
+                        latencyMode: "realtime",
+                    });
+                    encodedWidth = width;
+                    encodedHeight = height;
+                    forceKeyframe = true;
+                };
+
+                const writeEncoded = async (width: number, height: number) => {
+                    if (!encoder || stopped) return;
+                    try {
+                        await encoder.flush();
+                    } catch {
+                        return;
+                    }
+                    const pending = chunks;
+                    chunks = [];
+                    for (const chunk of pending) {
+                        await sink.write({
+                            data: chunk.data,
+                            pts: chunk.timestamp,
+                            keyframe: chunk.keyframe,
+                            codec: "vp8",
+                            epoch,
+                            width,
+                            height,
+                        });
+                    }
+                };
+
                 const loop = async () => {
                     while (!stopped) {
                         if (paused) {
@@ -380,32 +443,58 @@ export class WindowShareHub {
                             continue;
                         }
                         if (!this.op.server.windows.get(options.windowId)) return;
-                        const started = performance.now();
-                        const frame = capture();
-                        if (frame) {
-                            if (!sink.writable) {
-                                await new Promise<void>((resolve) => {
-                                    const timer = setTimeout(() => {
-                                        off();
-                                        resolve();
-                                    }, 100);
-                                    const off = sink.onDrain(() => {
-                                        clearTimeout(timer);
-                                        off();
-                                        resolve();
-                                    });
+                        if (!sink.writable) {
+                            await new Promise<void>((resolve) => {
+                                const timer = setTimeout(() => {
+                                    off();
+                                    resolve();
+                                }, 100);
+                                const off = sink.onDrain(() => {
+                                    clearTimeout(timer);
+                                    off();
+                                    resolve();
                                 });
-                            }
-                            if (!sink.writable) continue;
-                            await sink.write({
-                                data: new Uint8Array(frame.image.data.buffer),
-                                pts: started,
-                                keyframe: true,
-                                codec: "raw",
-                                epoch,
-                                width: frame.width,
-                                height: frame.height,
                             });
+                            if (!sink.writable) continue;
+                        }
+                        const started = performance.now();
+                        const captured = capture();
+                        if (captured) {
+                            if (codec === "vp8") {
+                                if (!encoder || captured.width !== encodedWidth || captured.height !== encodedHeight) {
+                                    configureEncoder(captured.width, captured.height);
+                                }
+                                const timestamp = Math.round(started * 1000);
+                                const videoFrame = new VideoFrame(captured.source, { timestamp });
+                                const keyFrame =
+                                    forceKeyframe ||
+                                    timestamp - lastKeyframe >= keyframeInterval ||
+                                    lastKeyframe === -Infinity;
+                                forceKeyframe = false;
+                                if (keyFrame) lastKeyframe = timestamp;
+                                try {
+                                    encoder?.encode(videoFrame, { keyFrame });
+                                } catch (error) {
+                                    console.warn("[window-share] encode enqueue failed", error);
+                                } finally {
+                                    videoFrame.close();
+                                }
+                                await writeEncoded(captured.width, captured.height);
+                            } else {
+                                const ctx = captured.source.getContext("2d");
+                                const image = ctx?.getImageData(0, 0, captured.width, captured.height);
+                                if (image) {
+                                    await sink.write({
+                                        data: new Uint8Array(image.data.buffer),
+                                        pts: started,
+                                        keyframe: true,
+                                        codec: "raw",
+                                        epoch,
+                                        width: captured.width,
+                                        height: captured.height,
+                                    });
+                                }
+                            }
                         }
                         const elapsed = performance.now() - started;
                         await sleep(Math.max(0, 1000 / maxFps - elapsed));
@@ -414,10 +503,13 @@ export class WindowShareHub {
                 void loop();
                 return () => {
                     stopped = true;
+                    encoder?.close();
+                    encoder = undefined;
                 };
             },
             setQuality(op: VideoQuality) {
                 if (op.maxFps !== undefined) maxFps = clamp(op.maxFps, 1, 60);
+                if (op.maxBitrate !== undefined) bitrate = Math.max(200_000, op.maxBitrate);
                 if (op.scale !== undefined) {
                     const scale = clamp(op.scale, 0.1, 1);
                     maxWidth = Math.max(1, Math.round((info.rect.w || 1) * scale));
@@ -473,6 +565,10 @@ export class WindowShareHub {
         if (event.type === "key") {
             this.op.server.notify("window.focus", info.handle);
             this.op.server.notify("input.key", info.handle, event.code, event.state);
+            return;
+        }
+        if (event.type === "close") {
+            this.op.server.notify("window.close", info.handle);
         }
     }
 
@@ -506,7 +602,7 @@ export class WindowShareHub {
             } else {
                 this.windows.set(key, { key, deviceId, deviceName, window });
             }
-            if (this.overviewActive || this.pulled.has(key)) this.ensureStream(key);
+            if (this.pulled.has(key)) this.ensureStream(key);
         }
 
         for (const key of previous) {
@@ -532,26 +628,20 @@ export class WindowShareHub {
     private ensureStream(key: string): void {
         const window = this.windows.get(key);
         if (!window || this.disposed) return;
-        const tier: StreamTier = this.pulled.has(key) ? "high" : "low";
         let entry = this.streams.get(key);
-        if (entry && entry.tier === tier && entry.subscription) return;
+        if (entry?.subscription) return;
         if (!entry) {
             entry = {
                 key,
                 deviceId: window.deviceId,
                 windowId: window.window.id,
-                tier,
                 generation: 0,
             };
             this.streams.set(key, entry);
-        } else {
-            entry.subscription?.close();
-            entry.subscription = undefined;
-            entry.tier = tier;
         }
         entry.generation++;
         const generation = entry.generation;
-        const options = { ...(tier === "high" ? HIGH_QUALITY : LOW_QUALITY), windowId: window.window.id };
+        const options = { ...HIGH_QUALITY, windowId: window.window.id };
         void this.op.app.video
             .subscribe(window.deviceId, options, this.createSink(entry, generation))
             .then((subscription) => {
@@ -577,31 +667,105 @@ export class WindowShareHub {
     private createSink(entry: StreamEntry, generation: number): VideoSink {
         let width = 1;
         let height = 1;
+        let codec = "raw";
+        let decoder: VideoDecoder | undefined;
+        let decodeCanvas: OffscreenCanvas | undefined;
+        let decodeCtx: OffscreenCanvasRenderingContext2D | undefined;
+
+        const emitImage = (image: ImageData) => {
+            if (this.streams.get(entry.key) !== entry || entry.generation !== generation) return;
+            entry.latest = { image, width: image.width, height: image.height };
+            const remote = this.windows.get(entry.key);
+            if (!remote) return;
+            const payload: RemoteWindowFrame = {
+                key: entry.key,
+                deviceId: entry.deviceId,
+                windowId: remote.window.id,
+                width: image.width,
+                height: image.height,
+                image,
+            };
+            for (const listener of this.frameListeners) listener(payload);
+        };
+
+        const ensureDecodeCanvas = (nextWidth: number, nextHeight: number) => {
+            if (decodeCanvas && decodeCanvas.width === nextWidth && decodeCanvas.height === nextHeight) return;
+            decodeCanvas = new OffscreenCanvas(nextWidth, nextHeight);
+            decodeCtx = decodeCanvas.getContext("2d") ?? undefined;
+        };
+
         return {
             configure: (meta) => {
                 width = meta.width;
                 height = meta.height;
+                codec = meta.codec;
+                decoder?.close();
+                decoder = undefined;
+                if (codec === "raw") return;
+                if (typeof VideoDecoder === "undefined") {
+                    console.warn("[window-share] VideoDecoder unavailable", codec);
+                    return;
+                }
+                decoder = new VideoDecoder({
+                    output: (frame) => {
+                        if (this.streams.get(entry.key) !== entry || entry.generation !== generation) {
+                            frame.close();
+                            return;
+                        }
+                        const frameWidth = Math.max(1, frame.displayWidth);
+                        const frameHeight = Math.max(1, frame.displayHeight);
+                        ensureDecodeCanvas(frameWidth, frameHeight);
+                        if (decodeCtx) {
+                            decodeCtx.drawImage(frame, 0, 0, frameWidth, frameHeight);
+                            emitImage(decodeCtx.getImageData(0, 0, frameWidth, frameHeight));
+                        }
+                        frame.close();
+                    },
+                    error: (error) => console.warn("[window-share] decode failed", error),
+                });
+                decoder.configure({
+                    codec,
+                    codedWidth: meta.width,
+                    codedHeight: meta.height,
+                    optimizeForLatency: true,
+                });
             },
             write: async (frame) => {
                 if (this.streams.get(entry.key) !== entry || entry.generation !== generation) return;
-                const image = toImageData(frame, width, height);
-                if (!image) return;
-                width = image.width;
-                height = image.height;
-                entry.latest = { image, width: image.width, height: image.height };
-                const remote = this.windows.get(entry.key);
-                if (!remote) return;
-                const payload: RemoteWindowFrame = {
-                    key: entry.key,
-                    deviceId: entry.deviceId,
-                    windowId: remote.window.id,
-                    width: image.width,
-                    height: image.height,
-                    image,
-                };
-                for (const listener of this.frameListeners) listener(payload);
+                if (codec === "raw") {
+                    const image = toImageData(frame, width, height);
+                    if (!image) return;
+                    width = image.width;
+                    height = image.height;
+                    emitImage(image);
+                    return;
+                }
+                if (!decoder) return;
+                if (frame.width && frame.height && (frame.width !== width || frame.height !== height)) {
+                    width = frame.width;
+                    height = frame.height;
+                    decoder.configure({
+                        codec,
+                        codedWidth: width,
+                        codedHeight: height,
+                        optimizeForLatency: true,
+                    });
+                }
+                try {
+                    decoder.decode(
+                        new EncodedVideoChunk({
+                            type: frame.keyframe ? "key" : "delta",
+                            timestamp: Math.round(frame.pts),
+                            data: frame.data,
+                        }),
+                    );
+                } catch (error) {
+                    console.warn("[window-share] decode enqueue failed", error);
+                }
             },
             close: () => {
+                decoder?.close();
+                decoder = undefined;
                 if (this.streams.get(entry.key) === entry && entry.generation === generation) {
                     this.streams.delete(entry.key);
                 }
