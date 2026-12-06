@@ -40,6 +40,10 @@ interface ConnectStorage {
 
 本机 id 由 `Connect` 内部管理：存储中没有时自动生成并保存，可通过 `getId()` 读取，`refreshId()` 重新生成。刷新 id 要求当前没有活动连接。
 
+断开单个设备时保留同一条 `SConnect` 和信令连接，重连复用同一个 Peer ID，不会重新申请 ID。信令服务器返回 `unavailable-id` 时，`SConnect.init()` 会给出 `ID_TAKEN` 错误和可操作提示；通常是另一个实例还占用同一个配对连接，关闭旧实例后重试，或在互联设置里移除该设备并重新配对。
+
+互联开启期间，PeerJS 适配器每 15 秒检查一次注册状态；信令连接被服务器断开或网络中断后自动重连，保持 Peer ID 注册和对端可连接。重连失败按指数退避继续重试。
+
 ## 临时连接与记忆
 
 `startPairing({ remember })`、`startPairing().connect(remoteId, { remember })` 和 `connect2({ targetId, remember })` 都可以选择是否持久化：

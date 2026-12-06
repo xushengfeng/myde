@@ -47,7 +47,7 @@
         "myde-screencast": "workspace:*",
         "msgpackr": "^1.11.0",
         "myde-pam-client": "^0.1.3",
-        "myde-remote-connect": "^0.0.5",
+        "myde-remote-connect": "^0.0.7",
         "myde-ui": "0.0.7",
         "myde-unix-socket": "^0.2.7",
         "myde-xcb": "^0.1.1",

@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { AnyTarget, buildMessage, Connect, ConnectMap, type PairResult, parseMessage } from "./connect";
 import { FileConnectStorage } from "./file_storage";
 import { MemoryConnectStorage } from "./storage";
-import { sleep } from "./test_utils";
+import { sleep, waitFor } from "./test_utils";
 
 async function buildMap(map: [p1: string, p2: string][]) {
     const adapterManager = new LoopbackAdapterManager();
@@ -227,7 +227,7 @@ describe("持久化", () => {
             await b2.init();
             expect(a2.getSavedConnections().length).toBe(1);
             await a2.connect({ targetId: Connect.pointDeviceId("B") });
-            await sleep(50);
+            await waitFor(() => a2.isConnected("B") && b2.isConnected("A"));
             await testConnection(a2, b2, "A", "B");
         } finally {
             fs.rmSync(dir, { recursive: true, force: true });
@@ -285,6 +285,76 @@ describe("整体开关", () => {
         await sleep(80);
         expect(a.isConnected("B")).toBe(true);
         expect(b.isConnected("A")).toBe(true);
+    });
+
+    it("断开后重连复用信令适配器，不重新申请 Peer ID", async () => {
+        const manager = new LoopbackAdapterManager();
+        let adapters = 0;
+        const adapter = () => {
+            adapters += 1;
+            return manager.newAdapter();
+        };
+        const a = new Connect({ id: "A", adapter });
+        const b = new Connect({ id: "B", adapter });
+        a.setConnectionConfig({
+            targetId: Connect.pointDeviceId("B"),
+            from: Connect.pointId("A-B"),
+            to: Connect.pointId("B-A"),
+            remoteDeviceName: "B",
+            cert: "",
+        });
+        b.setConnectionConfig({
+            targetId: Connect.pointDeviceId("A"),
+            from: Connect.pointId("B-A"),
+            to: Connect.pointId("A-B"),
+            remoteDeviceName: "A",
+            cert: "",
+        });
+        await a.init();
+        await b.init();
+        await a.connect("B");
+        await sleep(50);
+        const created = adapters;
+
+        await a.disconnect("B");
+        await sleep(50);
+        await a.connect("B");
+        await sleep(50);
+
+        expect(a.isConnected("B")).toBe(true);
+        expect(adapters, "重连不应新建 Peer 适配器，否则同一个 ID 会被再次占用").toBe(created);
+    });
+
+    it("SConnect 把端点 ID 被占用转成 ID_TAKEN", async () => {
+        const connect = new Connect({
+            id: "A",
+            adapter: () => ({
+                trustIdentity: true,
+                supportNativeEncryption: false,
+                init: async () => {
+                    throw Object.assign(new Error("ID is taken"), { type: "unavailable-id" });
+                },
+                connect: async () => {},
+                send: async () => {},
+                close: () => {},
+                onMessage: () => {},
+                onClose: () => {},
+                onError: () => {},
+            }),
+        });
+        connect.setConnectionConfig({
+            targetId: Connect.pointDeviceId("B"),
+            from: Connect.pointId("A-B"),
+            to: Connect.pointId("B-A"),
+            remoteDeviceName: "B",
+            cert: "",
+        });
+
+        await expect(connect.connect("B")).rejects.toMatchObject({
+            code: "ID_TAKEN",
+            peerjsType: "unavailable-id",
+            retryable: true,
+        });
     });
 
     it("整体关闭后断开所有连接并拒绝新连接", async () => {
@@ -597,7 +667,11 @@ describe("connect", () => {
                 expect(globalMap).not.toContainEqual(["A", "C"]);
             }
             await map.get("A")?.connect2({ targetId: Connect.targetId("C") });
-            await sleep(10);
+            await waitFor(() =>
+                [...map.values()].every((c) =>
+                    c.getGlobalMap().some((pair) => pair.includes("A") && pair.includes("C")),
+                ),
+            );
             for (const [_, c] of map) {
                 const globalMap = c.getGlobalMap();
                 expect(globalMap).toContainEqual(["A", "C"]);

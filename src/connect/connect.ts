@@ -406,12 +406,17 @@ export class Connect extends EventEmitter<ConnectEvents> {
         this.initialized = true;
 
         for (const [targetId, config] of this.connectionConfig) {
-            const { connect, trusted } = await this.createConnect(config.from, config.to);
-            this.connection.set(targetId, {
-                connect,
-                ready: false,
-            });
-            this.connectInit(connect, trusted);
+            try {
+                const { connect, trusted } = await this.createConnect(config.from, config.to);
+                this.connection.set(targetId, {
+                    connect,
+                    ready: false,
+                });
+                this.connectInit(connect, trusted);
+            } catch (error) {
+                // 单个连接的 ID 被占用不应阻止其它已保存连接初始化
+                this.emit("error", error instanceof Error ? error : new Error(String(error)));
+            }
         }
 
         this.addHandler(({ json }) => {
@@ -682,7 +687,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
 
         let connection = this.connection.get(targetId);
         if (!connection) {
-            // 断开时 initDataHandler 会删掉 connection；重连要重新建一条 SConnect
+            // 断开后连接实例会保留并复用；只有首次连接或设备被移除后才需要新建
             const created = await this.createConnect(config.from, config.to);
             connection = { connect: created.connect, ready: false };
             this.connection.set(targetId, connection);
@@ -786,7 +791,9 @@ export class Connect extends EventEmitter<ConnectEvents> {
             }
         });
         connect.on("disconnect", () => {
-            this.connection.delete(targetId);
+            // 保留 SConnect 和信令连接：重连复用同一个 Peer ID，避免新建 Peer 时被服务器判定 ID 已占用
+            const current = this.connection.get(targetId);
+            if (current?.connect === connect) current.ready = false;
             this.sendTo({
                 targetId: AnyTarget,
                 json: { serverName: "connect.disconnect", baseId: this.myId, connectId: targetId },
