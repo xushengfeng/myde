@@ -103,6 +103,7 @@ import {
 } from "./virtual_keyboard/keyboard";
 import { TouchpadMode } from "./virtual_keyboard/touchpad_mode";
 import { createWallpaperStore, type WallpaperSlot } from "./wallpaper";
+import { createWindowShareHub, type RemoteWindow, type RemoteWindowFrame } from "./window_share";
 
 /** Chromium / Electron 的 Scheduler API；当前 TS lib 没有声明 */
 declare const scheduler: { yield(): Promise<void> };
@@ -812,6 +813,10 @@ const SEARCH_RESULT_PANEL_HEIGHT = SEARCH_RESULT_ITEM_HEIGHT * SEARCH_RESULT_ROW
 const OVERVIEW_LAUNCHER_TOP = 12;
 /** 全局预览 grid 顶部为启动器留出的高度 */
 const OVERVIEW_TOP_INSET = OVERVIEW_LAUNCHER_TOP + LAUNCHER_SHELL_HEIGHT + 24;
+/** 全局预览里远程窗口条额外占用的高度 */
+const OVERVIEW_REMOTE_STRIP_HEIGHT = 128;
+/** 全局预览里远程窗口条是否占用顶部空间 */
+let overviewRemoteInset = 0;
 
 /** 启动器两条连续路径：n-h-t 线与 n-t 直连 */
 type LauncherRoute = "line" | "direct";
@@ -843,6 +848,9 @@ type LauncherController = {
     setTopInset(px: number): void;
     /** 桌面 UI 缩放；内部按缩放后的局部像素计算位置 */
     setUiScale(scale: number): void;
+    /** 全局预览里搜索栏下方的远程窗口条 */
+    readonly remoteBar: ElType<HTMLElement>;
+    setRemoteProgress(progress: number): void;
 };
 
 /** 三指横滑的当前倍率 */
@@ -931,6 +939,8 @@ class ViewData {
     private pinnedCardMix = 0;
     private pinnedCardTarget = false;
     private launcher?: LauncherController;
+    /** 全局预览进度变化；窗口共享条和远程预览订阅跟着开关 */
+    onOverviewProgress?: (progress: number) => void;
 
     private usedSeq = 0;
     private nextId = 1;
@@ -1551,7 +1561,7 @@ class ViewData {
         if (!this.overview || e.button !== 0 || source.launchpad || source.pinned || source.winIds.length === 0) return;
         if (
             (e.target as HTMLElement | null)?.closest(
-                "[data-desktop-ui='window-close'], [data-desktop-ui='window-pin']",
+                "[data-desktop-ui='window-close'], [data-desktop-ui='window-pin'], [data-desktop-ui='window-unsubscribe']",
             )
         )
             return;
@@ -2218,7 +2228,7 @@ class ViewData {
         const topBound = insets.top;
         const availableWidth = Math.max(1, this.stageWidth - insets.left - insets.right);
         const availableHeight = Math.max(1, this.stageHeight - topBound - insets.bottom);
-        const topInset = OVERVIEW_TOP_INSET;
+        const topInset = OVERVIEW_TOP_INSET + overviewRemoteInset;
         const gridAreaHeight = Math.max(1, availableHeight - topInset);
         const cellWidth = (availableWidth - padding * 2 - gap * (cols - 1)) / cols;
         const cellHeight = (gridAreaHeight - padding * 2 - gap * (rows - 1)) / rows;
@@ -2468,6 +2478,8 @@ class ViewData {
         this.renderWindowSlots();
         this.syncWindowFrameRates();
         this.launcher?.setLevel(this.levelValue, this.launcherRoute);
+        this.launcher?.setRemoteProgress(this.overviewProgress);
+        this.onOverviewProgress?.(this.overviewProgress);
         this.applyPanel();
         windowEl.el.toggleAttribute("data-overview", this.overview);
         windowEl.el.style.setProperty("--overview-close-opacity", `${this.overviewProgress}`);
@@ -3313,6 +3325,26 @@ function createOverviewWindowPinButton(winid: MWinId) {
         .data({ "desktop-ui": "window-pin" });
 }
 
+/** 全局预览里的取消订阅按钮：在置顶按钮左边，只用于远程窗口 */
+function createOverviewWindowUnsubscribeButton(onUnsubscribe: () => void) {
+    return createWindowControlButton({
+        size: 24,
+        icon: getIconXEl("connect", { size: 14, width: 16, height: 16 }).el,
+        ui: "window-unsubscribe",
+        title: "取消订阅",
+        onClick: onUnsubscribe,
+    })
+        .style({
+            position: "absolute",
+            top: "calc(10px * var(--desktop-ui-scale, 1) * var(--view-inv-scale, 1))",
+            right: "calc(70px * var(--desktop-ui-scale, 1) * var(--view-inv-scale, 1))",
+            transformOrigin: "top right",
+            transform: "scale(calc(var(--desktop-ui-scale, 1) * var(--view-inv-scale, 1)))",
+            zIndex: "30",
+        })
+        .data({ "desktop-ui": "window-unsubscribe" });
+}
+
 // ── 鼠标缩放窗口 ─────────────────────────────────────────────────────────────────────────────
 // 窗口四周铺一圈透明热区（8 个方向），按住后按鼠标位移改 DOM 尺寸；Wayland 客户端窗口再同步
 // window.setSize，让客户端按新尺寸重绘。窗口没有标题栏/边框，热区贴边覆盖在内容上。
@@ -3424,20 +3456,21 @@ addStyle({
         transition: "opacity 120ms ease-out",
     },
     // 置顶按钮和关闭按钮同进同出
-    "[data-desktop-ui='window-pin']": {
+    "[data-desktop-ui='window-pin'], [data-desktop-ui='window-unsubscribe']": {
         opacity: "var(--overview-close-opacity, 0)",
         pointerEvents: "none",
         transition: "opacity 120ms ease-out",
     },
     // 手势中直接跟 level，不再叠加过渡，避免和手指错拍
-    "[data-gesture] [data-desktop-ui='window-close'], [data-gesture] [data-desktop-ui='window-pin']": {
-        transition: "none",
-    },
-    "[data-overview] [data-view-id] [data-desktop-ui='window-close'], [data-overview] [data-view-id] [data-desktop-ui='window-pin']":
+    "[data-gesture] [data-desktop-ui='window-close'], [data-gesture] [data-desktop-ui='window-pin'], [data-gesture] [data-desktop-ui='window-unsubscribe']":
+        {
+            transition: "none",
+        },
+    "[data-overview] [data-view-id] [data-desktop-ui='window-close'], [data-overview] [data-view-id] [data-desktop-ui='window-pin'], [data-overview] [data-view-id] [data-desktop-ui='window-unsubscribe']":
         {
             pointerEvents: "auto",
         },
-    "[data-overview] [data-window-slot] [data-desktop-ui='window-close'], [data-overview] [data-window-slot] [data-desktop-ui='window-pin']":
+    "[data-overview] [data-window-slot] [data-desktop-ui='window-close'], [data-overview] [data-window-slot] [data-desktop-ui='window-pin'], [data-overview] [data-window-slot] [data-desktop-ui='window-unsubscribe']":
         {
             pointerEvents: "auto",
         },
@@ -5475,6 +5508,11 @@ type InternalWindowContent = {
     dispose?: () => void;
 };
 
+type InternalWindowHandle = {
+    el: ElType<HTMLElement>;
+    close(): void;
+};
+
 type InternalWindowOptions = {
     id: string;
     title: string;
@@ -5495,11 +5533,12 @@ type InternalWindowOptions = {
     onClosed?(): void;
 };
 
-function openInternalWindow(op: InternalWindowOptions) {
+function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | undefined {
     if (viewData.overview) viewData.setOverview(false);
     if (internalWindows.has(op.id)) {
         jump2Win(op.id);
-        return;
+        const existing = internalWindows.get(op.id);
+        return existing ? { el: existing.el, close: existing.close } : undefined;
     }
 
     // 父窗口已经不存在时退化成独立窗口，避免对话框挂在一个已关闭的应用上
@@ -5653,6 +5692,7 @@ function openInternalWindow(op: InternalWindowOptions) {
         createOverviewWindowPinButton(op.id).addInto(root.el);
     } else placeChildWindow(op.id, true);
     viewData.focusWin(op.id);
+    return { el: root, close: closeWindow };
 }
 
 function openSettingsWindow() {
@@ -11147,6 +11187,302 @@ const interconnectBridge = createInterconnectBridge({
         },
     },
 });
+
+// ── 窗口共享 ─────────────────────────────────────────────────────────────────────────────────
+const windowShare = createWindowShareHub({
+    app: interconnectBridge.app,
+    connect,
+    server: server.server,
+    deviceName: (deviceId) => {
+        const name = connect.getConnection(deviceId)?.remoteDeviceName;
+        return name && name !== "unknown" ? name : deviceId.slice(0, 8);
+    },
+});
+
+/** 内部窗口 id → 远端窗口 key，键盘事件按它转发 */
+const remoteWindowKeys = new Map<string, string>();
+const remotePullInstances = new Map<string, { close(): void }>();
+const remoteStripCards = new Map<
+    string,
+    {
+        el: ElType<HTMLElement>;
+        device: ElType<HTMLElement>;
+        title: ElType<HTMLElement>;
+        canvas: HTMLCanvasElement;
+        empty: ElType<HTMLElement>;
+        offFrame: () => void;
+    }
+>();
+
+function drawRemoteFrame(canvas: HTMLCanvasElement, frame: RemoteWindowFrame): void {
+    if (canvas.width !== frame.width || canvas.height !== frame.height) {
+        canvas.width = frame.width;
+        canvas.height = frame.height;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.putImageData(frame.image, 0, 0);
+}
+
+function updateOverviewRemoteInset(): void {
+    const next = windowShare.list().length > 0 ? OVERVIEW_REMOTE_STRIP_HEIGHT : 0;
+    if (next === overviewRemoteInset) return;
+    overviewRemoteInset = next;
+    viewData.render(true);
+}
+
+function createRemoteStripCard(remote: RemoteWindow) {
+    const el = view("y").style({
+        width: "176px",
+        height: "112px",
+        flexShrink: "0",
+        padding: "8px",
+        borderRadius: "12px",
+        background: "rgba(255, 255, 255, 0.96)",
+        boxShadow: "0 6px 20px #00000022",
+        boxSizing: "border-box",
+        display: "flex",
+        flexDirection: "column",
+        gap: "5px",
+        cursor: "pointer",
+        overflow: "hidden",
+    });
+    const device = txt(remote.deviceName).style({
+        fontSize: "11px",
+        lineHeight: "14px",
+        color: gTextStyle.color.secondary,
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap",
+        flexShrink: "0",
+    });
+    const title = txt(remote.window.title).style({
+        ...gTextStyle.captionStrong,
+        color: gTextStyle.color.primary,
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap",
+        flexShrink: "0",
+    });
+    const thumb = view().style({
+        position: "relative",
+        flex: "1",
+        minHeight: "0",
+        borderRadius: "7px",
+        overflow: "hidden",
+        background: "#eef0f3",
+    });
+    const canvas = ele("canvas").style({
+        width: "100%",
+        height: "100%",
+        display: "block",
+        objectFit: "contain",
+    });
+    const empty = txt("连接中…")
+        .style({
+            position: "absolute",
+            left: "50%",
+            top: "50%",
+            transform: "translate(-50%, -50%)",
+            fontSize: "11px",
+            color: gTextStyle.color.muted,
+            whiteSpace: "nowrap",
+        })
+        .addInto(thumb);
+    canvas.addInto(thumb);
+    el.add([device, title, thumb]);
+    el.on("click", () => pullRemoteWindow(remote.key));
+
+    const initial = windowShare.getFrame(remote.key);
+    if (initial) {
+        drawRemoteFrame(canvas.el, initial);
+        empty.style({ display: "none" });
+    }
+    const offFrame = windowShare.onFrame((frame) => {
+        if (frame.key !== remote.key) return;
+        drawRemoteFrame(canvas.el, frame);
+        empty.style({ display: "none" });
+    });
+    return { el, device, title, canvas: canvas.el, empty, offFrame };
+}
+
+function refreshRemoteStrip(): void {
+    const targets = new Map(windowShare.list().map((remote) => [remote.key, remote]));
+    for (const [key, card] of remoteStripCards) {
+        if (targets.has(key)) continue;
+        card.offFrame();
+        card.el.remove();
+        remoteStripCards.delete(key);
+        remotePullInstances.get(key)?.close();
+    }
+    for (const remote of targets.values()) {
+        let card = remoteStripCards.get(remote.key);
+        if (!card) {
+            card = createRemoteStripCard(remote);
+            card.el.addInto(launcher.remoteBar);
+            remoteStripCards.set(remote.key, card);
+        }
+        card.device.sv(remote.deviceName);
+        card.title.sv(remote.window.title);
+    }
+}
+
+function pullRemoteWindow(key: string): void {
+    const remote = windowShare.pull(key);
+    if (!remote) return;
+    const id = `remote-window:${key}`;
+    if (internalWindows.has(id)) {
+        jump2Win(id);
+        return;
+    }
+
+    const contentMaxW = Math.min(1280, Math.max(420, window.innerWidth * 0.72));
+    const contentMaxH = Math.max(260, Math.min(820, window.innerHeight * 0.68) - 48);
+    const fit = fitRect({ w: remote.window.width, h: remote.window.height }, contentMaxW, contentMaxH);
+    const width = fit.w;
+    const height = fit.h + 48;
+
+    let offFrame = () => {};
+    let frameSize = { w: remote.window.width, h: remote.window.height };
+    let canvas: HTMLCanvasElement | undefined;
+
+    const handle = openInternalWindow({
+        id,
+        title: `${remote.deviceName} · ${remote.window.title}`,
+        icon: getIconXEl("connect", { size: 18, width: 20, height: 20 }),
+        width,
+        height,
+        build: () => {
+            const root = view().style({
+                position: "relative",
+                width: "100%",
+                flex: "1",
+                minHeight: "0",
+                background: "#1b2028",
+            });
+            const canvasEl = ele("canvas").style({
+                width: "100%",
+                height: "100%",
+                display: "block",
+                objectFit: "contain",
+            });
+            canvasEl.addInto(root);
+            canvas = canvasEl.el;
+            const hint = txt("正在拉取窗口…")
+                .style({
+                    position: "absolute",
+                    left: "50%",
+                    top: "50%",
+                    transform: "translate(-50%, -50%)",
+                    color: "#ffffff",
+                    fontSize: "13px",
+                    textShadow: "0 1px 3px #00000088",
+                    pointerEvents: "none",
+                })
+                .addInto(root);
+
+            const remotePoint = (e: PointerEvent) => {
+                const c = canvas;
+                if (!c || frameSize.w <= 0 || frameSize.h <= 0) return undefined;
+                const rect = c.getBoundingClientRect();
+                const scale = Math.min(rect.width / frameSize.w, rect.height / frameSize.h);
+                if (!Number.isFinite(scale) || scale <= 0) return undefined;
+                const shownW = frameSize.w * scale;
+                const shownH = frameSize.h * scale;
+                const x = e.clientX - (rect.left + (rect.width - shownW) / 2);
+                const y = e.clientY - (rect.top + (rect.height - shownH) / 2);
+                if (x < 0 || y < 0 || x > shownW || y > shownH) return undefined;
+                return {
+                    x: (x / scale / frameSize.w) * remote.window.width,
+                    y: (y / scale / frameSize.h) * remote.window.height,
+                };
+            };
+
+            let pointerDown = false;
+            let lastPoint: { x: number; y: number } | undefined;
+            canvasEl.on("pointerdown", (e) => {
+                if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
+                const point = remotePoint(e);
+                if (!point) return;
+                pointerDown = true;
+                lastPoint = point;
+                canvas?.setPointerCapture(e.pointerId);
+                viewData.focusWin(id);
+                windowShare.input(key, { type: "pointer", phase: "down", ...point, button: e.button });
+                e.preventDefault();
+            });
+            canvasEl.on("pointermove", (e) => {
+                const point = remotePoint(e);
+                if (!point) return;
+                lastPoint = point;
+                windowShare.input(key, {
+                    type: "pointer",
+                    phase: "move",
+                    ...point,
+                    button: pointerDown ? e.button : 0,
+                });
+            });
+            const releasePointer = (e: PointerEvent) => {
+                const point = remotePoint(e) ?? lastPoint;
+                if (point) windowShare.input(key, { type: "pointer", phase: "up", ...point, button: e.button });
+                lastPoint = undefined;
+                pointerDown = false;
+                if (canvas?.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+            };
+            canvasEl.on("pointerup", releasePointer);
+            canvasEl.on("pointercancel", releasePointer);
+            canvasEl.on("wheel", (e) => {
+                e.preventDefault();
+                const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? window.innerHeight : 1;
+                windowShare.input(key, {
+                    type: "scroll",
+                    deltaX: e.deltaX * unit,
+                    deltaY: e.deltaY * unit,
+                    source: "wheel",
+                });
+            });
+
+            const showFrame = (frame: RemoteWindowFrame) => {
+                canvasEl.el.width = frame.width;
+                canvasEl.el.height = frame.height;
+                frameSize = { w: frame.width, h: frame.height };
+                drawRemoteFrame(canvasEl.el, frame);
+                hint.style({ display: "none" });
+            };
+            const initial = windowShare.getFrame(key);
+            if (initial) showFrame(initial);
+            offFrame = windowShare.onFrame((frame) => {
+                if (frame.key === key) showFrame(frame);
+            });
+            return {
+                el: root,
+                dispose: () => offFrame(),
+            };
+        },
+        onClose: () => {
+            offFrame();
+            remoteWindowKeys.delete(id);
+            remotePullInstances.delete(key);
+            windowShare.release(key);
+        },
+    });
+
+    if (!handle) return;
+    createOverviewWindowUnsubscribeButton(handle.close).addInto(handle.el);
+    remoteWindowKeys.set(id, key);
+    remotePullInstances.set(key, handle);
+}
+
+windowShare.onChange(() => {
+    refreshRemoteStrip();
+    updateOverviewRemoteInset();
+});
+viewData.onOverviewProgress = (progress) => {
+    windowShare.setOverviewActive(progress > 0.01);
+};
+refreshRemoteStrip();
+updateOverviewRemoteInset();
+
 /** connect 工具注册后填入，用于在没有打开设置窗口时提示临时消息 */
 let showConnectMessageToast: ((from: string, text: string) => void) | undefined;
 const interconnectMessageCleanup = interconnectBridge.onMessage((message) => {
@@ -11156,6 +11492,7 @@ window.addEventListener(
     "beforeunload",
     () => {
         interconnectMessageCleanup();
+        windowShare.dispose();
         interconnectBridge.dispose();
     },
     { once: true },
@@ -11621,6 +11958,7 @@ function createLauncher(): LauncherController {
             visibility: "hidden",
             pointerEvents: "none",
             willChange: "top, opacity, filter",
+            zIndex: "2",
         })
         .data({ "desktop-ui": "launcher", "launcher-input": "" })
         .addInto(layer);
@@ -11679,6 +12017,36 @@ function createLauncher(): LauncherController {
     shell.add([inputPanel, resultsPanel]);
     shell.on("click", () => field.el.focus());
 
+    // 全局预览里搜索栏下方的远程窗口条；卡片由 main 在 window share 数据到达后填入
+    const remoteBar = view("x")
+        .style({
+            position: "absolute",
+            left: "50%",
+            top: `${OVERVIEW_TOP_INSET}px`,
+            width: "min(900px, calc(86vw / var(--desktop-ui-scale, 1)))",
+            transform: "translateX(-50%)",
+            display: "flex",
+            gap: "12px",
+            overflowX: "auto",
+            overflowY: "hidden",
+            paddingBottom: "4px",
+            boxSizing: "border-box",
+            opacity: "0",
+            visibility: "hidden",
+            pointerEvents: "none",
+            zIndex: "1",
+        })
+        .addInto(layer);
+    let remoteProgress = 0;
+    const applyRemoteBar = () => {
+        remoteBar.style({
+            top: `${topTop() + LAUNCHER_SHELL_HEIGHT + 14}px`,
+            opacity: `${remoteProgress}`,
+            visibility: remoteProgress > 0.01 ? "visible" : "hidden",
+            pointerEvents: remoteProgress > 0.5 ? "auto" : "none",
+        });
+    };
+
     /** 由 ViewData 的纵轴驱动；这里只负责把 (level, route) 映射成搜索栏位置 */
     let level = 0;
     let route: LauncherRoute = "line";
@@ -11719,12 +12087,18 @@ function createLauncher(): LauncherController {
             viewData.restoreWaylandFocus();
         }
         wasFullyVisible = fullyVisible;
+        applyRemoteBar();
     };
 
     const setLevel = (value: number, nextRoute: LauncherRoute) => {
         route = nextRoute;
         level = nextRoute === "line" ? clampNumber(value, -1, 1) : clampNumber(value, 0, 1);
         apply();
+    };
+
+    const setRemoteProgress = (progress: number) => {
+        remoteProgress = clampNumber(progress, 0, 1);
+        applyRemoteBar();
     };
 
     // ── 搜索结果 ──────────────────────────────────────────────────────────────────────────────
@@ -12061,6 +12435,8 @@ function createLauncher(): LauncherController {
             scale = value;
             apply();
         },
+        remoteBar,
+        setRemoteProgress,
     };
 }
 
@@ -14760,6 +15136,16 @@ body.on("keydown", (e) => {
     }
     // 启动器和内部窗口自己处理 DOM 键盘事件，不转发给 Wayland 客户端
     if (isLauncherInputFocused()) return;
+    const remoteKey = viewData.focusHandle ? remoteWindowKeys.get(viewData.focusHandle) : undefined;
+    if (remoteKey) {
+        e.preventDefault();
+        windowShare.input(remoteKey, {
+            type: "key",
+            code: MInputMap.mapKeyCode(e.code),
+            state: "pressed",
+        });
+        return;
+    }
     if (isInternalWindow(viewData.focusHandle)) return;
     const handle = viewData.focusHandle;
     if (handle === undefined) return;
@@ -14792,6 +15178,16 @@ body.on("keyup", (e) => {
     if (isLauncherInputFocused()) return;
     if (viewData.overview) {
         e.preventDefault();
+        return;
+    }
+    const remoteKey = viewData.focusHandle ? remoteWindowKeys.get(viewData.focusHandle) : undefined;
+    if (remoteKey) {
+        e.preventDefault();
+        windowShare.input(remoteKey, {
+            type: "key",
+            code: MInputMap.mapKeyCode(e.code),
+            state: "released",
+        });
         return;
     }
     if (isInternalWindow(viewData.focusHandle)) return;

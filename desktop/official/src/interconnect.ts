@@ -227,7 +227,7 @@ function concat(parts: Uint8Array[]): Uint8Array {
  * - 动作回调仍按 key 注册在 user 上。
  */
 export class InterconnectBridge {
-    private readonly app: AppClient;
+    readonly app: AppClient;
     private readonly myId: string;
     private readonly scope: ReturnType<Hub["scope"]>;
     private readonly localEntries = new Map<SharedListKey, string[]>();

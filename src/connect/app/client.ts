@@ -304,6 +304,7 @@ export class AppClient {
             video: Number(hello.versions.video),
             clipboard: Number(hello.versions.clipboard),
             msg: Number(hello.versions.msg),
+            window: Number(hello.versions.window),
         };
         const existed = this.peers.has(targetId);
         this.peers.set(targetId, { versions, capabilities: hello.capabilities });

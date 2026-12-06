@@ -13,6 +13,7 @@ const PROTOCOL_VERSIONS = {
     video: 1,
     clipboard: 1,
     msg: 1,
+    window: 1,
 } as const;
 ```
 
@@ -23,7 +24,7 @@ const PROTOCOL_VERSIONS = {
 ```ts
 {
     serverName: "myde.app",
-    protocol: "reg" | "file" | "video" | "clipboard" | "msg",
+    protocol: "reg" | "file" | "video" | "clipboard" | "msg" | "window",
     v: 1,
     type: string,
     data?: unknown,
@@ -37,6 +38,7 @@ const PROTOCOL_VERSIONS = {
 - `video`：视频订阅、control、视频流。
 - `clipboard`：剪贴板字节流；元数据走 reg。
 - `msg`：临时文本消息；只经 connect 转发，不保存、不补发。
+- `window`：窗口共享；窗口列表和输入走普通消息，预览帧走 video。
 
 ## 基本用法
 
@@ -71,6 +73,15 @@ const off = app.msg.onText((message) => {
 ```
 
 `msg` 只承载一次性文本，不进入 registry、不写磁盘，也不会为断线期间的消息补发。
+
+## 窗口共享
+
+`window` 协议承载顶层窗口列表和输入，元数据不进入 registry：
+
+- 源端广播 `window:list`：`{ windows: [{ id, title, appid, decorated, width, height }] }`
+- 接收端发 `window:input`：`{ window, event }`，event 是 `pointer` / `scroll` / `key`
+- 预览帧走 video 协议，源端用 `windows.preview()` 按 raw 帧发送
+- 窗口列表在窗口创建、变化、关闭和 peer 就绪时更新
 
 ## 文件
 

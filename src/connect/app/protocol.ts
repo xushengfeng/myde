@@ -17,6 +17,7 @@ export const PROTOCOL_VERSIONS = {
     video: 1,
     clipboard: 1,
     msg: 1,
+    window: 1,
 } as const;
 
 export type AppProtocolName = keyof typeof PROTOCOL_VERSIONS;
@@ -106,7 +107,14 @@ export function fail(code: string, message?: string): AppResult<never> {
 }
 
 export function isProtocolName(value: unknown): value is AppProtocolName {
-    return value === "reg" || value === "file" || value === "video" || value === "clipboard" || value === "msg";
+    return (
+        value === "reg" ||
+        value === "file" ||
+        value === "video" ||
+        value === "clipboard" ||
+        value === "msg" ||
+        value === "window"
+    );
 }
 
 export function isAppResult(value: unknown): value is AppResult {
