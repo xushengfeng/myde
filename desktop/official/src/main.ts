@@ -105,6 +105,7 @@ import { TouchpadMode } from "./virtual_keyboard/touchpad_mode";
 import { createWallpaperStore, type WallpaperSlot } from "./wallpaper";
 import {
     createWindowShareHub,
+    fitSize,
     type RemoteDisplay,
     type RemoteWindow,
     type RemoteWindowFrame,
@@ -3285,6 +3286,18 @@ function createWindowCloseButton(op: { size: number; onClick: () => void }) {
     });
 }
 
+/** 全局预览右上角一排窗口控制按钮：从右往左按索引排开 */
+function overviewWindowControlStyle(index: number) {
+    return {
+        position: "absolute" as const,
+        top: "calc(10px * var(--desktop-ui-scale, 1) * var(--view-inv-scale, 1))",
+        right: `calc(${10 + index * 30}px * var(--desktop-ui-scale, 1) * var(--view-inv-scale, 1))`,
+        transformOrigin: "top right",
+        transform: "scale(calc(var(--desktop-ui-scale, 1) * var(--view-inv-scale, 1)))",
+        zIndex: "30",
+    };
+}
+
 /**
  * 全局预览里窗口右上角的关闭按钮。
  * 挂在窗口元素上，虚拟屏以后放多个窗口时每个窗口仍各自定位；
@@ -3293,14 +3306,7 @@ function createWindowCloseButton(op: { size: number; onClick: () => void }) {
  */
 function createOverviewWindowCloseButton(onClose: () => void) {
     return createWindowCloseButton({ size: 24, onClick: onClose })
-        .style({
-            position: "absolute",
-            top: "calc(10px * var(--desktop-ui-scale, 1) * var(--view-inv-scale, 1))",
-            right: "calc(10px * var(--desktop-ui-scale, 1) * var(--view-inv-scale, 1))",
-            transformOrigin: "top right",
-            transform: "scale(calc(var(--desktop-ui-scale, 1) * var(--view-inv-scale, 1)))",
-            zIndex: "30",
-        })
+        .style(overviewWindowControlStyle(0))
         .data({ "desktop-ui": "window-close" });
 }
 
@@ -3318,14 +3324,7 @@ function createOverviewWindowPinButton(winid: MWinId) {
         title: "全局置顶",
         onClick: () => viewData.togglePinnedWindow(winid),
     })
-        .style({
-            position: "absolute",
-            top: "calc(10px * var(--desktop-ui-scale, 1) * var(--view-inv-scale, 1))",
-            right: "calc(40px * var(--desktop-ui-scale, 1) * var(--view-inv-scale, 1))",
-            transformOrigin: "top right",
-            transform: "scale(calc(var(--desktop-ui-scale, 1) * var(--view-inv-scale, 1)))",
-            zIndex: "30",
-        })
+        .style(overviewWindowControlStyle(1))
         .data({ "desktop-ui": "window-pin" });
 }
 
@@ -3338,14 +3337,7 @@ function createOverviewWindowUnsubscribeButton(onUnsubscribe: () => void) {
         title: "取消订阅",
         onClick: onUnsubscribe,
     })
-        .style({
-            position: "absolute",
-            top: "calc(10px * var(--desktop-ui-scale, 1) * var(--view-inv-scale, 1))",
-            right: "calc(70px * var(--desktop-ui-scale, 1) * var(--view-inv-scale, 1))",
-            transformOrigin: "top right",
-            transform: "scale(calc(var(--desktop-ui-scale, 1) * var(--view-inv-scale, 1)))",
-            zIndex: "30",
-        })
+        .style(overviewWindowControlStyle(2))
         .data({ "desktop-ui": "window-unsubscribe" });
 }
 
@@ -8639,17 +8631,6 @@ function sendScrollEvent(p: ScrollInput) {
     }
 }
 
-function fitRect(rect: { w: number; h: number }, maxW: number, maxH: number) {
-    const w1 = maxW;
-    const h1 = maxW * (rect.h / rect.w);
-    if (h1 <= maxH) {
-        return { w: w1, h: Math.floor(h1) };
-    }
-    const h2 = maxH;
-    const w2 = maxH * (rect.w / rect.h);
-    return { w: Math.floor(w2), h: h2 };
-}
-
 const setting = MSetting.init({
     version: "0.0.1",
     defaultNsSetting: {},
@@ -12083,8 +12064,6 @@ function pullRemoteWindow(key: string): void {
         });
 
         const showFrame = (frame: RemoteWindowFrame) => {
-            canvasEl.el.width = frame.width;
-            canvasEl.el.height = frame.height;
             frameSize = { w: frame.width, h: frame.height };
             drawRemoteFrame(canvasEl.el, frame);
             hint.style({ display: "none" });
@@ -13866,15 +13845,15 @@ tools.registerTool("apps", ({ tipEl, showA, showTip, onTipVisibleChange }) => {
         });
         const rawCanvas = server.server.windows.preview(info.handle);
         if (rawCanvas && rawCanvas.width > 1 && rawCanvas.height > 1) {
-            const fit = fitRect({ w: rawCanvas.width, h: rawCanvas.height }, PREVIEW_CARD_WIDTH, PREVIEW_THUMB_HEIGHT);
+            const fit = fitSize(rawCanvas.width, rawCanvas.height, PREVIEW_CARD_WIDTH, PREVIEW_THUMB_HEIGHT, true);
             const canvas = ele("canvas")
-                .style({ width: `${fit.w}px`, height: `${fit.h}px`, display: "block" })
-                .attr({ width: fit.w, height: fit.h });
+                .style({ width: `${fit.width}px`, height: `${fit.height}px`, display: "block" })
+                .attr({ width: fit.width, height: fit.height });
             const ctx = canvas.el.getContext("2d");
             if (ctx) {
                 ctx.imageSmoothingEnabled = true;
                 ctx.imageSmoothingQuality = "high";
-                ctx.drawImage(rawCanvas, 0, 0, rawCanvas.width, rawCanvas.height, 0, 0, fit.w, fit.h);
+                ctx.drawImage(rawCanvas, 0, 0, rawCanvas.width, rawCanvas.height, 0, 0, fit.width, fit.height);
             }
             thumb.add(canvas);
         } else {
@@ -17182,14 +17161,7 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
         maximizeSourceWindow: (handle: WinHandle, width: number, height: number) =>
             server.server.notify("window.maximize", handle, { width, height }),
         showRemoteMask: (handle: WinHandle, deviceName = "设备 A", title = "远端窗口") =>
-            showSourceMask({
-                windowId: handle,
-                deviceId: "test-device",
-                deviceName,
-                title,
-                display: { width: 800, height: 600, scale: 1, maximized: false, fullscreen: false },
-                active: true,
-            }),
+            showSourceMask({ windowId: handle, deviceName, title, active: true }),
         hideRemoteMask: (handle: WinHandle) => hideSourceMask(handle),
         addRemoteTestWindow: (window: {
             id: string;
@@ -17198,7 +17170,6 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
             decorated: boolean;
             width: number;
             height: number;
-            scale: number;
         }) => {
             windowShare.addTestRemoteWindow("test-device", window);
             pullRemoteWindow(`test-device/${window.id}`);

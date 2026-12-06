@@ -336,7 +336,7 @@ canvas（渲染进程），两者都通过 `myde-screencast` 创建节点。窗�
 
 已连接设备之间共享顶层窗口，不复用远程桌面的 render 重写。
 
-- 源设备把顶层窗口列表（handle、标题、appid、是否服务端装饰、内容尺寸、输出缩放）通过 `window` 协议广播；窗口创建、标题/尺寸/装饰变化和关闭时增量更新
+- 源设备把顶层窗口列表（handle、标题、appid、是否服务端装饰、内容尺寸）通过 `window` 协议广播；窗口创建、标题/尺寸/装饰变化和关闭时增量更新
 - 接收方不在 raw/user registry 里合并远端窗口，列表和订阅状态由 `window_share.ts` 的窗口共享 hub 维护
 - 全局预览顶部、搜索栏下方显示其他设备窗口的标题；不需要实时预览，拉取后才建立视频流
 - 拉取窗口的预览直接取 `server.windows.preview()`，经 WebCodecs `VideoEncoder` 编成 VP8，接收方用 `VideoDecoder` 解码；编码不可用时回退到 raw 帧

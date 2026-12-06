@@ -78,7 +78,7 @@ const off = app.msg.onText((message) => {
 
 `window` 协议承载顶层窗口列表、输入和"移动到新显示器"，元数据不进入 registry：
 
-- 源端广播 `window:list`：`{ windows: [{ id, title, appid, decorated, width, height, scale }] }`
+- 源端广播 `window:list`：`{ windows: [{ id, title, appid, decorated, width, height }] }`
 - 接收端发 `window:input`：`{ window, event }`，event 是 `pointer` / `scroll` / `key` / `close`
 - 接收端发 `window:move`：`{ window, display: { width, height, scale, maximized, fullscreen } }`。
   接收方把窗口当作一块新显示器，`width`/`height` 是源窗口应重排到的 surface 逻辑尺寸，

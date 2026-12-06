@@ -31,8 +31,6 @@ export interface SharedWindowInfo {
     /** 内容区逻辑尺寸 */
     width: number;
     height: number;
-    /** 源端输出缩放：surface 逻辑 px → 物理 px */
-    scale: number;
 }
 
 export type SharedWindowInput =
@@ -80,14 +78,12 @@ export interface RemoteDisplay {
     fullscreen: boolean;
 }
 
-/** 源端被远端显示器占用的窗口；桌面据此在本地盖遮罩 */
+/** 源端被远端显示器占用的窗口；桌面据此把本地内容替换成 mask */
 export interface SourceWindowMask {
     windowId: string;
-    deviceId: string;
     deviceName: string;
     title: string;
-    display: RemoteDisplay;
-    /** false 表示窗口已经取回/关闭，遮罩应移除 */
+    /** false 表示窗口已经取回/关闭，mask 应移除 */
     active: boolean;
 }
 
@@ -135,10 +131,12 @@ function sleep(ms: number) {
     return new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
-function fitSize(width: number, height: number, maxWidth?: number, maxHeight?: number) {
-    let scale = 1;
-    if (maxWidth && width > maxWidth) scale = Math.min(scale, maxWidth / width);
-    if (maxHeight && height > maxHeight) scale = Math.min(scale, maxHeight / height);
+/** 等比放入 `maxWidth × maxHeight`；默认只缩小，`allowUpscale` 时小图也会放大到目标框 */
+export function fitSize(width: number, height: number, maxWidth?: number, maxHeight?: number, allowUpscale = false) {
+    let scale = allowUpscale ? Number.POSITIVE_INFINITY : 1;
+    if (maxWidth) scale = Math.min(scale, maxWidth / width);
+    if (maxHeight) scale = Math.min(scale, maxHeight / height);
+    if (!Number.isFinite(scale)) scale = 1;
     return {
         width: Math.max(1, Math.round(width * scale)),
         height: Math.max(1, Math.round(height * scale)),
@@ -482,7 +480,6 @@ export class WindowShareHub {
                 decorated: window.decorated,
                 width: Math.max(1, window.rect.w),
                 height: Math.max(1, window.rect.h),
-                scale: window.scale > 0 ? window.scale : 1,
             }));
     }
 
@@ -542,7 +539,7 @@ export class WindowShareHub {
             entry.display = display;
         }
 
-        this.emitMaskFor(info.handle, deviceId, info.title || "未命名窗口", display, true);
+        this.emitMaskFor(info.handle, deviceId, info.title || "未命名窗口", true);
 
         const size = { width: display.width, height: display.height };
         // 先告诉客户端新显示器的缩放，让它按新密度重绘；再下发尺寸/状态
@@ -575,7 +572,7 @@ export class WindowShareHub {
         if (!entry) return;
         this.remoteDisplays.delete(windowId);
         const info = this.op.server.windows.get(windowId);
-        this.emitMaskFor(windowId, entry.deviceId, info?.title || "", entry.display, false);
+        this.emitMaskFor(windowId, entry.deviceId, info?.title || "", false);
         if (!info) return;
         const size = { width: entry.restore.width, height: entry.restore.height };
         // 远端期间可能把窗口切成了最大化/全屏；恢复本地普通窗口要先把状态清掉
@@ -595,7 +592,7 @@ export class WindowShareHub {
         const entry = this.remoteDisplays.get(windowId);
         if (!entry) return;
         this.remoteDisplays.delete(windowId);
-        this.emitMaskFor(windowId, entry.deviceId, "", entry.display, false);
+        this.emitMaskFor(windowId, entry.deviceId, "", false);
     }
 
     /** 源窗口跟着接收方显示器切状态；普通模式按需要先退出全屏/最大化 */
@@ -629,19 +626,11 @@ export class WindowShareHub {
         }
     }
 
-    private emitMaskFor(
-        windowId: string,
-        deviceId: string,
-        title: string,
-        display: RemoteDisplay,
-        active: boolean,
-    ): void {
+    private emitMaskFor(windowId: string, deviceId: string, title: string, active: boolean): void {
         this.emitMask({
             windowId,
-            deviceId,
             deviceName: this.deviceName(deviceId),
             title,
-            display,
             active,
         });
     }
@@ -913,7 +902,6 @@ export class WindowShareHub {
                 decorated: window.decorated === true,
                 width: Math.max(1, Number(window.width) || 1),
                 height: Math.max(1, Number(window.height) || 1),
-                scale: Math.max(0.1, Number(window.scale) || 1),
             });
         }
 

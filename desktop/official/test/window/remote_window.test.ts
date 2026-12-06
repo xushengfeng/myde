@@ -27,7 +27,6 @@ describe("远端窗口 content", () => {
                 decorated: true,
                 width: 800,
                 height: 600,
-                scale: 1,
             })
         `);
         const id = "remote-window:test-device/w1";
@@ -138,7 +137,6 @@ describe("远端窗口 content", () => {
                 decorated: false,
                 width: 640,
                 height: 480,
-                scale: 1,
             })
         `);
         const id = "remote-window:test-device/w2";
