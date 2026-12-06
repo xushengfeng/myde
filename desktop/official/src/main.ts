@@ -10721,26 +10721,30 @@ function watchConnectedItems<K extends string, V extends { connected: boolean }>
     };
 }
 
+function autoConnectSavedDevices(): void {
+    for (const device of connect.getSavedConnections()) {
+        const label = connectLabel(device.targetId);
+        pushConnectLog({ level: "info", targetId: device.targetId, message: `自动连接 ${label}` });
+        void connect.connect(device.targetId).catch((error) => {
+            pushConnectLog({
+                level: "error",
+                targetId: device.targetId,
+                message: `自动连接 ${label} 失败：${connectErrorMessage(error)}`,
+            });
+            console.warn("connect: auto connect failed", device.targetId, error);
+        });
+    }
+}
+
 async function setConnectEnabled(enabled: boolean) {
     connectSetting.nset("enabled", enabled);
     rawRegistry.setData("connect.enabled", enabled);
-    connect.setEnabled(enabled);
+    await connect.setEnabled(enabled);
     pushConnectLog({ level: "info", message: enabled ? "互联已启用" : "互联已关闭" });
     if (enabled) {
         try {
             await ensureConnectInited();
-            for (const device of connect.getSavedConnections()) {
-                const label = connectLabel(device.targetId);
-                pushConnectLog({ level: "info", targetId: device.targetId, message: `自动连接 ${label}` });
-                void connect.connect(device.targetId).catch((error) => {
-                    pushConnectLog({
-                        level: "error",
-                        targetId: device.targetId,
-                        message: `自动连接 ${label} 失败：${connectErrorMessage(error)}`,
-                    });
-                    console.warn("connect: auto connect failed", device.targetId, error);
-                });
-            }
+            autoConnectSavedDevices();
         } catch (error) {
             pushConnectLog({ level: "error", message: `互联初始化失败：${connectErrorMessage(error)}` });
             console.error("connect init error", error);

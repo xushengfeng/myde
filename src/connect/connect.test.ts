@@ -42,7 +42,13 @@ async function buildMap(map: [p1: string, p2: string][]) {
     for (const [p1, p2] of map) {
         await m.get(p1)?.connect({ targetId: Connect.pointDeviceId(p2) });
     }
-    await sleep(50); // 收到连接图信息
+    // 连接图通过消息异步传播；等每个节点都看到完整图，避免固定等待造成的抖动
+    await waitFor(() =>
+        [...m.values()].every((c) => {
+            const globalMap = c.getGlobalMap();
+            return globalMap.length === map.length && new Set(globalMap.flat()).size === ids.size;
+        }),
+    );
     return m;
 }
 
@@ -357,20 +363,36 @@ describe("整体开关", () => {
         });
     });
 
+    it("release 彻底释放 PeerJS，但保留配置并可重新注册连接", async () => {
+        const m = await maps["2"]();
+        const a = m.get("A");
+        const b = m.get("B");
+        if (!a || !b) throw new Error("missing connect");
+
+        a.release("B");
+        await sleep(50);
+        expect(a.isConnected("B")).toBe(false);
+        expect(b.isConnected("A")).toBe(false);
+        expect(a.getConnections().some((connection) => connection.targetId === "B")).toBe(true);
+
+        await a.connect("B");
+        await waitFor(() => a.isConnected("B") && b.isConnected("A"));
+    });
+
     it("整体关闭后断开所有连接并拒绝新连接", async () => {
         const m = await maps["2"]();
         const a = m.get("A");
         const b = m.get("B");
         if (!a || !b) throw new Error("missing connect");
 
-        a.setEnabled(false);
+        await a.setEnabled(false);
         await sleep(50);
         expect(a.isEnabled()).toBe(false);
         expect(a.isConnected("B")).toBe(false);
         expect(b.isConnected("A")).toBe(false);
         await expect(a.connect("B")).rejects.toThrow("Interconnect is disabled");
 
-        a.setEnabled(true);
+        await a.setEnabled(true);
         await a.connect("B");
         await sleep(80);
         expect(a.isConnected("B")).toBe(true);
@@ -383,11 +405,14 @@ describe("整体开关", () => {
         const b = m.get("B");
         if (!a || !b) throw new Error("missing connect");
 
-        b.setEnabled(false);
+        await b.setEnabled(false);
         await sleep(50);
         expect(a.isConnected("B")).toBe(false);
-        await expect(a.connect("B")).rejects.toThrow();
+        // 对端已完全下线，不再有 Peer 可以拒绝；发起连接不应成功
+        void a.connect("B").catch(() => {});
+        await sleep(100);
         expect(a.isConnected("B")).toBe(false);
+        a.release("B");
     });
 });
 

@@ -44,6 +44,8 @@ interface ConnectStorage {
 
 互联开启期间，PeerJS 适配器每 15 秒检查一次注册状态；信令连接被服务器断开或网络中断后自动重连，保持 Peer ID 注册和对端可连接。重连失败按指数退避继续重试。
 
+网络切换、离线恢复和 VPN/漫游变化由 `SConnect`/PeerJS 适配器处理：适配器监听 `online`/`offline`，必要时重建 Peer 并重新注册。网络变化发生在握手/配对期间时，SConnect 会中止该次握手并断开，桌面只负责后续连接；不会在旧网络上继续未完成的安全握手。
+
 ## 临时连接与记忆
 
 `startPairing({ remember })`、`startPairing().connect(remoteId, { remember })` 和 `connect2({ targetId, remember })` 都可以选择是否持久化：
@@ -67,13 +69,17 @@ const active = connect.getActiveConnections();
 const all = connect.getConnections();
 const map = connect.getGlobalMap();
 
-// 整体互联开关：断开所有活动连接并拒绝新连接；配置/凭据保留
-connect.setEnabled(false);
-connect.setEnabled(true);
+// 整体互联开关：关闭时销毁所有 Peer/信令/配对临时通道，等同关闭网络运行时
+await connect.setEnabled(false);
+await connect.setEnabled(true);
 
 // 单个设备
 await connect.connect("peer-device-id");
+// 只断数据，保留 PeerJS 注册，便于快速重连/被对方连入
 await connect.disconnect("peer-device-id");
+// 彻底释放 PeerJS/信令；配置和凭据保留，下次 connect 重新注册
+connect.release("peer-device-id");
+// 忘记设备：先 release 再删除配置和凭据
 connect.removeConnection("peer-device-id");
 
 const pairing = await connect.startPairing();
@@ -81,11 +87,13 @@ const pairing = await connect.startPairing();
 const result = await pairing.connect("peer-device-id", { remember: true });
 result.inputOtherPin(remotePin);
 await result.waitForPair();
+// 取消配对/关闭配对界面时释放临时 Peer；已配对的连接不受影响
+pairing.cancel();
 ```
 
 事件通过 `EventEmitter` 提供：`connection-added`、`connection-removed`、`connection-changed`、`connected`、`disconnected`、`id-changed`、`error`。
 
-桌面侧使用 `Connect` 而不是内部的 `SConnect`：`SConnect` 只代表一条连接的安全通道。整体开关用 `connect.setEnabled()`，单设备用 `connect.connect()` / `connect.disconnect()`。
+桌面侧使用 `Connect` 而不是内部的 `SConnect`：`SConnect` 只代表一条连接的安全通道。整体开关用 `connect.setEnabled()`；单设备 `disconnect()` 只断数据，`release()` 才释放 PeerJS 注册。
 
 ## 应用层
 

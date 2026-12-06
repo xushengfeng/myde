@@ -32,6 +32,8 @@ export type PairingSession = {
     pin: string;
     connect: (remoteId: string, op?: { remember?: boolean }) => Promise<PairConnectResult>;
     onPair: (handle: PairRequestHandler) => void;
+    /** 取消本次配对并立即释放临时 Peer；已配对的连接不受影响 */
+    cancel: () => void;
 };
 
 /** 一个连接在桌面侧可见的快照，类似 NetworkManager 的 connection/device 信息。 */
@@ -160,8 +162,10 @@ export class Connect extends EventEmitter<ConnectEvents> {
 
     private myId: PointDeviceId;
     private initialized = false;
+    private runtimeActive = false;
     private initializedConnect = new WeakSet<SConnect>();
-    /** 整体互联开关；关闭时拒绝新连接并断开活动连接，配置和凭据保留 */
+    private activePairings = new Set<SConnect>();
+    /** 整体互联开关；关闭时销毁全部 Peer/信令，配置和凭据保留 */
     private enabled = true;
 
     constructor(op: {
@@ -195,14 +199,75 @@ export class Connect extends EventEmitter<ConnectEvents> {
         return this.enabled;
     }
 
-    /** 整体互联开关：关闭时拒绝新连接并断开当前活动连接；配置和凭据保留。 */
-    setEnabled(enabled: boolean): void {
+    /** 整体互联开关：关闭时销毁全部 Peer/信令，等同关闭网络运行时；配置和凭据保留。 */
+    async setEnabled(enabled: boolean): Promise<void> {
         if (this.enabled === enabled) return;
         this.enabled = enabled;
-        if (enabled) return;
-        for (const connection of [...this.connection.values()]) {
-            if (connection.ready) connection.connect.disconnect();
+        if (!enabled) {
+            this.teardownRuntime();
+            return;
         }
+        await this.startRuntime();
+    }
+
+    /** 按已保存配置创建被动连接并注册 Peer；可重复调用，用于重新开启互联 */
+    private async startRuntime(): Promise<void> {
+        if (!this.initialized || !this.enabled || this.runtimeActive) return;
+        this.runtimeActive = true;
+        for (const [targetId, config] of this.connectionConfig) {
+            try {
+                const { connect, trusted } = await this.createConnect(config.from, config.to);
+                if (!this.enabled) {
+                    connect.destroy();
+                    return;
+                }
+                this.connection.set(targetId, {
+                    connect,
+                    ready: false,
+                });
+                this.connectInit(connect, trusted);
+            } catch (error) {
+                // 单个连接的 ID 被占用不应阻止其它已保存连接初始化
+                this.emit("error", error instanceof Error ? error : new Error(String(error)));
+            }
+        }
+    }
+
+    /** 销毁所有运行时 Peer、信令、配对会话和连接图；不删除配置与凭据 */
+    private teardownRuntime(): void {
+        this.runtimeActive = false;
+        for (const [targetId, connection] of this.connection) {
+            const wasReady = connection.ready;
+            connection.connect.destroy();
+            if (wasReady) this.emit("disconnected", targetId);
+        }
+        this.connection.clear();
+        for (const connect of this.activePairings) connect.destroy();
+        this.activePairings.clear();
+        this.initializedConnect = new WeakSet<SConnect>();
+        this.globalMapHint = new ConnectMap();
+    }
+
+    /**
+     * 释放单个连接的 PeerJS/信令运行时，但保留连接配置和凭据。
+     * 下一次 `connect(targetId)` 会用同一个端点 ID 重新注册。
+     */
+    release(targetId: string): void {
+        const id = targetId as PointDeviceId;
+        const entry = this.connection.get(id);
+        if (!entry) return;
+        const wasReady = entry.ready;
+        entry.connect.destroy();
+        this.connection.delete(id);
+        void this.sendTo({
+            targetId: AnyTarget,
+            json: { serverName: "connect.disconnect", baseId: this.myId, connectId: id },
+        }).catch(() => {});
+        this.globalMapHint.destroyPair(this.myId, id);
+        if (wasReady) this.emit("disconnected", id);
+        const connection = this.getConnection(id);
+        if (connection) this.emit("connection-changed", connection);
+        this.saveState();
     }
 
     /**
@@ -402,22 +467,11 @@ export class Connect extends EventEmitter<ConnectEvents> {
     }
 
     async init() {
-        if (this.initialized) return;
-        this.initialized = true;
-
-        for (const [targetId, config] of this.connectionConfig) {
-            try {
-                const { connect, trusted } = await this.createConnect(config.from, config.to);
-                this.connection.set(targetId, {
-                    connect,
-                    ready: false,
-                });
-                this.connectInit(connect, trusted);
-            } catch (error) {
-                // 单个连接的 ID 被占用不应阻止其它已保存连接初始化
-                this.emit("error", error instanceof Error ? error : new Error(String(error)));
-            }
+        if (this.initialized) {
+            await this.startRuntime();
+            return;
         }
+        this.initialized = true;
 
         this.addHandler(({ json }) => {
             if (json.serverName === "connect.connect") {
@@ -475,6 +529,8 @@ export class Connect extends EventEmitter<ConnectEvents> {
             }
             return undefined;
         });
+
+        await this.startRuntime();
     }
 
     private async createConnect(from: PointId, to?: PointId) {
@@ -572,6 +628,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
         const connectId = crypto.randomUUID();
         const adapter = this.adapter();
         const connect = new SConnect(adapter);
+        this.activePairings.add(connect);
         const trusted = adapter.trustIdentity;
 
         // 先返回 pointId/PIN，信令连接在后台完成，避免 PeerJS 网络慢时界面一直“准备中”。
@@ -634,6 +691,10 @@ export class Connect extends EventEmitter<ConnectEvents> {
             pin: connect.updatePIN(),
             onPair: (handle: PairRequestHandler) => {
                 h = handle;
+            },
+            cancel: () => {
+                if (!this.activePairings.delete(connect)) return;
+                connect.destroy();
             },
         } satisfies PairingSession;
 
@@ -719,8 +780,9 @@ export class Connect extends EventEmitter<ConnectEvents> {
     private afterConnect(op: { targetId: PointDeviceId; connect: SConnect }) {
         const connect = op.connect;
         const targetId = op.targetId;
+        this.activePairings.delete(connect);
         if (!this.enabled) {
-            connect.disconnect();
+            connect.destroy();
             return;
         }
         const wasReady = this.connection.get(targetId)?.ready === true;
@@ -740,18 +802,18 @@ export class Connect extends EventEmitter<ConnectEvents> {
         }
 
         if (!wasReady) {
-            this.sendTo({
+            void this.sendTo({
                 targetId: AnyTarget,
                 json: { serverName: "connect.connect", baseId: this.myId, connectId: targetId },
-            });
+            }).catch(() => {});
             this.globalMapHint.createPair(this.myId, targetId);
-            this.sendTo({
+            void this.sendTo({
                 targetId: [targetId],
                 json: {
                     serverName: "connect.globalMap",
                     pairs: this.globalMapHint.exportPairs(),
                 },
-            });
+            }).catch(() => {});
         }
 
         this.saveState();
@@ -794,10 +856,10 @@ export class Connect extends EventEmitter<ConnectEvents> {
             // 保留 SConnect 和信令连接：重连复用同一个 Peer ID，避免新建 Peer 时被服务器判定 ID 已占用
             const current = this.connection.get(targetId);
             if (current?.connect === connect) current.ready = false;
-            this.sendTo({
+            void this.sendTo({
                 targetId: AnyTarget,
                 json: { serverName: "connect.disconnect", baseId: this.myId, connectId: targetId },
-            });
+            }).catch(() => {});
             this.globalMapHint.destroyPair(this.myId, targetId);
             this.emit("disconnected", targetId);
             const connection = this.getConnection(targetId);
@@ -813,12 +875,10 @@ export class Connect extends EventEmitter<ConnectEvents> {
         connect.disconnect();
     }
 
-    /** 删除连接配置及配对凭证；先断开再删除。 */
+    /** 删除连接配置及配对凭证；先彻底释放 Peer/信令再删除。 */
     removeConnection(targetId: string) {
         const id = targetId as PointDeviceId;
-        const connect = this.connection.get(id)?.connect;
-        connect?.disconnect();
-        this.connection.delete(id);
+        this.release(id);
 
         const config = this.connectionConfig.get(id);
         if (!config) return;
@@ -907,7 +967,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
             result.json._ = {
                 messageId: meta.messageId,
             };
-            this.sendTo({ targetId: [meta.sourceId], json: result.json, bins: result.bins });
+            void this.sendTo({ targetId: [meta.sourceId], json: result.json, bins: result.bins }).catch(() => {});
         });
     }
     async sendTo(op: {
@@ -960,11 +1020,11 @@ export class Connect extends EventEmitter<ConnectEvents> {
         bins?: ArrayBuffer[];
     }): Promise<{ json: any; bins: ArrayBuffer[] }> {
         const messageId = crypto.randomUUID();
-        this.sendTo({
+        void this.sendTo({
             targetId: [op.targetId],
             json: { ...op.json, _: { ...op.json._, messageId, sourceId: this.myId } },
             bins: op.bins,
-        });
+        }).catch(() => {});
         const p = Promise.withResolvers<{ json: any; bins: ArrayBuffer[] }>();
         const clean = this.addHandler((args) => {
             const meta = args.json._ as MetaType;

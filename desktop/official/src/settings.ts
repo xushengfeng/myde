@@ -408,6 +408,7 @@ function openConnectDialog(op: SettingsContentOptions, onDone: () => void) {
     function close() {
         if (closed) return;
         closed = true;
+        session?.cancel();
         window.removeEventListener("pointerdown", onOutside, true);
         overlay.remove();
     }
@@ -469,7 +470,10 @@ function openConnectDialog(op: SettingsContentOptions, onDone: () => void) {
 
     op.createConnectPairing()
         .then((pairing) => {
-            if (closed) return;
+            if (closed) {
+                pairing.cancel();
+                return;
+            }
             session = pairing;
             pointText.sv(pairing.pointId);
             pinText.sv(pairing.pin);
