@@ -214,6 +214,8 @@ declare module "../../module" {
         output: {
             outputs: Set<WaylandObjectId2<"wl_output">>;
             surfaces: Set<SurfaceId>;
+            /** 桌面用 `window.setScale` 设置的按 surface 缩放覆盖值 */
+            scaleOverrides: Map<SurfaceId, number>;
         };
         /** 帧回调按桌面 vsync 排队：每个 surface 每次 rAF 只放一个 done，避免客户端跑超刷新率 */
         commitPacing: {
@@ -275,7 +277,7 @@ function sendOutputState(outputId: WaylandObjectId2<"wl_output">, output: Output
 function sendPreferredScale(ctx: ModuleCtx, surface: SurfaceId, output: OutputInfo, send: ModuleCtx["send"]) {
     const version = ctx.objects.getOption(surface)?.version ?? 0;
     if (version < 6) return;
-    const factor = integerScale(output.scale);
+    const factor = integerScale(ctx.domain.output.scaleOverrides.get(surface) ?? output.scale);
     send(surface, "wl_surface.preferred_buffer_scale", { factor });
     send(surface, "wl_surface.preferred_buffer_transform", {
         transform: getEnumValue("wl_output.transform", "normal"),
@@ -2166,7 +2168,7 @@ export const waylandCoreModule = defineModule({
         serial: () => new SerialStore(),
         /** 输入设备记录（原 `state/seat_store.ts`，host 已不持有）：只有 core 读写 */
         seat: () => new SeatStore(),
-        output: () => ({ outputs: new Set(), surfaces: new Set() }),
+        output: () => ({ outputs: new Set(), surfaces: new Set(), scaleOverrides: new Map() }),
         commitPacing: () => ({ pending: new Map(), raf: false, idleFrames: 0, limits: new Map(), skips: new Map() }),
     },
     hooks: {

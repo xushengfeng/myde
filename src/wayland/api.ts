@@ -99,8 +99,10 @@ export interface WindowInfo {
      */
     rect: Rect;
     /**
-     * 该窗口所在输出的缩放。桌面显示尺寸 = `rect` × `scale`（surface 逻辑 → 桌面 CSS/物理 px）。
-     * 输入坐标要反向换算：surface 坐标 = 桌面坐标 ÷ `scale`。
+     * 该窗口的缩放，桌面显示尺寸 = `rect` × `scale`（surface 逻辑 → 桌面 CSS/物理 px）。
+     * 缺省是所在输出的缩放；窗口被移到缩放不同的远端显示器时，桌面可用
+     * `window.setScale` 设置覆盖值，让客户端按新密度重绘。输入坐标要反向换算：
+     * surface 坐标 = 桌面坐标 ÷ `scale`。
      */
     scale: number;
     states: WindowStates;
@@ -370,6 +372,12 @@ export type ServerNotifyMap = {
     /** 只记录桌面配置的盒子，不发 configure */
     "window.setBox": [handle: WinHandle, size: Size];
     "window.setSize": [handle: WinHandle, size: Size];
+    /**
+     * 指定窗口缩放覆盖值（surface 逻辑 px → 物理 px）；`null` 恢复跟随输出缩放。
+     * 窗口被"移到"另一块缩放不同的显示器时，用它让客户端按新密度重绘。
+     * 只发 `preferred_buffer_scale` / fractional `preferred_scale`，不改 `wl_output.scale`。
+     */
+    "window.setScale": [handle: WinHandle, scale: number | null];
     /** 不带 size 时沿用盒子尺寸 */
     "window.maximize": [handle: WinHandle, size?: Size];
     "window.unmaximize": [handle: WinHandle, size?: Size];

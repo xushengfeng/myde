@@ -17,7 +17,7 @@ export const PROTOCOL_VERSIONS = {
     video: 1,
     clipboard: 1,
     msg: 1,
-    window: 1,
+    window: 2,
 } as const;
 
 export type AppProtocolName = keyof typeof PROTOCOL_VERSIONS;

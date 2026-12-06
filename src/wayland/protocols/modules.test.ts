@@ -6,6 +6,7 @@ import { waylandProtocolsNameMap } from "../utils/wayland-proto";
 import { waylandCoreModule } from "./core/wayland";
 import { cursorShapeModule } from "./ext/cursor_shape";
 import { textInputV3Module } from "./ext/text_input_v3";
+import { xdgShellModule } from "./ext/xdg_shell";
 import { assertModuleConflicts, protocolModules } from "./index";
 
 function handler(key: string) {
@@ -104,6 +105,7 @@ describe("桌面命令（actions）", () => {
             "window.close",
             "window.setBox",
             "window.setSize",
+            "window.setScale",
             "window.maximize",
             "window.unmaximize",
             "window.fullscreen",
@@ -112,6 +114,50 @@ describe("桌面命令（actions）", () => {
         ]) {
             expect(owner.get(key), `命令 ${key} 没有声明方`).toBe("xdg-shell");
         }
+    });
+
+    it("window.setScale 只覆盖单个窗口的 preferred scale", () => {
+        const action = xdgShellModule.actions.get("window.setScale");
+        expect(action, "xdg-shell 未声明 window.setScale").toBeDefined();
+        const overrides = new Map<SurfaceId, number>();
+        const sent: { id: number; event: string; args: Record<string, unknown> }[] = [];
+        let stored: number | null | undefined;
+        const ctx = {
+            domain: {
+                windows: {
+                    get: () => ({}),
+                    setScale: (_id: WaylandWinId, scale: number | null) => {
+                        stored = scale;
+                    },
+                },
+                xdgSurface: {
+                    getXdgSurfaceByToplevel: () => 200,
+                    getXdgSurface: () => ({ surface: 100 }),
+                },
+                output: { scaleOverrides: overrides },
+                fractionalScale: { bySurface: new Map<SurfaceId, number>([[100 as SurfaceId, 300]]) },
+            },
+            objects: { getOption: () => ({ version: 6 }), has: () => true },
+            client: { output: () => ({ scale: 1 }) },
+            sendNow: (id: number, event: string, args: Record<string, unknown>) => sent.push({ id, event, args }),
+        } as unknown as ModuleCtx;
+
+        action?.({ winId: 1 as WaylandWinId, args: [1.5] }, ctx);
+        expect(stored).toBe(1.5);
+        expect(overrides.get(100 as SurfaceId)).toBe(1.5);
+        expect(sent.map((item) => item.event)).toEqual([
+            "wl_surface.preferred_buffer_scale",
+            "wp_fractional_scale_v1.preferred_scale",
+        ]);
+        expect(sent[0]?.args).toMatchObject({ factor: 2 });
+        expect(sent[1]?.args).toMatchObject({ scale: 180 });
+
+        sent.length = 0;
+        action?.({ winId: 1 as WaylandWinId, args: [null] }, ctx);
+        expect(stored).toBeNull();
+        expect(overrides.has(100 as SurfaceId)).toBe(false);
+        expect(sent[0]?.args).toMatchObject({ factor: 1 });
+        expect(sent[1]?.args).toMatchObject({ scale: 120 });
     });
 
     it("input.key 组 wl_keyboard.key，修饰键才补发 wl_keyboard.modifiers", () => {

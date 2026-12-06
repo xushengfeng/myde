@@ -177,6 +177,9 @@ commit」的，被丢掉的提交不会有人再补画。所以像素链路分�
   `scale` 是桌面显示倍率：`WindowInfo.rect` 仍是 surface 逻辑尺寸，桌面显示尺寸 = `rect × scale`；
   输入坐标要反向除回 `scale`。修改后 server 会重发 `wl_output`、`preferred_*` 与 fractional
   `preferred_scale`，并按新 scale 重设窗口 DOM 尺寸。
+- **单窗口缩放**：`server.notify("window.setScale", handle, scale | null)` 覆盖该窗口的缩放，
+  `null` 恢复跟随输出。只重发这个 surface 的 `preferred_buffer_scale` / fractional `preferred_scale`，
+  不改全局 `wl_output`；用于把窗口移到缩放不同的远端显示器时让客户端按新密度重绘。
 
 桌面不接触 Wayland 对象 id：所有命令按全局 `WinHandle` 下发，由 `host/server.ts` 反查
 `(client, winId)`。`server.clients` 只留给连接生命周期与调试。用法见 `desktop/readme.md` 的「Wayland 服务器」。

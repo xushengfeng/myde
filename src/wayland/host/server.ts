@@ -495,7 +495,7 @@ class WaylandServer {
             decorated: record?.decorated ?? false,
             title: record?.title ?? "",
             rect: entry.client.windowRect(entry.winId) ?? { x: 0, y: 0, w: 0, h: 0 },
-            scale: this.output.scale,
+            scale: record?.scale ?? this.output.scale,
             states: {
                 activated: record?.actived ?? false,
                 maximized: record?.maximized ?? false,
@@ -656,6 +656,7 @@ class WaylandServer {
         });
         client.on("windowMaximized", (winId) => this.emitChanged(clientId, winId));
         client.on("windowUnMaximized", (winId) => this.emitChanged(clientId, winId));
+        client.on("windowScale", (winId) => this.emitChanged(clientId, winId));
         client.on("windowFullscreen", (winId) => this.emitChanged(clientId, winId));
         client.on("windowUnFullscreen", (winId) => this.emitChanged(clientId, winId));
         // setTitle 是「先发事件再改记录」，payload 里的 title 必须用事件带下来的值

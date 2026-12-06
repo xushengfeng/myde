@@ -1,4 +1,4 @@
-import { defineModule, type ModuleCtx, type WaylandObjectId2 } from "../../module";
+import { defineModule, type ModuleCtx, type SurfaceId, type WaylandObjectId2 } from "../../module";
 
 /**
  * fractional-scale-v1
@@ -22,9 +22,9 @@ declare module "../../module" {
     }
 }
 
-/** 协议里 scale 的分母固定为 120。 */
-function preferredScale(ctx: ModuleCtx): number {
-    const scale = ctx.client.output().scale;
+/** 协议里 scale 的分母固定为 120；surface 有 `window.setScale` 覆盖值时优先用它。 */
+function preferredScale(ctx: ModuleCtx, surface: SurfaceId): number {
+    const scale = ctx.domain.output.scaleOverrides.get(surface) ?? ctx.client.output().scale;
     return Math.max(1, Math.round(scale * 120));
 }
 
@@ -46,8 +46,8 @@ export const fractionalScaleModule = defineModule({
         /** 输出缩放变化：把新的 preferred_scale 推给这张 surface。 */
         onOutput: (ctx) => {
             const domain = ctx.domain.fractionalScale;
-            const scale = preferredScale(ctx);
             for (const [surface, objectId] of domain.bySurface) {
+                const scale = preferredScale(ctx, surface);
                 if (!ctx.objects.has(objectId)) {
                     domain.bySurface.delete(surface);
                     domain.byObject.delete(objectId);
@@ -84,7 +84,7 @@ export const fractionalScaleModule = defineModule({
             ctx.objects.get(objectId).data = { surface: surfaceId };
             domain.bySurface.set(surfaceId, objectId);
             domain.byObject.set(objectId, surfaceId);
-            ctx.send(objectId, "wp_fractional_scale_v1.preferred_scale", { scale: preferredScale(ctx) });
+            ctx.send(objectId, "wp_fractional_scale_v1.preferred_scale", { scale: preferredScale(ctx, surfaceId) });
         },
         "wp_fractional_scale_v1.destroy": (x, ctx) => {
             removeByObject(ctx, x.id);

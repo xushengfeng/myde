@@ -1,10 +1,11 @@
 /**
  * 窗口共享：把本机顶层窗口的列表和 preview 帧发给已连接设备。
  *
- * - 窗口列表和输入走 `window` 协议；
+ * - 窗口列表、输入和"移动到新显示器"走 `window` 协议；
  * - 预览直接复用 Wayland server 的 `windows.preview()`，优先用 WebCodecs 编成 VP8 帧，
  *   不支持时回退 raw；
- * - 远端窗口不写入 raw/user registry，合并和订阅状态都在这里维护。
+ * - 远端窗口不写入 raw/user registry，合并和订阅状态都在这里维护；
+ * - 被拉取的源窗口会按接收方的显示器尺寸重排，并用遮罩盖住，保证源端仍能取回。
  */
 
 import type {
@@ -30,6 +31,8 @@ export interface SharedWindowInfo {
     /** 内容区逻辑尺寸 */
     width: number;
     height: number;
+    /** 源端输出缩放：surface 逻辑 px → 物理 px */
+    scale: number;
 }
 
 export type SharedWindowInput =
@@ -63,8 +66,44 @@ export interface RemoteWindowFrame {
     image: ImageData;
 }
 
+/**
+ * 接收方把窗口当作一块"新显示器"后给源端的尺寸和状态。
+ * 源窗口会按 `width`/`height`（surface 逻辑 px）重排，并跟随 `maximized`/`fullscreen`
+ * 切换状态，让应用自己的全屏/最大化界面也能适配。`scale` 是接收方输出缩放，
+ * 源端用 `window.setScale` 让客户端按这个密度重绘。
+ */
+export interface RemoteDisplay {
+    width: number;
+    height: number;
+    scale: number;
+    maximized: boolean;
+    fullscreen: boolean;
+}
+
+/** 源端被远端显示器占用的窗口；桌面据此在本地盖遮罩 */
+export interface SourceWindowMask {
+    windowId: string;
+    deviceId: string;
+    deviceName: string;
+    title: string;
+    display: RemoteDisplay;
+    /** false 表示窗口已经取回/关闭，遮罩应移除 */
+    active: boolean;
+}
+
 type WindowListMessage = { windows: SharedWindowInfo[] };
 type WindowInputMessage = { window: string; event: SharedWindowInput };
+type WindowMoveMessage = { window: string; display: RemoteDisplay };
+type WindowLeaveMessage = { window: string };
+type WindowTakebackMessage = { window: string };
+type WindowStartMoveMessage = { window: string };
+type WindowStateMessage = { window: string; maximized: boolean; fullscreen: boolean };
+
+type RemoteDisplayEntry = {
+    deviceId: string;
+    display: RemoteDisplay;
+    restore: { width: number; height: number; maximized: boolean; fullscreen: boolean };
+};
 
 type StreamEntry = {
     key: string;
@@ -79,10 +118,11 @@ const HIGH_QUALITY: VideoOptions = {
     windowId: "",
     codec: "vp8",
     maxFps: 15,
-    maxBitrate: 4_000_000,
-    maxWidth: 1280,
-    maxHeight: 960,
-    keyframeIntervalMs: 2000,
+    maxBitrate: 8_000_000,
+    // 接收方把窗口当作新显示器，预览按接近 1:1 的物理像素传；上限只兜住超大窗口
+    maxWidth: 4096,
+    maxHeight: 2304,
+    keyframeIntervalMs: 1500,
 };
 
 function clamp(value: number, min: number, max: number) {
@@ -100,6 +140,16 @@ function fitSize(width: number, height: number, maxWidth?: number, maxHeight?: n
     return {
         width: Math.max(1, Math.round(width * scale)),
         height: Math.max(1, Math.round(height * scale)),
+    };
+}
+
+function normalizeDisplay(display: RemoteDisplay): RemoteDisplay {
+    return {
+        width: Math.max(1, Math.round(Number(display?.width) || 1)),
+        height: Math.max(1, Math.round(Number(display?.height) || 1)),
+        scale: Math.max(0.1, Number(display?.scale) || 1),
+        maximized: display?.maximized === true,
+        fullscreen: display?.fullscreen === true,
     };
 }
 
@@ -138,7 +188,15 @@ export class WindowShareHub {
     private readonly streams = new Map<string, StreamEntry>();
     private readonly changes = new Set<() => void>();
     private readonly frameListeners = new Set<(frame: RemoteWindowFrame) => void>();
+    private readonly maskListeners = new Set<(state: SourceWindowMask) => void>();
+    private readonly takebackListeners = new Set<(key: string) => void>();
+    private readonly remoteMoveListeners = new Set<(key: string) => void>();
+    private readonly remoteStateListeners = new Set<
+        (key: string, state: { maximized: boolean; fullscreen: boolean }) => void
+    >();
     private readonly pulled = new Set<string>();
+    /** 源端被远端占用的窗口 → 接收方要求的显示参数和原始状态 */
+    private readonly remoteDisplays = new Map<string, RemoteDisplayEntry>();
     private readonly cleanups: Array<() => void> = [];
     private pushTimer: ReturnType<typeof setTimeout> | undefined;
     private disposed = false;
@@ -172,6 +230,40 @@ export class WindowShareHub {
                 return { ok: true };
             }),
         );
+        this.cleanups.push(
+            app.on<WindowMoveMessage>("window", "move", (event) => {
+                if (event.data) this.applyRemoteDisplay(event.from, event.data);
+            }),
+        );
+        this.cleanups.push(
+            app.on<WindowLeaveMessage>("window", "leave", (event) => {
+                if (event.data) this.restoreRemoteDisplay(event.data.window);
+            }),
+        );
+        this.cleanups.push(
+            app.on<WindowTakebackMessage>("window", "takeback", (event) => {
+                if (!event.data?.window) return;
+                const key = `${event.from}/${event.data.window}`;
+                for (const handler of this.takebackListeners) handler(key);
+            }),
+        );
+        this.cleanups.push(
+            app.on<WindowStartMoveMessage>("window", "startMove", (event) => {
+                if (!event.data?.window) return;
+                const key = `${event.from}/${event.data.window}`;
+                for (const handler of this.remoteMoveListeners) handler(key);
+            }),
+        );
+        this.cleanups.push(
+            app.on<WindowStateMessage>("window", "state", (event) => {
+                const data = event.data;
+                if (!data?.window) return;
+                const key = `${event.from}/${data.window}`;
+                for (const handler of this.remoteStateListeners) {
+                    handler(key, { maximized: data.maximized === true, fullscreen: data.fullscreen === true });
+                }
+            }),
+        );
         this.cleanups.push(app.video.onRequest((from, options) => this.acceptVideo(from, options)));
 
         this.cleanups.push(
@@ -199,8 +291,30 @@ export class WindowShareHub {
         }
 
         this.cleanups.push(server.on("window.created", () => this.schedulePush()));
-        this.cleanups.push(server.on("window.changed", () => this.schedulePush()));
-        this.cleanups.push(server.on("window.closed", () => this.schedulePush()));
+        this.cleanups.push(
+            server.on("window.changed", (info) => {
+                this.syncRemoteState(info.handle, info.states.maximized, info.states.fullscreen);
+                this.schedulePush();
+            }),
+        );
+        // 客户端在预览里拖自己的标题栏（xdg_toplevel.move）：让接收方移动本地镜像
+        this.cleanups.push(
+            server.on("window.startMove", (handle: string) => {
+                const entry = this.remoteDisplays.get(handle);
+                if (!entry) return;
+                void this.op.app
+                    .send(entry.deviceId, "window", "startMove", {
+                        window: handle,
+                    } satisfies WindowStartMoveMessage)
+                    .catch((error: unknown) => console.warn("[window-share] startMove relay failed", error));
+            }),
+        );
+        this.cleanups.push(
+            server.on("window.closed", (handle: string) => {
+                this.clearRemoteDisplay(handle);
+                this.schedulePush();
+            }),
+        );
     }
 
     list(): RemoteWindow[] {
@@ -235,17 +349,72 @@ export class WindowShareHub {
         return () => this.frameListeners.delete(handler);
     }
 
-    pull(key: string): RemoteWindow | undefined {
+    /** 源端窗口被远端显示器占用/取回时通知桌面盖遮罩或移除遮罩 */
+    onMask(handler: (state: SourceWindowMask) => void): () => void {
+        this.maskListeners.add(handler);
+        return () => this.maskListeners.delete(handler);
+    }
+
+    /** 源端主动断开后通知接收方关闭本地镜像 */
+    onTakeback(handler: (key: string) => void): () => void {
+        this.takebackListeners.add(handler);
+        return () => this.takebackListeners.delete(handler);
+    }
+
+    /** 源窗口在预览里开始拖动（客户端自绘标题栏），接收方应移动本地镜像 */
+    onRemoteMove(handler: (key: string) => void): () => void {
+        this.remoteMoveListeners.add(handler);
+        return () => this.remoteMoveListeners.delete(handler);
+    }
+
+    /** 源窗口自己改了最大化/全屏（例如客户端标题栏按钮），接收方镜像跟随 */
+    onRemoteState(handler: (key: string, state: { maximized: boolean; fullscreen: boolean }) => void): () => void {
+        this.remoteStateListeners.add(handler);
+        return () => this.remoteStateListeners.delete(handler);
+    }
+
+    pull(key: string, display?: RemoteDisplay): RemoteWindow | undefined {
         const window = this.windows.get(key);
         if (!window) return undefined;
         this.pulled.add(key);
         this.ensureStream(key);
+        if (display) this.move(key, display);
         return window;
     }
 
+    /** 接收方把窗口的"新显示器"尺寸/状态同步给源端 */
+    move(key: string, display: RemoteDisplay): void {
+        const window = this.windows.get(key);
+        if (!window) return;
+        void this.op.app
+            .send(window.deviceId, "window", "move", {
+                window: window.window.id,
+                display: normalizeDisplay(display),
+            } satisfies WindowMoveMessage)
+            .catch((error: unknown) => console.warn("[window-share] move remote failed", error));
+    }
+
+    /** 接收方取消订阅：源窗口恢复原来的尺寸和状态，不关闭窗口 */
     release(key: string): void {
         if (!this.pulled.delete(key)) return;
         this.closeStream(key);
+        const window = this.windows.get(key);
+        if (!window) return;
+        void this.op.app
+            .send(window.deviceId, "window", "leave", { window: window.window.id } satisfies WindowLeaveMessage)
+            .catch((error: unknown) => console.warn("[window-share] leave remote failed", error));
+    }
+
+    /** 源端遮罩上的"断开"：本地恢复并通知接收方关闭镜像 */
+    takeBackSource(windowId: string): void {
+        const entry = this.remoteDisplays.get(windowId);
+        if (!entry) return;
+        this.restoreRemoteDisplay(windowId);
+        void this.op.app
+            .send(entry.deviceId, "window", "takeback", {
+                window: windowId,
+            } satisfies WindowTakebackMessage)
+            .catch((error: unknown) => console.warn("[window-share] takeback notify failed", error));
     }
 
     closeRemote(key: string): void {
@@ -274,10 +443,15 @@ export class WindowShareHub {
         if (this.pushTimer) clearTimeout(this.pushTimer);
         for (const cleanup of this.cleanups.splice(0)) cleanup();
         for (const key of [...this.streams.keys()]) this.closeStream(key);
+        for (const windowId of [...this.remoteDisplays.keys()]) this.restoreRemoteDisplay(windowId);
         this.windows.clear();
         this.byDevice.clear();
         this.changes.clear();
         this.frameListeners.clear();
+        this.maskListeners.clear();
+        this.takebackListeners.clear();
+        this.remoteMoveListeners.clear();
+        this.remoteStateListeners.clear();
         this.pulled.clear();
     }
 
@@ -294,6 +468,7 @@ export class WindowShareHub {
                 decorated: window.decorated,
                 width: Math.max(1, window.rect.w),
                 height: Math.max(1, window.rect.h),
+                scale: window.scale > 0 ? window.scale : 1,
             }));
     }
 
@@ -326,6 +501,130 @@ export class WindowShareHub {
         } catch {
             // 对方可能还不支持窗口共享
         }
+    }
+
+    // ── 源端：移动到新显示器 ───────────────────────────────────────────────────
+
+    private applyRemoteDisplay(deviceId: string, message: WindowMoveMessage): void {
+        if (this.disposed || typeof message.window !== "string") return;
+        const info = this.op.server.windows.get(message.window);
+        if (!info || info.parent !== null) return;
+        const display = normalizeDisplay(message.display);
+        let entry = this.remoteDisplays.get(info.handle);
+        if (!entry) {
+            entry = {
+                deviceId,
+                display,
+                restore: {
+                    width: Math.max(1, info.rect.w),
+                    height: Math.max(1, info.rect.h),
+                    maximized: info.states.maximized,
+                    fullscreen: info.states.fullscreen,
+                },
+            };
+            this.remoteDisplays.set(info.handle, entry);
+        } else {
+            entry.deviceId = deviceId;
+            entry.display = display;
+        }
+
+        this.emitMask({
+            windowId: info.handle,
+            deviceId,
+            deviceName: this.deviceName(deviceId),
+            title: info.title || "未命名窗口",
+            display,
+            active: true,
+        });
+
+        const size = { width: display.width, height: display.height };
+        // 先告诉客户端新显示器的缩放，让它按新密度重绘；再下发尺寸/状态
+        this.op.server.notify("window.setScale", info.handle, display.scale);
+        // 让源窗口跟随接收方显示器的最大化/全屏状态，应用自己的标题栏和全屏界面也能适配。
+        // 本机桌面收到遮罩事件后会跳过这些窗口的本地布局，不会按自己的可用区抢回尺寸。
+        if (display.fullscreen) {
+            this.op.server.notify("window.fullscreen", info.handle, size);
+        } else if (display.maximized) {
+            this.op.server.notify("window.maximize", info.handle, size);
+        } else {
+            if (info.states.fullscreen) this.op.server.notify("window.unfullscreen", info.handle);
+            if (info.states.maximized) {
+                this.op.server.notify("window.unmaximize", info.handle, size);
+            } else {
+                this.op.server.notify("window.setSize", info.handle, size);
+            }
+        }
+    }
+
+    /**
+     * 源窗口自己的最大化/全屏状态变了（例如客户端标题栏按钮），且不是接收方刚要求的：
+     * 通知接收方镜像跟随，再让接收方按新状态回传尺寸。
+     */
+    private syncRemoteState(windowId: string, maximized: boolean, fullscreen: boolean): void {
+        const entry = this.remoteDisplays.get(windowId);
+        if (!entry) return;
+        if (entry.display.maximized === maximized && entry.display.fullscreen === fullscreen) return;
+        entry.display = { ...entry.display, maximized, fullscreen };
+        void this.op.app
+            .send(entry.deviceId, "window", "state", {
+                window: windowId,
+                maximized,
+                fullscreen,
+            } satisfies WindowStateMessage)
+            .catch((error: unknown) => console.warn("[window-share] state relay failed", error));
+    }
+
+    private restoreRemoteDisplay(windowId: string): void {
+        const entry = this.remoteDisplays.get(windowId);
+        if (!entry) return;
+        this.remoteDisplays.delete(windowId);
+        const info = this.op.server.windows.get(windowId);
+        this.emitMask({
+            windowId,
+            deviceId: entry.deviceId,
+            deviceName: this.deviceName(entry.deviceId),
+            title: info?.title || "",
+            display: entry.display,
+            active: false,
+        });
+        if (!info) return;
+        const size = { width: entry.restore.width, height: entry.restore.height };
+        if (entry.restore.fullscreen) {
+            this.op.server.notify("window.fullscreen", windowId, size);
+        } else if (entry.restore.maximized) {
+            this.op.server.notify("window.maximize", windowId, size);
+        } else {
+            // 远端期间可能把窗口切成了最大化/全屏；恢复本地普通窗口要先把状态清掉
+            if (info.states.fullscreen || entry.display.fullscreen) {
+                this.op.server.notify("window.unfullscreen", windowId);
+            }
+            this.op.server.notify("window.unmaximize", windowId, size);
+        }
+        // 最后恢复源端输出缩放，客户端按本机密度重绘
+        this.op.server.notify("window.setScale", windowId, null);
+    }
+
+    /** 源窗口被关闭：只清掉遮罩状态，不再向已不存在的窗口下发命令 */
+    private clearRemoteDisplay(windowId: string): void {
+        const entry = this.remoteDisplays.get(windowId);
+        if (!entry) return;
+        this.remoteDisplays.delete(windowId);
+        this.emitMask({
+            windowId,
+            deviceId: entry.deviceId,
+            deviceName: this.deviceName(entry.deviceId),
+            title: "",
+            display: entry.display,
+            active: false,
+        });
+    }
+
+    private emitMask(state: SourceWindowMask): void {
+        for (const handler of this.maskListeners) handler(state);
+    }
+
+    private deviceName(deviceId: string): string {
+        return this.op.deviceName?.(deviceId) || deviceId.slice(0, 8);
     }
 
     // ── 源端：preview 帧 ───────────────────────────────────────────────────────
@@ -587,6 +886,7 @@ export class WindowShareHub {
                 decorated: window.decorated === true,
                 width: Math.max(1, Number(window.width) || 1),
                 height: Math.max(1, Number(window.height) || 1),
+                scale: Math.max(0.1, Number(window.scale) || 1),
             });
         }
 
@@ -598,7 +898,8 @@ export class WindowShareHub {
             const existing = this.windows.get(key);
             if (existing) {
                 existing.deviceName = deviceName;
-                existing.window = window;
+                // 保持对象引用：桌面拉取窗口时闭包里拿到的 remote.window 要跟着尺寸变化
+                Object.assign(existing.window, window);
             } else {
                 this.windows.set(key, { key, deviceId, deviceName, window });
             }
@@ -615,6 +916,10 @@ export class WindowShareHub {
     }
 
     private dropDevice(deviceId: string): void {
+        // 远端设备断开：本机窗口如果还在对方显示器上，先恢复本地状态
+        for (const [windowId, entry] of [...this.remoteDisplays]) {
+            if (entry.deviceId === deviceId) this.restoreRemoteDisplay(windowId);
+        }
         const keys = this.byDevice.get(deviceId);
         if (!keys) return;
         this.byDevice.delete(deviceId);

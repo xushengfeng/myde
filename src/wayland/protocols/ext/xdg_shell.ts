@@ -348,6 +348,8 @@ export interface WindowsSink {
     fullscreened(id: WaylandWinId): void;
     unfullscreened(id: WaylandWinId): void;
     titleChanged(id: WaylandWinId, title: string): void;
+    /** `window.setScale` 改变窗口缩放覆盖值 */
+    scaleChanged(id: WaylandWinId): void;
 }
 
 /**
@@ -517,6 +519,16 @@ export class WindowsStore {
         }
         if (fullscreen) this.#sink.fullscreened(id);
         else this.#sink.unfullscreened(id);
+    }
+
+    /** 桌面指定窗口缩放覆盖值；`null` 清除，跟随输出缩放 */
+    setScale(id: WaylandWinId, scale: number | null): void {
+        const w = this.#wins.get(id);
+        if (w === undefined) return;
+        const next = scale === null ? undefined : Math.max(0.1, scale);
+        if (w.scale === next) return;
+        w.scale = next;
+        this.#sink.scaleChanged(id);
     }
 }
 
@@ -1141,6 +1153,7 @@ export const xdgShellModule = defineModule({
                 fullscreened: (wid) => ctx.client.emit("windowFullscreen", wid),
                 unfullscreened: (wid) => ctx.client.emit("windowUnFullscreen", wid),
                 titleChanged: (wid, title) => ctx.client.emit("title", wid, title),
+                scaleChanged: (wid) => ctx.client.emit("windowScale", wid),
             }),
     },
     /** 原先是 core `wl_registry.bind` 里的硬编码分支（带 TODO），现在走通用的 onBind */
@@ -1429,6 +1442,9 @@ export const xdgShellModule = defineModule({
             }
             // 关窗时仍在的 grabbing popup 一并 dismiss（否则关闭流程里可能漏掉）
             ctx.domain.xdgSurface.dismissGrabsForWindow(x.id, ctx);
+            // 清掉 window.setScale 留下的 per-surface 覆盖值，surface id 复用时不串台
+            const main = mainSurface(ctx, x.id);
+            if (main !== null) ctx.domain.output.scaleOverrides.delete(main);
             // 记录删除前先把子窗口接到祖父：之后读不到父窗口自己的父链
             ctx.domain.windows.detachChildren(x.id);
             // 顺序对桌面可见：记录删除 → onToplevelRemove → windowClosed
@@ -1495,6 +1511,31 @@ export const xdgShellModule = defineModule({
             win.box.width = msg.args[0].width;
             win.box.height = msg.args[0].height;
             configureWin(ctx, msg.winId);
+        },
+        /** 窗口缩放覆盖值；只推 preferred scale，不改全局输出 */
+        "window.setScale": (msg, ctx) => {
+            const win = ctx.domain.windows.get(msg.winId);
+            if (win === undefined) return;
+            const scale = msg.args[0];
+            ctx.domain.windows.setScale(msg.winId, scale);
+            const surface = mainSurface(ctx, msg.winId);
+            if (surface === null) return;
+            const effective = scale === null ? ctx.client.output().scale : Math.max(0.1, scale);
+            // 记到输出域：之后输出缩放变化时 sendPreferredScale / fractional 仍按覆盖值发
+            if (scale === null) ctx.domain.output.scaleOverrides.delete(surface);
+            else ctx.domain.output.scaleOverrides.set(surface, effective);
+            const version = ctx.objects.getOption(surface)?.version ?? 0;
+            if (version >= 6) {
+                ctx.sendNow(surface, "wl_surface.preferred_buffer_scale", {
+                    factor: Math.max(1, Math.round(effective)),
+                });
+            }
+            const fractional = ctx.domain.fractionalScale?.bySurface.get(surface);
+            if (fractional !== undefined && ctx.objects.has(fractional)) {
+                ctx.sendNow(fractional, "wp_fractional_scale_v1.preferred_scale", {
+                    scale: Math.max(1, Math.round(effective * 120)),
+                });
+            }
         },
         "window.maximize": (msg, ctx) => {
             const win = ctx.domain.windows.get(msg.winId);

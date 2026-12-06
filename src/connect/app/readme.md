@@ -13,7 +13,7 @@ const PROTOCOL_VERSIONS = {
     video: 1,
     clipboard: 1,
     msg: 1,
-    window: 1,
+    window: 2,
 } as const;
 ```
 
@@ -76,10 +76,18 @@ const off = app.msg.onText((message) => {
 
 ## 窗口共享
 
-`window` 协议承载顶层窗口列表和输入，元数据不进入 registry：
+`window` 协议承载顶层窗口列表、输入和"移动到新显示器"，元数据不进入 registry：
 
-- 源端广播 `window:list`：`{ windows: [{ id, title, appid, decorated, width, height }] }`
+- 源端广播 `window:list`：`{ windows: [{ id, title, appid, decorated, width, height, scale }] }`
 - 接收端发 `window:input`：`{ window, event }`，event 是 `pointer` / `scroll` / `key` / `close`
+- 接收端发 `window:move`：`{ window, display: { width, height, scale, maximized, fullscreen } }`。
+  接收方把窗口当作一块新显示器，`width`/`height` 是源窗口应重排到的 surface 逻辑尺寸，
+  `scale` 是接收方输出缩放。源端按尺寸重排、跟随 `maximized`/`fullscreen` 状态，
+  并用 `window.setScale` 让客户端按接收方缩放重绘，同时在本地给源窗口盖遮罩
+- 接收端发 `window:leave`：源窗口恢复原来的尺寸和最大化/全屏状态，不关闭窗口（取消订阅）
+- 源端发 `window:startMove`：客户端自绘标题栏开始拖动（`xdg_toplevel.move`），接收方移动本地镜像
+- 源端发 `window:state`：源窗口自己改了最大化/全屏（例如客户端标题栏按钮），接收方镜像跟随并回传新尺寸
+- 源端发 `window:takeback`：源端用户点了遮罩上的"断开"，接收方关闭本地镜像
 - 预览帧走 video 协议，源端用 `windows.preview()` 取帧，优先用 WebCodecs `VideoEncoder` 编成 VP8；不可用时回退 raw
 - 窗口列表在窗口创建、变化、关闭和 peer 就绪时更新
 

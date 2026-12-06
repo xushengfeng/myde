@@ -148,6 +148,122 @@ describe("window share", () => {
         hubB.dispose();
     });
 
+    it("把新显示器尺寸同步到源窗口，取消订阅后恢复", async () => {
+        const { serverA, hubA, hubB } = await createPair();
+        serverA.windowsInfo.set("w1", windowInfo("w1", "远端窗口"));
+        serverA.emit("window.created", windowInfo("w1", "远端窗口"));
+        await waitFor(() => hubB.list().length === 1);
+
+        const masks: Array<{ windowId: string; active: boolean }> = [];
+        hubA.onMask((state) => masks.push({ windowId: state.windowId, active: state.active }));
+
+        const remote = hubB.list()[0];
+        hubB.pull(remote.key, { width: 1000, height: 700, scale: 1.5, maximized: false, fullscreen: false });
+        await waitFor(() => serverA.notifications.some((item) => item.key === "window.setSize"));
+        expect(serverA.notifications.find((item) => item.key === "window.setSize")?.args[1]).toEqual({
+            width: 1000,
+            height: 700,
+        });
+        expect(masks).toEqual([{ windowId: "w1", active: true }]);
+
+        // 接收方最大化时，源窗口也进入最大化状态，应用自己的界面才能适配
+        hubB.move(remote.key, { width: 1200, height: 800, scale: 1.5, maximized: true, fullscreen: false });
+        await waitFor(() => serverA.notifications.some((item) => item.key === "window.maximize"));
+        expect(serverA.notifications.find((item) => item.key === "window.maximize")?.args[1]).toEqual({
+            width: 1200,
+            height: 800,
+        });
+
+        hubB.move(remote.key, { width: 1280, height: 900, scale: 1.5, maximized: false, fullscreen: true });
+        await waitFor(() => serverA.notifications.some((item) => item.key === "window.fullscreen"));
+        expect(serverA.notifications.find((item) => item.key === "window.fullscreen")?.args[1]).toEqual({
+            width: 1280,
+            height: 900,
+        });
+
+        // 远端全屏过，恢复本地普通窗口要先退出全屏/最大化
+        hubB.release(remote.key);
+        await waitFor(() => serverA.notifications.some((item) => item.key === "window.unfullscreen"));
+        await waitFor(() =>
+            serverA.notifications.some(
+                (item) => item.key === "window.unmaximize" && (item.args[1] as { width?: number }).width === 800,
+            ),
+        );
+        expect(masks.at(-1)).toEqual({ windowId: "w1", active: false });
+
+        hubA.dispose();
+        hubB.dispose();
+    });
+
+    it("源端断开后接收方关闭本地镜像", async () => {
+        const { serverA, hubA, hubB } = await createPair();
+        serverA.windowsInfo.set("w1", windowInfo("w1", "远端窗口"));
+        serverA.emit("window.created", windowInfo("w1", "远端窗口"));
+        await waitFor(() => hubB.list().length === 1);
+
+        const takebacks: string[] = [];
+        hubB.onTakeback((key) => takebacks.push(key));
+
+        const remote = hubB.list()[0];
+        hubB.pull(remote.key, { width: 1000, height: 700, scale: 1, maximized: false, fullscreen: false });
+        await waitFor(() => serverA.notifications.some((item) => item.key === "window.setSize"));
+
+        hubA.takeBackSource("w1");
+        await waitFor(() => takebacks.length === 1);
+        expect(takebacks[0]).toBe("A/w1");
+        const restored = serverA.notifications.filter((item) => item.key === "window.unmaximize").at(-1);
+        expect(restored?.args[1]).toEqual({ width: 800, height: 600 });
+        const resetScale = serverA.notifications.filter((item) => item.key === "window.setScale").at(-1);
+        expect(resetScale?.args[1]).toBeNull();
+
+        hubA.dispose();
+        hubB.dispose();
+    });
+
+    it("客户端自绘标题栏拖动时通知接收方移动镜像", async () => {
+        const { serverA, hubA, hubB } = await createPair();
+        serverA.windowsInfo.set("w1", windowInfo("w1", "远端窗口"));
+        serverA.emit("window.created", windowInfo("w1", "远端窗口"));
+        await waitFor(() => hubB.list().length === 1);
+
+        const moves: string[] = [];
+        hubB.onRemoteMove((key) => moves.push(key));
+
+        const remote = hubB.list()[0];
+        hubB.pull(remote.key, { width: 800, height: 600, scale: 1, maximized: false, fullscreen: false });
+        await waitFor(() => serverA.notifications.some((item) => item.key === "window.setSize"));
+
+        serverA.emit("window.startMove", "w1");
+        await waitFor(() => moves.length === 1);
+        expect(moves[0]).toBe("A/w1");
+
+        hubA.dispose();
+        hubB.dispose();
+    });
+
+    it("源窗口自己最大化时把状态转给接收方", async () => {
+        const { serverA, hubA, hubB } = await createPair();
+        serverA.windowsInfo.set("w1", windowInfo("w1", "远端窗口"));
+        serverA.emit("window.created", windowInfo("w1", "远端窗口"));
+        await waitFor(() => hubB.list().length === 1);
+
+        const states: { key: string; maximized: boolean; fullscreen: boolean }[] = [];
+        hubB.onRemoteState((key, state) => states.push({ key, ...state }));
+
+        const remote = hubB.list()[0];
+        hubB.pull(remote.key, { width: 800, height: 600, scale: 1, maximized: false, fullscreen: false });
+        await waitFor(() => serverA.notifications.some((item) => item.key === "window.setSize"));
+
+        const maximized = windowInfo("w1", "远端窗口");
+        maximized.states.maximized = true;
+        serverA.emit("window.changed", maximized);
+        await waitFor(() => states.length === 1);
+        expect(states[0]).toEqual({ key: "A/w1", maximized: true, fullscreen: false });
+
+        hubA.dispose();
+        hubB.dispose();
+    });
+
     it("窗口关闭后从远端列表移除", async () => {
         const { serverA, hubA, hubB } = await createPair();
         serverA.windowsInfo.set("w1", windowInfo("w1", "远端窗口"));
