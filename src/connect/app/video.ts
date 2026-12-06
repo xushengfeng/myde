@@ -6,7 +6,7 @@
  */
 
 import type { AppClient } from "./client";
-import type { AppEvent } from "./protocol";
+import type { AppEvent, VideoCodecCapability } from "./protocol";
 import type { IncomingStream, StreamRequest } from "./stream";
 
 export interface VideoOptions {
@@ -20,6 +20,12 @@ export interface VideoOptions {
     keyframeIntervalMs?: number;
     /** 传输层未确认字节上限，缺省 4 MiB */
     window?: number;
+    /**
+     * 接收方可解码的 codec，按优先级从高到低排列。
+     * 源端会先用本地编码能力探测，再和这份列表求交，选择双方共同的 codec；
+     * 不传时退回 `codec`（老版本对端/单 codec 调用）。
+     */
+    codecs?: VideoCodecCapability[];
 }
 
 export interface VideoAcceptMeta {
@@ -32,6 +38,8 @@ export interface VideoAcceptMeta {
     profile?: string;
     pixelFormat?: string;
     colorSpace?: string;
+    /** 编码是否使用硬件加速；仅供调试/展示 */
+    hardware?: boolean;
     /** 编码器 extradata；二进制建议用 base64，或后续单独 config 流 */
     extradata?: string;
 }

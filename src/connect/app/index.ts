@@ -54,6 +54,14 @@ export {
     type VideoSourceSink,
     type VideoSubscription,
 } from "./video";
+export {
+    clearVideoCodecCache,
+    decoderCodecsFor,
+    encoderCodecExtras,
+    encoderCodecsFor,
+    selectVideoCodec,
+    type VideoCodecQuery,
+} from "./video_codecs";
 
 import type { Connect } from "../connect";
 import { AppClient } from "./client";

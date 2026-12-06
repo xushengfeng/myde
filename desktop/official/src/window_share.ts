@@ -2,20 +2,25 @@
  * 窗口共享：把本机顶层窗口的列表和 preview 帧发给已连接设备。
  *
  * - 窗口列表、输入和"移动到新显示器"走 `window` 协议；
- * - 预览直接复用 Wayland server 的 `windows.preview()`，优先用 WebCodecs 编成 VP8 帧，
- *   不支持时回退 raw；
+ * - 预览直接复用 Wayland server 的 `windows.preview()`，按双方硬件编解码能力
+ *   从 VP8/VP9/H.264/HEVC/AV1 中选择共同 codec，不支持时回退 raw；
  * - 远端窗口不写入 raw/user registry，合并和订阅状态都在这里维护；
  * - 被拉取的源窗口会按接收方的显示器尺寸重排，并用遮罩盖住，保证源端仍能取回。
  */
 
-import type {
-    AppClient,
-    EncodedFrame,
-    VideoOptions,
-    VideoQuality,
-    VideoSink,
-    VideoSource,
-    VideoSubscription,
+import {
+    type AppClient,
+    decoderCodecsFor,
+    type EncodedFrame,
+    encoderCodecExtras,
+    encoderCodecsFor,
+    selectVideoCodec,
+    type VideoCodecCapability,
+    type VideoOptions,
+    type VideoQuality,
+    type VideoSink,
+    type VideoSource,
+    type VideoSubscription,
 } from "../../../src/connect/app";
 import type { Connect } from "../../../src/connect/connect";
 import { AnyTarget } from "../../../src/connect/connect";
@@ -162,23 +167,6 @@ function normalizeDisplay(display: RemoteDisplay): RemoteDisplay {
 
 function displayMode(display: { maximized: boolean; fullscreen: boolean }): WindowMode {
     return display.fullscreen ? "fullscreen" : display.maximized ? "maximized" : "normal";
-}
-
-async function chooseCodec(width: number, height: number, bitrate: number, framerate: number): Promise<"vp8" | "raw"> {
-    if (typeof VideoEncoder === "undefined") return "raw";
-    try {
-        const support = await VideoEncoder.isConfigSupported({
-            codec: "vp8",
-            width,
-            height,
-            bitrate,
-            framerate,
-            latencyMode: "realtime",
-        });
-        return support.supported ? "vp8" : "raw";
-    } catch {
-        return "raw";
-    }
 }
 
 function toImageData(frame: EncodedFrame, fallbackWidth: number, fallbackHeight: number): ImageData | undefined {
@@ -652,7 +640,7 @@ export class WindowShareHub {
 
     // ── 源端：preview 帧 ───────────────────────────────────────────────────────
 
-    private acceptVideo(_from: string, options: VideoOptions): VideoSource | undefined {
+    private acceptVideo(from: string, options: VideoOptions): VideoSource | undefined {
         const info = this.op.server.windows.get(options.windowId);
         if (!info || info.parent !== null) return undefined;
 
@@ -664,7 +652,8 @@ export class WindowShareHub {
         let stopped = false;
         /** 下一个编码帧强制关键帧；接收方解码错误或新订阅时置位 */
         let forceKeyframe = true;
-        let codec: "vp8" | "raw" = "raw";
+        let codec = "raw";
+        let hardware = false;
         let bitrate = Math.max(200_000, options.maxBitrate || 4_000_000);
 
         const capture = () => {
@@ -694,13 +683,31 @@ export class WindowShareHub {
                 maxWidth = op.maxWidth ?? 1280;
                 maxHeight = op.maxHeight ?? 960;
                 bitrate = Math.max(200_000, op.maxBitrate || 4_000_000);
-                codec = await chooseCodec(size.width, size.height, bitrate, maxFps);
+                // 两端各自探测：接收方把可解码列表放在 op.codecs，源端探测可编码列表后求交。
+                const encoders = await encoderCodecsFor({
+                    width: size.width,
+                    height: size.height,
+                    bitrate,
+                    framerate: maxFps,
+                });
+                const peerCodecs = this.op.app.getPeer(from)?.capabilities?.videoCodecs;
+                const requested = op.codecs?.length
+                    ? op.codecs
+                    : peerCodecs?.length
+                      ? peerCodecs
+                      : op.codec && op.codec !== "raw"
+                        ? [{ codec: op.codec }]
+                        : [];
+                const selected = selectVideoCodec(encoders, requested);
+                codec = selected?.codec ?? "raw";
+                hardware = selected?.hardware === true;
                 return {
                     codec,
                     width: size.width,
                     height: size.height,
                     fps: maxFps,
-                    bitrate: codec === "vp8" ? bitrate : 0,
+                    bitrate: codec === "raw" ? 0 : bitrate,
+                    hardware,
                     epoch,
                 };
             },
@@ -726,12 +733,14 @@ export class WindowShareHub {
                         error: (error) => console.warn("[window-share] encode failed", error),
                     });
                     encoder.configure({
-                        codec: "vp8",
+                        ...encoderCodecExtras(codec),
+                        codec,
                         width,
                         height,
                         bitrate,
                         framerate: maxFps,
                         latencyMode: "realtime",
+                        hardwareAcceleration: hardware ? "prefer-hardware" : "no-preference",
                     });
                     encodedWidth = width;
                     encodedHeight = height;
@@ -752,7 +761,7 @@ export class WindowShareHub {
                             data: chunk.data,
                             pts: chunk.timestamp,
                             keyframe: chunk.keyframe,
-                            codec: "vp8",
+                            codec,
                             epoch,
                             width,
                             height,
@@ -795,7 +804,7 @@ export class WindowShareHub {
                         const started = performance.now();
                         const captured = capture();
                         if (captured) {
-                            if (codec === "vp8") {
+                            if (codec !== "raw") {
                                 if (!encoder || captured.width !== encodedWidth || captured.height !== encodedHeight) {
                                     configureEncoder(captured.width, captured.height);
                                 }
@@ -990,19 +999,30 @@ export class WindowShareHub {
         }
         entry.generation++;
         const generation = entry.generation;
-        const options = { ...HIGH_QUALITY, windowId: window.window.id };
-        void this.op.app.video
-            .subscribe(window.deviceId, options, this.createSink(entry, generation))
-            .then((subscription) => {
-                if (this.streams.get(key) !== entry || entry.generation !== generation) {
+        const target = entry;
+        void (async () => {
+            // 解码能力探测是异步的；先探测再订阅，把接收方的优先级列表带给源端。
+            const codecs = await decoderCodecsFor({
+                width: window.window.width,
+                height: window.window.height,
+            });
+            if (this.streams.get(key) !== target || target.generation !== generation) return;
+            const options: VideoOptions = { ...HIGH_QUALITY, windowId: window.window.id, codecs };
+            try {
+                const subscription = await this.op.app.video.subscribe(
+                    window.deviceId,
+                    options,
+                    this.createSink(target, generation, codecs),
+                );
+                if (this.streams.get(key) !== target || target.generation !== generation) {
                     subscription.close();
                     return;
                 }
-                entry.subscription = subscription;
-            })
-            .catch((error: unknown) => {
+                target.subscription = subscription;
+            } catch (error) {
                 console.warn("[window-share] preview subscribe failed", key, error);
-            });
+            }
+        })();
     }
 
     private closeStream(key: string): void {
@@ -1013,11 +1033,13 @@ export class WindowShareHub {
         this.streams.delete(key);
     }
 
-    private createSink(entry: StreamEntry, generation: number): VideoSink {
+    private createSink(entry: StreamEntry, generation: number, decoderCodecs: VideoCodecCapability[]): VideoSink {
         let width = 1;
         let height = 1;
         let codec = "raw";
+        let preferHardware = false;
         let decoder: VideoDecoder | undefined;
+        const decoderHardware = new Map(decoderCodecs.map((item) => [item.codec, item.hardware === true]));
         let decodeCanvas: OffscreenCanvas | undefined;
         let decodeCtx: OffscreenCanvasRenderingContext2D | undefined;
         /**
@@ -1142,6 +1164,7 @@ export class WindowShareHub {
                 codedWidth: width,
                 codedHeight: height,
                 optimizeForLatency: true,
+                hardwareAcceleration: preferHardware ? "prefer-hardware" : "no-preference",
             });
         };
 
@@ -1150,6 +1173,7 @@ export class WindowShareHub {
                 width = meta.width;
                 height = meta.height;
                 codec = meta.codec;
+                preferHardware = decoderHardware.get(codec) === true;
                 decoder?.close();
                 decoder = undefined;
                 pending = 0;

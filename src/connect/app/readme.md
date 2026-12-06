@@ -88,7 +88,7 @@ const off = app.msg.onText((message) => {
 - 源端发 `window:startMove`：客户端自绘标题栏开始拖动（`xdg_toplevel.move`），接收方移动本地镜像
 - 源端发 `window:state`：源窗口自己改了最大化/全屏（例如客户端标题栏按钮），接收方镜像跟随并回传新尺寸
 - 源端发 `window:takeback`：源端用户点了 mask 上的"断开"，接收方关闭本地镜像
-- 预览帧走 video 协议，源端用 `windows.preview()` 取帧，优先用 WebCodecs `VideoEncoder` 编成 VP8；不可用时回退 raw
+- 预览帧走 video 协议，源端用 `windows.preview()` 取帧，按双方硬件编解码能力从 VP8/VP9/H.264/HEVC/AV1 中协商共同 codec；不可用时回退 raw
 - 窗口列表在窗口创建、变化、关闭和 peer 就绪时更新
 
 ## 文件
@@ -172,6 +172,7 @@ sub.close();
 - 源用 `sink.writable` / `sink.onDrain` 决定是否继续编码；已编码帧不能丢。
 - `requestKeyframe`、`setQuality`、`pause`、`resume` 是普通 control 消息，不占数据流窗口。
 - `epoch` 变化表示分辨率/编码配置变了，接收方应重建解码器。
+- `VideoOptions.codecs` 是接收方按优先级排好的可解码列表，`createAppClient` 之外的两端实现应按本机 WebCodecs 能力生成；源端用 `encoderCodecsFor` 探测可编码列表，再用 `selectVideoCodec` 求交。硬件加速优先，其次按 codec 画质顺序。没有共同项时回退 raw。
 
 ## 流层
 
