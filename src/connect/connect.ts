@@ -1,6 +1,7 @@
 import { SConnect } from "myde-remote-connect";
 import type { SignalingAdapter } from "myde-remote-connect/types";
 import { EventEmitter } from "../event-emitter/event-emitter";
+import { HeartbeatMonitor, type HeartbeatOptions } from "./heartbeat";
 import { type ConnectStorage, MemoryConnectStorage } from "./storage";
 
 const textDecoder = new TextDecoder();
@@ -253,6 +254,9 @@ export class Connect extends EventEmitter<ConnectEvents> {
     /** SConnect 对应的底层适配器；诊断时用来读取 PeerConnection 统计 */
     private adapterByConnect = new WeakMap<SConnect, SignalingAdapter>();
     private pendingDiagnostics = new Map<string, PendingDiagnostic>();
+    /** 每条已建立连接的心跳；超时后主动关闭底层连接 */
+    private heartbeats = new Map<SConnect, HeartbeatMonitor>();
+    private heartbeatOptions: HeartbeatOptions;
     private environmentProvider?: () => Partial<ConnectEnvironment>;
     /** 整体互联开关；关闭时销毁全部 Peer/信令，配置和凭据保留 */
     private enabled = true;
@@ -263,11 +267,14 @@ export class Connect extends EventEmitter<ConnectEvents> {
         storage?: ConnectStorage;
         /** 桌面注入设备名/版本等额外环境信息 */
         environment?: () => Partial<ConnectEnvironment>;
+        /** 心跳参数；默认空闲 2 秒发心跳、8 秒无任何数据判定断开 */
+        heartbeat?: HeartbeatOptions;
     }) {
         super();
         this.adapter = op.adapter;
         this.storage = op.storage ?? new MemoryConnectStorage();
         this.environmentProvider = op.environment;
+        this.heartbeatOptions = op.heartbeat ?? {};
         this.myId = (op.id ?? crypto.randomUUID()) as PointDeviceId;
         this.loadState(op.id);
     }
@@ -331,6 +338,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
         this.rejectAllDiagnostics("互联已关闭");
         for (const [targetId, connection] of this.connection) {
             const wasReady = connection.ready;
+            this.stopHeartbeat(connection.connect);
             connection.connect.destroy();
             if (wasReady) this.emit("disconnected", targetId);
         }
@@ -351,6 +359,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
         if (!entry) return;
         this.rejectDiagnostics(id, "连接已释放");
         const wasReady = entry.ready;
+        this.stopHeartbeat(entry.connect);
         entry.connect.destroy();
         this.connection.delete(id);
         void this.sendTo({
@@ -984,6 +993,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
         }
 
         this.saveState();
+        this.startHeartbeat(targetId, connect);
         if (!wasReady) {
             this.emit("connected", targetId);
             const connection = this.getConnection(targetId);
@@ -991,8 +1001,41 @@ export class Connect extends EventEmitter<ConnectEvents> {
         }
     }
 
+    /**
+     * 应用层心跳：空闲时发 `connect.heartbeat`，对端回 `connect.heartbeatAck`。
+     * 任何入站数据都算存活；超时后主动 `disconnect()`，复用已有的断开清理和事件。
+     */
+    private startHeartbeat(targetId: PointDeviceId, connect: SConnect): void {
+        this.stopHeartbeat(connect);
+        const monitor = new HeartbeatMonitor({
+            ...this.heartbeatOptions,
+            send: () => {
+                void connect
+                    .sendBinary(this.build({ serverName: "connect.heartbeat", requestId: crypto.randomUUID() }, []))
+                    .catch(() => {
+                        // 发送失败时等超时统一判定，避免和底层断开事件重复处理
+                    });
+            },
+            onTimeout: () => {
+                this.stopHeartbeat(connect);
+                console.warn(`[connect] 心跳超时，主动断开 ${targetId}`);
+                connect.disconnect();
+            },
+        });
+        this.heartbeats.set(connect, monitor);
+        monitor.start();
+    }
+
+    private stopHeartbeat(connect: SConnect): void {
+        const monitor = this.heartbeats.get(connect);
+        if (!monitor) return;
+        monitor.stop();
+        this.heartbeats.delete(connect);
+    }
+
     private initDataHandler(targetId: PointDeviceId, connect: SConnect, config: ConnectionConfig) {
         connect.on("data", (data: ArrayBuffer) => {
+            this.heartbeats.get(connect)?.touch();
             const { json, bins } = this.parse(data);
             if (this.handleDiagnosticsMessage(targetId, connect, json)) return;
             if ("_" in json) {
@@ -1022,6 +1065,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
         });
         connect.on("disconnect", () => {
             // 保留 SConnect 和信令连接：重连复用同一个 Peer ID，避免新建 Peer 时被服务器判定 ID 已占用
+            this.stopHeartbeat(connect);
             this.rejectDiagnostics(targetId, "连接已断开");
             const current = this.connection.get(targetId);
             if (current?.connect === connect) current.ready = false;
@@ -1039,6 +1083,15 @@ export class Connect extends EventEmitter<ConnectEvents> {
 
     private handleDiagnosticsMessage(targetId: PointDeviceId, connect: SConnect, json: any): boolean {
         const serverName = json?.serverName;
+        if (serverName === "connect.heartbeat") {
+            if (typeof json.requestId === "string") {
+                void connect
+                    .sendBinary(this.build({ serverName: "connect.heartbeatAck", requestId: json.requestId }, []))
+                    .catch(() => {});
+            }
+            return true;
+        }
+        if (serverName === "connect.heartbeatAck") return true;
         if (serverName === "connect.diagPing") {
             if (typeof json.requestId === "string") {
                 void connect

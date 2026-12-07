@@ -1,12 +1,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { SConnect } from "myde-remote-connect";
 import { LoopbackAdapterManager, UntrustedLoopbackAdapterManager } from "myde-remote-connect/loopback_adapter_manager";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AnyTarget, buildMessage, Connect, ConnectMap, type PairResult, parseMessage } from "./connect";
 import { FileConnectStorage } from "./file_storage";
 import { MemoryConnectStorage } from "./storage";
-import { sleep, waitFor } from "./test_utils";
+import { createConnectPair, sleep, waitFor } from "./test_utils";
 
 async function buildMap(map: [p1: string, p2: string][]) {
     const adapterManager = new LoopbackAdapterManager();
@@ -819,5 +820,40 @@ describe("message", () => {
         expect(parsed.bins.length).toBe(2);
         expect(new Uint8Array(parsed.bins[0])).toEqual(new Uint8Array(bin1));
         expect(new Uint8Array(parsed.bins[1])).toEqual(new Uint8Array(bin2));
+    });
+});
+
+describe("心跳", () => {
+    it("对端失联时按心跳超时主动断开，不等 PeerJS 的慢检测", async () => {
+        const { a, b } = await createConnectPair({
+            heartbeatA: { intervalMs: 30, timeoutMs: 120 },
+            heartbeatB: { intervalMs: 5000, timeoutMs: 20000 },
+        });
+        const disconnected: string[] = [];
+        a.on("disconnected", (targetId) => disconnected.push(targetId));
+
+        // 丢掉心跳（模拟对端已经失联，但底层数据通道还没报 close）
+        const original = SConnect.prototype.sendBinary;
+        const decoder = new TextDecoder();
+        const spy = vi.spyOn(SConnect.prototype, "sendBinary").mockImplementation(function (
+            this: SConnect,
+            data: ArrayBuffer | Uint8Array,
+        ) {
+            const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+            if (decoder.decode(bytes).includes("connect.heartbeat")) return Promise.resolve();
+            return original.call(this, data);
+        });
+
+        try {
+            const started = Date.now();
+            await waitFor(() => disconnected.includes("B"), 3000);
+            expect(Date.now() - started).toBeLessThan(1000);
+            expect(a.isConnected("B")).toBe(false);
+            expect(b.isConnected("A")).toBe(false);
+        } finally {
+            spy.mockRestore();
+            a.release("B");
+            b.release("A");
+        }
     });
 });

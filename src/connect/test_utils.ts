@@ -1,5 +1,6 @@
 import { LoopbackAdapterManager } from "myde-remote-connect/loopback_adapter_manager";
 import { Connect } from "./connect";
+import type { HeartbeatOptions } from "./heartbeat";
 
 export async function sleep(ms: number) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -18,12 +19,12 @@ export async function waitFor(check: () => boolean, timeout = 3000): Promise<voi
  * `nameA`/`nameB` 是对端看到的名字：A 的配置里写 `nameB`，B 的配置里写 `nameA`。
  */
 export async function createConnectPair(
-    op: { nameA?: string; nameB?: string } = {},
+    op: { nameA?: string; nameB?: string; heartbeatA?: HeartbeatOptions; heartbeatB?: HeartbeatOptions } = {},
 ): Promise<{ a: Connect; b: Connect }> {
     const { nameA = "A", nameB = "B" } = op;
     const manager = new LoopbackAdapterManager();
-    const a = new Connect({ id: "A", adapter: () => manager.newAdapter() });
-    const b = new Connect({ id: "B", adapter: () => manager.newAdapter() });
+    const a = new Connect({ id: "A", adapter: () => manager.newAdapter(), heartbeat: op.heartbeatA });
+    const b = new Connect({ id: "B", adapter: () => manager.newAdapter(), heartbeat: op.heartbeatB });
     a.setConnectionConfig({
         targetId: Connect.pointDeviceId("B"),
         from: Connect.pointId("A-B"),

@@ -46,6 +46,17 @@ interface ConnectStorage {
 
 网络切换、离线恢复和 VPN/漫游变化由 `SConnect`/PeerJS 适配器处理：适配器监听 `online`/`offline`，必要时重建 Peer 并重新注册。网络变化发生在握手/配对期间时，SConnect 会中止该次握手并断开，桌面只负责后续连接；不会在旧网络上继续未完成的安全握手。
 
+## 心跳与断线检测
+
+PeerJS/WebRTC 自己的断线检测依赖 ICE/DTLS 超时，通常要等几十秒。连接建立后，`Connect` 会在加密通道上额外做一层应用层心跳：
+
+- 空闲 2 秒发一次 `connect.heartbeat`，对端回 `connect.heartbeatAck`；
+- 收到对该连接的任何入站数据都算存活，持续有流量时不额外发心跳；
+- 连续 8 秒没有任何入站数据就调用 `disconnect()`，复用正常的断开清理：保留 SConnect 和 Peer ID，之后可以再 `connect()` 重连；
+- 心跳只走直连，不参与 `connect.globalMap` 的多跳转发。
+
+测试或特殊环境可以通过 `new Connect({ heartbeat: { intervalMs, timeoutMs } })` 缩短间隔。
+
 ## 临时连接与记忆
 
 `startPairing({ remember })`、`startPairing().connect(remoteId, { remember })` 和 `connect2({ targetId, remember })` 都可以选择是否持久化：
