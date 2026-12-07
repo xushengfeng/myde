@@ -79,7 +79,11 @@ const off = app.msg.onText((message) => {
 `window` 协议承载顶层窗口列表、输入和"移动到新显示器"，元数据不进入 registry：
 
 - 源端广播 `window:list`：`{ windows: [{ id, title, appid, decorated, width, height }] }`
-- 接收端发 `window:input`：`{ window, event }`，event 是 `pointer` / `scroll` / `key` / `close`
+- 接收端发 `window:input`：`{ window, event }`，event 是 `pointer` / `scroll` / `key` / `text` / `focus` / `close`；
+  `text` 是输入法上屏/预编辑 `{ text, preedit }`，源端落成 `input.text`；`focus` 让源客户端跟着镜像窗口获得焦点
+- 接收端向源端请求 `window:textInput`：`{ window }`，返回 `{ window, state }`。
+  state 是该窗口的 text-input 状态（`supported` / `enabled` / `protocol` / `cursorRect`），
+  `cursorRect` 已从 surface 坐标换算成窗口内容坐标，供接收端输入法定位候选窗
 - 接收端发 `window:move`：`{ window, display: { width, height, scale, maximized, fullscreen } }`。
   接收方把窗口当作一块新显示器，`width`/`height` 是源窗口应重排到的 surface 逻辑尺寸，
   `scale` 是接收方输出缩放。源端按尺寸重排、跟随 `maximized`/`fullscreen` 状态，
@@ -88,6 +92,8 @@ const off = app.msg.onText((message) => {
 - 源端发 `window:startMove`：客户端自绘标题栏开始拖动（`xdg_toplevel.move`），接收方移动本地镜像
 - 源端发 `window:state`：源窗口自己改了最大化/全屏（例如客户端标题栏按钮），接收方镜像跟随并回传新尺寸
 - 源端发 `window:takeback`：源端用户点了 mask 上的"断开"，接收方关闭本地镜像
+- 源端发 `window:cursor`：`{ window, cursor: { kind: "hidden" | "shape", shape? } }`。
+  窗口被远端显示器占用时转发客户端光标（`wp_cursor_shape` 枚举名），图像光标没有可共享的 surface，按默认箭头处理
 - 预览帧走 video 协议，源端用 `windows.preview()` 取帧，按双方硬件编解码能力从 VP8/VP9/H.264/HEVC/AV1 中协商共同 codec；不可用时回退 raw
 - 窗口列表在窗口创建、变化、关闭和 peer 就绪时更新
 

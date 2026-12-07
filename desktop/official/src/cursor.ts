@@ -244,6 +244,15 @@ const SHAPE_TRANSITION = {
     map: timingFunction.easeOut,
 };
 
+function sameRemoteCursor(
+    a: { type: "shape"; shape: string } | { type: "hidden" } | undefined,
+    b: { type: "shape"; shape: string } | { type: "hidden" } | undefined,
+): boolean {
+    if (a === undefined || b === undefined) return a === b;
+    if (a.type === "hidden") return b.type === "hidden";
+    return b.type === "shape" && a.shape === b.shape;
+}
+
 /** 协议用下划线（ew_resize），桌面内部用连字符（ew-resize），两种都接受 */
 function normalizeCursorShape(shape: string): string {
     return shape.replaceAll("_", "-");
@@ -790,6 +799,8 @@ export class Cursor {
     private clientId: string | undefined;
     /** 桌面覆盖层（如窗口缩放热区）临时指定的光标形状，优先于客户端光标 */
     private localShape: string | undefined;
+    /** 远端共享窗口覆盖的光标；桌面热区仍优先 */
+    private remoteCursor: { type: "shape"; shape: string } | { type: "hidden" } | undefined;
     /** 当前形状动画器；图片/隐藏状态时不存在 */
     private shapeAnimator: CursorShapeAnimator | undefined;
     /** 桌面 UI 缩放；只作用于形状光标，位置仍是视口坐标 */
@@ -824,6 +835,16 @@ export class Cursor {
     setLocalShape(shape: string | undefined) {
         if (this.localShape === shape) return;
         this.localShape = shape;
+        this.render();
+    }
+
+    /**
+     * 远端共享窗口覆盖的光标（形状/隐藏）。指针在镜像内容上时由窗口共享写入，
+     * 离开内容后传 undefined 恢复桌面光标；优先级低于缩放热区。
+     */
+    setRemoteCursor(cursor: { type: "shape"; shape: string } | { type: "hidden" } | undefined) {
+        if (sameRemoteCursor(this.remoteCursor, cursor)) return;
+        this.remoteCursor = cursor;
         this.render();
     }
 
@@ -896,8 +917,11 @@ export class Cursor {
 
     /** 根据状态渲染光标内容；形状之间补间，图片/隐藏直接切换 */
     private render() {
-        // 桌面覆盖层的光标优先于客户端光标（缩放热区盖在窗口内容上）
-        const state = this.localShape === undefined ? this.state : ({ type: "shape", shape: this.localShape } as const);
+        // 桌面覆盖层的光标优先于远端共享窗口，远端共享窗口优先于客户端光标
+        const state =
+            this.localShape !== undefined
+                ? ({ type: "shape", shape: this.localShape } as const)
+                : (this.remoteCursor ?? this.state);
         if (state.type === "image") {
             this.showOther(this.imageContent(state));
             return;

@@ -1,7 +1,7 @@
 /**
  * 窗口共享：把本机顶层窗口的列表和 preview 帧发给已连接设备。
  *
- * - 窗口列表、输入和"移动到新显示器"走 `window` 协议；
+ * - 窗口列表、输入、文本焦点（输入法）、光标和"移动到新显示器"走 `window` 协议；
  * - 预览直接复用 Wayland server 的 `windows.preview()`，按双方硬件编解码能力
  *   从 VP8/VP9/H.264/HEVC/AV1 中选择共同 codec，不支持时回退 raw；
  * - 远端窗口不写入 raw/user registry，合并和订阅状态都在这里维护；
@@ -24,7 +24,7 @@ import {
 } from "../../../src/connect/app";
 import type { Connect } from "../../../src/connect/connect";
 import { AnyTarget } from "../../../src/connect/connect";
-import type { WaylandServer, WindowInfo } from "../../../src/wayland";
+import type { CursorState, TextInputState, WaylandServer, WindowInfo } from "../../../src/wayland";
 
 export interface SharedWindowInfo {
     /** 源设备上的窗口 handle */
@@ -50,6 +50,10 @@ export type SharedWindowInput =
           stop?: boolean;
       }
     | { type: "key"; code: number; state: "pressed" | "released" }
+    /** 镜像窗口获得焦点：源客户端要跟着获得键盘/文本焦点 */
+    | { type: "focus" }
+    /** 输入法上屏/预编辑；`preedit` 为 true 时替换源客户端当前的内联预编辑 */
+    | { type: "text"; text: string; preedit: boolean }
     | { type: "close" };
 
 export interface RemoteWindow {
@@ -125,8 +129,17 @@ export interface SourceWindowMask {
     perf?: SourceWindowMaskPerformance;
 }
 
+/** 源窗口的指针光标；图像光标没有可共享的 surface，接收方回退到默认箭头 */
+export interface SharedWindowCursor {
+    kind: "hidden" | "shape";
+    /** wp_cursor_shape 的枚举名，如 default / text / pointer / ew-resize */
+    shape?: string;
+}
+
 type WindowListMessage = { windows: SharedWindowInfo[] };
 type WindowInputMessage = { window: string; event: SharedWindowInput };
+type WindowTextInputMessage = { window: string; state?: TextInputState };
+type WindowCursorMessage = { window: string; cursor: SharedWindowCursor };
 type WindowMoveMessage = { window: string; display: RemoteDisplay };
 type WindowLeaveMessage = { window: string };
 type WindowTakebackMessage = { window: string };
@@ -167,6 +180,11 @@ const HIGH_QUALITY: VideoOptions = {
 /** 接收端允许领先解码的帧数；超过后 `write` 不 resolve，流层就不会 ack。 */
 const MAX_DECODE_QUEUE = 2;
 
+const EMPTY_TEXT_INPUT: TextInputState = { supported: false, enabled: false, cursorRect: null };
+
+/** 查询远端文本焦点的最短间隔；输入法合成期间每次更新都会问一次光标位置 */
+const TEXT_INPUT_CACHE_MS = 120;
+
 function clamp(value: number, min: number, max: number) {
     return Math.min(max, Math.max(min, value));
 }
@@ -184,6 +202,26 @@ export function fitSize(width: number, height: number, maxWidth?: number, maxHei
     return {
         width: Math.max(1, Math.round(width * scale)),
         height: Math.max(1, Math.round(height * scale)),
+    };
+}
+
+/** 远端传来的文本状态只信任协议字段，避免把不完整对象直接交给输入法 */
+function normalizeTextInput(state: TextInputState | undefined): TextInputState {
+    if (!state) return EMPTY_TEXT_INPUT;
+    const cursor = state.cursorRect;
+    return {
+        supported: state.supported === true,
+        ...(state.protocol === "v1" || state.protocol === "v3" ? { protocol: state.protocol } : {}),
+        enabled: state.enabled === true,
+        cursorRect:
+            state.enabled === true && cursor
+                ? {
+                      x: Number(cursor.x) || 0,
+                      y: Number(cursor.y) || 0,
+                      w: Math.max(1, Number(cursor.w) || 1),
+                      h: Math.max(1, Number(cursor.h) || 1),
+                  }
+                : null,
     };
 }
 
@@ -242,6 +280,7 @@ export class WindowShareHub {
     private readonly changes = new Set<() => void>();
     private readonly frameListeners = new Set<(frame: RemoteWindowFrame) => void>();
     private readonly maskListeners = new Set<(state: SourceWindowMask) => void>();
+    private readonly cursorListeners = new Set<(key: string, cursor: SharedWindowCursor) => void>();
     private readonly takebackListeners = new Set<(key: string) => void>();
     private readonly remoteMoveListeners = new Set<(key: string) => void>();
     private readonly remoteStateListeners = new Set<
@@ -257,6 +296,10 @@ export class WindowShareHub {
     >();
     /** 有新的合成帧、等待下一次编码的窗口 */
     private readonly dirtyWindows = new Set<string>();
+    /** 接收端缓存的源窗口文本输入状态，避免合成期间每次光标更新都跑一次请求 */
+    private readonly textInputCache = new Map<string, { at: number; state: TextInputState }>();
+    /** 正在进行的文本状态查询；同一窗口的并发查询合并成一次 */
+    private readonly textInputRequests = new Map<string, Promise<TextInputState>>();
     private readonly cleanups: Array<() => void> = [];
     private pushTimer: ReturnType<typeof setTimeout> | undefined;
     private disposed = false;
@@ -291,6 +334,12 @@ export class WindowShareHub {
             }),
         );
         this.cleanups.push(
+            app.onRequest<WindowTextInputMessage>("window", "textInput", async (request) => {
+                const window = typeof request.data?.window === "string" ? request.data.window : "";
+                return { ok: true, data: { window, state: await this.localTextInput(window) } };
+            }),
+        );
+        this.cleanups.push(
             app.on<WindowMoveMessage>("window", "move", (event) => {
                 if (event.data) this.applyRemoteDisplay(event.from, event.data);
             }),
@@ -312,6 +361,15 @@ export class WindowShareHub {
                 if (!event.data?.window) return;
                 const key = `${event.from}/${event.data.window}`;
                 for (const handler of this.remoteMoveListeners) handler(key);
+            }),
+        );
+        this.cleanups.push(
+            app.on<WindowCursorMessage>("window", "cursor", (event) => {
+                const data = event.data;
+                if (!data?.window || !data.cursor) return;
+                const key = `${event.from}/${data.window}`;
+                if (!this.windows.has(key)) return;
+                for (const handler of this.cursorListeners) handler(key, data.cursor);
             }),
         );
         this.cleanups.push(
@@ -381,6 +439,11 @@ export class WindowShareHub {
                 this.dirtyWindows.add(handle);
             }),
         );
+        this.cleanups.push(
+            server.on("cursor.changed", (clientId: string, state: CursorState) => {
+                this.relayCursor(clientId, state);
+            }),
+        );
     }
 
     list(): RemoteWindow[] {
@@ -447,6 +510,12 @@ export class WindowShareHub {
         return () => this.remoteStateListeners.delete(handler);
     }
 
+    /** 源窗口的指针光标变化（窗口被远端显示器占用时转发给接收方） */
+    onCursor(handler: (key: string, cursor: SharedWindowCursor) => void): () => void {
+        this.cursorListeners.add(handler);
+        return () => this.cursorListeners.delete(handler);
+    }
+
     pull(key: string, display?: RemoteDisplay): RemoteWindow | undefined {
         const window = this.windows.get(key);
         if (!window) return undefined;
@@ -511,6 +580,48 @@ export class WindowShareHub {
         } satisfies WindowInputMessage);
     }
 
+    /**
+     * 源窗口当前的文本输入状态（是否支持 text-input、是否拿到文本焦点、光标矩形）。
+     * 接收端的输入法据此决定是否拦截按键；光标矩形已经换算成窗口内容坐标。
+     */
+    async textInput(key: string): Promise<TextInputState> {
+        const window = this.windows.get(key);
+        if (!window) return EMPTY_TEXT_INPUT;
+        const cached = this.textInputCache.get(key);
+        if (cached && performance.now() - cached.at < TEXT_INPUT_CACHE_MS) return cached.state;
+        const pending = this.textInputRequests.get(key);
+        if (pending) return pending;
+
+        const request = this.op.app
+            .request<WindowTextInputMessage>(
+                window.deviceId,
+                "window",
+                "textInput",
+                { window: window.window.id },
+                { timeout: 1000 },
+            )
+            .then((result) => {
+                const state = result.ok ? normalizeTextInput(result.data?.state) : EMPTY_TEXT_INPUT;
+                if (this.windows.has(key)) this.textInputCache.set(key, { at: performance.now(), state });
+                return state;
+            })
+            .catch(() => EMPTY_TEXT_INPUT)
+            .finally(() => {
+                if (this.textInputRequests.get(key) === request) this.textInputRequests.delete(key);
+            });
+        this.textInputRequests.set(key, request);
+        return request;
+    }
+
+    /** 窗口内容变了（点击、切换焦点）后，下一次查询重新问源端 */
+    invalidateTextInput(key?: string): void {
+        if (key === undefined) {
+            this.textInputCache.clear();
+            return;
+        }
+        this.textInputCache.delete(key);
+    }
+
     dispose(): void {
         if (this.disposed) return;
         this.disposed = true;
@@ -523,14 +634,42 @@ export class WindowShareHub {
         this.changes.clear();
         this.frameListeners.clear();
         this.maskListeners.clear();
+        this.cursorListeners.clear();
         this.takebackListeners.clear();
         this.remoteMoveListeners.clear();
         this.remoteStateListeners.clear();
         this.sourceStats.clear();
+        this.textInputCache.clear();
+        this.textInputRequests.clear();
         this.pulled.clear();
     }
 
     // ── 源端：窗口列表 ─────────────────────────────────────────────────────────
+
+    /**
+     * 源端回答接收端的文本焦点查询。光标矩形在 Wayland 里是 surface 局部坐标，
+     * 预览帧只包含窗口内容区，所以这里减掉窗口几何原点再发给接收端。
+     */
+    private async localTextInput(windowId: string): Promise<TextInputState> {
+        const info = windowId ? this.op.server.windows.get(windowId) : undefined;
+        if (!info || info.parent !== null) return EMPTY_TEXT_INPUT;
+        let state: TextInputState;
+        try {
+            state = await this.op.server.request("textInput.get", info.handle);
+        } catch {
+            return EMPTY_TEXT_INPUT;
+        }
+        const cursor = state.cursorRect;
+        return {
+            supported: state.supported === true,
+            ...(state.protocol === "v1" || state.protocol === "v3" ? { protocol: state.protocol } : {}),
+            enabled: state.enabled === true,
+            cursorRect:
+                state.enabled === true && cursor
+                    ? { x: cursor.x - info.rect.x, y: cursor.y - info.rect.y, w: cursor.w, h: cursor.h }
+                    : null,
+        };
+    }
 
     private localWindows(): SharedWindowInfo[] {
         return this.op.server.windows
@@ -628,6 +767,24 @@ export class WindowShareHub {
                 fullscreen,
             } satisfies WindowStateMessage)
             .catch((error: unknown) => console.warn("[window-share] state relay failed", error));
+    }
+
+    /** 源窗口在远端显示器上：把该 client 的光标状态转给接收方 */
+    private relayCursor(clientId: string, state: CursorState): void {
+        const cursor: SharedWindowCursor =
+            state.kind === "hidden"
+                ? { kind: "hidden" }
+                : { kind: "shape", shape: state.kind === "shape" ? state.shape : "default" };
+        for (const [windowId, entry] of this.remoteDisplays) {
+            const info = this.op.server.windows.get(windowId);
+            if (!info || info.clientId !== clientId) continue;
+            void this.op.app
+                .send(entry.deviceId, "window", "cursor", {
+                    window: windowId,
+                    cursor,
+                } satisfies WindowCursorMessage)
+                .catch(() => {});
+        }
     }
 
     private restoreRemoteDisplay(windowId: string): void {
@@ -1291,6 +1448,16 @@ export class WindowShareHub {
             this.op.server.notify("input.key", info.handle, event.code, event.state);
             return;
         }
+        if (event.type === "focus") {
+            this.op.server.notify("window.focus", info.handle);
+            return;
+        }
+        if (event.type === "text") {
+            // 接收端的输入法把上屏/预编辑送过来；源客户端要处于焦点才能接收 text-input
+            this.op.server.notify("window.focus", info.handle);
+            this.op.server.notify("input.text", info.handle, String(event.text ?? ""), event.preedit === true);
+            return;
+        }
         if (event.type === "close") {
             this.op.server.notify("window.close", info.handle);
         }
@@ -1333,6 +1500,8 @@ export class WindowShareHub {
         for (const key of previous) {
             if (current.has(key)) continue;
             this.windows.delete(key);
+            this.textInputCache.delete(key);
+            this.textInputRequests.delete(key);
             this.closeStream(key);
         }
         this.byDevice.set(deviceId, current);
@@ -1349,6 +1518,8 @@ export class WindowShareHub {
         this.byDevice.delete(deviceId);
         for (const key of keys) {
             this.windows.delete(key);
+            this.textInputCache.delete(key);
+            this.textInputRequests.delete(key);
             this.closeStream(key);
         }
         this.emitChange();

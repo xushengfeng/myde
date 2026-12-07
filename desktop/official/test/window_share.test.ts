@@ -7,6 +7,8 @@ import { createWindowShareHub, type SourceWindowMask } from "../src/window_share
 class FakeServer {
     readonly windowsInfo = new Map<string, WindowInfo>();
     readonly notifications: Array<{ key: string; args: unknown[] }> = [];
+    readonly requests: Array<{ key: string; args: unknown[] }> = [];
+    readonly textInputInfo = new Map<string, unknown>();
     private readonly handlers = new Map<string, Set<(...args: unknown[]) => void>>();
 
     readonly windows = {
@@ -27,6 +29,16 @@ class FakeServer {
 
     notify(key: string, ...args: unknown[]) {
         this.notifications.push({ key, args });
+    }
+
+    request(key: string, ...args: unknown[]) {
+        this.requests.push({ key, args });
+        if (key === "textInput.get") {
+            return Promise.resolve(
+                this.textInputInfo.get(args[0] as string) ?? { supported: false, enabled: false, cursorRect: null },
+            );
+        }
+        return Promise.resolve(undefined);
     }
 
     emit(key: string, ...args: unknown[]) {
@@ -115,6 +127,43 @@ describe("window share", () => {
         hubB.dispose();
     });
 
+    it("查询远端文本焦点并把输入法上屏/预编辑送到源窗口", async () => {
+        const { serverA, hubA, hubB } = await createPair();
+        const info = windowInfo("w1", "远端窗口");
+        info.rect = { x: 20, y: 10, w: 800, h: 600 };
+        serverA.windowsInfo.set("w1", info);
+        serverA.textInputInfo.set("w1", {
+            supported: true,
+            protocol: "v3",
+            enabled: true,
+            cursorRect: { x: 32, y: 26, w: 4, h: 18 },
+        });
+        serverA.emit("window.created", info);
+        await waitFor(() => hubB.list().length === 1);
+
+        const remote = hubB.list()[0];
+        const state = await hubB.textInput(remote.key);
+        expect(state).toEqual({
+            supported: true,
+            protocol: "v3",
+            enabled: true,
+            // 光标矩形是 surface 坐标，接收方拿到的是窗口内容坐标
+            cursorRect: { x: 12, y: 16, w: 4, h: 18 },
+        });
+        expect(serverA.requests.find((item) => item.key === "textInput.get")?.args[0]).toBe("w1");
+
+        hubB.input(remote.key, { type: "text", text: "ni", preedit: true });
+        await waitFor(() => serverA.notifications.some((item) => item.key === "input.text"));
+        expect(serverA.notifications.find((item) => item.key === "input.text")?.args).toEqual(["w1", "ni", true]);
+
+        hubB.input(remote.key, { type: "text", text: "你", preedit: false });
+        await waitFor(() => serverA.notifications.filter((item) => item.key === "input.text").length === 2);
+        expect(serverA.notifications.filter((item) => item.key === "input.text")[1]?.args).toEqual(["w1", "你", false]);
+
+        hubA.dispose();
+        hubB.dispose();
+    });
+
     it("把新显示器尺寸同步到源窗口，取消订阅后恢复", async () => {
         const { serverA, hubA, hubB } = await createPair();
         serverA.windowsInfo.set("w1", windowInfo("w1", "远端窗口"));
@@ -138,6 +187,21 @@ describe("window share", () => {
             width: 800,
             height: 600,
         });
+
+        // 源窗口在远端时，客户端换光标要转给接收方（图像光标回退默认箭头）
+        const cursors: Array<{ key: string; cursor: unknown }> = [];
+        hubB.onCursor((key, cursor) => cursors.push({ key, cursor }));
+        serverA.emit("cursor.changed", "client-1", { kind: "shape", shape: "text", hotspot: { x: 0, y: 0 } });
+        await waitFor(() => cursors.length === 1);
+        expect(cursors[0]).toEqual({ key: remote.key, cursor: { kind: "shape", shape: "text" } });
+        serverA.emit("cursor.changed", "client-1", {
+            kind: "image",
+            surfaceId: "s1",
+            hotspot: { x: 0, y: 0 },
+            size: { width: 16, height: 16 },
+        });
+        await waitFor(() => cursors.length === 2);
+        expect(cursors[1]?.cursor).toEqual({ kind: "shape", shape: "default" });
 
         // 接收方最大化时，源窗口也进入最大化状态，应用自己的界面才能适配
         hubB.move(remote.key, { width: 1200, height: 800, scale: 1.5, maximized: true, fullscreen: false });

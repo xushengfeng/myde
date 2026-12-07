@@ -27,7 +27,7 @@ import type { powerDevice } from "../../../src/sys_api/power";
 import { createRemoteInputRouter } from "../../../src/sys_api/remote";
 import { normalizePointerSpeed } from "../../../src/utils/pointer_accel";
 import { TouchpadInput } from "../../../src/utils/touchpad";
-import type { DragStartInfo, GestureCommand, WindowInfo } from "../../../src/wayland";
+import type { DragStartInfo, GestureCommand, TextInputState, WindowInfo } from "../../../src/wayland";
 import { createAnimationGear, setAnimationSpeed } from "./animation_time";
 import { type ClipboardItem, type ClipboardStation, initClipboard } from "./clipboard";
 import { clipboardPreview, clipboardTime, createClipboardStationTool } from "./clipboard_tool";
@@ -37,7 +37,7 @@ import { createFileChooserContent, fileChooserHeaderIcon, fileChooserTitle } fro
 import { createHub } from "./hub";
 import { getIconX, getIconXEl } from "./icon";
 import { contentOpacityForGhost } from "./image_fade";
-import { ImeController } from "./ime/ime";
+import { ImeController, type ImeWindowFrame } from "./ime/ime";
 import { DEFAULT_IME_BINDINGS, type KeyBinding, matchBindings } from "./ime/shortcut";
 import { createImeTool } from "./ime/tool";
 import {
@@ -109,6 +109,7 @@ import {
     type RemoteDisplay,
     type RemoteWindow,
     type RemoteWindowFrame,
+    type SharedWindowCursor,
     type SourceWindowMask,
     type SourceWindowMaskPerformance,
     type SourceWindowMaskVideo,
@@ -894,6 +895,19 @@ function sameTransform(a: ViewTransform, b: ViewTransform) {
 
 /** 输入法控制层在下方创建；焦点回调可能早于此时，统一走可选链 */
 let ime: ImeController | undefined;
+/**
+ * 窗口共享的输入法目标：远端镜像窗口是内部窗口，但文本焦点、光标和上屏都在源设备，
+ * 这里按内部窗口 id 找到对应的远端窗口。
+ */
+type RemoteImeTarget = {
+    /** 窗口共享 hub 里的 key */
+    key: string;
+    /** 镜像内容区在视口里的位置，用于摆放输入法候选窗 */
+    frame(): ImeWindowFrame | undefined;
+    /** 镜像窗口获得焦点：让源客户端同步获得键盘/文本焦点 */
+    focus(): void;
+};
+let remoteImeTargetOf: (id: MWinId) => RemoteImeTarget | undefined = () => undefined;
 /** 虚拟键盘在输入法之后创建；锁屏/解锁回调可能更早 */
 let vkb: FullKeyboardHandle | undefined;
 /** 触控板页激活时把触屏映射成触控板 */
@@ -2566,8 +2580,12 @@ class ViewData {
                 clipboard?.offer(info.handle);
             } else server.server.notify("window.blur", info.handle);
         }
-        if (internal) void ime?.blur();
+        // 远端镜像窗口虽然也是内部窗口，但文本焦点在源客户端：交给输入法接管按键，
+        // 并让源客户端跟着获得键盘/文本焦点（否则输入法查询不到 text-input）。
+        const remoteIme = internal ? remoteImeTargetOf(winid) : undefined;
+        if (internal && !remoteIme) void ime?.blur();
         else void ime?.focus(winid);
+        remoteIme?.focus();
     }
 
     /** 把窗口所在栈提到屏内最上层；子窗口跟随父窗口一起提升 */
@@ -2637,6 +2655,15 @@ class ViewData {
     /** 只有 Wayland 窗口才有输入法上下文，内部窗口的文本输入由 DOM 自己处理 */
     getWaylandFocus() {
         return this.focusHandle !== undefined && !isInternalWindow(this.focusHandle) ? this.focusHandle : undefined;
+    }
+
+    /** 输入法真正接管的目标：Wayland 窗口，以及窗口共享的远端镜像窗口 */
+    getImeFocus() {
+        if (this.focusHandle === undefined) return undefined;
+        if (!isInternalWindow(this.focusHandle) || remoteImeTargetOf(this.focusHandle) !== undefined) {
+            return this.focusHandle;
+        }
+        return undefined;
     }
 
     private launcherBinding(): LauncherBinding {
@@ -3243,6 +3270,7 @@ function mouseMove(x: number, y: number, p?: PointerEvent) {
     );
     // 指针移开surface或软件后恢复默认光标，重新进入时恢复对应客户端记忆的光标
     cursor.setSurfaceFocus(target?.clientId);
+    syncRemoteCursor();
 }
 
 /** 统一的窗口圆形控制按钮：白色圆底 + 图标，压在任意窗口内容上都能看清 */
@@ -3535,6 +3563,7 @@ function syncCursorUnderPointer() {
     if (!cursorReady || viewData.gestureActive || resizingWindowId !== undefined) return;
     cursor.setSurfaceFocus(pointerHits({ x: mousePos.x, y: mousePos.y })[0]?.clientId);
     syncResizeCursorAt();
+    syncRemoteCursor();
 }
 
 /**
@@ -10130,15 +10159,43 @@ const imeSetting = MSetting.init({
     },
 });
 
+/** 按键送到目标窗口：Wayland 窗口直接下发，远端镜像窗口走窗口共享 */
+function sendKeyToHandle(handle: WinHandle, code: number, type: "pressed" | "released") {
+    const remote = remoteImeTargetOf(handle);
+    if (remote) {
+        windowShare.input(remote.key, { type: "key", code, state: type });
+        return;
+    }
+    server.server.notify("input.key", handle, code, type);
+}
+
+/** 输入法上屏/预编辑送到目标窗口；远端窗口由源端接收 input.text */
+function sendTextToHandle(handle: WinHandle, text: string, preedit: boolean) {
+    const remote = remoteImeTargetOf(handle);
+    if (remote) {
+        windowShare.input(remote.key, { type: "text", text, preedit });
+        return;
+    }
+    server.server.notify("input.text", handle, text, preedit);
+}
+
+function queryTextInputOf(handle: WinHandle): Promise<TextInputState> {
+    const remote = remoteImeTargetOf(handle);
+    if (remote) return windowShare.textInput(remote.key);
+    return server.server.request("textInput.get", handle);
+}
+
 ime = new ImeController({
     im: MSysApi.inputMethod,
     overlay: imeOverlay.el,
     isNormal: () => state.getState() === "normal",
-    getFocus: () => viewData.getWaylandFocus(),
-    sendKey: (handle, code, type) => server.server.notify("input.key", handle, code, type),
-    sendText: (handle, text, preedit) => server.server.notify("input.text", handle, text, preedit),
-    queryTextInput: (handle) => server.server.request("textInput.get", handle),
+    getFocus: () => viewData.getImeFocus(),
+    sendKey: (handle, code, type) => sendKeyToHandle(handle, code, type),
+    sendText: (handle, text, preedit) => sendTextToHandle(handle, text, preedit),
+    queryTextInput: (handle) => queryTextInputOf(handle),
     windowFrame: (handle) => {
+        const remote = remoteImeTargetOf(handle);
+        if (remote) return remote.frame();
         const info = server.server.windows.get(handle);
         if (!info) return undefined;
         const el = render.getXdgSurfaceEle(info.renderId);
@@ -10171,6 +10228,8 @@ function vkbDomEditable(): HTMLElement | undefined {
     const active = document.activeElement;
     if (!(active instanceof HTMLElement)) return undefined;
     if (active.closest("[data-virtual-keyboard]")) return undefined;
+    // 焦点在远端镜像窗口时，文本输入归源客户端，不能写进残留焦点的内部页面输入框
+    if (viewData.focusHandle !== undefined && remoteImeTargetOf(viewData.focusHandle)) return undefined;
     const editable =
         active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || active.isContentEditable;
     if (!editable) return undefined;
@@ -10234,7 +10293,7 @@ function vkbSendDomKey(target: HTMLElement, press: VkbKeyPress) {
 
 /** 把按键送给聚焦的 Wayland 客户端；输入法可用时先经过输入法 */
 function vkbSendImeKey(press: VkbKeyPress) {
-    const handle = viewData.getWaylandFocus();
+    const handle = viewData.getImeFocus();
     if (handle === undefined) return;
     const mods = {
         shiftKey: press.shift,
@@ -10252,14 +10311,7 @@ function vkbSendImeKey(press: VkbKeyPress) {
             ...extra,
         });
         const handled = type === "down" ? ime?.handleKeyDown(event) : ime?.handleKeyUp(event);
-        if (!handled) {
-            server.server.notify(
-                "input.key",
-                handle,
-                MInputMap.mapKeyCode(code),
-                type === "down" ? "pressed" : "released",
-            );
-        }
+        if (!handled) sendKeyToHandle(handle, MInputMap.mapKeyCode(code), type === "down" ? "pressed" : "released");
     };
     const modifiers: [string, string, KeyboardEventInit][] = [];
     if (press.ctrl) modifiers.push(["ControlLeft", "Control", { ctrlKey: true }]);
@@ -10282,7 +10334,7 @@ function vkbInsertText(text: string) {
         vkbInsertDomText(dom, text);
         return;
     }
-    const handle = viewData.getWaylandFocus();
+    const handle = viewData.getImeFocus();
     if (handle === undefined) return;
     void (async () => {
         try {
@@ -10292,14 +10344,14 @@ function vkbInsertText(text: string) {
         }
         let textInputEnabled = false;
         try {
-            const state = await server.server.request("textInput.get", handle);
+            const state = await queryTextInputOf(handle);
             textInputEnabled = state.enabled;
         } catch {
             textInputEnabled = false;
         }
-        if (viewData.getWaylandFocus() !== handle) return;
+        if (viewData.getImeFocus() !== handle) return;
         if (textInputEnabled) {
-            server.server.notify("input.text", handle, text, false);
+            sendTextToHandle(handle, text, false);
             return;
         }
         for (const press of asciiPresses(text)) vkbSendImeKey(press);
@@ -11876,10 +11928,39 @@ type RemoteMirror = {
     syncMaximized(): void;
     beginMove(): void;
     applyState(state: { maximized: boolean; fullscreen: boolean }): void;
+    /** 镜像内容区在视口里的位置和缩放；输入法候选窗跟着源窗口的光标走 */
+    imeFrame(): ImeWindowFrame | undefined;
 };
 
 const remoteMirrors = new Map<string, RemoteMirror>();
 const remoteMirrorByWindowId = new Map<MWinId, RemoteMirror>();
+/** 源窗口最近一次的光标；指针停在镜像内容上时覆盖桌面光标 */
+const remoteCursorStates = new Map<string, SharedWindowCursor>();
+
+/** 指针当前是否停在远端镜像内容上，是则用源窗口的光标替换桌面光标 */
+function syncRemoteCursor() {
+    const target = document.elementFromPoint(mousePos.x, mousePos.y);
+    const host = target instanceof Element ? target.closest<HTMLElement>("[data-remote-cursor]") : undefined;
+    const key = host?.dataset.remoteCursor;
+    const state = key === undefined ? undefined : remoteCursorStates.get(key);
+    cursor.setRemoteCursor(
+        state === undefined
+            ? undefined
+            : state.kind === "hidden"
+              ? { type: "hidden" }
+              : { type: "shape", shape: state.shape || "default" },
+    );
+}
+
+remoteImeTargetOf = (id) => {
+    const mirror = remoteMirrorByWindowId.get(id);
+    if (!mirror) return undefined;
+    return {
+        key: mirror.key,
+        frame: mirror.imeFrame,
+        focus: () => windowShare.input(mirror.key, { type: "focus" }),
+    };
+};
 
 /**
  * 镜像内容区尺寸（CSS px）→ 源窗口 surface 逻辑尺寸。
@@ -11929,6 +12010,7 @@ function pullRemoteWindow(key: string): void {
     let offFrame = () => {};
     let frameSize = { w: remote.window.width, h: remote.window.height };
     let canvas: HTMLCanvasElement | undefined;
+    let imeFrame: () => ImeWindowFrame | undefined = () => undefined;
     let contentRoot: ElType<HTMLDivElement> | undefined;
     let contentEl: ElType<HTMLElement> | undefined;
     let handle: InternalWindowHandle | undefined;
@@ -12085,6 +12167,8 @@ function pullRemoteWindow(key: string): void {
             display: "block",
             objectFit: "contain",
         });
+        // 指针在镜像内容上时，用源窗口转发过来的光标
+        canvasEl.el.dataset.remoteCursor = key;
         canvasEl.addInto(body);
         canvas = canvasEl.el;
         const hint = txt("正在拉取窗口…")
@@ -12127,6 +12211,9 @@ function pullRemoteWindow(key: string): void {
             lastPoint = point;
             canvas?.setPointerCapture(e.pointerId);
             viewData.focusWin(id);
+            // 点了窗口：源端的文本焦点和光标都可能变了，下一次按键重新查询
+            ime?.pointerDown();
+            windowShare.invalidateTextInput(key);
             windowShare.input(key, { type: "pointer", phase: "down", ...point, button: e.button });
             e.preventDefault();
         });
@@ -12172,6 +12259,30 @@ function pullRemoteWindow(key: string): void {
             if (frame.key === key) showFrame(frame);
         });
 
+        imeFrame = (): ImeWindowFrame | undefined => {
+            const el = canvas;
+            if (!el) return undefined;
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) return undefined;
+            // canvas 用 object-fit: contain 居中显示，取实际画面区域；帧像素和源窗口逻辑尺寸
+            // 可能不同（自适应降分辨率），所以按宽高比换算回源窗口逻辑坐标。
+            const fw = Math.max(1, frameSize.w);
+            const fh = Math.max(1, frameSize.h);
+            const display = Math.min(rect.width / fw, rect.height / fh);
+            const shownW = fw * display;
+            const shownH = fh * display;
+            const logicalW = Math.max(1, remote.window.width);
+            return {
+                left: rect.left + (rect.width - shownW) / 2,
+                top: rect.top + (rect.height - shownH) / 2,
+                width: shownW,
+                height: shownH,
+                scale: shownW / logicalW,
+                offsetX: 0,
+                offsetY: 0,
+            };
+        };
+
         const icon = view()
             .style({ width: "18px", height: "18px", flexShrink: "0", display: "flex", alignItems: "center" })
             .add(getIconXEl("connect", { size: 18, width: 20, height: 20 }));
@@ -12205,6 +12316,8 @@ function pullRemoteWindow(key: string): void {
             if (syncTimer !== undefined) clearTimeout(syncTimer);
             resizeObserver?.disconnect();
             offFrame();
+            remoteCursorStates.delete(key);
+            syncRemoteCursor();
             if (mirror?.fullscreen) {
                 mirror.fullscreen = false;
                 syncFullscreenChrome(false);
@@ -12271,6 +12384,7 @@ function pullRemoteWindow(key: string): void {
             const next: MirrorMode = state.fullscreen ? "fullscreen" : state.maximized ? "maximized" : "normal";
             setMode(next, { animate: state.fullscreen || state.maximized });
         },
+        imeFrame: () => imeFrame(),
         beginMove: () => {
             // 客户端自绘标题栏的拖动通过 window.startMove 转发过来；本地移动镜像窗口
             if (mirror.maximized || mirror.fullscreen) setMode("normal", { animate: false });
@@ -12304,6 +12418,8 @@ function pullRemoteWindow(key: string): void {
     };
     remoteMirrors.set(key, mirror);
     remoteMirrorByWindowId.set(id, mirror);
+    // 打开镜像时窗口已经拿到焦点，但那时它还没登记成输入法目标；补一次焦点
+    if (viewData.focusHandle === id) viewData.focusWin(id);
     // 拖缩放热区时退出最大化，和普通窗口拖边缘恢复的行为一致
     mirror.el.el.addEventListener(
         "pointerdown",
@@ -12555,6 +12671,10 @@ windowShare.onRemoteMove((key) => {
 });
 windowShare.onRemoteState((key, state) => {
     remoteMirrors.get(key)?.applyState(state);
+});
+windowShare.onCursor((key, remoteCursor) => {
+    remoteCursorStates.set(key, remoteCursor);
+    syncRemoteCursor();
 });
 
 windowShare.onChange(() => {
@@ -16274,11 +16394,14 @@ body.on("keydown", (e) => {
         viewData.focusHandle === undefined ? undefined : remoteMirrorByWindowId.get(viewData.focusHandle)?.key;
     if (remoteKey) {
         e.preventDefault();
-        windowShare.input(remoteKey, {
-            type: "key",
-            code: MInputMap.mapKeyCode(e.code),
-            state: "pressed",
-        });
+        // 远端镜像窗口也走输入法：源客户端支持 text-input 时按键先交给 fcitx5
+        if (!ime?.handleKeyDown(e)) {
+            windowShare.input(remoteKey, {
+                type: "key",
+                code: MInputMap.mapKeyCode(e.code),
+                state: "pressed",
+            });
+        }
         return;
     }
     if (isInternalWindow(viewData.focusHandle)) return;
@@ -16319,11 +16442,13 @@ body.on("keyup", (e) => {
         viewData.focusHandle === undefined ? undefined : remoteMirrorByWindowId.get(viewData.focusHandle)?.key;
     if (remoteKey) {
         e.preventDefault();
-        windowShare.input(remoteKey, {
-            type: "key",
-            code: MInputMap.mapKeyCode(e.code),
-            state: "released",
-        });
+        if (!ime?.handleKeyUp(e)) {
+            windowShare.input(remoteKey, {
+                type: "key",
+                code: MInputMap.mapKeyCode(e.code),
+                state: "released",
+            });
+        }
         return;
     }
     if (isInternalWindow(viewData.focusHandle)) return;
