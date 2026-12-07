@@ -11,6 +11,7 @@
         "build:packages": "pnpm -r --filter \"./packages/*\" run build",
         "build:desktop": "cd desktop/official && npm run build",
         "build:test-apps": "cargo build --manifest-path test/simple_app/Cargo.toml",
+        "build:compute-app": "cargo build --manifest-path test/compute_app/Cargo.toml",
         "build:myde-wrap": "bash script/myde_wrap/build.sh",
         "input:access": "bash script/input_access.sh",
         "build:remote-connect": "cd src/remote_connect && pnpm build",

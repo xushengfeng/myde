@@ -80,7 +80,8 @@ export class AppClient {
     private readonly helloWaiters = new Map<string, HelloWaiter>();
     private readonly helloRequests = new Set<string>();
     private readonly cleanups: Array<() => void> = [];
-    private readonly capabilities: AppCapabilities;
+    private capabilities: AppCapabilities;
+    private refs = 1;
     private disposed = false;
 
     constructor(
@@ -261,8 +262,32 @@ export class AppClient {
         };
     }
 
+    /** 共享 AppClient 的引用计数；最后一个持有者 dispose 时才真正清理。 */
+    retain(): void {
+        if (this.disposed) throw new AppProtocolError("DISPOSED", "app client disposed");
+        this.refs++;
+    }
+
+    isDisposed(): boolean {
+        return this.disposed;
+    }
+
+    /** 合并连接建立后新增的能力；已连接的 peer 会重新交换 hello。 */
+    mergeCapabilities(capabilities?: AppCapabilities): void {
+        if (!capabilities) return;
+        this.capabilities = {
+            ...this.capabilities,
+            ...capabilities,
+            videoCodecs: capabilities.videoCodecs ?? this.capabilities.videoCodecs,
+            compute: capabilities.compute ?? this.capabilities.compute,
+        };
+        for (const targetId of this.peers.keys()) this.refreshHello(targetId);
+    }
+
     dispose(): void {
         if (this.disposed) return;
+        this.refs--;
+        if (this.refs > 0) return;
         this.disposed = true;
         for (const cleanup of this.cleanups.splice(0)) cleanup();
         for (const pending of this.pending.values()) {
@@ -281,6 +306,17 @@ export class AppClient {
         this.file.dispose();
         this.video.dispose();
         this.streams.dispose();
+    }
+
+    private refreshHello(targetId: string): void {
+        void this.requestWire(targetId, "app", APP_PROTOCOL_VERSION, "hello", {
+            versions: PROTOCOL_VERSIONS,
+            capabilities: this.capabilities,
+        })
+            .then((response) => {
+                if (response.ok) this.storePeer(targetId, response.data as AppHello);
+            })
+            .catch(() => {});
     }
 
     private assertProtocol(targetId: string, protocol: AppProtocolName): void {
@@ -305,6 +341,7 @@ export class AppClient {
             clipboard: Number(hello.versions.clipboard),
             msg: Number(hello.versions.msg),
             window: Number(hello.versions.window),
+            compute: Number(hello.versions.compute),
         };
         const existed = this.peers.has(targetId);
         this.peers.set(targetId, { versions, capabilities: hello.capabilities });
@@ -410,7 +447,7 @@ export class AppClient {
         }
 
         if (json.stream) {
-            if (protocol === "file" || protocol === "video" || protocol === "clipboard") {
+            if (protocol === "file" || protocol === "video" || protocol === "clipboard" || protocol === "compute") {
                 this.streams.handle(protocol as StreamProtocol, json.stream as StreamFrame, bins, meta);
             }
             return;

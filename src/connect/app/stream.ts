@@ -7,7 +7,7 @@
 
 import type { AppMeta } from "./protocol";
 
-export type StreamProtocol = "file" | "video" | "clipboard";
+export type StreamProtocol = "file" | "video" | "clipboard" | "compute";
 
 export type StreamFrame =
     | { op: "open"; id: string; kind: string; meta?: unknown; window?: number }

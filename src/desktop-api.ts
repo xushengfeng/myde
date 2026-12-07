@@ -18,6 +18,7 @@ import type { tray } from "./sys_api/appIndicator";
 import { getDesktopEntries, getDesktopEntry, getDesktopIcon, refreshDesktopEntries } from "./sys_api/application";
 import type { blue } from "./sys_api/blue";
 import type { brightness } from "./sys_api/brightness";
+import type { compute as computeService } from "./sys_api/compute/compute";
 import type { display } from "./sys_api/display";
 import { getEnv } from "./sys_api/env";
 import type { fingerprint } from "./sys_api/fingerprint";
@@ -91,6 +92,7 @@ export const _myde = {
             setAffinity,
             getCpuTopology,
         },
+        compute: undefined as unknown as computeService,
     },
     MInputMap: {
         mapKeyCode,
@@ -131,6 +133,21 @@ export type {
 } from "./sys_api/app_control";
 export type { DesktopIconConfig } from "./sys_api/application";
 export type { BrightnessDisplay, BrightnessEvents, BrightnessKind } from "./sys_api/brightness";
+export type {
+    ComputeBackend,
+    ComputeDevice,
+    ComputeInfo,
+    ComputeLimits,
+    ComputePermission,
+    JobInfo,
+    JobOptions,
+    JobState,
+    PermissionRecord,
+    ResourceInfo,
+    ResourceKind,
+    ResourceState,
+    TransferInfo,
+} from "./sys_api/compute/types";
 export type {
     FingerprintDeviceEvents,
     FingerprintEnrollStatus,

@@ -344,4 +344,15 @@ describe("connect app multi-hop", () => {
         const result = await appA.request("C", "reg", "echo", { hello: "multi-hop" });
         expect(result).toEqual({ ok: true, data: { hello: "multi-hop" } });
     });
+
+    it("同一个 Connect 共享 AppClient，并按引用计数释放", async () => {
+        const { a } = await createConnectPair();
+        const one = createAppClient(a);
+        const two = createAppClient(a);
+        expect(two).toBe(one);
+        one.dispose();
+        expect(one.isDisposed()).toBe(false);
+        two.dispose();
+        expect(one.isDisposed()).toBe(true);
+    });
 });

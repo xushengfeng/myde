@@ -32,6 +32,8 @@
 
 `screencast.ts` 是按帧抓取桌面并创建 PipeWire 节点的 API：`start(sources)` 返回带 `streams`/`stop()` 的会话。`monitor`/`region` 走主进程 `webContents.capturePage()`（BGRA），`window` 走 `server.windows.preview()` 的窗口 canvas（RGBA）。`myde-screencast` 是 Rust neon 模块，链接系统 libpipewire，每个流导出 `Video/Source` 节点。
 
+`compute/` 是算力共享服务：桌面在应用总线上注册 `org.myde.Compute`，应用通过 D-Bus 创建会话、代码/输入/输出资源并提交任务。v1 只执行 Wasm 和 WebGPU 纯计算，资源按调用者设置的 TTL 回收；本地执行器在 `src/renderer/compute/` 的 Worker 里，超时终止 Worker，按代码 hash 复用编译结果；远程通过 Connect 的 `compute` 协议在已配对设备上执行，provider 缓存代码后只传新输入。测试应用见 `test/compute_app`。详见 `compute/design.md`。
+
 ## 测试
 
 `src/sys_api/test` 下分两类：

@@ -18,6 +18,7 @@ export const PROTOCOL_VERSIONS = {
     clipboard: 1,
     msg: 1,
     window: 2,
+    compute: 1,
 } as const;
 
 export type AppProtocolName = keyof typeof PROTOCOL_VERSIONS;
@@ -39,9 +40,27 @@ export interface VideoCodecCapability {
     bitstream?: "annexb" | "avc" | "hevc";
 }
 
+export interface ComputeCapabilityDevice {
+    id: string;
+    kind: "cpu" | "gpu";
+    name: string;
+    backends: string[];
+    memoryBytes?: number;
+    maxJobBytes?: number;
+}
+
+/** 算力共享的静态能力；动态队列和缓存通过 offer/stats 交换。 */
+export interface ComputeCapability {
+    devices: ComputeCapabilityDevice[];
+    maxJobBytes: number;
+    acceptsRemote: boolean;
+    cachedCode?: string[];
+}
+
 /** 连接建立时交换的静态能力；不包含每次订阅的具体参数。 */
 export interface AppCapabilities {
     videoCodecs?: VideoCodecCapability[];
+    compute?: ComputeCapability;
 }
 
 export interface AppHello {
@@ -117,7 +136,8 @@ export function isProtocolName(value: unknown): value is AppProtocolName {
         value === "video" ||
         value === "clipboard" ||
         value === "msg" ||
-        value === "window"
+        value === "window" ||
+        value === "compute"
     );
 }
 

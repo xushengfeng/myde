@@ -771,6 +771,54 @@ await im.toggle();
 
 `getCpuTopology()` 返回 CPU 型号、P/E/LPE 核集合和物理核信息。优先读 Intel 混合架构的 `/sys/devices/cpu_core/cpus`、`cpu_atom/cpus`、`cpu_lowpower/cpus`；没有时依次用 `acpi_cppc`、`cpu_capacity`、`cpufreq/cpuinfo_max_freq` 分组回退，无法区分时归到 `unknown`（`hybrid: false`）。`performance` / `efficiency` / `lowPowerEfficiency` / `unknown` 只包含在线逻辑 CPU，可直接传给 `setAffinity()`；`cores` 按物理核合并 SMT 兄弟线程，包含 `capacity`、`maxFreq`（MHz）和 `online`
 
+### compute
+
+`myde.MSysApi.compute` 是算力共享服务，D-Bus 总线名 `org.myde.Compute`，对象 `/org/myde/Compute`。应用直接调用 D-Bus；桌面侧对象用于设置、状态面板和后续授权弹窗。
+
+v1 只提供 Wasm 和 WebGPU 的计算能力，定位是“提交代码 + 输入，等待输出”的边缘计算：
+
+- Wasm 模块必须导出 `memory` 和入口函数（默认 `run`，无参数，返回 i32，0 表示成功）；输入输出按 `wasmOffset` 读写导出的内存。唯一允许的导入是 `env.abort`，没有 WASI、文件、网络、时钟、随机数、线程。
+- WebGPU 只支持 WGSL compute pipeline；输入是 storage/uniform buffer，输出是 storage buffer + readback，不支持 canvas、render pipeline 或外部纹理。
+- 不提供流式输入输出、执行进度或回调；任务状态只有排队、运行、成功、失败、取消、过期。
+
+应用侧流程：
+
+```text
+Manager.CreateSession({ backends: ["wasm"] | ["webgpu"] | ["wasm","webgpu"] })
+  -> session
+
+session.CreateResource({ kind: "wasm"|"wgsl"|"buffer", ttlMs, size?, name? }, data?)
+  -> resource
+  # D-Bus 方法没有可选参数：没有内联数据时传空 ay，用 size + Append/Finish 写入
+
+session.Submit({
+  kind: "wasm" | "webgpu",
+  code: resource,
+  inputs: [{ resource, name, wasmOffset? / binding? / access? }],
+  outputs: [{ name, byteLength, wasmOffset? / binding?, ttlMs }],
+  options: { deadlineMs, queueTimeoutMs, device?, entrypoint?, workgroups? }
+}) -> job
+
+job.GetOutputs() -> [resource]
+resource.Read(offset, length) -> ay
+resource.Release(false)
+```
+
+- `ttlMs` 必填，最大 7 天；资源只存在内存里，不保证跨桌面重启持久化。被任务引用时暂停计时。
+- 同一个代码资源在 TTL 内可以反复 `Submit`；本地 Worker 和远程 provider 按代码 hash 复用编译结果（Wasm Module / WebGPU pipeline），后续任务只上传新的输入。provider 的代码缓存是内存态、最多 8 条，重启后需要重新上传。
+- `Release` 在仍有任务引用时返回 `Busy`；`force = true` 会先取消引用它的任务。
+- 传输进度和取消在 Resource 上：`GetInfo().transfer`、`CancelTransfer()`。
+- `Resource.Ping()` 判断存活；对象被移除后调用会返回 `NotFound`，不抛错的检查用 `Session.ResourceAlive(path)`。
+- 本地单次二进制上限默认 4 MiB（单个资源、任务输入合计、任务输出合计），`Read` 单次 1 MiB；超限返回 `LimitExceeded`。远程走 Connect 的二进制流，不引入 fd。
+- 会话绑定调用者的 D-Bus 唯一名；应用断开总线后，会话、任务、资源自动清理。
+- `ListDevices` 和 `GetJobs` 返回 `as`，每个元素是 JSON；这是为了避开 `myde-dbus` 当前对 `aa{sv}` 返回值的编码问题。设备字段和任务字段与设计文档一致。
+
+权限按应用记录 `wasm` / `webgpu`，默认都允许；`CreateSession` 的 `backends` 为空会直接拒绝，求交为空返回 `Unauthorized`。后续会增加类似 xdg 的“勾选 wasm / webgpu，至少选一个”授权弹窗。
+
+远程 provider 默认接受，可通过 `MYDE_COMPUTE_PROVIDE=never` 关闭；按 peer 的 ask/auto/never 和授权弹窗后续接入。远程 WebGPU 的 GPU hang 风险无法完全消除。
+
+设置 `MYDE_COMPUTE=0` 可以关闭桌面上的算力服务。执行器在 `src/renderer/compute/`，服务与状态机在 `src/sys_api/compute/`，完整接口见 [`src/sys_api/compute/design.md`](../src/sys_api/compute/design.md)。本地/远程测试应用在 [`test/compute_app`](../test/compute_app/readme.md)，会打印本机和 peer 的耗时统计。
+
 ## MUtils
 
 ### renderToolsHtmlEl

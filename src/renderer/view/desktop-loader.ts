@@ -12,6 +12,7 @@ import { setting } from "../../setting/setting";
 import { tray } from "../../sys_api/appIndicator";
 import { blue } from "../../sys_api/blue";
 import { brightness } from "../../sys_api/brightness";
+import { compute } from "../../sys_api/compute/compute";
 import { display } from "../../sys_api/display";
 import { getEnv } from "../../sys_api/env";
 import { fingerprint } from "../../sys_api/fingerprint";
@@ -32,6 +33,9 @@ import { sessionRemote } from "../../sys_api/session_remote";
 import { temperature } from "../../sys_api/temperature";
 import { volumeControl } from "../../sys_api/volume";
 import { xdgDesktopPortal } from "../../sys_api/xdg_desktop_portal/xdg_desktop_portal";
+import { LocalWorkerExecutor } from "../compute/executor";
+import { HybridExecutor } from "../compute/hybrid";
+import { RemoteCompute } from "../compute/remote";
 
 const {
     default: { loginService },
@@ -151,6 +155,28 @@ async function loadDesktop(p: string) {
         void ipcRenderer.invoke("portal:backend-ready");
     } catch (e) {
         console.warn("[portal] 初始化失败:", e);
+    }
+    // 算力共享：D-Bus 控制面 + 本地 Worker 执行器；失败不阻断桌面加载
+    if (getEnv().MYDE_COMPUTE !== "0") {
+        try {
+            const local = new LocalWorkerExecutor();
+            let executor: import("../../sys_api/compute/types").ComputeExecutor = local;
+            try {
+                const remote = new RemoteCompute({
+                    connect: myde.MConnect(),
+                    local,
+                    provide: getEnv().MYDE_COMPUTE_PROVIDE !== "never",
+                });
+                executor = new HybridExecutor(local, remote);
+            } catch (e) {
+                console.warn("[compute] 远程能力初始化失败，仅本地:", e);
+            }
+            const computeService = new compute(await newDBusIO(), { executor });
+            await computeService.init();
+            myde.MSysApi.compute = computeService;
+        } catch (e) {
+            console.warn("[compute] 初始化失败:", e);
+        }
     }
     // 统一输入事件 → 模拟 DOM 事件（无外部依赖，始终可用）
     myde.MSysApi.inputSim = new inputSim();
