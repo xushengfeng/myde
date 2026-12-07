@@ -68,10 +68,14 @@ function queryKey(prefix: string, q: VideoCodecQuery): string {
     ].join(":");
 }
 
-/** H.264/HEVC 使用 Annex B，关键帧自带 SPS/PPS/VPS，不需要额外 extradata。 */
-export function encoderCodecExtras(codec: string): Record<string, unknown> {
-    if (codec.startsWith("avc1") || codec.startsWith("avc3")) return { avc: { format: "annexb" } };
-    if (codec.startsWith("hvc1") || codec.startsWith("hev1")) return { hevc: { format: "annexb" } };
+/** H.264/HEVC 默认用 Annex B；如果硬件只支持 AVC/HEVC 格式，则返回空附加项，由帧携带 description。 */
+export function encoderCodecExtras(codec: string, bitstream?: "annexb" | "avc" | "hevc"): Record<string, unknown> {
+    if (codec.startsWith("avc1") || codec.startsWith("avc3")) {
+        return bitstream === "avc" ? {} : { avc: { format: "annexb" } };
+    }
+    if (codec.startsWith("hvc1") || codec.startsWith("hev1")) {
+        return bitstream === "hevc" ? {} : { hevc: { format: "annexb" } };
+    }
     return {};
 }
 
@@ -87,25 +91,39 @@ async function probeEncoder(candidate: Candidate, q: VideoCodecQuery): Promise<V
         height: Math.max(1, Math.round(q.height)),
         bitrate: Math.max(1, q.bitrate ?? 2_000_000),
         framerate: Math.max(1, q.framerate ?? 30),
-        latencyMode: "realtime" as const,
-        ...encoderCodecExtras(candidate.codec),
     };
-    try {
-        const hardware = await VideoEncoder.isConfigSupported({
-            ...base,
-            hardwareAcceleration: "prefer-hardware",
-        });
-        if (isHardware(hardware)) return { codec: candidate.codec, hardware: true };
-        const software = await VideoEncoder.isConfigSupported({
-            ...base,
-            hardwareAcceleration: "no-preference",
-        });
-        // AV1/HEVC 软件编码对实时画面太慢，只在硬件可用时使用；VP8/VP9/H.264 保留软件回退
-        if (isHardware(software) && candidate.family !== "av1" && candidate.family !== "hevc") {
-            return { codec: candidate.codec, hardware: false };
+    const formats: Array<"annexb" | "avc" | "hevc"> =
+        candidate.family === "avc" ? ["annexb", "avc"] : candidate.family === "hevc" ? ["annexb", "hevc"] : [];
+    const supported = async (config: Record<string, unknown>): Promise<boolean> => {
+        try {
+            return isHardware(await VideoEncoder.isConfigSupported(config as unknown as VideoEncoderConfig));
+        } catch {
+            return false;
         }
-    } catch {
-        // 无效 codec 字符串或平台不支持
+    };
+    // 有些硬件编码器只接受默认 quality，不接受 realtime；两种都探测，选中后按实际支持的配置初始化
+    for (const latencyMode of ["realtime", "quality"] as const) {
+        for (const bitstream of formats.length > 0 ? formats : [undefined]) {
+            const hardware = await supported({
+                ...base,
+                hardwareAcceleration: "prefer-hardware",
+                ...(latencyMode === "realtime" ? { latencyMode } : {}),
+                ...(bitstream ? encoderCodecExtras(candidate.codec, bitstream) : {}),
+            });
+            if (hardware) return { codec: candidate.codec, hardware: true, latencyMode, bitstream };
+        }
+    }
+    if (candidate.family === "av1" || candidate.family === "hevc") return undefined;
+    for (const latencyMode of ["realtime", "quality"] as const) {
+        for (const bitstream of formats.length > 0 ? formats : [undefined]) {
+            const software = await supported({
+                ...base,
+                hardwareAcceleration: "no-preference",
+                ...(latencyMode === "realtime" ? { latencyMode } : {}),
+                ...(bitstream ? encoderCodecExtras(candidate.codec, bitstream) : {}),
+            });
+            if (software) return { codec: candidate.codec, hardware: false, latencyMode, bitstream };
+        }
     }
     return undefined;
 }

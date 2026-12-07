@@ -5613,6 +5613,8 @@ function formatMaskPerf(perf?: SourceWindowMaskPerformance): string {
     const parts: string[] = [];
     if (perf.mode) parts.push(perf.mode === "p2p" ? "P2P" : perf.mode === "relay" ? "TURN" : "未知链路");
     if (perf.rtt !== undefined) parts.push(`RTT ${perf.rtt.toFixed(1)} ms`);
+    if (perf.fps !== undefined) parts.push(`实际 ${perf.fps.toFixed(1)} fps`);
+    if (perf.bitrate !== undefined) parts.push(`${(perf.bitrate / 1_000_000).toFixed(2)} Mbps`);
     if (perf.encodeMs !== undefined) parts.push(`编码 ${perf.encodeMs.toFixed(1)} ms`);
     if (perf.decodeMs !== undefined) parts.push(`解码 ${perf.decodeMs.toFixed(1)} ms`);
     if (perf.decodeQueue !== undefined) parts.push(`队列 ${perf.decodeQueue}`);

@@ -59,6 +59,8 @@ export interface EncodedFrame {
     temporalLayer?: number;
     captureTs?: number;
     encodeMs?: number;
+    /** H.264/HEVC 的 decoder config description（base64）；Annex B 不需要 */
+    description?: string;
 }
 
 export interface VideoFrameMeta {
@@ -76,6 +78,7 @@ export interface VideoFrameMeta {
     temporalLayer?: number;
     captureTs?: number;
     encodeMs?: number;
+    description?: string;
 }
 
 export interface VideoFeedback {
@@ -273,6 +276,7 @@ export class VideoProtocol {
                 temporalLayer: meta.temporalLayer,
                 captureTs: meta.captureTs,
                 encodeMs: meta.encodeMs,
+                description: meta.description,
             });
         });
         incoming.onEnd(closeSink);
@@ -351,6 +355,7 @@ export class VideoProtocol {
                         temporalLayer: frame.temporalLayer,
                         captureTs: frame.captureTs,
                         encodeMs: frame.encodeMs,
+                        description: frame.description,
                     } satisfies VideoFrameMeta);
                 },
             });

@@ -155,6 +155,7 @@ describe("connect app", () => {
                             keyframe: i === 0,
                             codec: options.codec,
                             epoch: 1,
+                            description: i === 0 ? "AQID" : undefined,
                         });
                     }
                 })();
@@ -194,6 +195,7 @@ describe("connect app", () => {
         );
         await waitFor(() => frames.length === 3);
         expect(frames[0].keyframe).toBe(true);
+        expect(frames[0].description).toBe("AQID");
         expect(frames[2].pts).toBe(2000);
 
         subscription.requestKeyframe();

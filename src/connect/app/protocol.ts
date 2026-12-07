@@ -33,6 +33,10 @@ export interface VideoCodecCapability {
     hardware?: boolean;
     maxWidth?: number;
     maxHeight?: number;
+    /** 本机编码探测结果：配置该 codec 时使用的 latencyMode；解码列表不填 */
+    latencyMode?: "realtime" | "quality";
+    /** H.264/HEVC 输出格式；avc/hevc 需要随帧发送 decoder description */
+    bitstream?: "annexb" | "avc" | "hevc";
 }
 
 /** 连接建立时交换的静态能力；不包含每次订阅的具体参数。 */

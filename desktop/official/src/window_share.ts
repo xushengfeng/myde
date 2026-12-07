@@ -99,6 +99,10 @@ export interface SourceWindowMaskPerformance {
     rtt?: number;
     /** p2p / relay */
     mode?: "p2p" | "relay" | "unknown";
+    /** 源端实际发送帧率 */
+    fps?: number;
+    /** 源端实际发送码率，bps */
+    bitrate?: number;
     /** 源端编码耗时，毫秒 */
     encodeMs?: number;
     /** 接收端反馈：解码耗时，毫秒 */
@@ -195,6 +199,28 @@ function normalizeDisplay(display: RemoteDisplay): RemoteDisplay {
 
 function displayMode(display: { maximized: boolean; fullscreen: boolean }): WindowMode {
     return display.fullscreen ? "fullscreen" : display.maximized ? "maximized" : "normal";
+}
+
+function isDescriptionCodec(codec: string): boolean {
+    return codec.startsWith("avc1") || codec.startsWith("avc3") || codec.startsWith("hvc1") || codec.startsWith("hev1");
+}
+
+function bytesToBase64(data: Uint8Array): string {
+    let text = "";
+    for (let i = 0; i < data.length; i++) text += String.fromCharCode(data[i]);
+    return btoa(text);
+}
+
+function base64ToBytes(value: string): Uint8Array {
+    const text = atob(value);
+    const data = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i++) data[i] = text.charCodeAt(i);
+    return data;
+}
+
+function toUint8Array(value: AllowSharedBufferSource): Uint8Array {
+    if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    return new Uint8Array(value as unknown as ArrayBuffer);
 }
 
 function toImageData(frame: EncodedFrame, fallbackWidth: number, fallbackHeight: number): ImageData | undefined {
@@ -723,6 +749,17 @@ export class WindowShareHub {
         let codec = "raw";
         let hardware = false;
         let bitrate = Math.max(200_000, options.maxBitrate || 4_000_000);
+        /** 当前自适应目标；不超过协商的 maxFps/bitrate */
+        let targetFps = maxFps;
+        let targetBitrate = bitrate;
+        let appliedFps = 0;
+        let appliedBitrate = 0;
+        let encoderLatencyMode: "realtime" | "quality" = "realtime";
+        let encoderBitstream: "annexb" | "avc" | "hevc" | undefined;
+        let decoderDescription: string | undefined;
+        let videoInfo: SourceWindowMaskVideo | undefined;
+        let stableFeedback = 0;
+        let lastReduceAt = 0;
 
         const capture = () => {
             const preview = this.op.server.windows.preview(options.windowId, { contentOnly: true });
@@ -769,22 +806,25 @@ export class WindowShareHub {
                 const selected = selectVideoCodec(encoders, requested);
                 codec = selected?.codec ?? "raw";
                 hardware = selected?.hardware === true;
-                this.updateSourceStats(options.windowId, {
-                    video: {
-                        codec,
-                        width: size.width,
-                        height: size.height,
-                        fps: maxFps,
-                        bitrate: codec === "raw" ? 0 : bitrate,
-                        hardware,
-                    },
-                });
+                encoderLatencyMode = selected?.latencyMode ?? "realtime";
+                encoderBitstream = selected?.bitstream;
+                targetFps = maxFps;
+                targetBitrate = bitrate;
+                videoInfo = {
+                    codec,
+                    width: size.width,
+                    height: size.height,
+                    fps: targetFps,
+                    bitrate: codec === "raw" ? 0 : targetBitrate,
+                    hardware,
+                };
+                this.updateSourceStats(options.windowId, { video: videoInfo });
                 return {
                     codec,
                     width: size.width,
                     height: size.height,
-                    fps: maxFps,
-                    bitrate: codec === "raw" ? 0 : bitrate,
+                    fps: targetFps,
+                    bitrate: codec === "raw" ? 0 : targetBitrate,
                     hardware,
                     epoch,
                 };
@@ -801,13 +841,21 @@ export class WindowShareHub {
                 let encodeMs = 0;
                 let lastPerfAt = 0;
                 let lastConnStatsAt = 0;
+                let sentFrames = 0;
+                let sentBytes = 0;
+                let measuredAt = performance.now();
                 let chunks: { data: Uint8Array; keyframe: boolean; timestamp: number }[] = [];
 
                 const configureEncoder = (width: number, height: number) => {
                     encoder?.close();
                     chunks = [];
+                    decoderDescription = undefined;
                     encoder = new VideoEncoder({
-                        output: (chunk) => {
+                        output: (chunk, metadata) => {
+                            const description = metadata?.decoderConfig?.description;
+                            if (description && (encoderBitstream === "avc" || encoderBitstream === "hevc")) {
+                                decoderDescription = bytesToBase64(toUint8Array(description));
+                            }
                             const data = new Uint8Array(chunk.byteLength);
                             chunk.copyTo(data);
                             chunks.push({ data, keyframe: chunk.type === "key", timestamp: chunk.timestamp });
@@ -815,17 +863,19 @@ export class WindowShareHub {
                         error: (error) => console.warn("[window-share] encode failed", error),
                     });
                     encoder.configure({
-                        ...encoderCodecExtras(codec),
+                        ...encoderCodecExtras(codec, encoderBitstream),
                         codec,
                         width,
                         height,
-                        bitrate,
-                        framerate: maxFps,
-                        latencyMode: "realtime",
+                        bitrate: targetBitrate,
+                        framerate: targetFps,
+                        ...(encoderLatencyMode === "realtime" ? { latencyMode: "realtime" as const } : {}),
                         hardwareAcceleration: hardware ? "prefer-hardware" : "no-preference",
                     });
                     encodedWidth = width;
                     encodedHeight = height;
+                    appliedBitrate = targetBitrate;
+                    appliedFps = targetFps;
                     forceKeyframe = true;
                 };
 
@@ -849,7 +899,10 @@ export class WindowShareHub {
                             epoch,
                             width,
                             height,
+                            description: decoderDescription,
                         });
+                        sentFrames++;
+                        sentBytes += chunk.data.byteLength;
                     }
                     return flushMs;
                 };
@@ -881,6 +934,57 @@ export class WindowShareHub {
                                 })
                                 .catch(() => {});
                         }
+                        if (now - measuredAt >= 1000) {
+                            const seconds = (now - measuredAt) / 1000;
+                            const fps = sentFrames / seconds;
+                            const measuredBitrate = (sentBytes * 8) / seconds;
+                            sentFrames = 0;
+                            sentBytes = 0;
+                            measuredAt = now;
+                            this.updateSourceStats(windowId, {
+                                perf: { fps, bitrate: measuredBitrate },
+                            });
+                        }
+                        if (targetBitrate !== appliedBitrate || targetFps !== appliedFps) {
+                            let applied = false;
+                            if (encoder && encodedWidth > 1 && encodedHeight > 1) {
+                                try {
+                                    encoder.configure({
+                                        ...encoderCodecExtras(codec, encoderBitstream),
+                                        codec,
+                                        width: encodedWidth,
+                                        height: encodedHeight,
+                                        bitrate: targetBitrate,
+                                        framerate: targetFps,
+                                        ...(encoderLatencyMode === "realtime"
+                                            ? { latencyMode: "realtime" as const }
+                                            : {}),
+                                        hardwareAcceleration: hardware ? "prefer-hardware" : "no-preference",
+                                    });
+                                    chunks = [];
+                                    forceKeyframe = true;
+                                    applied = true;
+                                } catch (error) {
+                                    console.warn("[window-share] reconfigure failed", error);
+                                    targetBitrate = appliedBitrate;
+                                    targetFps = appliedFps;
+                                }
+                            } else {
+                                applied = true;
+                            }
+                            if (applied) {
+                                appliedBitrate = targetBitrate;
+                                appliedFps = targetFps;
+                                if (videoInfo) {
+                                    videoInfo = {
+                                        ...videoInfo,
+                                        fps: appliedFps,
+                                        bitrate: codec === "raw" ? 0 : appliedBitrate,
+                                    };
+                                    this.updateSourceStats(windowId, { video: videoInfo });
+                                }
+                            }
+                        }
                         if (paused) {
                             await sleep(50);
                             continue;
@@ -897,7 +1001,15 @@ export class WindowShareHub {
                                     resolve();
                                 });
                             });
-                            if (!sink.writable) continue;
+                            if (!sink.writable) {
+                                const now = performance.now();
+                                if (now - lastReduceAt > 1000) {
+                                    lastReduceAt = now;
+                                    targetBitrate = Math.max(100_000, Math.round(targetBitrate * 0.7));
+                                    targetFps = Math.max(1, targetFps - 2);
+                                }
+                                continue;
+                            }
                         }
                         const started = performance.now();
                         const captured = capture();
@@ -930,6 +1042,15 @@ export class WindowShareHub {
                                         this.updateSourceStats(windowId, { perf: { encodeMs } });
                                     }
                                 }
+                                const frameCost = performance.now() - started;
+                                if (
+                                    frameCost > (1000 / Math.max(1, targetFps)) * 1.8 &&
+                                    performance.now() - lastReduceAt > 1000
+                                ) {
+                                    lastReduceAt = performance.now();
+                                    targetBitrate = Math.max(100_000, Math.round(targetBitrate * 0.7));
+                                    targetFps = Math.max(1, targetFps - 2);
+                                }
                             } else {
                                 const ctx = captured.source.getContext("2d");
                                 const image = ctx?.getImageData(0, 0, captured.width, captured.height);
@@ -943,11 +1064,13 @@ export class WindowShareHub {
                                         width: captured.width,
                                         height: captured.height,
                                     });
+                                    sentFrames++;
+                                    sentBytes += image.data.byteLength;
                                 }
                             }
                         }
                         const elapsed = performance.now() - started;
-                        await sleep(Math.max(0, 1000 / maxFps - elapsed));
+                        await sleep(Math.max(0, 1000 / Math.max(1, targetFps) - elapsed));
                     }
                 };
                 void loop().catch((error: unknown) => {
@@ -960,15 +1083,24 @@ export class WindowShareHub {
                 };
             },
             setQuality(op: VideoQuality) {
-                if (op.maxFps !== undefined) maxFps = clamp(op.maxFps, 1, 60);
-                if (op.maxBitrate !== undefined) bitrate = Math.max(200_000, op.maxBitrate);
+                if (op.maxFps !== undefined) {
+                    maxFps = clamp(op.maxFps, 1, 60);
+                    targetFps = Math.min(targetFps, maxFps);
+                }
+                if (op.maxBitrate !== undefined) {
+                    bitrate = Math.max(200_000, op.maxBitrate);
+                    targetBitrate = Math.min(targetBitrate, bitrate);
+                }
                 if (op.scale !== undefined) {
                     const scale = clamp(op.scale, 0.1, 1);
                     maxWidth = Math.max(1, Math.round((info.rect.w || 1) * scale));
                     maxHeight = Math.max(1, Math.round((info.rect.h || 1) * scale));
                 }
                 paused = op.paused === true;
-                if (op.paused === false) epoch++;
+                if (op.paused === false) {
+                    forceKeyframe = true;
+                    epoch++;
+                }
             },
             pause() {
                 paused = true;
@@ -984,6 +1116,25 @@ export class WindowShareHub {
             },
             feedback: (data) => {
                 if (data?.needsKeyframe) forceKeyframe = true;
+                const queue = data?.decodeQueue ?? 0;
+                const decodeMs = data?.decodeMs ?? 0;
+                const stress = queue > 1 || decodeMs > 28 || data?.needsKeyframe === true;
+                if (stress) {
+                    stableFeedback = 0;
+                    const now = performance.now();
+                    if (now - lastReduceAt > 800) {
+                        lastReduceAt = now;
+                        targetBitrate = Math.max(100_000, Math.round(targetBitrate * 0.7));
+                        targetFps = Math.max(1, Math.min(maxFps, targetFps - 2));
+                    }
+                } else {
+                    stableFeedback++;
+                    if (stableFeedback >= 4) {
+                        stableFeedback = 0;
+                        targetBitrate = Math.min(bitrate, Math.round(targetBitrate * 1.15));
+                        targetFps = Math.min(maxFps, targetFps + 1);
+                    }
+                }
                 this.updateSourceStats(options.windowId, {
                     perf: {
                         decodeQueue: data?.decodeQueue,
@@ -1151,6 +1302,7 @@ export class WindowShareHub {
         let height = 1;
         let codec = "raw";
         let preferHardware = false;
+        let decoderDescription: string | undefined;
         let decoder: VideoDecoder | undefined;
         const decoderHardware = new Map(decoderCodecs.map((item) => [item.codec, item.hardware === true]));
         let decodeCanvas: OffscreenCanvas | undefined;
@@ -1288,6 +1440,7 @@ export class WindowShareHub {
                 codedHeight: height,
                 optimizeForLatency: true,
                 hardwareAcceleration: preferHardware ? "prefer-hardware" : "no-preference",
+                ...(decoderDescription ? { description: base64ToBytes(decoderDescription) } : {}),
             });
         };
 
@@ -1297,11 +1450,14 @@ export class WindowShareHub {
                 height = meta.height;
                 codec = meta.codec;
                 preferHardware = decoderHardware.get(codec) === true;
+                decoderDescription = undefined;
                 decoder?.close();
                 decoder = undefined;
                 pending = 0;
                 wakeWaiters();
                 if (codec === "raw") return;
+                // H.264/HEVC 可能用 AVC/HEVC 格式，description 随首帧到达；先不初始化，等 write
+                if (isDescriptionCodec(codec)) return;
                 openDecoder();
             },
             write: async (frame) => {
@@ -1319,6 +1475,12 @@ export class WindowShareHub {
                     height = frame.height;
                     openDecoder();
                 }
+                let descriptionChanged = false;
+                if (frame.description && frame.description !== decoderDescription) {
+                    decoderDescription = frame.description;
+                    descriptionChanged = true;
+                }
+                if (descriptionChanged) openDecoder();
                 if (!decoder) openDecoder();
                 if (!decoder) return;
                 pending++;
