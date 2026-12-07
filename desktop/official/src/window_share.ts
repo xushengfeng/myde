@@ -255,6 +255,8 @@ export class WindowShareHub {
         string,
         { video?: SourceWindowMaskVideo; perf: SourceWindowMaskPerformance; lastMaskAt: number }
     >();
+    /** 有新的合成帧、等待下一次编码的窗口 */
+    private readonly dirtyWindows = new Set<string>();
     private readonly cleanups: Array<() => void> = [];
     private pushTimer: ReturnType<typeof setTimeout> | undefined;
     private disposed = false;
@@ -369,8 +371,14 @@ export class WindowShareHub {
         );
         this.cleanups.push(
             server.on("window.closed", (handle: string) => {
+                this.dirtyWindows.delete(handle);
                 this.clearRemoteDisplay(handle);
                 this.schedulePush();
+            }),
+        );
+        this.cleanups.push(
+            server.on("window.frame", (handle: string) => {
+                this.dirtyWindows.add(handle);
             }),
         );
     }
@@ -989,6 +997,11 @@ export class WindowShareHub {
                             await sleep(50);
                             continue;
                         }
+                        if (!forceKeyframe && !this.dirtyWindows.has(windowId)) {
+                            // 窗口没有提交新帧时不编码，避免静态画面持续占 CPU/带宽
+                            await sleep(16);
+                            continue;
+                        }
                         if (!sink.writable) {
                             await new Promise<void>((resolve) => {
                                 const timer = setTimeout(() => {
@@ -1014,6 +1027,7 @@ export class WindowShareHub {
                         const started = performance.now();
                         const captured = capture();
                         if (captured) {
+                            this.dirtyWindows.delete(windowId);
                             if (codec !== "raw") {
                                 if (!encoder || captured.width !== encodedWidth || captured.height !== encodedHeight) {
                                     configureEncoder(captured.width, captured.height);

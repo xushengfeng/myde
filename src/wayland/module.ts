@@ -564,6 +564,8 @@ export interface WaylandClientEventMap {
     windowClosed: (xdgToplevelId: WaylandWinId) => void;
     windowStartMove: (xdgToplevelId: WaylandWinId) => void;
     windowResized: (xdgToplevelId: WaylandWinId, width: number, height: number) => void;
+    /** 顶层窗口（含其 popup/subsurface）合成了一帧新画面 */
+    windowFrame: (xdgToplevelId: WaylandWinId) => void;
     windowMaximized: (xdgToplevelId: WaylandWinId) => void;
     windowUnMaximized: (xdgToplevelId: WaylandWinId) => void;
     windowFullscreen: (xdgToplevelId: WaylandWinId) => void;

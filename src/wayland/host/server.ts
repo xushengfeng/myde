@@ -650,6 +650,10 @@ class WaylandServer {
         client.on("windowResized", (winId, width, height) => {
             this.emitChanged(clientId, winId, (info) => ({ ...info, rect: { ...info.rect, w: width, h: height } }));
         });
+        client.on("windowFrame", (winId) => {
+            const handle = this.handleOf(clientId, winId);
+            if (handle !== undefined) this.emitEvent("window.frame", handle);
+        });
         client.on("windowStartMove", (winId) => {
             const handle = this.handleOf(clientId, winId);
             if (handle !== undefined) this.emitEvent("window.startMove", handle);

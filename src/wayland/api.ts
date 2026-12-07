@@ -327,6 +327,11 @@ export type ServerEvents = {
     "window.created": [info: WindowInfo];
     /** rect / states / title / appid / decorated / parent / modal 任一变化；payload 自包含，无需反查 */
     "window.changed": [info: WindowInfo];
+    /**
+     * 客户端提交并合成了该顶层窗口的一帧（含主 surface/subsurface/popup）。
+     * 静态窗口不会持续触发，适合按需编码/转发。
+     */
+    "window.frame": [handle: WinHandle];
     /** 窗口关闭，**含客户端断开时由 server 统一补发的关闭** */
     "window.closed": [handle: WinHandle];
     /** 客户端请求移动窗口（xdg_toplevel.move） */

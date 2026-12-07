@@ -926,6 +926,7 @@ interface WindowInfo {
 ```typescript
 server.on("window.created", (info: WindowInfo) => {});
 server.on("window.changed", (info) => {}); // rect/states/title/appid/decorated 任一变化，payload 自包含
+server.on("window.frame", (handle) => {}); // 窗口（含 popup/subsurface）合成了新像素
 server.on("window.closed", (handle) => {});
 server.on("window.startMove", (handle) => {});
 server.on("cursor.changed", (clientId, state: CursorState) => {});
@@ -935,6 +936,7 @@ server.on("client.closed", (clientId) => {});
 ```
 
 `window.changed` 是**合并事件**：客户端请求 resize / maximize、改标题、设 `app_id` 都从它下来。
+`window.frame` 不合并：静态窗口不会持续触发，只在真正合成新像素时发一次，可用于按需推流/编码。
 桌面拿 `info.states` / `info.rect` 与自己已应用的状态做差分即可，参考：
 
 ```typescript

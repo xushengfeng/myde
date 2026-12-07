@@ -142,6 +142,22 @@ function surfaceInToplevel(ctx: ModuleCtx, surface: SurfaceId, winId: WaylandWin
     return ctx.domain.xdgSurface.getXdgSurfaceByToplevel(winId) === root;
 }
 
+/** 该 surface 所属的顶层窗口；popup/subsurface 会沿 root 找到 toplevel。 */
+function toplevelOfSurface(ctx: ModuleCtx, surface: SurfaceId): WaylandWinId | undefined {
+    let rootSurface = surface;
+    for (;;) {
+        const parent = ctx.core.subsurface.getParent(rootSurface);
+        if (parent === undefined) break;
+        rootSurface = parent;
+    }
+    const xdgSurfaceId = ctx.domain.xdgSurface.getXdgSurfaceByWlSurface(rootSurface);
+    if (xdgSurfaceId === undefined) return undefined;
+    const rootId = ctx.domain.xdgSurface.rootXdgSurface(xdgSurfaceId);
+    const role = ctx.domain.xdgSurface.getXdgSurface(rootId).xdg_role;
+    if (role === undefined) return undefined;
+    return ctx.objects.get(role).protocol.name === "xdg_toplevel" ? (role as WaylandWinId) : undefined;
+}
+
 /**
  * 把窗口的帧率上限同步到它自己的 xdg surface（主 surface + 全部 popup）。
  * wl_subsurface 没有 xdg_surface，由 core 在回 frame callback 时沿父链继承。
@@ -1173,6 +1189,12 @@ export const xdgShellModule = defineModule({
          */
         onCommitSettled: (surfaceId, ctx) => {
             ctx.domain.xdgSurface.syncGeometryFromCommit(surfaceId, ctx);
+        },
+        /** 真正合成了新像素才通知桌面；静态窗口不会持续产生 window.frame */
+        onFrame: (surfaceId, _canvas, _pending, ctx) => {
+            const winId = toplevelOfSurface(ctx, surfaceId);
+            if (winId !== undefined) ctx.client.emit("windowFrame", winId);
+            return undefined;
         },
     },
     requests: {

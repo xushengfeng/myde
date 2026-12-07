@@ -9,6 +9,8 @@ type WinSummary = {
     titles: string[];
     /** windowResized 事件收到的 (width, height) */
     resized: { width: number; height: number }[];
+    /** window.frame 事件次数 */
+    frames: number;
     maximized: number;
     closed: number;
     clientClosed: number;
@@ -43,6 +45,7 @@ if (typeof document !== "undefined") {
                 created: 0,
                 titles: [],
                 resized: [],
+                frames: 0,
                 maximized: 0,
                 closed: 0,
                 clientClosed: 0,
@@ -122,6 +125,9 @@ if (typeof document !== "undefined") {
                     if (info.states.maximized) s.maximized++;
                 }
             });
+            server.on("window.frame", () => {
+                s.frames++;
+            });
             server.on("window.closed", () => {
                 s.closed++;
                 clearTimeout(watchdog);
@@ -156,8 +162,7 @@ if (typeof document !== "undefined") {
             w.preview?.greenPixels ?? 0,
             `preview=${JSON.stringify(w.preview)} stop=${w.stopReason}`,
         ).toBeGreaterThan(0);
-
-        // 桌面 resize 生效：客户端回传了新的窗口几何
+        expect(w.frames, `stop=${w.stopReason} 未收到 window.frame`).toBeGreaterThan(0);
         expect(w.resized, `stop=${w.stopReason} resized 为空，titles=${JSON.stringify(w.titles)}`).not.toHaveLength(0);
 
         // 关闭走完 windowClosed
