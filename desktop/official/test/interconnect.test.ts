@@ -49,7 +49,7 @@ async function createPair(
         actions: actionsB,
     });
     await sleep(100);
-    return { rawA, rawB, userA, userB, hubA, hubB, bridgeA, bridgeB };
+    return { rawA, rawB, userA, userB, hubA, hubB, bridgeA, bridgeB, connectA: a, connectB: b };
 }
 
 const notification = {
@@ -273,6 +273,31 @@ describe("interconnect bridge", () => {
         });
 
         rawA.setData("power.devices", [] as never);
+        await waitFor(() => {
+            const ids = userB.peek("power.devices") as string[] | undefined;
+            return !(ids?.includes(remoteKey) ?? false) && !userB.has(remoteKey);
+        });
+    });
+
+    it("断开设备后清空该设备同步来的远端条目", async () => {
+        const { rawA, userB, connectB } = await createPair();
+        const path = "/org/freedesktop/UPower/devices/battery_BAT0";
+        const localKey = `power.devices.${path}`;
+        const remoteKey = `power.devices.remote:A/${encodeURIComponent(path)}`;
+
+        rawA.setData(localKey as "power.devices[]", {
+            name: "BAT0",
+            percentage: 80,
+            status: "Discharging" as const,
+            type: "Battery",
+            path,
+            primary: true,
+            deviceId: "A",
+        });
+        rawA.setData("power.devices", [localKey] as never);
+        await waitFor(() => userB.peek("power.devices")?.includes(remoteKey) ?? false);
+
+        await connectB.disconnect("A");
         await waitFor(() => {
             const ids = userB.peek("power.devices") as string[] | undefined;
             return !(ids?.includes(remoteKey) ?? false) && !userB.has(remoteKey);

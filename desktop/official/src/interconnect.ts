@@ -302,6 +302,7 @@ export class InterconnectBridge {
             op.connect.on("disconnected", (targetId) => {
                 this.synced.delete(targetId);
                 this.syncing.delete(targetId);
+                this.clearRemoteDevice(targetId);
             }),
         );
 
@@ -320,6 +321,7 @@ export class InterconnectBridge {
 
     dispose(): void {
         if (this.disposed) return;
+        this.clearRemote();
         this.disposed = true;
         for (const cleanup of this.cleanups.splice(0)) cleanup();
         for (const timer of this.updateTimers.values()) clearTimeout(timer);
@@ -611,6 +613,12 @@ export class InterconnectBridge {
     }
 
     private applyRemoteRemove(adapter: CollectionAdapter, id: string): void {
+        this.removeRemoteEntry(adapter, id);
+        this.refreshUserList(adapter);
+    }
+
+    /** 删除一个远端条目的 user 镜像和伴随键，不刷新列表 */
+    private removeRemoteEntry(adapter: CollectionAdapter, id: string): void {
         if (adapter.key === "clipboard.list") {
             const localId = this.remoteClipboardLocal.get(id);
             if (localId) {
@@ -621,7 +629,31 @@ export class InterconnectBridge {
         this.remote.get(adapter.key)?.delete(id);
         this.deleteUser(adapter.itemKey(id));
         this.deleteUserCompanions(adapter, id);
-        this.refreshUserList(adapter);
+    }
+
+    /** 断开一台设备后清掉它留在 user 里的所有远端条目（电源、媒体、通知等） */
+    private clearRemoteDevice(deviceId: string): void {
+        for (const adapter of SHARED_LISTS.map((key) => ADAPTERS[key])) {
+            const remote = this.remote.get(adapter.key);
+            if (!remote) continue;
+            let changed = false;
+            for (const id of [...remote.keys()]) {
+                if (parseRemoteId(id)?.deviceId !== deviceId) continue;
+                this.removeRemoteEntry(adapter, id);
+                changed = true;
+            }
+            if (changed) this.refreshUserList(adapter);
+        }
+    }
+
+    /** 关闭互联或销毁桥时清掉所有远端条目 */
+    private clearRemote(): void {
+        for (const adapter of SHARED_LISTS.map((key) => ADAPTERS[key])) {
+            const remote = this.remote.get(adapter.key);
+            if (!remote || remote.size === 0) continue;
+            for (const id of [...remote.keys()]) this.removeRemoteEntry(adapter, id);
+            this.refreshUserList(adapter);
+        }
     }
 
     private async applyLocalRemove(list: SharedListKey, uid: string): Promise<void> {
