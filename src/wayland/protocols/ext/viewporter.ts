@@ -1,4 +1,4 @@
-import { defineModule } from "../../module";
+import { defineModule, type ModuleCtx, type SurfaceId, type WaylandObjectId2 } from "../../module";
 
 /**
  * viewporter
@@ -12,11 +12,47 @@ declare module "../../module" {
             surface: SurfaceId;
         };
     }
+    interface WaylandDomainRegistry {
+        viewporter: {
+            /** surface → 该 surface 的 viewport 对象 */
+            bySurface: Map<SurfaceId, WaylandObjectId2<"wp_viewport">>;
+            /** viewport → surface；surface 销毁后 viewport 仍可 destroy，需要反查 */
+            byObject: Map<WaylandObjectId2<"wp_viewport">, SurfaceId>;
+        };
+    }
+}
+
+function forgetSurface(ctx: ModuleCtx, surfaceId: SurfaceId): void {
+    const domain = ctx.domain.viewporter;
+    const viewportId = domain.bySurface.get(surfaceId);
+    if (viewportId === undefined) return;
+    domain.bySurface.delete(surfaceId);
+    domain.byObject.delete(viewportId);
+}
+
+/**
+ * 取 viewport 关联的 surface。
+ *
+ * 协议允许 surface 先销毁、之后才 destroy viewport；此时 viewport 已无关联
+ * surface（其余请求要报 no_surface）。不能直接按 id 查对象表：id 可能已经
+ * 被客户端复用给别的对象。
+ */
+function associatedSurface(ctx: ModuleCtx, viewportId: WaylandObjectId2<"wp_viewport">) {
+    const surfaceId = ctx.domain.viewporter.byObject.get(viewportId);
+    if (surfaceId === undefined) return undefined;
+    return ctx.objects.getOption(surfaceId);
 }
 
 export const viewporterModule = defineModule({
     name: "viewporter",
+    domain: {
+        viewporter: () => ({ bySurface: new Map(), byObject: new Map() }),
+    },
     hooks: {
+        /** surface 销毁后 viewport 不再有状态可改；对象本身留给客户端 destroy。 */
+        onDestroy: (surfaceId, ctx) => {
+            forgetSurface(ctx, surfaceId);
+        },
         /**
          * 由 wl_surface.commit 触发（像素已合成、渲染之前）。
          *
@@ -72,21 +108,23 @@ export const viewporterModule = defineModule({
                 console.error(`Surface ${surfaceId} not found for get_viewport`);
                 return;
             }
-            if (surface.data.current.viewport) {
-                if (surface.data.current.viewport.source || surface.data.current.viewport.destination) {
-                    ctx.postError("wp_viewporter", x.id, "viewport_exists", "Surface already has a viewport");
-                    return;
-                }
+            const domain = ctx.domain.viewporter;
+            if (domain.bySurface.has(surfaceId)) {
+                ctx.postError("wp_viewporter", x.id, "viewport_exists", "Surface already has a viewport");
+                return;
             }
             // viewport 是连接在 surface 上的持续状态（双缓冲由 set_* 的 pending 副本完成）
             surface.data.current.viewport = {};
-            const viewport = ctx.objects.get(viewportId);
-            viewport.data = { surface: surfaceId };
+            ctx.objects.get(viewportId).data = { surface: surfaceId };
+            domain.bySurface.set(surfaceId, viewportId);
+            domain.byObject.set(viewportId, surfaceId);
         },
         "wp_viewport.set_source": (x, ctx) => {
-            const viewport = ctx.objects.get(x.id);
-            const surfaceId = viewport.data.surface;
-            const surface = ctx.objects.get(surfaceId);
+            const surface = associatedSurface(ctx, x.id);
+            if (!surface) {
+                ctx.postError("wp_viewport", x.id, "no_surface", "The associated wl_surface was destroyed");
+                return;
+            }
             // 双缓冲：pending 是提交前的累积状态；同步子 surface 还没生效的提交在 cache 里，
             // 新的 set_source/set_destination 要接着缓存里最后一次 viewport 改，不能退回 current。
             const cachedViewport = [...(surface.data.cache ?? [])]
@@ -115,9 +153,11 @@ export const viewporterModule = defineModule({
             };
         },
         "wp_viewport.set_destination": (x, ctx) => {
-            const viewport = ctx.objects.get(x.id);
-            const surfaceId = viewport.data.surface;
-            const surface = ctx.objects.get(surfaceId);
+            const surface = associatedSurface(ctx, x.id);
+            if (!surface) {
+                ctx.postError("wp_viewport", x.id, "no_surface", "The associated wl_surface was destroyed");
+                return;
+            }
             const cachedViewport = [...(surface.data.cache ?? [])]
                 .reverse()
                 .find((state) => Object.hasOwn(state, "viewport"))?.viewport;
@@ -141,14 +181,17 @@ export const viewporterModule = defineModule({
             };
         },
         "wp_viewport.destroy": (x, ctx) => {
-            const viewport = ctx.objects.get(x.id);
-            const surfaceId = viewport.data.surface;
-            const surface = ctx.objects.get(surfaceId);
-            if (surface) {
-                delete surface.data.pending.viewport;
-                delete surface.data.current.viewport;
-                for (const state of surface.data.cache ?? []) delete state.viewport;
-            }
+            const domain = ctx.domain.viewporter;
+            const surfaceId = domain.byObject.get(x.id);
+            domain.byObject.delete(x.id);
+            if (surfaceId === undefined) return;
+            if (domain.bySurface.get(surfaceId) === x.id) domain.bySurface.delete(surfaceId);
+            // 协议允许 surface 先销毁、之后再 destroy viewport；此时只需要清掉关联记录。
+            const surface = ctx.objects.getOption(surfaceId);
+            if (!surface) return;
+            delete surface.data.pending.viewport;
+            delete surface.data.current.viewport;
+            for (const state of surface.data.cache ?? []) delete state.viewport;
         },
     },
 });
