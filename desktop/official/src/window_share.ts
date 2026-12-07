@@ -158,7 +158,7 @@ const HIGH_QUALITY: VideoOptions = {
     // 接收方把窗口当作新显示器，预览按接近 1:1 的物理像素传；上限只兜住超大窗口
     maxWidth: 4096,
     maxHeight: 2304,
-    keyframeIntervalMs: 1500,
+    keyframeIntervalMs: 6000,
     // 4 MiB 的默认窗口在 8 Mbps 下会积压约 4 秒画面；视频只保留约半秒的发送窗口，
     // 解码跟不上时尽早让源端等待，而不是把延迟堆在接收端。
     window: 500_000,
@@ -860,16 +860,20 @@ export class WindowShareHub {
                 stopped = false;
                 forceKeyframe = true;
                 const windowId = options.windowId;
-                const keyframeInterval = Math.max(500, options.keyframeIntervalMs ?? 2000) * 1000;
+                const keyframeIntervalMs = Math.max(500, options.keyframeIntervalMs ?? 4000);
+                /** 按已编码帧数而不是墙钟时间决定关键帧：窗口偶尔更新一次时不会每次都是关键帧 */
+                const keyframeEveryFrames = Math.max(8, Math.round(keyframeIntervalMs / (1000 / Math.max(1, maxFps))));
                 let encoder: VideoEncoder | undefined;
                 let encodedWidth = 0;
                 let encodedHeight = 0;
-                let lastKeyframe = -Infinity;
+                let framesSinceKeyframe = 0;
                 let lastPerfAt = 0;
                 let lastConnStatsAt = 0;
                 let sentFrames = 0;
                 let sentBytes = 0;
                 let measuredAt = performance.now();
+                /** 上一次重配编码器的时间；WebCodecs 改码率/帧率会顺带产生关键帧，不能每次反馈都配 */
+                let lastReconfigureAt = 0;
                 /** 编码器输出按顺序异步写流，编码线程不必等网络确认 */
                 let writeChain: Promise<void> = Promise.resolve();
                 let pendingWrites = 0;
@@ -994,30 +998,40 @@ export class WindowShareHub {
                             });
                         }
                         if (targetBitrate !== appliedBitrate || targetFps !== appliedFps) {
+                            // WebCodecs 在 configure() 后会自己产生一个关键帧；把小的码率/帧率调整攒起来，
+                            // 至少 2 秒一次、变化达到 20%/2fps 才真正重配，避免自适应本身制造关键帧尖峰
+                            const meaningful =
+                                !encoder ||
+                                Math.abs(targetBitrate - appliedBitrate) >= Math.max(100_000, appliedBitrate * 0.2) ||
+                                Math.abs(targetFps - appliedFps) >= 2;
+                            const due = !encoder || now - lastReconfigureAt >= 2000;
                             let applied = false;
-                            if (encoder && encodedWidth > 1 && encodedHeight > 1) {
-                                try {
-                                    encoder.configure({
-                                        ...encoderCodecExtras(codec, encoderBitstream),
-                                        codec,
-                                        width: encodedWidth,
-                                        height: encodedHeight,
-                                        bitrate: targetBitrate,
-                                        framerate: targetFps,
-                                        ...(encoderLatencyMode === "realtime"
-                                            ? { latencyMode: "realtime" as const }
-                                            : {}),
-                                        hardwareAcceleration: hardware ? "prefer-hardware" : "no-preference",
-                                    });
-                                    forceKeyframe = true;
+                            if (meaningful && due) {
+                                if (encoder && encodedWidth > 1 && encodedHeight > 1) {
+                                    try {
+                                        encoder.configure({
+                                            ...encoderCodecExtras(codec, encoderBitstream),
+                                            codec,
+                                            width: encodedWidth,
+                                            height: encodedHeight,
+                                            bitrate: targetBitrate,
+                                            framerate: targetFps,
+                                            ...(encoderLatencyMode === "realtime"
+                                                ? { latencyMode: "realtime" as const }
+                                                : {}),
+                                            hardwareAcceleration: hardware ? "prefer-hardware" : "no-preference",
+                                        });
+                                        lastReconfigureAt = now;
+                                        forceKeyframe = true;
+                                        applied = true;
+                                    } catch (error) {
+                                        console.warn("[window-share] reconfigure failed", error);
+                                        targetBitrate = appliedBitrate;
+                                        targetFps = appliedFps;
+                                    }
+                                } else {
                                     applied = true;
-                                } catch (error) {
-                                    console.warn("[window-share] reconfigure failed", error);
-                                    targetBitrate = appliedBitrate;
-                                    targetFps = appliedFps;
                                 }
-                            } else {
-                                applied = true;
                             }
                             if (applied) {
                                 appliedBitrate = targetBitrate;
@@ -1089,12 +1103,10 @@ export class WindowShareHub {
                                 }
                                 const timestamp = Math.round(started * 1000);
                                 const videoFrame = new VideoFrame(captured.source, { timestamp });
-                                const keyFrame =
-                                    forceKeyframe ||
-                                    timestamp - lastKeyframe >= keyframeInterval ||
-                                    lastKeyframe === -Infinity;
+                                const keyFrame = forceKeyframe || framesSinceKeyframe >= keyframeEveryFrames;
                                 forceKeyframe = false;
-                                if (keyFrame) lastKeyframe = timestamp;
+                                if (keyFrame) framesSinceKeyframe = 0;
+                                else framesSinceKeyframe++;
                                 submittedAt.set(timestamp, {
                                     at: performance.now(),
                                     width: captured.width,
