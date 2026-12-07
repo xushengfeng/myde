@@ -49,10 +49,10 @@ const decoderCache = new Map<string, Promise<VideoCodecCapability[]>>();
 
 const FAMILY_BY_CODEC = new Map(CANDIDATES.map((candidate) => [candidate.codec, candidate.family]));
 
-/** 没有硬件编码时优先用实时性更好的 VP8/VP9，而不是 OpenH264 软件编码。 */
+/** 没有硬件编码时优先用单位像素更省的 VP9，其次 VP8；H.264 软件编码在大分辨率下更慢。 */
 const SOFTWARE_ENCODER_RANK: Record<CodecFamily, number> = {
-    vp8: 0,
-    vp9: 1,
+    vp9: 0,
+    vp8: 1,
     avc: 2,
     av1: 3,
     hevc: 4,
@@ -195,7 +195,7 @@ async function rank(
     return task;
 }
 
-/** 本机可编码的 codec：硬件优先；纯软件时优先实时性更好的 VP8/VP9。 */
+/** 本机可编码的 codec：硬件优先；纯软件时优先单位像素更省的 VP9/VP8。 */
 export function encoderCodecsFor(q: VideoCodecQuery): Promise<VideoCodecCapability[]> {
     return rank(encoderCache, queryKey("enc", q), "encoder", (candidate) => probeEncoder(candidate, q));
 }

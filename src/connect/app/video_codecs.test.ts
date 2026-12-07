@@ -86,7 +86,7 @@ describe("video codec negotiation", () => {
         expect(encoders.map((entry) => entry.codec)).toEqual(["vp8"]);
     });
 
-    it("没有硬件时软件编码优先 VP8/VP9，而不是 OpenH264", async () => {
+    it("没有硬件时软件编码优先 VP9/VP8，而不是 OpenH264", async () => {
         vi.stubGlobal("VideoEncoder", {
             isConfigSupported: async (config: { codec: string; hardwareAcceleration?: string }) => ({
                 supported:
@@ -96,11 +96,11 @@ describe("video codec negotiation", () => {
         });
 
         const encoders = await encoderCodecsFor({ width: 1280, height: 720 });
-        expect(encoders[0].codec).toBe("vp8");
-        const vp9 = encoders.findIndex((entry) => entry.codec.startsWith("vp09"));
+        expect(encoders[0].codec.startsWith("vp09")).toBe(true);
+        const vp8 = encoders.findIndex((entry) => entry.codec === "vp8");
         const avc = encoders.findIndex((entry) => entry.codec.startsWith("avc1"));
-        expect(vp9).toBeGreaterThanOrEqual(0);
-        expect(avc).toBeGreaterThan(vp9);
+        expect(vp8).toBeGreaterThanOrEqual(0);
+        expect(avc).toBeGreaterThan(vp8);
     });
 
     it("探测解码能力时同样按硬件优先排序", async () => {

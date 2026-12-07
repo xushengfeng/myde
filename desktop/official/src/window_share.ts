@@ -749,6 +749,13 @@ export class WindowShareHub {
         let maxFps = clamp(options.maxFps || 15, 1, 60);
         let maxWidth = options.maxWidth ?? 1280;
         let maxHeight = options.maxHeight ?? 960;
+        /**
+         * 软件编码时按压力缩小的分辨率系数。
+         * 接收方按 1:1 物理像素拉流，2880×1800 这类窗口软件编码跟不上，
+         * 先降分辨率比直接降帧率更有效（像素数按平方下降）。
+         */
+        let resolutionScale = 1;
+        let lastScaleAt = 0;
         let paused = false;
         let epoch = 1;
         let stopped = false;
@@ -768,11 +775,18 @@ export class WindowShareHub {
         let videoInfo: SourceWindowMaskVideo | undefined;
         let stableFeedback = 0;
         let lastReduceAt = 0;
+        /** 提交编码到拿到码流的耗时（EMA），自适应和 mask 共用 */
+        let encodeMs = 0;
 
         const capture = () => {
             const preview = this.op.server.windows.preview(options.windowId, { contentOnly: true });
             if (!preview || preview.width <= 1 || preview.height <= 1) return undefined;
-            const size = fitSize(preview.width, preview.height, maxWidth, maxHeight);
+            const size = fitSize(
+                preview.width,
+                preview.height,
+                Math.max(1, Math.round(maxWidth * resolutionScale)),
+                Math.max(1, Math.round(maxHeight * resolutionScale)),
+            );
             let source: OffscreenCanvas = preview;
             if (size.width !== preview.width || size.height !== preview.height) {
                 const canvas = new OffscreenCanvas(size.width, size.height);
@@ -791,10 +805,15 @@ export class WindowShareHub {
                 const preview = this.op.server.windows.preview(options.windowId, { contentOnly: true });
                 const width = preview && preview.width > 1 ? preview.width : info.rect.w;
                 const height = preview && preview.height > 1 ? preview.height : info.rect.h;
-                const size = fitSize(width, height, op.maxWidth ?? 1280, op.maxHeight ?? 960);
-                maxFps = clamp(op.maxFps || 15, 1, 60);
                 maxWidth = op.maxWidth ?? 1280;
                 maxHeight = op.maxHeight ?? 960;
+                const size = fitSize(
+                    width,
+                    height,
+                    Math.max(1, Math.round(maxWidth * resolutionScale)),
+                    Math.max(1, Math.round(maxHeight * resolutionScale)),
+                );
+                maxFps = clamp(op.maxFps || 15, 1, 60);
                 bitrate = Math.max(200_000, op.maxBitrate || 4_000_000);
                 // 两端各自探测：接收方把可解码列表放在 op.codecs，源端探测可编码列表后求交。
                 const encoders = await encoderCodecsFor({
@@ -846,17 +865,53 @@ export class WindowShareHub {
                 let encodedWidth = 0;
                 let encodedHeight = 0;
                 let lastKeyframe = -Infinity;
-                let encodeMs = 0;
                 let lastPerfAt = 0;
                 let lastConnStatsAt = 0;
                 let sentFrames = 0;
                 let sentBytes = 0;
                 let measuredAt = performance.now();
-                let chunks: { data: Uint8Array; keyframe: boolean; timestamp: number }[] = [];
+                /** 编码器输出按顺序异步写流，编码线程不必等网络确认 */
+                let writeChain: Promise<void> = Promise.resolve();
+                let pendingWrites = 0;
+                /** 提交编码到拿到输出码流的时间，用来显示真实编码耗时 */
+                const submittedAt = new Map<number, { at: number; width: number; height: number }>();
+
+                const queueChunk = (chunk: {
+                    data: Uint8Array;
+                    keyframe: boolean;
+                    timestamp: number;
+                    description: string | undefined;
+                    width: number;
+                    height: number;
+                }) => {
+                    pendingWrites++;
+                    writeChain = writeChain
+                        .then(async () => {
+                            if (stopped) return;
+                            await sink.write({
+                                data: chunk.data,
+                                pts: chunk.timestamp,
+                                keyframe: chunk.keyframe,
+                                codec,
+                                epoch,
+                                width: chunk.width,
+                                height: chunk.height,
+                                description: chunk.description,
+                            });
+                            sentFrames++;
+                            sentBytes += chunk.data.byteLength;
+                        })
+                        .catch(() => {
+                            // 对端可能已经断开，后续由流的 closed 状态收尾
+                        })
+                        .finally(() => {
+                            pendingWrites--;
+                        });
+                };
 
                 const configureEncoder = (width: number, height: number) => {
                     encoder?.close();
-                    chunks = [];
+                    submittedAt.clear();
                     decoderDescription = undefined;
                     encoder = new VideoEncoder({
                         output: (chunk, metadata) => {
@@ -866,7 +921,20 @@ export class WindowShareHub {
                             }
                             const data = new Uint8Array(chunk.byteLength);
                             chunk.copyTo(data);
-                            chunks.push({ data, keyframe: chunk.type === "key", timestamp: chunk.timestamp });
+                            const submitted = submittedAt.get(chunk.timestamp);
+                            if (submitted) submittedAt.delete(chunk.timestamp);
+                            queueChunk({
+                                data,
+                                keyframe: chunk.type === "key",
+                                timestamp: chunk.timestamp,
+                                description: decoderDescription,
+                                width: submitted?.width ?? encodedWidth,
+                                height: submitted?.height ?? encodedHeight,
+                            });
+                            if (submitted) {
+                                const latency = performance.now() - submitted.at;
+                                encodeMs = encodeMs > 0 ? encodeMs * 0.8 + latency * 0.2 : latency;
+                            }
                         },
                         error: (error) => console.warn("[window-share] encode failed", error),
                     });
@@ -885,34 +953,6 @@ export class WindowShareHub {
                     appliedBitrate = targetBitrate;
                     appliedFps = targetFps;
                     forceKeyframe = true;
-                };
-
-                const writeEncoded = async (width: number, height: number): Promise<number | undefined> => {
-                    if (!encoder || stopped) return undefined;
-                    const flushStarted = performance.now();
-                    try {
-                        await encoder.flush();
-                    } catch {
-                        return undefined;
-                    }
-                    const flushMs = performance.now() - flushStarted;
-                    const pending = chunks;
-                    chunks = [];
-                    for (const chunk of pending) {
-                        await sink.write({
-                            data: chunk.data,
-                            pts: chunk.timestamp,
-                            keyframe: chunk.keyframe,
-                            codec,
-                            epoch,
-                            width,
-                            height,
-                            description: decoderDescription,
-                        });
-                        sentFrames++;
-                        sentBytes += chunk.data.byteLength;
-                    }
-                    return flushMs;
                 };
 
                 const loop = async () => {
@@ -969,7 +1009,6 @@ export class WindowShareHub {
                                             : {}),
                                         hardwareAcceleration: hardware ? "prefer-hardware" : "no-preference",
                                     });
-                                    chunks = [];
                                     forceKeyframe = true;
                                     applied = true;
                                 } catch (error) {
@@ -993,8 +1032,17 @@ export class WindowShareHub {
                                 }
                             }
                         }
+                        if (encodeMs > 0 && now - lastPerfAt > 500) {
+                            lastPerfAt = now;
+                            this.updateSourceStats(windowId, { perf: { encodeMs } });
+                        }
                         if (paused) {
                             await sleep(50);
+                            continue;
+                        }
+                        if (pendingWrites > 2) {
+                            // 发送端积压：先让写链排空，避免编码器继续堆积
+                            await sleep(16);
                             continue;
                         }
                         if (!forceKeyframe && !this.dirtyWindows.has(windowId)) {
@@ -1028,6 +1076,13 @@ export class WindowShareHub {
                         const captured = capture();
                         if (captured) {
                             this.dirtyWindows.delete(windowId);
+                            if (
+                                videoInfo &&
+                                (videoInfo.width !== captured.width || videoInfo.height !== captured.height)
+                            ) {
+                                videoInfo = { ...videoInfo, width: captured.width, height: captured.height };
+                                this.updateSourceStats(windowId, { video: videoInfo });
+                            }
                             if (codec !== "raw") {
                                 if (!encoder || captured.width !== encodedWidth || captured.height !== encodedHeight) {
                                     configureEncoder(captured.width, captured.height);
@@ -1040,30 +1095,37 @@ export class WindowShareHub {
                                     lastKeyframe === -Infinity;
                                 forceKeyframe = false;
                                 if (keyFrame) lastKeyframe = timestamp;
+                                submittedAt.set(timestamp, {
+                                    at: performance.now(),
+                                    width: captured.width,
+                                    height: captured.height,
+                                });
                                 try {
                                     encoder?.encode(videoFrame, { keyFrame });
+                                    // 软件编码器按帧 flush：强制它立刻吐出当前帧，避免 lookahead 把画面延迟到下一帧。
+                                    // 硬件编码不 flush，等 GPU 完成回调即可。
+                                    if (!hardware) await encoder?.flush();
                                 } catch (error) {
+                                    submittedAt.delete(timestamp);
                                     console.warn("[window-share] encode enqueue failed", error);
                                 } finally {
                                     videoFrame.close();
                                 }
-                                const flushMs = await writeEncoded(captured.width, captured.height);
-                                if (flushMs !== undefined) {
-                                    encodeMs = encodeMs > 0 ? encodeMs * 0.8 + flushMs * 0.2 : flushMs;
-                                    const now = performance.now();
-                                    if (now - lastPerfAt > 500) {
-                                        lastPerfAt = now;
-                                        this.updateSourceStats(windowId, { perf: { encodeMs } });
-                                    }
-                                }
-                                const frameCost = performance.now() - started;
+                                // 编码耗时接近目标帧间隔时降档：软件编码先降分辨率（按像素平方更省），
+                                // 硬件编码或分辨率已到下限时再降码率/帧率；恢复由接收方反馈驱动
                                 if (
-                                    frameCost > (1000 / Math.max(1, targetFps)) * 1.8 &&
+                                    encodeMs > (1000 / Math.max(1, targetFps)) * 0.8 &&
                                     performance.now() - lastReduceAt > 1000
                                 ) {
                                     lastReduceAt = performance.now();
-                                    targetBitrate = Math.max(100_000, Math.round(targetBitrate * 0.7));
-                                    targetFps = Math.max(1, targetFps - 2);
+                                    if (!hardware && resolutionScale > 0.35) {
+                                        resolutionScale = Math.max(0.35, resolutionScale * 0.85);
+                                        lastScaleAt = performance.now();
+                                        forceKeyframe = true;
+                                    } else {
+                                        targetBitrate = Math.max(100_000, Math.round(targetBitrate * 0.7));
+                                        targetFps = Math.max(1, targetFps - 2);
+                                    }
                                 }
                             } else {
                                 const ctx = captured.source.getContext("2d");
@@ -1138,13 +1200,32 @@ export class WindowShareHub {
                     const now = performance.now();
                     if (now - lastReduceAt > 800) {
                         lastReduceAt = now;
-                        targetBitrate = Math.max(100_000, Math.round(targetBitrate * 0.7));
-                        targetFps = Math.max(1, Math.min(maxFps, targetFps - 2));
+                        if (!hardware && resolutionScale > 0.35) {
+                            resolutionScale = Math.max(0.35, resolutionScale * 0.85);
+                            lastScaleAt = now;
+                            forceKeyframe = true;
+                        } else {
+                            targetBitrate = Math.max(100_000, Math.round(targetBitrate * 0.7));
+                            targetFps = Math.max(1, Math.min(maxFps, targetFps - 2));
+                        }
                     }
                 } else {
                     stableFeedback++;
                     if (stableFeedback >= 4) {
                         stableFeedback = 0;
+                        const now = performance.now();
+                        // 编码还有余量时逐步恢复分辨率，恢复前至少稳定 3 秒，避免来回抖动
+                        if (
+                            !hardware &&
+                            resolutionScale < 1 &&
+                            now - lastScaleAt > 3000 &&
+                            encodeMs > 0 &&
+                            encodeMs < (1000 / Math.max(1, targetFps)) * 0.35
+                        ) {
+                            resolutionScale = Math.min(1, resolutionScale / 0.85);
+                            lastScaleAt = now;
+                            forceKeyframe = true;
+                        }
                         targetBitrate = Math.min(bitrate, Math.round(targetBitrate * 1.15));
                         targetFps = Math.min(maxFps, targetFps + 1);
                     }
