@@ -85,12 +85,40 @@ export interface RemoteDisplay {
 }
 
 /** 源端被远端显示器占用的窗口；桌面据此把本地内容替换成 mask */
+export interface SourceWindowMaskVideo {
+    codec: string;
+    width: number;
+    height: number;
+    fps: number;
+    bitrate: number;
+    hardware: boolean;
+}
+
+export interface SourceWindowMaskPerformance {
+    /** 本地 WebRTC 候选对 RTT，毫秒 */
+    rtt?: number;
+    /** p2p / relay */
+    mode?: "p2p" | "relay" | "unknown";
+    /** 源端编码耗时，毫秒 */
+    encodeMs?: number;
+    /** 接收端反馈：解码耗时，毫秒 */
+    decodeMs?: number;
+    /** 接收端反馈：解码队列深度 */
+    decodeQueue?: number;
+    /** 接收端反馈：已解码帧数 */
+    decoded?: number;
+}
+
 export interface SourceWindowMask {
     windowId: string;
     deviceName: string;
     title: string;
     /** false 表示窗口已经取回/关闭，mask 应移除 */
     active: boolean;
+    /** 本次视频订阅的编码配置 */
+    video?: SourceWindowMaskVideo;
+    /** 连接和编解码性能；随反馈更新 */
+    perf?: SourceWindowMaskPerformance;
 }
 
 type WindowListMessage = { windows: SharedWindowInfo[] };
@@ -196,6 +224,11 @@ export class WindowShareHub {
     private readonly pulled = new Set<string>();
     /** 源端被远端占用的窗口 → 接收方要求的显示参数和原始状态 */
     private readonly remoteDisplays = new Map<string, RemoteDisplayEntry>();
+    /** 源端窗口的视频订阅配置和接收方反馈，用于 mask 上的性能展示 */
+    private readonly sourceStats = new Map<
+        string,
+        { video?: SourceWindowMaskVideo; perf: SourceWindowMaskPerformance; lastMaskAt: number }
+    >();
     private readonly cleanups: Array<() => void> = [];
     private pushTimer: ReturnType<typeof setTimeout> | undefined;
     private disposed = false;
@@ -459,6 +492,7 @@ export class WindowShareHub {
         this.takebackListeners.clear();
         this.remoteMoveListeners.clear();
         this.remoteStateListeners.clear();
+        this.sourceStats.clear();
         this.pulled.clear();
     }
 
@@ -566,6 +600,7 @@ export class WindowShareHub {
         const entry = this.remoteDisplays.get(windowId);
         if (!entry) return;
         this.remoteDisplays.delete(windowId);
+        this.sourceStats.delete(windowId);
         const info = this.op.server.windows.get(windowId);
         this.emitMaskFor(windowId, entry.deviceId, info?.title || "", false);
         if (!info) return;
@@ -587,6 +622,7 @@ export class WindowShareHub {
         const entry = this.remoteDisplays.get(windowId);
         if (!entry) return;
         this.remoteDisplays.delete(windowId);
+        this.sourceStats.delete(windowId);
         this.emitMaskFor(windowId, entry.deviceId, "", false);
     }
 
@@ -622,16 +658,48 @@ export class WindowShareHub {
     }
 
     private emitMaskFor(windowId: string, deviceId: string, title: string, active: boolean): void {
-        this.emitMask({
+        const stats = this.sourceStats.get(windowId);
+        const state: SourceWindowMask = {
             windowId,
             deviceName: this.deviceName(deviceId),
             title,
             active,
-        });
+        };
+        if (stats?.video) state.video = stats.video;
+        if (stats && Object.keys(stats.perf).length > 0) state.perf = stats.perf;
+        this.emitMask(state);
     }
 
     private emitMask(state: SourceWindowMask): void {
         for (const handler of this.maskListeners) handler(state);
+    }
+
+    /** 更新源端 mask 上的视频配置/性能，并通知桌面；mask 不存在时只记录。 */
+    private updateSourceStats(
+        windowId: string,
+        patch: { video?: SourceWindowMaskVideo; perf?: SourceWindowMaskPerformance },
+    ): void {
+        let stats = this.sourceStats.get(windowId);
+        if (!stats) {
+            stats = { perf: {}, lastMaskAt: Number.NEGATIVE_INFINITY };
+            this.sourceStats.set(windowId, stats);
+        }
+        if (patch.video) stats.video = patch.video;
+        if (patch.perf) Object.assign(stats.perf, patch.perf);
+        const now = performance.now();
+        if (!patch.video && now - stats.lastMaskAt < 250) return;
+        stats.lastMaskAt = now;
+        const entry = this.remoteDisplays.get(windowId);
+        if (!entry) return;
+        const info = this.op.server.windows.get(windowId);
+        this.emitMask({
+            windowId,
+            deviceName: this.deviceName(entry.deviceId),
+            title: info?.title || "未命名窗口",
+            active: true,
+            video: stats.video,
+            perf: stats.perf,
+        });
     }
 
     private deviceName(deviceId: string): string {
@@ -701,6 +769,16 @@ export class WindowShareHub {
                 const selected = selectVideoCodec(encoders, requested);
                 codec = selected?.codec ?? "raw";
                 hardware = selected?.hardware === true;
+                this.updateSourceStats(options.windowId, {
+                    video: {
+                        codec,
+                        width: size.width,
+                        height: size.height,
+                        fps: maxFps,
+                        bitrate: codec === "raw" ? 0 : bitrate,
+                        hardware,
+                    },
+                });
                 return {
                     codec,
                     width: size.width,
@@ -714,11 +792,15 @@ export class WindowShareHub {
             start: (_op, sink) => {
                 stopped = false;
                 forceKeyframe = true;
+                const windowId = options.windowId;
                 const keyframeInterval = Math.max(500, options.keyframeIntervalMs ?? 2000) * 1000;
                 let encoder: VideoEncoder | undefined;
                 let encodedWidth = 0;
                 let encodedHeight = 0;
                 let lastKeyframe = -Infinity;
+                let encodeMs = 0;
+                let lastPerfAt = 0;
+                let lastConnStatsAt = 0;
                 let chunks: { data: Uint8Array; keyframe: boolean; timestamp: number }[] = [];
 
                 const configureEncoder = (width: number, height: number) => {
@@ -747,13 +829,15 @@ export class WindowShareHub {
                     forceKeyframe = true;
                 };
 
-                const writeEncoded = async (width: number, height: number) => {
-                    if (!encoder || stopped) return;
+                const writeEncoded = async (width: number, height: number): Promise<number | undefined> => {
+                    if (!encoder || stopped) return undefined;
+                    const flushStarted = performance.now();
                     try {
                         await encoder.flush();
                     } catch {
-                        return;
+                        return undefined;
                     }
+                    const flushMs = performance.now() - flushStarted;
                     const pending = chunks;
                     chunks = [];
                     for (const chunk of pending) {
@@ -767,6 +851,7 @@ export class WindowShareHub {
                             height,
                         });
                     }
+                    return flushMs;
                 };
 
                 const loop = async () => {
@@ -782,6 +867,19 @@ export class WindowShareHub {
                             encoder?.close();
                             encoder = undefined;
                             return;
+                        }
+                        const now = performance.now();
+                        if (now - lastConnStatsAt > 2000) {
+                            lastConnStatsAt = now;
+                            void this.op.connect
+                                .getTransportStats(from)
+                                .then((stats) => {
+                                    if (!stats) return;
+                                    this.updateSourceStats(windowId, {
+                                        perf: { rtt: stats.rtt, mode: stats.mode },
+                                    });
+                                })
+                                .catch(() => {});
                         }
                         if (paused) {
                             await sleep(50);
@@ -823,7 +921,15 @@ export class WindowShareHub {
                                 } finally {
                                     videoFrame.close();
                                 }
-                                await writeEncoded(captured.width, captured.height);
+                                const flushMs = await writeEncoded(captured.width, captured.height);
+                                if (flushMs !== undefined) {
+                                    encodeMs = encodeMs > 0 ? encodeMs * 0.8 + flushMs * 0.2 : flushMs;
+                                    const now = performance.now();
+                                    if (now - lastPerfAt > 500) {
+                                        lastPerfAt = now;
+                                        this.updateSourceStats(windowId, { perf: { encodeMs } });
+                                    }
+                                }
                             } else {
                                 const ctx = captured.source.getContext("2d");
                                 const image = ctx?.getImageData(0, 0, captured.width, captured.height);
@@ -876,8 +982,15 @@ export class WindowShareHub {
             requestKeyframe() {
                 forceKeyframe = true;
             },
-            feedback(data) {
+            feedback: (data) => {
                 if (data?.needsKeyframe) forceKeyframe = true;
+                this.updateSourceStats(options.windowId, {
+                    perf: {
+                        decodeQueue: data?.decodeQueue,
+                        decodeMs: data?.decodeMs,
+                        decoded: data?.decodedSeq,
+                    },
+                });
             },
         } satisfies VideoSource;
     }
@@ -1048,6 +1161,8 @@ export class WindowShareHub {
          */
         let pending = 0;
         const waiters = new Set<() => void>();
+        const decodeStarts: number[] = [];
+        let decodeMs = 0;
         let lastFeedbackAt = 0;
         let lastOutputAt = performance.now();
         let decodedFrames = 0;
@@ -1094,6 +1209,7 @@ export class WindowShareHub {
             subscription.feedback({
                 decodeQueue: decoder?.decodeQueueSize ?? 0,
                 decodedSeq: decodedFrames,
+                decodeMs: decodeMs > 0 ? decodeMs : undefined,
                 needsKeyframe: needsKeyframe || undefined,
             });
             needsKeyframe = false;
@@ -1128,6 +1244,7 @@ export class WindowShareHub {
             }
             decoder?.close();
             pending = 0;
+            decodeStarts.length = 0;
             lastOutputAt = performance.now();
             wakeWaiters();
             decoder = new VideoDecoder({
@@ -1136,6 +1253,11 @@ export class WindowShareHub {
                         if (this.streams.get(entry.key) !== entry || entry.generation !== generation) return;
                         const frameWidth = Math.max(1, frame.displayWidth);
                         const frameHeight = Math.max(1, frame.displayHeight);
+                        const started = decodeStarts.shift();
+                        if (started !== undefined) {
+                            const sample = performance.now() - started;
+                            decodeMs = decodeMs > 0 ? decodeMs * 0.8 + sample * 0.2 : sample;
+                        }
                         ensureDecodeCanvas(frameWidth, frameHeight);
                         if (!decodeCtx || !decodeCanvas) return;
                         decodeCtx.drawImage(frame, 0, 0, frameWidth, frameHeight);
@@ -1153,6 +1275,7 @@ export class WindowShareHub {
                     console.warn("[window-share] decode failed", error);
                     needsKeyframe = true;
                     pending = 0;
+                    decodeStarts.length = 0;
                     wakeWaiters();
                     decoder = undefined;
                     sendFeedback(true);
@@ -1199,6 +1322,7 @@ export class WindowShareHub {
                 if (!decoder) openDecoder();
                 if (!decoder) return;
                 pending++;
+                decodeStarts.push(performance.now());
                 try {
                     decoder.decode(
                         new EncodedVideoChunk({
@@ -1209,10 +1333,11 @@ export class WindowShareHub {
                     );
                 } catch (error) {
                     console.warn("[window-share] decode enqueue failed", error);
+                    decodeStarts.pop();
                     releasePending();
                     return;
                 }
-                if (pending > 1) sendFeedback();
+                sendFeedback();
                 await waitDecodeRoom();
             },
             close: () => {

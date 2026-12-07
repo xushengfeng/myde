@@ -106,7 +106,15 @@ export const _myde = {
     MConnect: undefined as unknown as () => Connect,
 };
 export type DesktopApi = typeof _myde;
-export type { ConnectConnection, ConnectEvents, PairingSession } from "./connect/connect";
+export type {
+    ConnectConnection,
+    ConnectDetails,
+    ConnectEnvironment,
+    ConnectEvents,
+    ConnectLatencyResult,
+    ConnectTransportStats,
+    PairingSession,
+} from "./connect/connect";
 export type {
     CpuBreakdown,
     CpuCoreInfo,

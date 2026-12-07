@@ -110,6 +110,8 @@ import {
     type RemoteWindow,
     type RemoteWindowFrame,
     type SourceWindowMask,
+    type SourceWindowMaskPerformance,
+    type SourceWindowMaskVideo,
 } from "./window_share";
 
 /** Chromium / Electron 的 Scheduler API；当前 TS lib 没有声明 */
@@ -5588,11 +5590,47 @@ function setFrameContent(frame: ClientWindowFrame, content: ClientFrameContent, 
  * 远端 mask 的内容：自己的标题栏 + 居中卡片。它替换本地 content，
  * 移动/最大化/恢复只改本地 frame，不回写源客户端。
  */
+function maskCodecName(codec: string): string {
+    if (codec === "raw") return "raw";
+    if (codec.startsWith("av01")) return "AV1";
+    if (codec.startsWith("hvc1") || codec.startsWith("hev1")) return "HEVC";
+    if (codec.startsWith("avc1") || codec.startsWith("avc3")) return "H.264";
+    if (codec.startsWith("vp09")) return "VP9";
+    if (codec === "vp8") return "VP8";
+    return codec;
+}
+
+function formatMaskVideo(video?: SourceWindowMaskVideo): string {
+    if (!video) return "视频参数准备中…";
+    const bitrate = video.bitrate > 0 ? `${(video.bitrate / 1_000_000).toFixed(1)} Mbps` : "无损";
+    return `${maskCodecName(video.codec)} · ${video.width}×${video.height} · ${video.fps} fps · ${bitrate} · ${
+        video.hardware ? "硬件编码" : "软件编码"
+    }`;
+}
+
+function formatMaskPerf(perf?: SourceWindowMaskPerformance): string {
+    if (!perf) return "等待性能数据…";
+    const parts: string[] = [];
+    if (perf.mode) parts.push(perf.mode === "p2p" ? "P2P" : perf.mode === "relay" ? "TURN" : "未知链路");
+    if (perf.rtt !== undefined) parts.push(`RTT ${perf.rtt.toFixed(1)} ms`);
+    if (perf.encodeMs !== undefined) parts.push(`编码 ${perf.encodeMs.toFixed(1)} ms`);
+    if (perf.decodeMs !== undefined) parts.push(`解码 ${perf.decodeMs.toFixed(1)} ms`);
+    if (perf.decodeQueue !== undefined) parts.push(`队列 ${perf.decodeQueue}`);
+    if (perf.decoded !== undefined) parts.push(`已解码 ${perf.decoded} 帧`);
+    return parts.join(" · ") || "等待性能数据…";
+}
+
 function createRemoteMaskContent(
     frame: ClientWindowFrame,
     state: SourceWindowMask,
     onTakeBack: () => void,
-): { content: ClientFrameContent; title: ElType<HTMLElement>; detail: ElType<HTMLElement> } {
+): {
+    content: ClientFrameContent;
+    title: ElType<HTMLElement>;
+    detail: ElType<HTMLElement>;
+    video: ElType<HTMLElement>;
+    perf: ElType<HTMLElement>;
+} {
     const icon = view()
         .style({ width: "18px", height: "18px", flexShrink: "0", display: "flex", alignItems: "center" })
         .add(getIconXEl("connect", { size: 18, width: 20, height: 20 }));
@@ -5610,6 +5648,22 @@ function createRemoteMaskContent(
         overflow: "hidden",
         textOverflow: "ellipsis",
         whiteSpace: "nowrap",
+    });
+    const video = txt(formatMaskVideo(state.video)).style({
+        color: "#c9d1dd",
+        fontSize: "11px",
+        lineHeight: "16px",
+        fontFamily: "monospace",
+        maxWidth: "100%",
+        overflowWrap: "anywhere",
+    });
+    const perf = txt(formatMaskPerf(state.perf)).style({
+        color: "#9aa6b6",
+        fontSize: "11px",
+        lineHeight: "16px",
+        fontFamily: "monospace",
+        maxWidth: "100%",
+        overflowWrap: "anywhere",
     });
     const note = txt("源窗口已按远端显示器的尺寸和缩放重绘，本地画面暂时替换；断开后窗口会回到这里。").style({
         color: "#9aa6b6",
@@ -5646,7 +5700,7 @@ function createRemoteMaskContent(
             textAlign: "center",
             boxSizing: "border-box",
         })
-        .add([heading, detail, note, takeBack]);
+        .add([heading, detail, video, perf, note, takeBack]);
 
     const body = view()
         .style({
@@ -5689,7 +5743,7 @@ function createRemoteMaskContent(
             );
         },
     });
-    return { content, title: content.title, detail };
+    return { content, title: content.title, detail, video, perf };
 }
 
 function createClientWindowFrame(info: WindowInfo, content: HTMLElement): ClientWindowFrame {
@@ -6157,6 +6211,8 @@ function openSettingsWindow() {
                 setConnectRemember: (targetId, remember) => connect.setRemember(targetId, remember),
                 connectDevice,
                 disconnectDevice,
+                testConnectLatency: (targetId) => connect.testLatency(targetId),
+                getConnectDetails: (targetId) => connect.getConnectionDetails(targetId),
                 sendConnectMessage: (targetId, text) => interconnectBridge.sendMessage(targetId, text),
                 subscribeConnectMessages: (callback) => interconnectBridge.onMessage(callback),
                 getConnectLog: () => connectLogs,
@@ -9118,6 +9174,8 @@ type SourceMaskEntry = {
     deviceName: string;
     title: ElType<HTMLElement>;
     detail: ElType<HTMLElement>;
+    video: ElType<HTMLElement>;
+    perf: ElType<HTMLElement>;
     setMode(next: FrameMode): void;
 };
 
@@ -12370,6 +12428,8 @@ function showSourceMask(state: SourceWindowMask): void {
         existing.deviceName = state.deviceName;
         existing.title.sv(title);
         existing.detail.sv(title);
+        existing.video.sv(formatMaskVideo(state.video));
+        existing.perf.sv(formatMaskPerf(state.perf));
         return;
     }
     const frame = clientWindowFrames.get(state.windowId);
@@ -12432,6 +12492,8 @@ function showSourceMask(state: SourceWindowMask): void {
         deviceName: state.deviceName,
         title: mask.title,
         detail: mask.detail,
+        video: mask.video,
+        perf: mask.perf,
         setMode: (next) => applyRemoteMaskMode(entry, next),
     };
     const title = `${state.deviceName} · ${state.title}`;

@@ -89,6 +89,18 @@ result.inputOtherPin(remotePin);
 await result.waitForPair();
 // 取消配对/关闭配对界面时释放临时 Peer；已配对的连接不受影响
 pairing.cancel();
+
+// 往返延迟：连续 ping 已建立的加密连接，返回每次采样和 min/avg/max/jitter
+const latency = await connect.testLatency("peer-device-id", { samples: 5 });
+console.log(latency.avg, latency.jitter);
+
+// 详细连接：两端环境、P2P/TURN、ICE 候选、RTT、上下行字节和数据通道统计
+const details = await connect.getConnectionDetails("peer-device-id");
+console.log(details.local.environment, details.remote?.environment);
+console.log(details.local.transport?.mode); // p2p | relay | unknown
+
+// 只取本机 WebRTC 统计，不请求远端；适合性能面板频繁刷新
+const stats = await connect.getTransportStats("peer-device-id");
 ```
 
 事件通过 `EventEmitter` 提供：`connection-added`、`connection-removed`、`connection-changed`、`connected`、`disconnected`、`id-changed`、`error`。

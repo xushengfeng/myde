@@ -1,5 +1,12 @@
 import { button, dynamicSelect, type ElType, image, input, select, spacer, txt, view } from "dkh-ui";
-import type { ConnectConnection, PairingSession } from "../../../src/desktop-api";
+import type {
+    ConnectConnection,
+    ConnectDetails,
+    ConnectEnvironment,
+    ConnectLatencyResult,
+    ConnectTransportStats,
+    PairingSession,
+} from "../../../src/desktop-api";
 import { createBatteryChart } from "./battery_chart";
 import { createFrameChart } from "./frame_chart";
 import type { BatteryReport } from "./perf_log";
@@ -98,6 +105,10 @@ export type SettingsContentOptions = {
     setConnectRemember(targetId: string, remember: boolean): void;
     connectDevice(targetId: string): Promise<void>;
     disconnectDevice(targetId: string): Promise<void>;
+    /** 连续 ping 已连接设备，返回应用层往返延迟 */
+    testConnectLatency(targetId: string): Promise<ConnectLatencyResult>;
+    /** 读取两端环境和 P2P/TURN/候选对等详细连接信息 */
+    getConnectDetails(targetId: string): Promise<ConnectDetails>;
     sendConnectMessage(targetId: string, text: string): Promise<void>;
     subscribeConnectMessages(callback: (message: ConnectMessage) => void): () => void;
     getConnectLog(): ConnectLogEntry[];
@@ -678,6 +689,324 @@ function openConnectMessageDialog(op: SettingsContentOptions, device: ConnectCon
     messageInput.el.focus();
 }
 
+function formatConnectBytes(value?: number): string {
+    if (value === undefined || !Number.isFinite(value)) return "—";
+    if (value < 1024) return `${Math.round(value)} B`;
+    if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KiB`;
+    if (value < 1024 * 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MiB`;
+    return `${(value / 1024 / 1024 / 1024).toFixed(2)} GiB`;
+}
+
+function formatConnectMs(value?: number): string {
+    return value === undefined || !Number.isFinite(value) ? "—" : `${value.toFixed(1)} ms`;
+}
+
+function formatConnectCandidate(candidate: ConnectTransportStats["localCandidate"]): string {
+    if (!candidate) return "—";
+    const parts = [candidate.candidateType ?? "unknown", candidate.protocol ?? "?"];
+    if (candidate.address) parts.push(`${candidate.address}:${candidate.port ?? "?"}`);
+    if (candidate.networkType) parts.push(`网络 ${candidate.networkType}`);
+    return parts.join(" · ");
+}
+
+function formatConnectMode(mode?: ConnectTransportStats["mode"]): string {
+    if (mode === "p2p") return "P2P（直连）";
+    if (mode === "relay") return "TURN 中继";
+    return "未知";
+}
+
+function electronVersion(ua: string): string {
+    const version = /Electron\/([\d.]+)/.exec(ua)?.[1];
+    return version ? `Electron ${version}` : "—";
+}
+
+function diagnosticRow(label: string, value: string) {
+    return view("x")
+        .style({ gap: "8px", alignItems: "baseline" })
+        .add([
+            txt(label).style({ fontSize: "11px", opacity: "0.55", width: "76px", flexShrink: "0" }),
+            txt(value).style({
+                fontSize: "12px",
+                fontFamily: "monospace",
+                userSelect: "text",
+                overflowWrap: "anywhere",
+                flexGrow: "1",
+            }),
+        ]);
+}
+
+function diagnosticEnvironmentRows(env?: ConnectEnvironment) {
+    if (!env) return [diagnosticRow("环境", "未获取到")];
+    const network = [env.effectiveType, env.connectionType].filter(Boolean).join(" / ") || "未知";
+    return [
+        diagnosticRow("设备", env.deviceName || "—"),
+        diagnosticRow("平台", "myde"),
+        diagnosticRow("Electron", electronVersion(env.userAgent)),
+        diagnosticRow("语言", env.language || "—"),
+        diagnosticRow("网络", `${network}${env.online ? " · 在线" : " · 离线"}`),
+        diagnosticRow(
+            "链路",
+            [
+                env.downlink !== undefined ? `${env.downlink.toFixed(1)} Mbps` : undefined,
+                env.rtt !== undefined ? `浏览器 RTT ${env.rtt} ms` : undefined,
+                env.hardwareConcurrency !== undefined ? `${env.hardwareConcurrency} 线程` : undefined,
+            ]
+                .filter(Boolean)
+                .join(" · ") || "—",
+        ),
+    ];
+}
+
+function diagnosticTransportRows(stats?: ConnectTransportStats, error?: string) {
+    if (error) return [diagnosticRow("错误", error)];
+    if (!stats) return [diagnosticRow("统计", "暂不可用")];
+    const rows = [
+        diagnosticRow("方式", formatConnectMode(stats.mode)),
+        diagnosticRow("RTT", formatConnectMs(stats.rtt)),
+        diagnosticRow(
+            "带宽",
+            stats.availableOutgoingBitrate ? `${Math.round(stats.availableOutgoingBitrate / 1000)} kbps` : "—",
+        ),
+        diagnosticRow("本地候选", formatConnectCandidate(stats.localCandidate)),
+        diagnosticRow("远端候选", formatConnectCandidate(stats.remoteCandidate)),
+        diagnosticRow(
+            "传输",
+            [
+                stats.transport?.bytesSent !== undefined
+                    ? `发送 ${formatConnectBytes(stats.transport.bytesSent)}`
+                    : undefined,
+                stats.transport?.bytesReceived !== undefined
+                    ? `接收 ${formatConnectBytes(stats.transport.bytesReceived)}`
+                    : undefined,
+                stats.transport?.dtlsState ? `DTLS ${stats.transport.dtlsState}` : undefined,
+            ]
+                .filter(Boolean)
+                .join(" · ") || "—",
+        ),
+        diagnosticRow(
+            "数据通道",
+            stats.dataChannel
+                ? [
+                      stats.dataChannel.state || "unknown",
+                      stats.dataChannel.messagesSent !== undefined
+                          ? `发 ${stats.dataChannel.messagesSent} 条`
+                          : undefined,
+                      stats.dataChannel.messagesReceived !== undefined
+                          ? `收 ${stats.dataChannel.messagesReceived} 条`
+                          : undefined,
+                  ]
+                      .filter(Boolean)
+                      .join(" · ")
+                : "—",
+        ),
+    ];
+    return rows;
+}
+
+function createDiagnosticOverlay(width: number) {
+    const overlay = view().style({
+        position: "absolute",
+        inset: "0",
+        zIndex: "30",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        pointerEvents: "none",
+    });
+    const card = view("y").style({
+        width: `${width}px`,
+        maxWidth: "calc(100% - 24px)",
+        maxHeight: "calc(100% - 24px)",
+        overflowY: "auto",
+        boxSizing: "border-box",
+        padding: "16px",
+        gap: "8px",
+        borderRadius: "14px",
+        background: "#fafafa",
+        boxShadow: "0 18px 60px #00000044",
+        color: "#111",
+        fontFamily: "sans-serif",
+        pointerEvents: "auto",
+    });
+    return { overlay, card };
+}
+
+function openConnectLatencyDialog(op: SettingsContentOptions, device: ConnectConnection) {
+    const { overlay, card } = createDiagnosticOverlay(380);
+    const resultText = txt("").style({
+        fontSize: "12px",
+        lineHeight: "18px",
+        fontFamily: "monospace",
+        whiteSpace: "pre-wrap",
+        userSelect: "text",
+        minHeight: "54px",
+    });
+    const status = txt("").style({ fontSize: "11px", color: "#c33", minHeight: "14px" });
+    const runButton = dialogButton("重新测试", true);
+    const closeButton = dialogButton("关闭");
+    let running = false;
+
+    async function run() {
+        if (running) return;
+        running = true;
+        runButton.attr({ disabled: true });
+        status.style({ color: "#555" });
+        status.sv("正在测试…");
+        try {
+            const result = await op.testConnectLatency(device.targetId);
+            status.sv("");
+            resultText.sv(
+                [
+                    `设备  ${connectDeviceName(device)}`,
+                    `平均  ${result.avg.toFixed(1)} ms`,
+                    `最小  ${result.min.toFixed(1)} ms / 最大 ${result.max.toFixed(1)} ms`,
+                    `抖动  ${result.jitter.toFixed(1)} ms`,
+                    `采样  ${result.samples.map((value) => value.toFixed(1)).join(" / ")} ms`,
+                ].join("\n"),
+            );
+        } catch (error) {
+            status.style({ color: "#c33" });
+            status.sv(error instanceof Error ? error.message : String(error));
+        } finally {
+            running = false;
+            runButton.attr({ disabled: false });
+        }
+    }
+
+    overlay.add(card).addInto(op.modalHost);
+    card.add([
+        txt(`连接延迟 · ${connectDeviceName(device)}`).style({
+            ...gTextStyle.title,
+            fontSize: "17px",
+            color: gTextStyle.color.primary,
+        }),
+        txt("通过已建立的加密连接连续发送 ping，测量应用层往返延迟。").style({
+            fontSize: "11px",
+            opacity: "0.6",
+        }),
+        resultText,
+        status,
+        view("x").style({ justifyContent: "flex-end", gap: "6px" }).add([runButton, closeButton]),
+    ]);
+    runButton.on("click", () => void run());
+
+    function close() {
+        window.removeEventListener("pointerdown", onOutside, true);
+        overlay.remove();
+    }
+    function onOutside(e: PointerEvent) {
+        if (!card.el.contains(e.target as Node)) close();
+    }
+    closeButton.on("click", close);
+    window.addEventListener("pointerdown", onOutside, true);
+    void run();
+}
+
+function openConnectDetailsDialog(op: SettingsContentOptions, device: ConnectConnection) {
+    const { overlay, card } = createDiagnosticOverlay(560);
+    const body = view("y").style({ gap: "10px" });
+    const status = txt("正在读取连接信息…").style({ fontSize: "11px", opacity: "0.6" });
+    const refreshButton = dialogButton("刷新", true);
+    const latencyButton = dialogButton("测延迟");
+    const closeButton = dialogButton("关闭");
+    let details: ConnectDetails | undefined;
+    let running = false;
+
+    function renderDetails() {
+        body.clear();
+        if (!details) return;
+        const localTransport = details.local.transport;
+        const remoteTransport = details.remote?.transport;
+        body.add([
+            txt("连接").style({ ...gTextStyle.strong, color: gTextStyle.color.primary }),
+            diagnosticRow("方式", formatConnectMode(localTransport?.mode ?? remoteTransport?.mode)),
+            diagnosticRow("RTT", formatConnectMs(details.latency?.avg ?? localTransport?.rtt ?? remoteTransport?.rtt)),
+            diagnosticRow(
+                "延迟",
+                details.latency
+                    ? `平均 ${details.latency.avg.toFixed(1)} ms · 抖动 ${details.latency.jitter.toFixed(1)} ms · ${details.latency.samples.length} 次`
+                    : "未测试",
+            ),
+            txt("本地环境").style({ ...gTextStyle.strong, color: gTextStyle.color.primary }),
+            ...diagnosticEnvironmentRows(details.local.environment),
+            txt("本地连接").style({ ...gTextStyle.strong, color: gTextStyle.color.primary }),
+            ...diagnosticTransportRows(localTransport),
+            txt("远端环境").style({ ...gTextStyle.strong, color: gTextStyle.color.primary }),
+            ...diagnosticEnvironmentRows(details.remote?.environment),
+            txt("远端连接").style({ ...gTextStyle.strong, color: gTextStyle.color.primary }),
+            ...diagnosticTransportRows(remoteTransport, details.remote?.error),
+        ]);
+    }
+
+    async function load() {
+        if (running) return;
+        running = true;
+        refreshButton.attr({ disabled: true });
+        latencyButton.attr({ disabled: true });
+        status.sv("正在读取连接信息并测试延迟…");
+        try {
+            details = await op.getConnectDetails(device.targetId);
+            status.sv(`更新于 ${new Date(details.checkedAt).toLocaleTimeString()}`);
+            renderDetails();
+        } catch (error) {
+            status.sv(error instanceof Error ? error.message : String(error));
+        } finally {
+            running = false;
+            refreshButton.attr({ disabled: false });
+            latencyButton.attr({ disabled: false });
+        }
+    }
+
+    async function testLatency() {
+        if (running) return;
+        running = true;
+        latencyButton.attr({ disabled: true });
+        status.sv("正在测试延迟…");
+        try {
+            const result = await op.testConnectLatency(device.targetId);
+            if (details) {
+                details = { ...details, latency: result, checkedAt: Date.now() };
+                renderDetails();
+            }
+            status.sv(`延迟：平均 ${result.avg.toFixed(1)} ms，抖动 ${result.jitter.toFixed(1)} ms`);
+        } catch (error) {
+            status.sv(error instanceof Error ? error.message : String(error));
+        } finally {
+            running = false;
+            latencyButton.attr({ disabled: false });
+        }
+    }
+
+    overlay.add(card).addInto(op.modalHost);
+    card.add([
+        txt(`连接详情 · ${connectDeviceName(device)}`).style({
+            ...gTextStyle.title,
+            fontSize: "17px",
+            color: gTextStyle.color.primary,
+        }),
+        txt("展示两端运行环境、候选对和 WebRTC 传输统计；TURN 中继会显示为 relay。").style({
+            fontSize: "11px",
+            opacity: "0.6",
+        }),
+        body,
+        status,
+        view("x").style({ justifyContent: "flex-end", gap: "6px" }).add([latencyButton, refreshButton, closeButton]),
+    ]);
+    refreshButton.on("click", () => void load());
+    latencyButton.on("click", () => void testLatency());
+
+    function close() {
+        window.removeEventListener("pointerdown", onOutside, true);
+        overlay.remove();
+    }
+    function onOutside(e: PointerEvent) {
+        if (!card.el.contains(e.target as Node)) close();
+    }
+    closeButton.on("click", close);
+    window.addEventListener("pointerdown", onOutside, true);
+    void load();
+}
+
 export function createSettingsContent(op: SettingsContentOptions): SettingsContent {
     let sectionCleanup: (() => void) | undefined;
     const connectMessageCleanup = op.connectAvailable
@@ -1170,6 +1499,8 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
 
                         if (device.connected) {
                             actions.add(actionButton("消息").on("click", () => openConnectMessageDialog(op, device)));
+                            actions.add(actionButton("延迟").on("click", () => openConnectLatencyDialog(op, device)));
+                            actions.add(actionButton("详情").on("click", () => openConnectDetailsDialog(op, device)));
                         }
 
                         const toggleButton = actionButton(device.connected ? "断开" : "连接");

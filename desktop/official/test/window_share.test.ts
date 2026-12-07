@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createAppClient } from "../../../src/connect/app";
 import { createConnectPair, sleep, waitFor } from "../../../src/connect/test_utils";
 import type { WaylandServer, WindowInfo } from "../../../src/wayland";
-import { createWindowShareHub } from "../src/window_share";
+import { createWindowShareHub, type SourceWindowMask } from "../src/window_share";
 
 class FakeServer {
     readonly windowsInfo = new Map<string, WindowInfo>();
@@ -121,8 +121,8 @@ describe("window share", () => {
         serverA.emit("window.created", windowInfo("w1", "远端窗口"));
         await waitFor(() => hubB.list().length === 1);
 
-        const masks: Array<{ windowId: string; active: boolean }> = [];
-        hubA.onMask((state) => masks.push({ windowId: state.windowId, active: state.active }));
+        const masks: SourceWindowMask[] = [];
+        hubA.onMask((state) => masks.push(state));
 
         const remote = hubB.list()[0];
         hubB.pull(remote.key, { width: 1000, height: 700, scale: 1.5, maximized: false, fullscreen: false });
@@ -131,7 +131,13 @@ describe("window share", () => {
             width: 1000,
             height: 700,
         });
-        expect(masks).toEqual([{ windowId: "w1", active: true }]);
+        expect(masks[0]).toMatchObject({ windowId: "w1", active: true });
+        await waitFor(() => masks.some((mask) => mask.video !== undefined));
+        expect(masks.find((mask) => mask.video)?.video).toMatchObject({
+            codec: "raw",
+            width: 800,
+            height: 600,
+        });
 
         // 接收方最大化时，源窗口也进入最大化状态，应用自己的界面才能适配
         hubB.move(remote.key, { width: 1200, height: 800, scale: 1.5, maximized: true, fullscreen: false });
@@ -156,7 +162,7 @@ describe("window share", () => {
                 (item) => item.key === "window.unmaximize" && (item.args[1] as { width?: number }).width === 800,
             ),
         );
-        expect(masks.at(-1)).toEqual({ windowId: "w1", active: false });
+        expect(masks.at(-1)).toMatchObject({ windowId: "w1", active: false });
 
         hubA.dispose();
         hubB.dispose();

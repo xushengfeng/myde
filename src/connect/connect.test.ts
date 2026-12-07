@@ -273,6 +273,29 @@ describe("持久化", () => {
     });
 });
 
+describe("连接诊断", () => {
+    it("通过加密连接测往返延迟并读取两端环境", async () => {
+        const m = await maps["2"]();
+        const a = m.get("A");
+        const b = m.get("B");
+        if (!a || !b) throw new Error("missing connect");
+
+        const latency = await a.testLatency("B", { samples: 3 });
+        expect(latency.samples).toHaveLength(3);
+        expect(latency.avg).toBeGreaterThan(0);
+        expect(latency.min).toBeLessThanOrEqual(latency.avg);
+        expect(latency.max).toBeGreaterThanOrEqual(latency.avg);
+
+        const details = await a.getConnectionDetails("B");
+        expect(details.local.environment.platform).toBeTruthy();
+        expect(details.remote?.environment?.platform).toBeTruthy();
+        expect(details.latency?.samples).toHaveLength(5);
+
+        a.release("B");
+        b.release("A");
+    });
+});
+
 describe("整体开关", () => {
     it("断开后可以重新连接", async () => {
         const m = await maps["2"]();

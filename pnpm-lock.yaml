@@ -30,8 +30,8 @@ importers:
         specifier: ^0.1.3
         version: 0.1.3
       myde-remote-connect:
-        specifier: ^0.0.7
-        version: 0.0.7
+        specifier: ^0.0.9
+        version: 0.0.9
       myde-screencast:
         specifier: workspace:*
         version: link:packages/myde-screencast
@@ -2154,8 +2154,8 @@ packages:
   myde-pam-client@0.1.3:
     resolution: {integrity: sha512-dMzNho5cyRynxz8TvSC0YmboiTg1na+6R1jY4NTN68kHapQaUu/FWzFY/wPiyinBB+O3Oj+bYAimfn4bwz1ldA==}
 
-  myde-remote-connect@0.0.7:
-    resolution: {integrity: sha512-ohps98GRUlavLPtSLuA0DWGP0p2liR/N1Xzj5AFK5a1fHQlniidwVEj+PH1Uf08SFxarMdnZ+pNEE2K/84esXA==}
+  myde-remote-connect@0.0.9:
+    resolution: {integrity: sha512-YY5iXoCsiuRnSYx4jq+ifjjkgcbt0wMErrxzo2m1yJxrbBwqz5dlRPuZlTCqsvkLWPXVm42VxNqhalcxPhfHzg==}
 
   myde-ui@0.0.7:
     resolution: {integrity: sha512-JkeRPtLJ5d0qU1A97BuaGqnK7DuyULqg4s3YB4vY6T/GS5S5D0k9zl8MBa5+BmCQEDO5xkXuIi4sKL3lnwdPDA==}
@@ -4865,7 +4865,7 @@ snapshots:
 
   myde-pam-client@0.1.3: {}
 
-  myde-remote-connect@0.0.7:
+  myde-remote-connect@0.0.9:
     dependencies:
       peerjs: 1.5.5
 

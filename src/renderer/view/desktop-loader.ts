@@ -114,6 +114,10 @@ async function loadDesktop(p: string) {
         defaultConnect ??= new Connect({
             adapter: () => new PeerjsAdapter(),
             storage: localStorage,
+            environment: () => {
+                const env = getEnv();
+                return { deviceName: env.HOSTNAME || env.USER };
+            },
         });
         return defaultConnect;
     };

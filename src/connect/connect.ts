@@ -49,6 +49,91 @@ export type ConnectConnection = {
     lastConnected?: number;
 };
 
+/** 设备运行环境；两端交换后可在设置里对比。 */
+export type ConnectEnvironment = {
+    platform: string;
+    userAgent: string;
+    language: string;
+    online: boolean;
+    hardwareConcurrency?: number;
+    /** Network Information API 的网络类型/有效类型；浏览器不支持时为空 */
+    connectionType?: string;
+    effectiveType?: string;
+    downlink?: number;
+    rtt?: number;
+    /** 桌面注入的设备名和版本；不传时只展示浏览器/平台 */
+    deviceName?: string;
+    appVersion?: string;
+};
+
+export type ConnectIceCandidate = {
+    candidateType?: string;
+    protocol?: string;
+    address?: string;
+    port?: number;
+    networkType?: string;
+};
+
+/** WebRTC 连接统计，来自本地 PeerConnection.getStats()。 */
+export type ConnectTransportStats = {
+    mode: "p2p" | "relay" | "unknown";
+    rtt?: number;
+    availableOutgoingBitrate?: number;
+    localCandidate?: ConnectIceCandidate;
+    remoteCandidate?: ConnectIceCandidate;
+    transport?: {
+        bytesSent?: number;
+        bytesReceived?: number;
+        packetsSent?: number;
+        packetsReceived?: number;
+        dtlsState?: string;
+        iceState?: string;
+    };
+    dataChannel?: {
+        state?: string;
+        bytesSent?: number;
+        bytesReceived?: number;
+        messagesSent?: number;
+        messagesReceived?: number;
+    };
+    updatedAt: number;
+};
+
+export type ConnectLatencyResult = {
+    samples: number[];
+    min: number;
+    avg: number;
+    max: number;
+    jitter: number;
+    at: number;
+};
+
+export type ConnectDetails = {
+    targetId: string;
+    latency?: ConnectLatencyResult;
+    local: {
+        environment: ConnectEnvironment;
+        transport?: ConnectTransportStats;
+    };
+    remote?: {
+        environment?: ConnectEnvironment;
+        transport?: ConnectTransportStats;
+        error?: string;
+    };
+    checkedAt: number;
+};
+
+type DiagnosticsAdapter = SignalingAdapter & {
+    getPeerjsStats?: () => Promise<ConnectTransportStats | null>;
+};
+
+type PendingDiagnostic = {
+    targetId: PointDeviceId;
+    resolve: (value: any) => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+};
+
 export type ConnectEvents = {
     "connection-added": [connection: ConnectConnection];
     "connection-removed": [targetId: string];
@@ -165,6 +250,10 @@ export class Connect extends EventEmitter<ConnectEvents> {
     private runtimeActive = false;
     private initializedConnect = new WeakSet<SConnect>();
     private activePairings = new Set<SConnect>();
+    /** SConnect 对应的底层适配器；诊断时用来读取 PeerConnection 统计 */
+    private adapterByConnect = new WeakMap<SConnect, SignalingAdapter>();
+    private pendingDiagnostics = new Map<string, PendingDiagnostic>();
+    private environmentProvider?: () => Partial<ConnectEnvironment>;
     /** 整体互联开关；关闭时销毁全部 Peer/信令，配置和凭据保留 */
     private enabled = true;
 
@@ -172,10 +261,13 @@ export class Connect extends EventEmitter<ConnectEvents> {
         id?: string;
         adapter: () => SignalingAdapter;
         storage?: ConnectStorage;
+        /** 桌面注入设备名/版本等额外环境信息 */
+        environment?: () => Partial<ConnectEnvironment>;
     }) {
         super();
         this.adapter = op.adapter;
         this.storage = op.storage ?? new MemoryConnectStorage();
+        this.environmentProvider = op.environment;
         this.myId = (op.id ?? crypto.randomUUID()) as PointDeviceId;
         this.loadState(op.id);
     }
@@ -236,6 +328,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
     /** 销毁所有运行时 Peer、信令、配对会话和连接图；不删除配置与凭据 */
     private teardownRuntime(): void {
         this.runtimeActive = false;
+        this.rejectAllDiagnostics("互联已关闭");
         for (const [targetId, connection] of this.connection) {
             const wasReady = connection.ready;
             connection.connect.destroy();
@@ -256,6 +349,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
         const id = targetId as PointDeviceId;
         const entry = this.connection.get(id);
         if (!entry) return;
+        this.rejectDiagnostics(id, "连接已释放");
         const wasReady = entry.ready;
         entry.connect.destroy();
         this.connection.delete(id);
@@ -445,6 +539,77 @@ export class Connect extends EventEmitter<ConnectEvents> {
         return this.connection.get(targetId as PointDeviceId)?.ready === true;
     }
 
+    /** 本机 WebRTC 连接统计；未连接或适配器不提供统计时返回 undefined。 */
+    async getTransportStats(targetId: string): Promise<ConnectTransportStats | undefined> {
+        const id = targetId as PointDeviceId;
+        const entry = this.connection.get(id);
+        if (!entry?.ready) return undefined;
+        const adapter = this.adapterByConnect.get(entry.connect) as DiagnosticsAdapter | undefined;
+        if (!adapter?.getPeerjsStats) return undefined;
+        try {
+            return (await adapter.getPeerjsStats()) ?? undefined;
+        } catch {
+            return undefined;
+        }
+    }
+
+    /**
+     * 通过已建立的加密连接测试应用层往返延迟。
+     * 默认连续 5 次，返回每次采样和最小/平均/最大/抖动。
+     */
+    async testLatency(targetId: string, op?: { samples?: number; timeout?: number }): Promise<ConnectLatencyResult> {
+        const count = Math.max(1, Math.min(20, Math.floor(op?.samples ?? 5)));
+        const timeout = op?.timeout ?? 3000;
+        const samples: number[] = [];
+        for (let i = 0; i < count; i++) {
+            const started = performance.now();
+            await this.requestDiagnostics(targetId, "connect.diagPing", timeout);
+            samples.push(performance.now() - started);
+        }
+        const min = Math.min(...samples);
+        const max = Math.max(...samples);
+        const avg = samples.reduce((sum, value) => sum + value, 0) / samples.length;
+        let jitter = 0;
+        if (samples.length > 1) {
+            let total = 0;
+            for (let i = 1; i < samples.length; i++) total += Math.abs(samples[i] - samples[i - 1]);
+            jitter = total / (samples.length - 1);
+        }
+        return { samples, min, avg, max, jitter, at: Date.now() };
+    }
+
+    /** 读取两端环境、P2P/TURN 候选和 RTT；远端不支持时仍返回本地信息。 */
+    async getConnectionDetails(targetId: string): Promise<ConnectDetails> {
+        const localEnvironment = this.environment();
+        const localTransport = await this.getTransportStats(targetId);
+        const [latency, remote] = await Promise.allSettled([
+            this.testLatency(targetId, { samples: 5 }),
+            this.requestDiagnostics(targetId, "connect.diagDetails", 5000),
+        ]);
+        let remoteDetails: ConnectDetails["remote"];
+        if (remote.status === "fulfilled") {
+            const data = remote.value as {
+                environment?: ConnectEnvironment;
+                transport?: ConnectTransportStats;
+            };
+            remoteDetails = {
+                environment: data.environment,
+                transport: data.transport,
+            };
+        } else {
+            remoteDetails = {
+                error: remote.reason instanceof Error ? remote.reason.message : String(remote.reason),
+            };
+        }
+        return {
+            targetId,
+            latency: latency.status === "fulfilled" ? latency.value : undefined,
+            local: { environment: localEnvironment, transport: localTransport },
+            remote: remoteDetails,
+            checkedAt: Date.now(),
+        };
+    }
+
     /** 临时连接可以随时提升为记忆连接，反之亦然。 */
     setRemember(targetId: string, remembered: boolean) {
         const id = targetId as PointDeviceId;
@@ -536,6 +701,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
     private async createConnect(from: PointId, to?: PointId) {
         const adapter = this.adapter();
         const connect = new SConnect(adapter);
+        this.adapterByConnect.set(connect, adapter);
         await connect.init(from, to);
         return { connect, trusted: adapter.trustIdentity };
     }
@@ -628,6 +794,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
         const connectId = crypto.randomUUID();
         const adapter = this.adapter();
         const connect = new SConnect(adapter);
+        this.adapterByConnect.set(connect, adapter);
         this.activePairings.add(connect);
         const trusted = adapter.trustIdentity;
 
@@ -827,6 +994,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
     private initDataHandler(targetId: PointDeviceId, connect: SConnect, config: ConnectionConfig) {
         connect.on("data", (data: ArrayBuffer) => {
             const { json, bins } = this.parse(data);
+            if (this.handleDiagnosticsMessage(targetId, connect, json)) return;
             if ("_" in json) {
                 const meta = json._ as MetaType;
                 const myId = this.myId;
@@ -854,6 +1022,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
         });
         connect.on("disconnect", () => {
             // 保留 SConnect 和信令连接：重连复用同一个 Peer ID，避免新建 Peer 时被服务器判定 ID 已占用
+            this.rejectDiagnostics(targetId, "连接已断开");
             const current = this.connection.get(targetId);
             if (current?.connect === connect) current.ready = false;
             void this.sendTo({
@@ -868,8 +1037,118 @@ export class Connect extends EventEmitter<ConnectEvents> {
         });
     }
 
+    private handleDiagnosticsMessage(targetId: PointDeviceId, connect: SConnect, json: any): boolean {
+        const serverName = json?.serverName;
+        if (serverName === "connect.diagPing") {
+            if (typeof json.requestId === "string") {
+                void connect
+                    .sendBinary(this.build({ serverName: "connect.diagPong", requestId: json.requestId }, []))
+                    .catch(() => {});
+            }
+            return true;
+        }
+        if (serverName === "connect.diagDetails") {
+            if (typeof json.requestId === "string") {
+                const requestId = json.requestId;
+                void Promise.all([Promise.resolve(this.environment()), this.getTransportStats(targetId)])
+                    .then(([environment, transport]) => {
+                        return connect.sendBinary(
+                            this.build(
+                                {
+                                    serverName: "connect.diagDetailsResult",
+                                    requestId,
+                                    environment,
+                                    transport,
+                                },
+                                [],
+                            ),
+                        );
+                    })
+                    .catch(() => {});
+            }
+            return true;
+        }
+        if (serverName === "connect.diagPong" || serverName === "connect.diagDetailsResult") {
+            const requestId = typeof json.requestId === "string" ? json.requestId : undefined;
+            if (!requestId) return true;
+            const pending = this.pendingDiagnostics.get(requestId);
+            if (pending) {
+                clearTimeout(pending.timer);
+                this.pendingDiagnostics.delete(requestId);
+                pending.resolve(json);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private requestDiagnostics(targetId: string, serverName: string, timeout: number): Promise<any> {
+        const id = targetId as PointDeviceId;
+        const entry = this.connection.get(id);
+        if (!entry?.ready) return Promise.reject(new Error("连接未就绪"));
+        const requestId = crypto.randomUUID();
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                this.pendingDiagnostics.delete(requestId);
+                reject(new Error("连接诊断超时"));
+            }, timeout);
+            this.pendingDiagnostics.set(requestId, { targetId: id, resolve, reject, timer });
+            void entry.connect.sendBinary(this.build({ serverName, requestId }, [])).catch((error) => {
+                clearTimeout(timer);
+                this.pendingDiagnostics.delete(requestId);
+                reject(error instanceof Error ? error : new Error(String(error)));
+            });
+        });
+    }
+
+    private rejectDiagnostics(targetId: PointDeviceId, reason: string): void {
+        for (const [requestId, pending] of [...this.pendingDiagnostics]) {
+            if (pending.targetId !== targetId) continue;
+            clearTimeout(pending.timer);
+            this.pendingDiagnostics.delete(requestId);
+            pending.reject(new Error(reason));
+        }
+    }
+
+    private rejectAllDiagnostics(reason: string): void {
+        for (const [requestId, pending] of [...this.pendingDiagnostics]) {
+            clearTimeout(pending.timer);
+            this.pendingDiagnostics.delete(requestId);
+            pending.reject(new Error(reason));
+        }
+    }
+
+    private environment(): ConnectEnvironment {
+        const nav = typeof navigator === "undefined" ? undefined : navigator;
+        const connection = nav
+            ? (
+                  nav as Navigator & {
+                      connection?: {
+                          type?: string;
+                          effectiveType?: string;
+                          downlink?: number;
+                          rtt?: number;
+                      };
+                  }
+              ).connection
+            : undefined;
+        return {
+            platform: nav?.platform ?? "unknown",
+            userAgent: nav?.userAgent ?? "unknown",
+            language: nav?.language ?? "unknown",
+            online: nav?.onLine ?? true,
+            hardwareConcurrency: nav?.hardwareConcurrency,
+            connectionType: connection?.type,
+            effectiveType: connection?.effectiveType,
+            downlink: connection?.downlink,
+            rtt: connection?.rtt,
+            ...this.environmentProvider?.(),
+        };
+    }
+
     async disconnect(op: { targetId: string } | string) {
         const targetId = (typeof op === "string" ? op : op.targetId) as PointDeviceId;
+        this.rejectDiagnostics(targetId, "连接已断开");
         const connect = this.connection.get(targetId)?.connect;
         if (!connect) return;
         connect.disconnect();
