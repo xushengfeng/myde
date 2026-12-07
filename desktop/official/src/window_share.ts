@@ -166,16 +166,47 @@ type StreamEntry = {
 const HIGH_QUALITY: VideoOptions = {
     windowId: "",
     codec: "vp8",
-    maxFps: 15,
-    maxBitrate: 8_000_000,
+    // 帧率优先：运动时按编码耗时自动降分辨率，静止后补一帧全分辨率。
+    maxFps: 60,
+    maxBitrate: 12_000_000,
     // 接收方把窗口当作新显示器，预览按接近 1:1 的物理像素传；上限只兜住超大窗口
     maxWidth: 4096,
     maxHeight: 2304,
-    keyframeIntervalMs: 6000,
-    // 4 MiB 的默认窗口在 8 Mbps 下会积压约 4 秒画面；视频只保留约半秒的发送窗口，
+    keyframeIntervalMs: 10_000,
+    // 4 MiB 的默认窗口在码率较高时会积压；视频只保留约半秒的发送窗口，
     // 解码跟不上时尽早让源端等待，而不是把延迟堆在接收端。
     window: 500_000,
 };
+
+/** 运动时软件编码允许降到的分辨率下限；再低就宁可牺牲帧率。 */
+const MOTION_MIN_SCALE = 0.55;
+/** 两帧间隔小于它视为连续运动，此时帧率优先。 */
+const MOTION_FRAME_MS = 250;
+/** 运动停止多久后补一帧全分辨率画面。 */
+const QUALITY_REFRESH_DELAY_MS = 600;
+/** 两次高质量补帧之间的最小间隔，避免光标闪烁反复触发。 */
+const QUALITY_REFRESH_MIN_MS = 2_000;
+/** 编码耗时占帧间隔的比例上限；超过就降分辨率。 */
+const ENCODE_BUDGET_RATIO = 0.8;
+/** 升分辨率前的安全余量：预测到下一档后仍要低于降档阈值，避免来回抖动。 */
+const UPSCALE_MARGIN = 0.7;
+/** 分辨率调整的最小间隔，避免频繁重建编码器。 */
+const SCALE_ADJUST_MS = 400;
+/** 稳定反馈累计几次（500ms 一次）后提高码率/帧率。 */
+const STABLE_FEEDBACK_STEPS = 2;
+/**
+ * 屏幕内容的人眼可接受下限（bit / pixel / frame）。
+ * 目标码率低于它时不再继续压码率，而是降分辨率/帧率，避免出现 0.2 Mbps 的糊画面。
+ */
+const MIN_BPP: Record<string, number> = {
+    vp9: 0.08,
+    vp8: 0.12,
+    avc: 0.1,
+    hevc: 0.07,
+    av1: 0.06,
+};
+/** 绝对最低目标码率；再小的窗口也不低于这个值。 */
+const MIN_TARGET_BITRATE = 1_000_000;
 
 /** 接收端允许领先解码的帧数；超过后 `write` 不 resolve，流层就不会 ack。 */
 const MAX_DECODE_QUEUE = 2;
@@ -296,6 +327,8 @@ export class WindowShareHub {
     >();
     /** 有新的合成帧、等待下一次编码的窗口 */
     private readonly dirtyWindows = new Set<string>();
+    /** 正在被远程拉取的窗口和订阅数；共享期间压低源客户端渲染帧率 */
+    private readonly streamFrameCounts = new Map<string, number>();
     /** 接收端缓存的源窗口文本输入状态，避免合成期间每次光标更新都跑一次请求 */
     private readonly textInputCache = new Map<string, { at: number; state: TextInputState }>();
     /** 正在进行的文本状态查询；同一窗口的并发查询合并成一次 */
@@ -310,6 +343,8 @@ export class WindowShareHub {
             connect: Connect;
             server: WaylandServer;
             deviceName?: (deviceId: string) => string;
+            /** 源窗口共享期间限制客户端渲染帧率；null 交回桌面按屏幕状态决定 */
+            setWindowFrameRate?: (handle: string, fps: number | null) => void;
         },
     ) {
         const { app, connect, server } = op;
@@ -628,6 +663,8 @@ export class WindowShareHub {
         if (this.pushTimer) clearTimeout(this.pushTimer);
         for (const cleanup of this.cleanups.splice(0)) cleanup();
         for (const key of [...this.streams.keys()]) this.closeStream(key);
+        for (const handle of [...this.streamFrameCounts.keys()]) this.op.setWindowFrameRate?.(handle, null);
+        this.streamFrameCounts.clear();
         for (const windowId of [...this.remoteDisplays.keys()]) this.restoreRemoteDisplay(windowId);
         this.windows.clear();
         this.byDevice.clear();
@@ -903,7 +940,7 @@ export class WindowShareHub {
         const info = this.op.server.windows.get(options.windowId);
         if (!info || info.parent !== null) return undefined;
 
-        let maxFps = clamp(options.maxFps || 15, 1, 60);
+        let maxFps = clamp(options.maxFps || 60, 1, 60);
         let maxWidth = options.maxWidth ?? 1280;
         let maxHeight = options.maxHeight ?? 960;
         /**
@@ -934,25 +971,77 @@ export class WindowShareHub {
         let lastReduceAt = 0;
         /** 提交编码到拿到码流的耗时（EMA），自适应和 mask 共用 */
         let encodeMs = 0;
+        /** 只统计 delta 帧的编码耗时；关键帧的尖峰不参与降分辨率判断 */
+        let encodeMsDelta = 0;
+        /** 上一次实际编码帧的时间；用来判断窗口是否连续运动 */
+        let lastCaptureAt = 0;
+        /** 最近一次连续运动的时间；静止一段时间后补一帧全分辨率 */
+        let lastMotionAt = 0;
+        /** 最近一次补全分辨率画面的时间 */
+        let lastQualityRefreshAt = performance.now();
+        /** 最近一次接收端解码压力或链路背压的时间，抑制刚降档就恢复 */
+        let lastStressAt = 0;
+        let lastBackpressureAt = 0;
+        /** 最近一秒实际发送帧率，用来判断升分辨率会不会掉帧 */
+        let measuredFps = 0;
+        /** 连续运动时最近帧间隔的 EMA；用它决定编码预算，避免低帧率内容按高帧率预算降分辨率 */
+        let frameIntervalMs = 0;
+        /** 连续出现接收端压力的反馈次数；单次抖动不降档 */
+        let stressCount = 0;
+        /** 复用缩放画布，避免降分辨率时每帧分配一块新画布 */
+        let scaledCanvas: OffscreenCanvas | undefined;
+        let scaledCtx: OffscreenCanvasRenderingContext2D | undefined;
+
+        const codecFamily = () => {
+            if (codec.startsWith("vp09")) return "vp9";
+            if (codec === "vp8") return "vp8";
+            if (codec.startsWith("avc1") || codec.startsWith("avc3")) return "avc";
+            if (codec.startsWith("hvc1") || codec.startsWith("hev1")) return "hevc";
+            if (codec.startsWith("av01")) return "av1";
+            return "raw";
+        };
+
+        /** 当前分辨率/帧率下，人眼可接受的最低目标码率 */
+        const comfortBitrate = (width: number, height: number, fps: number) => {
+            const bpp = MIN_BPP[codecFamily()];
+            if (!bpp) return MIN_TARGET_BITRATE;
+            return Math.max(MIN_TARGET_BITRATE, Math.round(width * height * Math.max(1, fps) * bpp));
+        };
+
+        /**
+         * 接收方显示器的物理像素上限。源端按 display.width * display.scale 重绘，
+         * 流再大也只是在接收方被缩小，白占编码时间和带宽。
+         */
+        const streamLimit = () => {
+            const display = this.remoteDisplays.get(options.windowId)?.display;
+            if (!display) return { width: maxWidth, height: maxHeight };
+            return {
+                width: Math.max(1, Math.min(maxWidth, Math.round(display.width * display.scale))),
+                height: Math.max(1, Math.min(maxHeight, Math.round(display.height * display.scale))),
+            };
+        };
 
         const capture = () => {
             const preview = this.op.server.windows.preview(options.windowId, { contentOnly: true });
             if (!preview || preview.width <= 1 || preview.height <= 1) return undefined;
+            const limit = streamLimit();
             const size = fitSize(
                 preview.width,
                 preview.height,
-                Math.max(1, Math.round(maxWidth * resolutionScale)),
-                Math.max(1, Math.round(maxHeight * resolutionScale)),
+                Math.max(1, Math.round(limit.width * resolutionScale)),
+                Math.max(1, Math.round(limit.height * resolutionScale)),
             );
             let source: OffscreenCanvas = preview;
             if (size.width !== preview.width || size.height !== preview.height) {
-                const canvas = new OffscreenCanvas(size.width, size.height);
-                const ctx = canvas.getContext("2d");
-                if (!ctx) return undefined;
-                ctx.imageSmoothingEnabled = true;
-                ctx.imageSmoothingQuality = "high";
-                ctx.drawImage(preview, 0, 0, preview.width, preview.height, 0, 0, size.width, size.height);
-                source = canvas;
+                if (!scaledCanvas || scaledCanvas.width !== size.width || scaledCanvas.height !== size.height) {
+                    scaledCanvas = new OffscreenCanvas(size.width, size.height);
+                    scaledCtx = scaledCanvas.getContext("2d") ?? undefined;
+                }
+                if (!scaledCtx) return undefined;
+                scaledCtx.imageSmoothingEnabled = true;
+                scaledCtx.imageSmoothingQuality = "high";
+                scaledCtx.drawImage(preview, 0, 0, preview.width, preview.height, 0, 0, size.width, size.height);
+                source = scaledCanvas;
             }
             return { source, width: size.width, height: size.height };
         };
@@ -964,13 +1053,14 @@ export class WindowShareHub {
                 const height = preview && preview.height > 1 ? preview.height : info.rect.h;
                 maxWidth = op.maxWidth ?? 1280;
                 maxHeight = op.maxHeight ?? 960;
+                const limit = streamLimit();
                 const size = fitSize(
                     width,
                     height,
-                    Math.max(1, Math.round(maxWidth * resolutionScale)),
-                    Math.max(1, Math.round(maxHeight * resolutionScale)),
+                    Math.max(1, Math.round(limit.width * resolutionScale)),
+                    Math.max(1, Math.round(limit.height * resolutionScale)),
                 );
-                maxFps = clamp(op.maxFps || 15, 1, 60);
+                maxFps = clamp(op.maxFps || 60, 1, 60);
                 bitrate = Math.max(200_000, op.maxBitrate || 4_000_000);
                 // 两端各自探测：接收方把可解码列表放在 op.codecs，源端探测可编码列表后求交。
                 const encoders = await encoderCodecsFor({
@@ -992,7 +1082,7 @@ export class WindowShareHub {
                 hardware = selected?.hardware === true;
                 encoderLatencyMode = selected?.latencyMode ?? "realtime";
                 encoderBitstream = selected?.bitstream;
-                targetFps = maxFps;
+                targetFps = codec === "raw" ? Math.min(maxFps, 15) : maxFps;
                 targetBitrate = bitrate;
                 videoInfo = {
                     codec,
@@ -1016,6 +1106,9 @@ export class WindowShareHub {
             start: (_op, sink) => {
                 stopped = false;
                 forceKeyframe = true;
+                const startedAt = performance.now();
+                // raw 帧没有压缩，按原分辨率推到 60fps 会把链路塞满；共享期间更保守一些
+                this.retainWindowFrameRate(options.windowId, codec === "raw" ? Math.min(maxFps, 15) : maxFps);
                 const windowId = options.windowId;
                 const keyframeIntervalMs = Math.max(500, options.keyframeIntervalMs ?? 4000);
                 /** 按已编码帧数而不是墙钟时间决定关键帧：窗口偶尔更新一次时不会每次都是关键帧 */
@@ -1031,6 +1124,10 @@ export class WindowShareHub {
                 let measuredAt = performance.now();
                 /** 上一次重配编码器的时间；WebCodecs 改码率/帧率会顺带产生关键帧，不能每次反馈都配 */
                 let lastReconfigureAt = 0;
+                /** 下一次重配必须立即生效（运动结束补帧时用） */
+                let forceReconfigure = false;
+                /** 持续背压从什么时候开始；先降码率，持续一段时间再牺牲帧率 */
+                let backpressureSince = 0;
                 /** 编码器输出按顺序异步写流，编码线程不必等网络确认 */
                 let writeChain: Promise<void> = Promise.resolve();
                 let pendingWrites = 0;
@@ -1095,6 +1192,9 @@ export class WindowShareHub {
                             if (submitted) {
                                 const latency = performance.now() - submitted.at;
                                 encodeMs = encodeMs > 0 ? encodeMs * 0.8 + latency * 0.2 : latency;
+                                if (chunk.type !== "key") {
+                                    encodeMsDelta = encodeMsDelta > 0 ? encodeMsDelta * 0.8 + latency * 0.2 : latency;
+                                }
                             }
                         },
                         error: (error) => console.warn("[window-share] encode failed", error),
@@ -1147,6 +1247,7 @@ export class WindowShareHub {
                             const seconds = (now - measuredAt) / 1000;
                             const fps = sentFrames / seconds;
                             const measuredBitrate = (sentBytes * 8) / seconds;
+                            measuredFps = fps;
                             sentFrames = 0;
                             sentBytes = 0;
                             measuredAt = now;
@@ -1154,14 +1255,37 @@ export class WindowShareHub {
                                 perf: { fps, bitrate: measuredBitrate },
                             });
                         }
+                        if (
+                            codec !== "raw" &&
+                            !forceKeyframe &&
+                            !this.dirtyWindows.has(windowId) &&
+                            now - lastMotionAt >= QUALITY_REFRESH_DELAY_MS &&
+                            now - lastQualityRefreshAt >= QUALITY_REFRESH_MIN_MS &&
+                            now - lastStressAt > 1500 &&
+                            (resolutionScale < 1 ||
+                                (targetBitrate < bitrate &&
+                                    now - lastBackpressureAt > 2000 &&
+                                    now - lastReduceAt > 2000))
+                        ) {
+                            // 运动结束后补一帧全分辨率：静止期间没有别的流量，这次编码不占交互延迟。
+                            // 分辨率变化由 capture 重建编码器；只改码率时让本次重配立即生效。
+                            const sizeChanged = resolutionScale !== 1;
+                            resolutionScale = 1;
+                            targetBitrate = bitrate;
+                            targetFps = maxFps;
+                            lastQualityRefreshAt = now;
+                            forceKeyframe = true;
+                            forceReconfigure = !sizeChanged;
+                        }
                         if (targetBitrate !== appliedBitrate || targetFps !== appliedFps) {
                             // WebCodecs 在 configure() 后会自己产生一个关键帧；把小的码率/帧率调整攒起来，
                             // 至少 2 秒一次、变化达到 20%/2fps 才真正重配，避免自适应本身制造关键帧尖峰
                             const meaningful =
+                                forceReconfigure ||
                                 !encoder ||
                                 Math.abs(targetBitrate - appliedBitrate) >= Math.max(100_000, appliedBitrate * 0.2) ||
                                 Math.abs(targetFps - appliedFps) >= 2;
-                            const due = !encoder || now - lastReconfigureAt >= 2000;
+                            const due = forceReconfigure || !encoder || now - lastReconfigureAt >= 2000;
                             let applied = false;
                             if (meaningful && due) {
                                 if (encoder && encodedWidth > 1 && encodedHeight > 1) {
@@ -1191,6 +1315,7 @@ export class WindowShareHub {
                                 }
                             }
                             if (applied) {
+                                forceReconfigure = false;
                                 appliedBitrate = targetBitrate;
                                 appliedFps = targetFps;
                                 if (videoInfo) {
@@ -1222,6 +1347,9 @@ export class WindowShareHub {
                             continue;
                         }
                         if (!sink.writable) {
+                            const blockedAt = performance.now();
+                            if (backpressureSince === 0) backpressureSince = blockedAt;
+                            lastBackpressureAt = blockedAt;
                             await new Promise<void>((resolve) => {
                                 const timer = setTimeout(() => {
                                     off();
@@ -1234,18 +1362,46 @@ export class WindowShareHub {
                                 });
                             });
                             if (!sink.writable) {
-                                const now = performance.now();
-                                if (now - lastReduceAt > 1000) {
-                                    lastReduceAt = now;
-                                    targetBitrate = Math.max(100_000, Math.round(targetBitrate * 0.7));
-                                    targetFps = Math.max(1, targetFps - 2);
+                                const nowBlocked = performance.now();
+                                // 刚开流时接收端还在建解码器，500KB 窗口短暂写满不代表链路不够；
+                                // 留 3 秒启动期，并且至少持续 1 秒背压才降档。
+                                if (
+                                    nowBlocked - startedAt > 3000 &&
+                                    nowBlocked - backpressureSince > 1000 &&
+                                    nowBlocked - lastReduceAt > 1500
+                                ) {
+                                    lastReduceAt = nowBlocked;
+                                    const fps = frameIntervalMs > 0 ? 1000 / frameIntervalMs : Math.max(1, targetFps);
+                                    const comfort = comfortBitrate(videoInfo?.width ?? 1, videoInfo?.height ?? 1, fps);
+                                    if (targetBitrate > comfort + 50_000) {
+                                        // 还有码率空间：先降目标码率，但守住舒适线
+                                        targetBitrate = Math.max(comfort, Math.round(targetBitrate * 0.7));
+                                    } else if (!hardware && codec !== "raw" && resolutionScale > MOTION_MIN_SCALE) {
+                                        // 已经到舒适线：降分辨率把像素需求降下来，而不是继续压码率
+                                        resolutionScale = Math.max(MOTION_MIN_SCALE, resolutionScale * 0.85);
+                                        lastScaleAt = nowBlocked;
+                                        forceKeyframe = true;
+                                    } else if (nowBlocked - backpressureSince > 2500) {
+                                        targetFps = Math.max(10, targetFps - 2);
+                                    }
                                 }
                                 continue;
                             }
+                            backpressureSince = 0;
                         }
                         const started = performance.now();
                         const captured = capture();
                         if (captured) {
+                            const sinceLast = lastCaptureAt > 0 ? started - lastCaptureAt : Number.POSITIVE_INFINITY;
+                            lastCaptureAt = started;
+                            // 连续出帧才算运动；光标闪烁这类低频更新仍按静止处理，静止后补全分辨率
+                            const motion = sinceLast < MOTION_FRAME_MS;
+                            if (motion) {
+                                lastMotionAt = started;
+                                // 用实际出帧间隔而不是目标帧率算编码预算：15fps 的视频不必按 60fps 降分辨率
+                                frameIntervalMs =
+                                    frameIntervalMs > 0 ? frameIntervalMs * 0.7 + sinceLast * 0.3 : sinceLast;
+                            }
                             this.dirtyWindows.delete(windowId);
                             if (
                                 videoInfo &&
@@ -1280,20 +1436,61 @@ export class WindowShareHub {
                                 } finally {
                                     videoFrame.close();
                                 }
-                                // 编码耗时接近目标帧间隔时降档：软件编码先降分辨率（按像素平方更省），
-                                // 硬件编码或分辨率已到下限时再降码率/帧率；恢复由接收方反馈驱动
-                                if (
-                                    encodeMs > (1000 / Math.max(1, targetFps)) * 0.8 &&
-                                    performance.now() - lastReduceAt > 1000
-                                ) {
-                                    lastReduceAt = performance.now();
-                                    if (!hardware && resolutionScale > 0.35) {
-                                        resolutionScale = Math.max(0.35, resolutionScale * 0.85);
-                                        lastScaleAt = performance.now();
-                                        forceKeyframe = true;
-                                    } else {
-                                        targetBitrate = Math.max(100_000, Math.round(targetBitrate * 0.7));
-                                        targetFps = Math.max(1, targetFps - 2);
+                                // 帧率优先：运动时按编码耗时直接缩放分辨率，让每帧落在 80% 的帧间隔内；
+                                // 静止帧不降档，避免把运动结束后补的全分辨率画面又压回去。
+                                const maxInterval = 1000 / Math.max(1, targetFps);
+                                const contentInterval = frameIntervalMs > 0 ? frameIntervalMs : maxInterval;
+                                const intervalBudget = contentInterval * ENCODE_BUDGET_RATIO;
+                                const adjustAt = performance.now();
+                                const scaleMs = encodeMsDelta > 0 ? encodeMsDelta : encodeMs;
+                                const comfort = comfortBitrate(captured.width, captured.height, 1000 / contentInterval);
+                                if (!hardware && scaleMs > 0) {
+                                    if (motion && comfort > bitrate * 1.02 && resolutionScale > MOTION_MIN_SCALE) {
+                                        // 当前分辨率在码率上限下已经低于舒适线：降分辨率，不要继续糊
+                                        const next = clamp(
+                                            resolutionScale * Math.sqrt((bitrate * 0.95) / comfort),
+                                            MOTION_MIN_SCALE,
+                                            1,
+                                        );
+                                        if (next < resolutionScale - 0.02) {
+                                            resolutionScale = next;
+                                            lastScaleAt = adjustAt;
+                                            forceKeyframe = true;
+                                        }
+                                    } else if (
+                                        motion &&
+                                        scaleMs > intervalBudget &&
+                                        adjustAt - lastScaleAt > SCALE_ADJUST_MS
+                                    ) {
+                                        const next = clamp(
+                                            resolutionScale * Math.sqrt(intervalBudget / scaleMs),
+                                            MOTION_MIN_SCALE,
+                                            1,
+                                        );
+                                        if (Math.abs(next - resolutionScale) > 0.02) {
+                                            resolutionScale = next;
+                                            lastScaleAt = adjustAt;
+                                            forceKeyframe = true;
+                                        }
+                                    } else if (
+                                        resolutionScale < 1 &&
+                                        measuredFps >= (1000 / contentInterval) * 0.85 &&
+                                        adjustAt - lastScaleAt > 3000 &&
+                                        adjustAt - lastStressAt > 3000 &&
+                                        adjustAt - lastBackpressureAt > 3000
+                                    ) {
+                                        // 按像素平方估算升一档后的编码耗时；留 10% 余量给采集和呈现
+                                        const nextScale = Math.min(1, resolutionScale * 1.12);
+                                        const predicted =
+                                            (scaleMs / (resolutionScale * resolutionScale)) * nextScale * nextScale;
+                                        if (
+                                            nextScale > resolutionScale + 0.01 &&
+                                            predicted < contentInterval * UPSCALE_MARGIN
+                                        ) {
+                                            resolutionScale = nextScale;
+                                            lastScaleAt = adjustAt;
+                                            forceKeyframe = true;
+                                        }
                                     }
                                 }
                             } else {
@@ -1325,6 +1522,7 @@ export class WindowShareHub {
                     stopped = true;
                     encoder?.close();
                     encoder = undefined;
+                    this.releaseWindowFrameRate(options.windowId);
                 };
             },
             setQuality(op: VideoQuality) {
@@ -1363,40 +1561,42 @@ export class WindowShareHub {
                 if (data?.needsKeyframe) forceKeyframe = true;
                 const queue = data?.decodeQueue ?? 0;
                 const decodeMs = data?.decodeMs ?? 0;
-                const stress = queue > 1 || decodeMs > 28 || data?.needsKeyframe === true;
+                const now = performance.now();
+                const interval = 1000 / Math.max(1, targetFps);
+                // 关键帧请求只补帧，不算压力；只有解码队列/耗时持续偏高才降档
+                const stress = queue > 1 || decodeMs > Math.max(10, interval * 0.55);
                 if (stress) {
+                    stressCount++;
+                    lastStressAt = now;
                     stableFeedback = 0;
-                    const now = performance.now();
-                    if (now - lastReduceAt > 800) {
+                    // 单次反馈不降档；连续两次（约 1 秒）才动
+                    if (stressCount >= 2 && now - lastReduceAt > 1000) {
                         lastReduceAt = now;
-                        if (!hardware && resolutionScale > 0.35) {
-                            resolutionScale = Math.max(0.35, resolutionScale * 0.85);
+                        const fps = frameIntervalMs > 0 ? 1000 / frameIntervalMs : Math.max(1, targetFps);
+                        const comfort = comfortBitrate(videoInfo?.width ?? 1, videoInfo?.height ?? 1, fps);
+                        if (queue > 1 && !hardware && codec !== "raw" && resolutionScale > MOTION_MIN_SCALE) {
+                            resolutionScale = Math.max(MOTION_MIN_SCALE, resolutionScale * 0.9);
                             lastScaleAt = now;
                             forceKeyframe = true;
+                        }
+                        if (targetBitrate > comfort + 50_000) {
+                            targetBitrate = Math.max(comfort, Math.round(targetBitrate * 0.7));
                         } else {
-                            targetBitrate = Math.max(100_000, Math.round(targetBitrate * 0.7));
-                            targetFps = Math.max(1, Math.min(maxFps, targetFps - 2));
+                            targetFps = Math.max(10, Math.min(maxFps, targetFps - 2));
                         }
                     }
                 } else {
+                    stressCount = 0;
                     stableFeedback++;
-                    if (stableFeedback >= 4) {
+                    if (stableFeedback >= STABLE_FEEDBACK_STEPS) {
                         stableFeedback = 0;
-                        const now = performance.now();
-                        // 编码还有余量时逐步恢复分辨率，恢复前至少稳定 3 秒，避免来回抖动
-                        if (
-                            !hardware &&
-                            resolutionScale < 1 &&
-                            now - lastScaleAt > 3000 &&
-                            encodeMs > 0 &&
-                            encodeMs < (1000 / Math.max(1, targetFps)) * 0.35
-                        ) {
-                            resolutionScale = Math.min(1, resolutionScale / 0.85);
-                            lastScaleAt = now;
-                            forceKeyframe = true;
+                        // 稳定后快速加码率/帧率；刚降过档的 1.5 秒内不恢复，避免来回抖动
+                        if (now - lastStressAt > 1500 && now - lastReduceAt > 1500) {
+                            const fps = frameIntervalMs > 0 ? 1000 / frameIntervalMs : Math.max(1, targetFps);
+                            const comfort = comfortBitrate(videoInfo?.width ?? 1, videoInfo?.height ?? 1, fps);
+                            targetBitrate = Math.min(bitrate, Math.max(comfort, Math.round(targetBitrate * 1.25)));
+                            targetFps = Math.min(maxFps, targetFps + 2);
                         }
-                        targetBitrate = Math.min(bitrate, Math.round(targetBitrate * 1.15));
-                        targetFps = Math.min(maxFps, targetFps + 1);
                     }
                 }
                 this.updateSourceStats(options.windowId, {
@@ -1573,6 +1773,22 @@ export class WindowShareHub {
         entry.generation++;
         entry.subscription?.close();
         this.streams.delete(key);
+    }
+
+    private retainWindowFrameRate(handle: string, fps: number): void {
+        const count = (this.streamFrameCounts.get(handle) ?? 0) + 1;
+        this.streamFrameCounts.set(handle, count);
+        if (count === 1) this.op.setWindowFrameRate?.(handle, fps);
+    }
+
+    private releaseWindowFrameRate(handle: string): void {
+        const count = (this.streamFrameCounts.get(handle) ?? 1) - 1;
+        if (count > 0) {
+            this.streamFrameCounts.set(handle, count);
+            return;
+        }
+        this.streamFrameCounts.delete(handle);
+        this.op.setWindowFrameRate?.(handle, null);
     }
 
     private createSink(entry: StreamEntry, generation: number, decoderCodecs: VideoCodecCapability[]): VideoSink {
@@ -1802,6 +2018,7 @@ export function createWindowShareHub(op: {
     connect: Connect;
     server: WaylandServer;
     deviceName?: (deviceId: string) => string;
+    setWindowFrameRate?: (handle: string, fps: number | null) => void;
 }): WindowShareHub {
     return new WindowShareHub(op);
 }

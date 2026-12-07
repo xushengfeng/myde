@@ -930,6 +930,8 @@ class ViewData {
     private win2Screen = new Map<MWinId, ViewScreen>();
     /** 已下发的窗口帧率上限，避免每次布局都重复 notify */
     private appliedFrameRates = new Map<MWinId, number | null>();
+    /** 被远程拉取的窗口渲染帧率；共享期间覆盖按屏幕状态算出的值 */
+    private readonly streamingFrameRates = new Map<MWinId, number>();
     /** 当前聚焦的窗口 handle，键盘按它反查客户端下发 */
     focusHandle: MWinId | undefined;
     /** 桌面模式（总览/搜索/锁屏）是否接管了键盘，退出时由它决定要不要补焦点 */
@@ -1157,7 +1159,9 @@ class ViewData {
         for (const [handle, screen] of this.win2Screen) {
             // 桌面内部窗口没有 Wayland surface，不需要也不能下发帧率
             if (internalWindows.has(handle) || !server.server.windows.get(handle)) continue;
-            const fps = screen.id === current || screen.pinned ? null : BACKGROUND_WINDOW_FPS;
+            const fps =
+                this.streamingFrameRates.get(handle) ??
+                (screen.id === current || screen.pinned ? null : BACKGROUND_WINDOW_FPS);
             if (this.appliedFrameRates.get(handle) === fps) continue;
             this.appliedFrameRates.set(handle, fps);
             server.server.notify("window.setFrameRate", handle, fps);
@@ -1165,6 +1169,18 @@ class ViewData {
         for (const handle of this.appliedFrameRates.keys()) {
             if (!this.win2Screen.has(handle)) this.appliedFrameRates.delete(handle);
         }
+    }
+
+    /** 共享窗口可能已经移到远端显示器、不在本地屏上，此时直接下发帧率上限 */
+    setStreamingFrameRate(handle: MWinId, fps: number | null): void {
+        if (fps === null) this.streamingFrameRates.delete(handle);
+        else this.streamingFrameRates.set(handle, fps);
+        if (!this.win2Screen.has(handle)) {
+            this.appliedFrameRates.set(handle, fps);
+            server.server.notify("window.setFrameRate", handle, fps);
+            return;
+        }
+        this.syncWindowFrameRates();
     }
 
     screenOf(winid: MWinId) {
@@ -11756,6 +11772,7 @@ const windowShare = createWindowShareHub({
         const name = connect.getConnection(deviceId)?.remoteDeviceName;
         return name && name !== "unknown" ? name : deviceId.slice(0, 8);
     },
+    setWindowFrameRate: (handle, fps) => viewData.setStreamingFrameRate(handle, fps),
 });
 
 const remoteStripCards = new Map<

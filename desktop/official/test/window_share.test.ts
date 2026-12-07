@@ -71,11 +71,14 @@ async function createPair() {
     const serverB = new FakeServer();
     const appA = createAppClient(a);
     const appB = createAppClient(b);
+    /** hubA 下发的源窗口渲染帧率；共享开始/结束时各一次 */
+    const frameRates: Array<{ handle: string; fps: number | null }> = [];
     const hubA = createWindowShareHub({
         app: appA,
         connect: a,
         server: serverA as unknown as WaylandServer,
         deviceName: (id) => a.getConnection(id)?.remoteDeviceName,
+        setWindowFrameRate: (handle, fps) => frameRates.push({ handle, fps }),
     });
     const hubB = createWindowShareHub({
         app: appB,
@@ -84,7 +87,7 @@ async function createPair() {
         deviceName: (id) => b.getConnection(id)?.remoteDeviceName,
     });
     await sleep(100);
-    return { a, b, appA, appB, serverA, serverB, hubA, hubB };
+    return { a, b, appA, appB, serverA, serverB, hubA, hubB, frameRates };
 }
 
 describe("window share", () => {
@@ -227,6 +230,26 @@ describe("window share", () => {
             ),
         );
         expect(masks.at(-1)).toMatchObject({ windowId: "w1", active: false });
+
+        hubA.dispose();
+        hubB.dispose();
+    });
+
+    it("共享期间限制源窗口渲染帧率，取消订阅后恢复", async () => {
+        const { serverA, hubA, hubB, frameRates } = await createPair();
+        serverA.windowsInfo.set("w1", windowInfo("w1", "远端窗口"));
+        serverA.emit("window.created", windowInfo("w1", "远端窗口"));
+        await waitFor(() => hubB.list().length === 1);
+
+        const remote = hubB.list()[0];
+        hubB.pull(remote.key, { width: 800, height: 600, scale: 1, maximized: false, fullscreen: false });
+        await waitFor(() => frameRates.some((item) => item.fps !== null));
+        // 测试环境没有 preview，视频回退 raw；raw 的渲染上限是 15fps
+        expect(frameRates.find((item) => item.fps !== null)).toEqual({ handle: "w1", fps: 15 });
+
+        hubB.release(remote.key);
+        await waitFor(() => frameRates.some((item) => item.fps === null));
+        expect(frameRates.at(-1)).toEqual({ handle: "w1", fps: null });
 
         hubA.dispose();
         hubB.dispose();
