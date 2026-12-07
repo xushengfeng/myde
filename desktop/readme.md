@@ -119,6 +119,8 @@ await store.remove("perf/2026-11-30.jsonl");
 
 设置系统关机、挂起等，锁屏自己实现
 
+官方桌面在系统菜单点挂起时先锁屏并熄屏（黑层上屏、DPMS 关闭）再执行挂起，恢复后停在锁屏界面。
+
 ### lid
 
 笔记本合盖状态，来自 logind 的 `org.freedesktop.login1.Manager.LidClosed`：

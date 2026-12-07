@@ -9960,6 +9960,14 @@ function setScreenOff(off: boolean): Promise<void> {
     return screenOffQueue;
 }
 
+/** 挂起前先锁屏并熄屏：等黑层上屏、DPMS 关闭后再交给 systemd */
+async function suspendDesktop() {
+    if (state.getState() === "normal") state.setState("lock");
+    if (stateLock.getState() === "passwd") stateLock.setState("lock");
+    await setScreenOff(true);
+    MSysApi.login("suspend");
+}
+
 const cursorEl = view();
 // 候选窗覆盖层：在窗口/工具栏之上、锁屏和光标之下
 const imeOverlay = view().style({
@@ -14202,7 +14210,7 @@ tools.registerTool(
             },
             onSuspend: async () => {
                 const t = await confirm("确认 挂起？");
-                if (t) MSysApi.login("suspend");
+                if (t) await suspendDesktop();
             },
         });
         menu.el.addInto(tipEl);
