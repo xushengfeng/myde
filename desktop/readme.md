@@ -917,8 +917,9 @@ const result = await pairing.connect("peer-device-id", { remember: true });
 result.inputOtherPin(remotePin);
 await result.waitForPair();
 
-// 诊断：应用层往返延迟 + 两端环境/P2P 或 TURN/候选对/字节统计
+// 诊断：应用层往返延迟、上下行网速 + 两端环境/P2P 或 TURN/候选对/字节统计
 const latency = await connect.testLatency("peer-device-id");
+const speed = await connect.testSpeed("peer-device-id");
 const details = await connect.getConnectionDetails("peer-device-id");
 const localStats = await connect.getTransportStats("peer-device-id");
 ```

@@ -105,6 +105,10 @@ pairing.cancel();
 const latency = await connect.testLatency("peer-device-id", { samples: 5 });
 console.log(latency.avg, latency.jitter);
 
+// 网速：实际收发字节，默认每个方向 2 MiB，返回上下行 Mbps 和耗时
+const speed = await connect.testSpeed("peer-device-id");
+console.log(speed.download, speed.upload);
+
 // 详细连接：两端环境、P2P/TURN、ICE 候选、RTT、上下行字节和数据通道统计
 const details = await connect.getConnectionDetails("peer-device-id");
 console.log(details.local.environment, details.remote?.environment);

@@ -114,6 +114,7 @@ export type {
     ConnectEnvironment,
     ConnectEvents,
     ConnectLatencyResult,
+    ConnectSpeedResult,
     ConnectTransportStats,
     PairingSession,
 } from "./connect/connect";

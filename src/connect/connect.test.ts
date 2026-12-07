@@ -295,6 +295,25 @@ describe("连接诊断", () => {
         a.release("B");
         b.release("A");
     });
+
+    it("通过加密连接测试上下行速度", async () => {
+        const m = await maps["2"]();
+        const a = m.get("A");
+        const b = m.get("B");
+        if (!a || !b) throw new Error("missing connect");
+
+        const bytes = 256 * 1024;
+        const speed = await a.testSpeed("B", { bytes, chunkSize: 64 * 1024 });
+        expect(speed.uploadBytes).toBe(bytes);
+        expect(speed.downloadBytes).toBe(bytes);
+        expect(speed.uploadMs).toBeGreaterThan(0);
+        expect(speed.downloadMs).toBeGreaterThan(0);
+        expect(speed.upload).toBeGreaterThan(0);
+        expect(speed.download).toBeGreaterThan(0);
+
+        a.release("B");
+        b.release("A");
+    });
 });
 
 describe("整体开关", () => {

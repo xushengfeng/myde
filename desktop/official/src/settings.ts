@@ -4,6 +4,7 @@ import type {
     ConnectDetails,
     ConnectEnvironment,
     ConnectLatencyResult,
+    ConnectSpeedResult,
     ConnectTransportStats,
     PairingSession,
 } from "../../../src/desktop-api";
@@ -14,13 +15,6 @@ import { aLineText, gGlassStyle, gTextStyle, px, sSize2 } from "./ui";
 import type { WallpaperSlot } from "./wallpaper";
 
 export type ImePanelPreeditMode = "auto" | "always" | "never";
-
-/** 互联设备发来的临时文本消息；只在内存里保留。 */
-export type ConnectMessage = {
-    from: string;
-    text: string;
-    time: number;
-};
 
 /** 设置里展示的连接日志；时间、级别和可能的设备。 */
 export type ConnectLogEntry = {
@@ -107,10 +101,10 @@ export type SettingsContentOptions = {
     disconnectDevice(targetId: string): Promise<void>;
     /** 连续 ping 已连接设备，返回应用层往返延迟 */
     testConnectLatency(targetId: string): Promise<ConnectLatencyResult>;
+    /** 通过加密连接实际收发字节，测量上行和下行带宽 */
+    testConnectSpeed(targetId: string): Promise<ConnectSpeedResult>;
     /** 读取两端环境和 P2P/TURN/候选对等详细连接信息 */
     getConnectDetails(targetId: string): Promise<ConnectDetails>;
-    sendConnectMessage(targetId: string, text: string): Promise<void>;
-    subscribeConnectMessages(callback: (message: ConnectMessage) => void): () => void;
     getConnectLog(): ConnectLogEntry[];
     subscribeConnectLog(callback: () => void): () => void;
     clearConnectLog(): void;
@@ -518,175 +512,8 @@ export type SettingsContent = {
     dispose: () => void;
 };
 
-type ConnectChatEntry = {
-    mine: boolean;
-    text: string;
-    time: number;
-};
-
-/** 临时消息只在本机内存里保留，页面卸载后消失。 */
-const connectChats = new Map<string, ConnectChatEntry[]>();
-const connectChatListeners = new Map<string, Set<() => void>>();
-
 function connectDeviceName(device: ConnectConnection) {
     return device.remoteDeviceName === "unknown" ? "未命名设备" : device.remoteDeviceName;
-}
-
-function appendConnectChat(targetId: string, entry: ConnectChatEntry) {
-    const list = connectChats.get(targetId) ?? [];
-    list.push(entry);
-    if (list.length > 200) list.splice(0, list.length - 200);
-    connectChats.set(targetId, list);
-    for (const listener of connectChatListeners.get(targetId) ?? []) listener();
-}
-
-function formatConnectChatTime(time: number) {
-    const date = new Date(time);
-    const pad = (value: number) => String(value).padStart(2, "0");
-    return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-function openConnectMessageDialog(op: SettingsContentOptions, device: ConnectConnection) {
-    const overlay = view().style({
-        position: "absolute",
-        inset: "0",
-        zIndex: "30",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        pointerEvents: "none",
-    });
-    const card = view("y").style({
-        width: "380px",
-        maxWidth: "calc(100% - 24px)",
-        maxHeight: "calc(100% - 24px)",
-        boxSizing: "border-box",
-        padding: "16px",
-        gap: "8px",
-        borderRadius: "14px",
-        background: "#fafafa",
-        boxShadow: "0 18px 60px #00000044",
-        color: "#111",
-        fontFamily: "sans-serif",
-        pointerEvents: "auto",
-    });
-
-    const messageList = view("y").style({
-        gap: "6px",
-        maxHeight: "320px",
-        minHeight: "120px",
-        overflowY: "auto",
-        boxSizing: "border-box",
-    });
-    const status = txt("").style({ fontSize: "11px", minHeight: "14px", color: "#c33" });
-    const messageInput = dialogField(input("text").attr({ placeholder: "输入临时消息" }));
-    const sendButton = dialogButton("发送", true);
-    const closeButton = dialogButton("关闭");
-
-    let closed = false;
-    const render = () => {
-        messageList.clear();
-        const messages = connectChats.get(device.targetId) ?? [];
-        if (messages.length === 0) {
-            messageList.add(
-                txt("还没有消息。临时消息不会被保存，断开连接后丢失。").style({
-                    fontSize: "12px",
-                    opacity: "0.5",
-                    lineHeight: "1.5",
-                }),
-            );
-        }
-        for (const message of messages) {
-            const row = view("x").style({
-                justifyContent: message.mine ? "flex-end" : "flex-start",
-            });
-            row.add(
-                view("y")
-                    .style({
-                        maxWidth: "78%",
-                        padding: "6px 9px",
-                        gap: "2px",
-                        borderRadius: "10px",
-                        background: message.mine ? "#00aaff" : "#ffffff",
-                        color: message.mine ? "#fff" : "#111",
-                        fontSize: "13px",
-                        lineHeight: "1.4",
-                        overflowWrap: "anywhere",
-                        boxShadow: message.mine ? "none" : "0 1px 2px #00000014",
-                    })
-                    .add([
-                        txt(message.text),
-                        txt(formatConnectChatTime(message.time)).style({
-                            fontSize: "10px",
-                            opacity: "0.6",
-                            alignSelf: "flex-end",
-                        }),
-                    ]),
-            );
-            messageList.add(row);
-        }
-        messageList.el.scrollTop = messageList.el.scrollHeight;
-    };
-
-    const listener = () => render();
-    const listeners = connectChatListeners.get(device.targetId) ?? new Set<() => void>();
-    listeners.add(listener);
-    connectChatListeners.set(device.targetId, listeners);
-
-    function close() {
-        if (closed) return;
-        closed = true;
-        listeners.delete(listener);
-        if (listeners.size === 0) connectChatListeners.delete(device.targetId);
-        window.removeEventListener("pointerdown", onOutside, true);
-        overlay.remove();
-    }
-    function onOutside(e: PointerEvent) {
-        if (!card.el.contains(e.target as Node)) close();
-    }
-    window.addEventListener("pointerdown", onOutside, true);
-
-    const send = async () => {
-        const text = messageInput.gv.trim();
-        if (!text) return;
-        sendButton.attr({ disabled: true });
-        status.sv("");
-        try {
-            await op.sendConnectMessage(device.targetId, text);
-            messageInput.sv("");
-            appendConnectChat(device.targetId, { mine: true, text, time: Date.now() });
-        } catch (error) {
-            status.sv(error instanceof Error ? error.message : String(error));
-        } finally {
-            sendButton.attr({ disabled: false });
-        }
-    };
-    sendButton.on("click", () => void send());
-    messageInput.on("keydown", (event) => {
-        if (event.isComposing || event.key !== "Enter") return;
-        event.preventDefault();
-        void send();
-    });
-    closeButton.on("click", close);
-
-    render();
-    card.add([
-        txt(`与 ${connectDeviceName(device)} 对话`).style({
-            ...gTextStyle.title,
-            fontSize: "17px",
-            color: gTextStyle.color.primary,
-        }),
-        txt("临时消息只在本机内存里保留，不会写入聊天记录。").style({
-            fontSize: "11px",
-            opacity: "0.6",
-        }),
-        messageList,
-        view("x").style({ gap: "6px", alignItems: "center" }).add([messageInput, sendButton]),
-        status,
-        view("x").style({ justifyContent: "flex-end" }).add(closeButton),
-    ]);
-    overlay.add(card).addInto(op.modalHost);
-    messageInput.el.focus();
 }
 
 function formatConnectBytes(value?: number): string {
@@ -699,6 +526,12 @@ function formatConnectBytes(value?: number): string {
 
 function formatConnectMs(value?: number): string {
     return value === undefined || !Number.isFinite(value) ? "—" : `${value.toFixed(1)} ms`;
+}
+
+function formatConnectSpeed(value?: number): string {
+    if (value === undefined || !Number.isFinite(value)) return "—";
+    if (value >= 100) return `${value.toFixed(0)} Mbps`;
+    return `${value.toFixed(1)} Mbps`;
 }
 
 function formatConnectCandidate(candidate: ConnectTransportStats["localCandidate"]): string {
@@ -831,86 +664,52 @@ function createDiagnosticOverlay(width: number) {
     return { overlay, card };
 }
 
-function openConnectLatencyDialog(op: SettingsContentOptions, device: ConnectConnection) {
-    const { overlay, card } = createDiagnosticOverlay(380);
-    const resultText = txt("").style({
-        fontSize: "12px",
-        lineHeight: "18px",
-        fontFamily: "monospace",
-        whiteSpace: "pre-wrap",
-        userSelect: "text",
-        minHeight: "54px",
-    });
-    const status = txt("").style({ fontSize: "11px", color: "#c33", minHeight: "14px" });
-    const runButton = dialogButton("重新测试", true);
-    const closeButton = dialogButton("关闭");
-    let running = false;
-
-    async function run() {
-        if (running) return;
-        running = true;
-        runButton.attr({ disabled: true });
-        status.style({ color: "#555" });
-        status.sv("正在测试…");
-        try {
-            const result = await op.testConnectLatency(device.targetId);
-            status.sv("");
-            resultText.sv(
-                [
-                    `设备  ${connectDeviceName(device)}`,
-                    `平均  ${result.avg.toFixed(1)} ms`,
-                    `最小  ${result.min.toFixed(1)} ms / 最大 ${result.max.toFixed(1)} ms`,
-                    `抖动  ${result.jitter.toFixed(1)} ms`,
-                    `采样  ${result.samples.map((value) => value.toFixed(1)).join(" / ")} ms`,
-                ].join("\n"),
-            );
-        } catch (error) {
-            status.style({ color: "#c33" });
-            status.sv(error instanceof Error ? error.message : String(error));
-        } finally {
-            running = false;
-            runButton.attr({ disabled: false });
-        }
-    }
-
-    overlay.add(card).addInto(op.modalHost);
-    card.add([
-        txt(`连接延迟 · ${connectDeviceName(device)}`).style({
-            ...gTextStyle.title,
-            fontSize: "17px",
-            color: gTextStyle.color.primary,
-        }),
-        txt("通过已建立的加密连接连续发送 ping，测量应用层往返延迟。").style({
-            fontSize: "11px",
-            opacity: "0.6",
-        }),
-        resultText,
-        status,
-        view("x").style({ justifyContent: "flex-end", gap: "6px" }).add([runButton, closeButton]),
-    ]);
-    runButton.on("click", () => void run());
-
-    function close() {
-        window.removeEventListener("pointerdown", onOutside, true);
-        overlay.remove();
-    }
-    function onOutside(e: PointerEvent) {
-        if (!card.el.contains(e.target as Node)) close();
-    }
-    closeButton.on("click", close);
-    window.addEventListener("pointerdown", onOutside, true);
-    void run();
-}
-
 function openConnectDetailsDialog(op: SettingsContentOptions, device: ConnectConnection) {
     const { overlay, card } = createDiagnosticOverlay(560);
     const body = view("y").style({ gap: "10px" });
     const status = txt("正在读取连接信息…").style({ fontSize: "11px", opacity: "0.6" });
     const refreshButton = dialogButton("刷新", true);
     const latencyButton = dialogButton("测延迟");
+    const speedButton = dialogButton("测速");
     const closeButton = dialogButton("关闭");
     let details: ConnectDetails | undefined;
+    let speed: ConnectSpeedResult | undefined;
     let running = false;
+    /** 用户展开过的分组；刷新详情后保持展开状态 */
+    const expandedSections = new Set<string>();
+
+    function foldSection(label: string, rows: ElType<HTMLElement>[]) {
+        const content = view("y").style({ gap: "6px", padding: "4px 0 2px 16px" });
+        content.add(rows);
+        const arrow = txt("▸").style({
+            width: "12px",
+            flexShrink: "0",
+            fontSize: "11px",
+            opacity: "0.6",
+        });
+        const header = view("x")
+            .style({
+                alignItems: "center",
+                gap: "4px",
+                cursor: "pointer",
+                userSelect: "none",
+                padding: "2px 0",
+            })
+            .add([arrow, txt(label).style({ ...gTextStyle.strong, color: gTextStyle.color.primary })]);
+        let open = expandedSections.has(label);
+        const apply = () => {
+            arrow.sv(open ? "▾" : "▸");
+            content.style({ display: open ? "flex" : "none" });
+        };
+        header.on("click", () => {
+            open = !open;
+            if (open) expandedSections.add(label);
+            else expandedSections.delete(label);
+            apply();
+        });
+        apply();
+        return view("y").style({ gap: "2px" }).add([header, content]);
+    }
 
     function renderDetails() {
         body.clear();
@@ -927,22 +726,29 @@ function openConnectDetailsDialog(op: SettingsContentOptions, device: ConnectCon
                     ? `平均 ${details.latency.avg.toFixed(1)} ms · 抖动 ${details.latency.jitter.toFixed(1)} ms · ${details.latency.samples.length} 次`
                     : "未测试",
             ),
-            txt("本地环境").style({ ...gTextStyle.strong, color: gTextStyle.color.primary }),
-            ...diagnosticEnvironmentRows(details.local.environment),
-            txt("本地连接").style({ ...gTextStyle.strong, color: gTextStyle.color.primary }),
-            ...diagnosticTransportRows(localTransport),
-            txt("远端环境").style({ ...gTextStyle.strong, color: gTextStyle.color.primary }),
-            ...diagnosticEnvironmentRows(details.remote?.environment),
-            txt("远端连接").style({ ...gTextStyle.strong, color: gTextStyle.color.primary }),
-            ...diagnosticTransportRows(remoteTransport, details.remote?.error),
+            diagnosticRow(
+                "网速",
+                speed
+                    ? `下载 ${formatConnectSpeed(speed.download)} · 上传 ${formatConnectSpeed(speed.upload)}`
+                    : "未测试",
+            ),
+            foldSection("本地环境", diagnosticEnvironmentRows(details.local.environment)),
+            foldSection("本地连接", diagnosticTransportRows(localTransport)),
+            foldSection("远端环境", diagnosticEnvironmentRows(details.remote?.environment)),
+            foldSection("远端连接", diagnosticTransportRows(remoteTransport, details.remote?.error)),
         ]);
+    }
+
+    function setRunning(next: boolean) {
+        running = next;
+        refreshButton.attr({ disabled: next });
+        latencyButton.attr({ disabled: next });
+        speedButton.attr({ disabled: next });
     }
 
     async function load() {
         if (running) return;
-        running = true;
-        refreshButton.attr({ disabled: true });
-        latencyButton.attr({ disabled: true });
+        setRunning(true);
         status.sv("正在读取连接信息并测试延迟…");
         try {
             details = await op.getConnectDetails(device.targetId);
@@ -951,16 +757,13 @@ function openConnectDetailsDialog(op: SettingsContentOptions, device: ConnectCon
         } catch (error) {
             status.sv(error instanceof Error ? error.message : String(error));
         } finally {
-            running = false;
-            refreshButton.attr({ disabled: false });
-            latencyButton.attr({ disabled: false });
+            setRunning(false);
         }
     }
 
     async function testLatency() {
         if (running) return;
-        running = true;
-        latencyButton.attr({ disabled: true });
+        setRunning(true);
         status.sv("正在测试延迟…");
         try {
             const result = await op.testConnectLatency(device.targetId);
@@ -972,8 +775,23 @@ function openConnectDetailsDialog(op: SettingsContentOptions, device: ConnectCon
         } catch (error) {
             status.sv(error instanceof Error ? error.message : String(error));
         } finally {
-            running = false;
-            latencyButton.attr({ disabled: false });
+            setRunning(false);
+        }
+    }
+
+    async function testSpeed() {
+        if (running) return;
+        setRunning(true);
+        status.sv("正在测速：先上传再下载，各 2 MiB…");
+        try {
+            const result = await op.testConnectSpeed(device.targetId);
+            speed = result;
+            renderDetails();
+            status.sv(`网速：下载 ${formatConnectSpeed(result.download)}，上传 ${formatConnectSpeed(result.upload)}`);
+        } catch (error) {
+            status.sv(error instanceof Error ? error.message : String(error));
+        } finally {
+            setRunning(false);
         }
     }
 
@@ -990,10 +808,13 @@ function openConnectDetailsDialog(op: SettingsContentOptions, device: ConnectCon
         }),
         body,
         status,
-        view("x").style({ justifyContent: "flex-end", gap: "6px" }).add([latencyButton, refreshButton, closeButton]),
+        view("x")
+            .style({ justifyContent: "flex-end", gap: "6px" })
+            .add([speedButton, latencyButton, refreshButton, closeButton]),
     ]);
     refreshButton.on("click", () => void load());
     latencyButton.on("click", () => void testLatency());
+    speedButton.on("click", () => void testSpeed());
 
     function close() {
         window.removeEventListener("pointerdown", onOutside, true);
@@ -1009,15 +830,6 @@ function openConnectDetailsDialog(op: SettingsContentOptions, device: ConnectCon
 
 export function createSettingsContent(op: SettingsContentOptions): SettingsContent {
     let sectionCleanup: (() => void) | undefined;
-    const connectMessageCleanup = op.connectAvailable
-        ? op.subscribeConnectMessages((message) => {
-              appendConnectChat(message.from, {
-                  mine: false,
-                  text: message.text,
-                  time: message.time,
-              });
-          })
-        : undefined;
     const sections: Section[] = [
         {
             id: "appearance",
@@ -1498,8 +1310,6 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                         const actions = view("x").style({ gap: "6px", flexShrink: "0", alignItems: "center" });
 
                         if (device.connected) {
-                            actions.add(actionButton("消息").on("click", () => openConnectMessageDialog(op, device)));
-                            actions.add(actionButton("延迟").on("click", () => openConnectLatencyDialog(op, device)));
                             actions.add(actionButton("详情").on("click", () => openConnectDetailsDialog(op, device)));
                         }
 
@@ -1758,7 +1568,6 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
         dispose: () => {
             sectionCleanup?.();
             sectionCleanup = undefined;
-            connectMessageCleanup?.();
         },
     };
 }

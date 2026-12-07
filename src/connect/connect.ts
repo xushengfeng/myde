@@ -109,6 +109,19 @@ export type ConnectLatencyResult = {
     at: number;
 };
 
+/** 通过加密通道实际收发字节测得的上行/下行带宽。 */
+export type ConnectSpeedResult = {
+    uploadBytes: number;
+    uploadMs: number;
+    /** 本机发送到远端的 Mbps */
+    upload: number;
+    downloadBytes: number;
+    downloadMs: number;
+    /** 远端发送到本机的 Mbps */
+    download: number;
+    at: number;
+};
+
 export type ConnectDetails = {
     targetId: string;
     latency?: ConnectLatencyResult;
@@ -133,6 +146,28 @@ type PendingDiagnostic = {
     resolve: (value: any) => void;
     reject: (error: Error) => void;
     timer: ReturnType<typeof setTimeout>;
+};
+
+type SpeedTransfer = {
+    bytes: number;
+    duration: number;
+};
+
+type PendingSpeed = {
+    targetId: PointDeviceId;
+    resolve: (value: SpeedTransfer) => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+    /** 下行测速已接收的字节和起始时间 */
+    bytes: number;
+    startedAt?: number;
+};
+
+type IncomingSpeedUpload = {
+    targetId: PointDeviceId;
+    bytes: number;
+    startedAt?: number;
+    updatedAt?: number;
 };
 
 export type ConnectEvents = {
@@ -254,6 +289,9 @@ export class Connect extends EventEmitter<ConnectEvents> {
     /** SConnect 对应的底层适配器；诊断时用来读取 PeerConnection 统计 */
     private adapterByConnect = new WeakMap<SConnect, SignalingAdapter>();
     private pendingDiagnostics = new Map<string, PendingDiagnostic>();
+    private pendingSpeedUploads = new Map<string, PendingSpeed>();
+    private pendingSpeedDownloads = new Map<string, PendingSpeed>();
+    private incomingSpeedUploads = new Map<string, IncomingSpeedUpload>();
     /** 每条已建立连接的心跳；超时后主动关闭底层连接 */
     private heartbeats = new Map<SConnect, HeartbeatMonitor>();
     private heartbeatOptions: HeartbeatOptions;
@@ -585,6 +623,144 @@ export class Connect extends EventEmitter<ConnectEvents> {
             jitter = total / (samples.length - 1);
         }
         return { samples, min, avg, max, jitter, at: Date.now() };
+    }
+
+    /**
+     * 通过已建立的加密连接实际收发字节，测量上行和下行带宽。
+     * 默认每个方向 2 MiB、按 256 KiB 分块；返回字节数、耗时和 Mbps。
+     */
+    async testSpeed(
+        targetId: string,
+        op?: { bytes?: number; chunkSize?: number; timeout?: number },
+    ): Promise<ConnectSpeedResult> {
+        const totalBytes = clampSpeedBytes(op?.bytes ?? 2 * 1024 * 1024);
+        const chunkSize = clampSpeedChunk(op?.chunkSize ?? 256 * 1024);
+        const timeout = op?.timeout ?? 15000;
+        const upload = await this.runSpeedUpload(targetId, totalBytes, chunkSize, timeout);
+        const download = await this.runSpeedDownload(targetId, totalBytes, chunkSize, timeout);
+        return {
+            uploadBytes: upload.bytes,
+            uploadMs: upload.duration,
+            upload: speedMbps(upload.bytes, upload.duration),
+            downloadBytes: download.bytes,
+            downloadMs: download.duration,
+            download: speedMbps(download.bytes, download.duration),
+            at: Date.now(),
+        };
+    }
+
+    private async runSpeedUpload(
+        targetId: string,
+        totalBytes: number,
+        chunkSize: number,
+        timeout: number,
+    ): Promise<SpeedTransfer> {
+        const id = targetId as PointDeviceId;
+        const entry = this.connection.get(id);
+        if (!entry?.ready) throw new Error("连接未就绪");
+        const requestId = crypto.randomUUID();
+        const result = new Promise<SpeedTransfer>((resolve, reject) => {
+            const timer = setTimeout(() => {
+                this.pendingSpeedUploads.delete(requestId);
+                reject(new Error("连接测速超时"));
+            }, timeout);
+            this.pendingSpeedUploads.set(requestId, {
+                targetId: id,
+                resolve,
+                reject,
+                timer,
+                bytes: 0,
+            });
+        });
+
+        try {
+            await entry.connect.sendBinary(
+                this.build({ serverName: "connect.diagUploadStart", requestId, bytes: totalBytes }, []),
+            );
+            const chunk = createSpeedPayload(chunkSize);
+            let sent = 0;
+            while (sent < totalBytes) {
+                const length = Math.min(chunkSize, totalBytes - sent);
+                const bin = length === chunkSize ? chunk : chunk.slice(0, length);
+                await entry.connect.sendBinary(this.build({ serverName: "connect.diagUploadChunk", requestId }, [bin]));
+                sent += length;
+            }
+            await entry.connect.sendBinary(this.build({ serverName: "connect.diagUploadEnd", requestId }, []));
+        } catch (error) {
+            const pending = this.pendingSpeedUploads.get(requestId);
+            if (pending) {
+                clearTimeout(pending.timer);
+                this.pendingSpeedUploads.delete(requestId);
+            }
+            throw error instanceof Error ? error : new Error(String(error));
+        }
+        return result;
+    }
+
+    private async runSpeedDownload(
+        targetId: string,
+        totalBytes: number,
+        chunkSize: number,
+        timeout: number,
+    ): Promise<SpeedTransfer> {
+        const id = targetId as PointDeviceId;
+        const entry = this.connection.get(id);
+        if (!entry?.ready) throw new Error("连接未就绪");
+        const requestId = crypto.randomUUID();
+        const result = new Promise<SpeedTransfer>((resolve, reject) => {
+            const timer = setTimeout(() => {
+                this.pendingSpeedDownloads.delete(requestId);
+                reject(new Error("连接测速超时"));
+            }, timeout);
+            this.pendingSpeedDownloads.set(requestId, {
+                targetId: id,
+                resolve,
+                reject,
+                timer,
+                bytes: 0,
+            });
+        });
+
+        try {
+            await entry.connect.sendBinary(
+                this.build(
+                    {
+                        serverName: "connect.diagDownloadRequest",
+                        requestId,
+                        bytes: totalBytes,
+                        chunkSize,
+                    },
+                    [],
+                ),
+            );
+        } catch (error) {
+            const pending = this.pendingSpeedDownloads.get(requestId);
+            if (pending) {
+                clearTimeout(pending.timer);
+                this.pendingSpeedDownloads.delete(requestId);
+            }
+            throw error instanceof Error ? error : new Error(String(error));
+        }
+        return result;
+    }
+
+    private async sendSpeedDownload(
+        connect: SConnect,
+        requestId: string,
+        totalBytes: number,
+        chunkSize: number,
+    ): Promise<void> {
+        const chunk = createSpeedPayload(chunkSize);
+        let sent = 0;
+        while (sent < totalBytes) {
+            const length = Math.min(chunkSize, totalBytes - sent);
+            const bin = length === chunkSize ? chunk : chunk.slice(0, length);
+            await connect.sendBinary(this.build({ serverName: "connect.diagDownloadChunk", requestId }, [bin]));
+            sent += length;
+        }
+        await connect.sendBinary(
+            this.build({ serverName: "connect.diagDownloadEnd", requestId, bytes: totalBytes }, []),
+        );
     }
 
     /** 读取两端环境、P2P/TURN 候选和 RTT；远端不支持时仍返回本地信息。 */
@@ -1037,7 +1213,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
         connect.on("data", (data: ArrayBuffer) => {
             this.heartbeats.get(connect)?.touch();
             const { json, bins } = this.parse(data);
-            if (this.handleDiagnosticsMessage(targetId, connect, json)) return;
+            if (this.handleDiagnosticsMessage(targetId, connect, json, bins)) return;
             if ("_" in json) {
                 const meta = json._ as MetaType;
                 const myId = this.myId;
@@ -1081,7 +1257,12 @@ export class Connect extends EventEmitter<ConnectEvents> {
         });
     }
 
-    private handleDiagnosticsMessage(targetId: PointDeviceId, connect: SConnect, json: any): boolean {
+    private handleDiagnosticsMessage(
+        targetId: PointDeviceId,
+        connect: SConnect,
+        json: any,
+        bins: ArrayBuffer[],
+    ): boolean {
         const serverName = json?.serverName;
         if (serverName === "connect.heartbeat") {
             if (typeof json.requestId === "string") {
@@ -1118,6 +1299,85 @@ export class Connect extends EventEmitter<ConnectEvents> {
                         );
                     })
                     .catch(() => {});
+            }
+            return true;
+        }
+        if (serverName === "connect.diagUploadStart") {
+            if (typeof json.requestId === "string") {
+                this.incomingSpeedUploads.set(json.requestId, { targetId, bytes: 0 });
+            }
+            return true;
+        }
+        if (serverName === "connect.diagUploadChunk") {
+            const requestId = typeof json.requestId === "string" ? json.requestId : undefined;
+            const state = requestId ? this.incomingSpeedUploads.get(requestId) : undefined;
+            if (state) {
+                const now = performance.now();
+                state.startedAt ??= now;
+                state.updatedAt = now;
+                state.bytes += bins[0]?.byteLength ?? 0;
+            }
+            return true;
+        }
+        if (serverName === "connect.diagUploadEnd") {
+            const requestId = typeof json.requestId === "string" ? json.requestId : undefined;
+            const state = requestId ? this.incomingSpeedUploads.get(requestId) : undefined;
+            if (requestId && state) {
+                this.incomingSpeedUploads.delete(requestId);
+                const duration = Math.max(1, (state.updatedAt ?? state.startedAt ?? 0) - (state.startedAt ?? 0));
+                void connect
+                    .sendBinary(
+                        this.build(
+                            {
+                                serverName: "connect.diagUploadResult",
+                                requestId,
+                                bytes: state.bytes,
+                                duration,
+                            },
+                            [],
+                        ),
+                    )
+                    .catch(() => {});
+            }
+            return true;
+        }
+        if (serverName === "connect.diagUploadResult") {
+            const requestId = typeof json.requestId === "string" ? json.requestId : undefined;
+            const pending = requestId ? this.pendingSpeedUploads.get(requestId) : undefined;
+            if (requestId && pending) {
+                clearTimeout(pending.timer);
+                this.pendingSpeedUploads.delete(requestId);
+                pending.resolve({ bytes: json.bytes ?? 0, duration: json.duration ?? 1 });
+            }
+            return true;
+        }
+        if (serverName === "connect.diagDownloadRequest") {
+            const requestId = typeof json.requestId === "string" ? json.requestId : undefined;
+            if (requestId) {
+                const bytes = clampSpeedBytes(json.bytes ?? 0);
+                const chunkSize = clampSpeedChunk(json.chunkSize ?? 0);
+                void this.sendSpeedDownload(connect, requestId, bytes, chunkSize).catch(() => {});
+            }
+            return true;
+        }
+        if (serverName === "connect.diagDownloadChunk") {
+            const requestId = typeof json.requestId === "string" ? json.requestId : undefined;
+            const pending = requestId ? this.pendingSpeedDownloads.get(requestId) : undefined;
+            if (pending) {
+                const now = performance.now();
+                pending.startedAt ??= now;
+                pending.bytes += bins[0]?.byteLength ?? 0;
+            }
+            return true;
+        }
+        if (serverName === "connect.diagDownloadEnd") {
+            const requestId = typeof json.requestId === "string" ? json.requestId : undefined;
+            const pending = requestId ? this.pendingSpeedDownloads.get(requestId) : undefined;
+            if (requestId && pending) {
+                clearTimeout(pending.timer);
+                this.pendingSpeedDownloads.delete(requestId);
+                const duration = Math.max(1, performance.now() - (pending.startedAt ?? performance.now()));
+                pending.resolve({ bytes: pending.bytes, duration });
             }
             return true;
         }
@@ -1161,6 +1421,17 @@ export class Connect extends EventEmitter<ConnectEvents> {
             this.pendingDiagnostics.delete(requestId);
             pending.reject(new Error(reason));
         }
+        for (const map of [this.pendingSpeedUploads, this.pendingSpeedDownloads]) {
+            for (const [requestId, pending] of [...map]) {
+                if (pending.targetId !== targetId) continue;
+                clearTimeout(pending.timer);
+                map.delete(requestId);
+                pending.reject(new Error(reason));
+            }
+        }
+        for (const [requestId, state] of [...this.incomingSpeedUploads]) {
+            if (state.targetId === targetId) this.incomingSpeedUploads.delete(requestId);
+        }
     }
 
     private rejectAllDiagnostics(reason: string): void {
@@ -1169,6 +1440,14 @@ export class Connect extends EventEmitter<ConnectEvents> {
             this.pendingDiagnostics.delete(requestId);
             pending.reject(new Error(reason));
         }
+        for (const map of [this.pendingSpeedUploads, this.pendingSpeedDownloads]) {
+            for (const [requestId, pending] of [...map]) {
+                clearTimeout(pending.timer);
+                map.delete(requestId);
+                pending.reject(new Error(reason));
+            }
+        }
+        this.incomingSpeedUploads.clear();
     }
 
     private environment(): ConnectEnvironment {
@@ -1561,4 +1840,31 @@ export function parseMessage(message: ArrayBuffer): { json: any; bins: ArrayBuff
     }
     const json = JSON.parse(textDecoder.decode(bins[0]));
     return { json, bins: bins.slice(1) };
+}
+
+const SPEED_MIN_BYTES = 64 * 1024;
+const SPEED_MAX_BYTES = 8 * 1024 * 1024;
+const SPEED_MIN_CHUNK = 16 * 1024;
+const SPEED_MAX_CHUNK = 512 * 1024;
+
+function clampSpeedBytes(value: number): number {
+    if (!Number.isFinite(value)) return SPEED_MIN_BYTES;
+    return Math.max(SPEED_MIN_BYTES, Math.min(SPEED_MAX_BYTES, Math.floor(value)));
+}
+
+function clampSpeedChunk(value: number): number {
+    if (!Number.isFinite(value)) return SPEED_MIN_CHUNK;
+    return Math.max(SPEED_MIN_CHUNK, Math.min(SPEED_MAX_CHUNK, Math.floor(value)));
+}
+
+/** 生成不易被底层压缩的测速载荷；按字节变化，避免全零数据虚高。 */
+function createSpeedPayload(size: number): ArrayBuffer {
+    const buffer = new Uint8Array(size);
+    for (let i = 0; i < size; i++) buffer[i] = i & 0xff;
+    return buffer.buffer;
+}
+
+function speedMbps(bytes: number, durationMs: number): number {
+    if (!Number.isFinite(bytes) || !Number.isFinite(durationMs) || bytes <= 0 || durationMs <= 0) return 0;
+    return (bytes * 8) / (durationMs * 1000);
 }
