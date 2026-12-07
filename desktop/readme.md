@@ -119,7 +119,9 @@ await store.remove("perf/2026-11-30.jsonl");
 
 设置系统关机、挂起等，锁屏自己实现
 
-官方桌面在系统菜单点挂起时先锁屏并熄屏（黑层上屏、DPMS 关闭）再执行挂起，恢复后停在锁屏界面。
+`login("logout")` 通过 loginctl 结束当前登录会话，只在桌面模式下生效（窗口模式的 `XDG_SESSION_ID` 属于宿主会话）。
+
+官方桌面在系统菜单点挂起时先锁屏并熄屏（黑层上屏、DPMS 关闭）再执行挂起，恢复后停在锁屏界面；系统菜单的注销按钮直接结束会话回到登录界面。
 
 ### lid
 
@@ -165,7 +167,7 @@ if (MSysApi.display.supports("screen-mode")) {
 
 控制连接带认证：wrap 的一次性 token 经继承的 fd（`MYDE_WRAP_AUTH_FD`）交给主进程，主进程读出后经 `wrapSocket` / `wrapToken` 两个 URL 参数交给渲染进程，并把 `MYDE_WRAP_SOCKET`、`MYDE_WRAP_AUTH_FD` 从环境里删掉。加载器负责在连接后立刻发 `Auth`，桌面本身不用处理。
 
-官方桌面的退出快捷键（Super+Shift+E、Ctrl+Alt+Delete）在输入聚合层（`dispatchInput`）判定，早于桌面 UI 和状态机，所以即使页面部分逻辑失效，只要输入读取和 JS 事件循环还在就能退出；整个事件循环卡死时则由上面的心跳兜底。
+官方桌面的退出快捷键（Super+Shift+E、Ctrl+Alt+Delete）在输入聚合层（`dispatchInput`）判定，早于桌面 UI 和状态机，所以即使页面部分逻辑失效，只要输入读取和 JS 事件循环还在就能退出；整个事件循环卡死时则由上面的心跳兜底。锁屏界面按这两个快捷键退出时会同时注销当前登录会话并回到登录界面，解锁状态下只退出桌面进程。
 
 `getScreens` 的 `refresh_rate` 与 `modes` 来自真实输出模式。DRM 下 wrap 启动时会在 EDID 首选分辨率里选刷新率最高的模式，`wp_presentation` 的 `refresh` 也跟随当前输出，而不是固定 120Hz。官方桌面的 `ScreenManager` 已提供 `getResolution()` / `getResolutions()` / `setResolution()` 和 `getRefreshRate()` / `getRefreshRates()` / `setRefreshRate()`，切换后会把新模式同步给 wayland server 的 `outputs.set`，分辨率变化时还会重设窗口尺寸并让最大化窗口重新 configure；设置窗口的"显示 → 分辨率 / 刷新率"就是这些接口的入口。
 

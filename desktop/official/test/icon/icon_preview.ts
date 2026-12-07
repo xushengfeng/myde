@@ -19,6 +19,7 @@ const l = [
     "clipboard",
     "shutdown",
     "lock",
+    "logout",
     "fingerprint",
     "reboot",
     "suspend",

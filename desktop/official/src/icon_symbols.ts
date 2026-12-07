@@ -607,6 +607,64 @@ export const iconsName: Record<string, (env: { color: string; data?: Record<stri
             ],
         };
     },
+    logout: (env) => {
+        const { size } = buildZb(256);
+        const w = 24;
+        const hw = w / 2;
+        const frameLeft = hw;
+        const frameRight = 120;
+        const frameTop = 40;
+        const frameBottom = size - 40;
+        const centerY = size / 2;
+        const tipX = size - hw;
+        const cap = hw;
+        return {
+            size,
+            layout: [
+                {
+                    name: "base",
+                    shapes: [
+                        {
+                            type: "zline",
+                            data: {
+                                ps: [
+                                    { p: { x: frameRight, y: frameTop }, ro: cap, ri: 0 },
+                                    { p: { x: frameLeft, y: frameTop }, ro: cap, ri: 0 },
+                                    { p: { x: frameLeft, y: frameBottom }, ro: cap, ri: 0 },
+                                    { p: { x: frameRight, y: frameBottom }, ro: cap, ri: 0 },
+                                ],
+                                color: env.color,
+                                width: w,
+                            },
+                        },
+                        {
+                            type: "zline",
+                            data: {
+                                ps: [
+                                    { p: { x: frameLeft + 48, y: centerY }, ro: cap, ri: 0 },
+                                    { p: { x: tipX, y: centerY }, ro: 0, ri: 0 },
+                                ],
+                                color: env.color,
+                                width: w,
+                            },
+                        },
+                        {
+                            type: "zline",
+                            data: {
+                                ps: [
+                                    { p: { x: tipX - 48, y: centerY - 48 }, ro: cap, ri: 0 },
+                                    { p: { x: tipX, y: centerY }, ro: cap, ri: 0 },
+                                    { p: { x: tipX - 48, y: centerY + 48 }, ro: cap, ri: 0 },
+                                ],
+                                color: env.color,
+                                width: w,
+                            },
+                        },
+                    ],
+                },
+            ],
+        };
+    },
     lock: (env) => {
         const { center, size } = buildZb(256);
         const w = 24;

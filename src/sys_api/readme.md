@@ -4,6 +4,8 @@
 
 `lid.ts` 通过 logind 读取并监听笔记本合盖状态（`LidClosed`）。
 
+`login.ts` 用 `systemctl` 执行关机/重启/挂起，`setPowerState("logout")` 用 `loginctl terminate-session` 结束当前登录会话（只在 `runAsDesktop` 下生效），进程只负责发起，不等结果。
+
 `brightness.ts` 控制屏幕亮度：内置屏读 `/sys/class/backlight/*`，写入优先直接写 sysfs、没有权限时走 logind 的 `org.freedesktop.login1.Session.SetBrightness`（目标取席位的当前前台会话 `Seat.ActiveSession`，切 VT 后自动跟随；logind 只放行前台会话，其他会话会返回 `NotYourDevice`）；外接屏调用 `ddcutil`（DDC/CI，VCP 0x10），需要 i2c 权限（udev `uaccess` 规则或 i2c 组），`ddcutil` 不可用时只影响外接屏。内置屏用 `fs.watch` 监听 sysfs，Fn 键或其他程序修改亮度也会发出 `changed`；外接屏不轮询，热插拔后调用 `refresh()`。
 
 `fingerprint.ts` 封装 fprintd（`net.reactivated.Fprint`）：枚举设备、读取已录入手指、claim/release、验证（verify）和录入（enroll）。设备同一时间只能被一个客户端 claim，验证结束要 `verifyStop()` 并 `release()`；没有录入手指时 `listEnrolledFingers()` 返回空数组。fprintd 没有设备热插拔信号，用 `refreshDevices()` 重新枚举。`fingerprintErrorName()` 从 myde-dbus 的错误信息里取出 fprintd 错误名（如 `AlreadyInUse`）。

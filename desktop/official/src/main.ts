@@ -14200,6 +14200,10 @@ tools.registerTool(
 
         const menu = uSystemMenu({
             onLock: () => state.setState("lock"),
+            onLogout: async () => {
+                const t = await confirm("确认 注销？");
+                if (t) exitDesktop(true);
+            },
             onShutdown: async () => {
                 const t = await confirm("确认 关机？");
                 if (t) MSysApi.login("shutdown");
@@ -15559,6 +15563,12 @@ function handleHostPinch(e: PointerInput): void {
     hostPinch.timer = timer;
 }
 
+/** 退出桌面进程；logout 为 true 时同时注销登录会话，回到登录界面 */
+function exitDesktop(logout: boolean) {
+    if (logout) MSysApi.login("logout");
+    window.close();
+}
+
 /** 在进入 inputSim 和桌面 UI 之前处理退出键；返回 true 表示已触发退出 */
 function checkExitKey(e: UniInputEvent): boolean {
     if (e.kind !== "key") return false;
@@ -15695,7 +15705,8 @@ function checkMediaKey(e: UniInputEvent): boolean {
 /** 分发：统一传入新 api（当前行为为模拟 DOM 事件） */
 function dispatchInput(e: UniInputEvent) {
     if (checkExitKey(e)) {
-        window.close();
+        // 锁屏界面退出时连登录会话一起注销，避免留下无人看的会话
+        exitDesktop(state.getState() === "lock");
         return;
     }
     if (screenOffState !== "on") {

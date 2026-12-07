@@ -758,6 +758,7 @@ popupRow.add(popupColumn("输入法", imePopupTray.el));
 
 const systemMenu = uSystemMenu({
     onLock: () => {},
+    onLogout: () => {},
     onShutdown: () => {},
     onReboot: () => {},
     onSuspend: () => {},

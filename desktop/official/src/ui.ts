@@ -903,9 +903,10 @@ export function uBatteryRow(label: string, percentage: number) {
     };
 }
 
-/** 系统菜单：锁屏 + 关机 / 重启 / 挂起 */
+/** 系统菜单：锁屏 + 注销 / 关机 / 重启 / 挂起 */
 export function uSystemMenu(op: {
     onLock: () => void;
+    onLogout: () => void;
     onShutdown: () => void;
     onReboot: () => void;
     onSuspend: () => void;
@@ -937,8 +938,9 @@ export function uSystemMenu(op: {
             .add(action("lock", "锁屏", op.onLock)),
         ui
             .barItem()
-            .style({ height: px(sSize(1) * 3) })
+            .style({ height: px(sSize(1) * 4) })
             .add([
+                action("logout", "注销", op.onLogout),
                 action("shutdown", "关机", op.onShutdown),
                 action("reboot", "重启", op.onReboot),
                 action("suspend", "挂起", op.onSuspend),
