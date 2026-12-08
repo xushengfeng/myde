@@ -5863,9 +5863,8 @@ function maskCodecName(codec: string): string {
 function formatMaskVideo(video?: SourceWindowMaskVideo): string {
     if (!video) return "视频参数准备中…";
     const bitrate = video.bitrate > 0 ? `${(video.bitrate / 1_000_000).toFixed(1)} Mbps` : "无损";
-    return `${maskCodecName(video.codec)} · ${video.width}×${video.height} · ${video.fps} fps · ${bitrate} · ${
-        video.hardware ? "硬件编码" : "软件编码"
-    }`;
+    const backend = video.hardware ? "硬件编码" : video.hardwareUnavailable ? "软件编码（硬件不可用）" : "软件编码";
+    return `${maskCodecName(video.codec)} · ${video.width}×${video.height} · ${video.fps} fps · ${bitrate} · ${backend}`;
 }
 
 function formatMaskPerf(perf?: SourceWindowMaskPerformance): string {

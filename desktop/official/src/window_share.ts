@@ -96,6 +96,8 @@ export interface SourceWindowMaskVideo {
     fps: number;
     bitrate: number;
     hardware: boolean;
+    /** 平台登记了硬件编码器，但实际试编失败；mask 上说明为什么仍是软件编码 */
+    hardwareUnavailable?: boolean;
 }
 
 export interface SourceWindowMaskPerformance {
@@ -168,7 +170,7 @@ const HIGH_QUALITY: VideoOptions = {
     codec: "vp8",
     // 帧率优先：运动时按编码耗时自动降分辨率，静止后补一帧全分辨率。
     maxFps: 60,
-    maxBitrate: 12_000_000,
+    maxBitrate: 20_000_000,
     // 接收方把窗口当作新显示器，预览按接近 1:1 的物理像素传；上限只兜住超大窗口
     maxWidth: 4096,
     maxHeight: 2304,
@@ -179,7 +181,7 @@ const HIGH_QUALITY: VideoOptions = {
 };
 
 /** 运动时软件编码允许降到的分辨率下限；再低就宁可牺牲帧率。 */
-const MOTION_MIN_SCALE = 0.55;
+const MOTION_MIN_SCALE = 0.5;
 /** 两帧间隔小于它视为连续运动，此时帧率优先。 */
 const MOTION_FRAME_MS = 250;
 /** 运动停止多久后补一帧全分辨率画面。 */
@@ -191,7 +193,7 @@ const ENCODE_BUDGET_RATIO = 0.8;
 /** 升分辨率前的安全余量：预测到下一档后仍要低于降档阈值，避免来回抖动。 */
 const UPSCALE_MARGIN = 0.7;
 /** 分辨率调整的最小间隔，避免频繁重建编码器。 */
-const SCALE_ADJUST_MS = 400;
+const SCALE_ADJUST_MS = 250;
 /** 稳定反馈累计几次（500ms 一次）后提高码率/帧率。 */
 const STABLE_FEEDBACK_STEPS = 2;
 /**
@@ -207,6 +209,81 @@ const MIN_BPP: Record<string, number> = {
 };
 /** 绝对最低目标码率；再小的窗口也不低于这个值。 */
 const MIN_TARGET_BITRATE = 1_000_000;
+
+/**
+ * WebCodecs 的 isConfigSupported 只说明平台登记了硬件编码器；Linux Chromium 上
+ * 实际编码 canvas 帧时常因无法创建可映射共享图像而失败（GPU 进程甚至会崩溃）。
+ * 这里用一帧 I420 真正试编一次，确认硬件编码可用；结果按 codec 缓存。
+ */
+let hardwareEncodeBlocked = false;
+const hardwareEncodeTrials = new Map<string, Promise<boolean>>();
+function hardwareEncoderUsable(capability: VideoCodecCapability): Promise<boolean> {
+    if (hardwareEncodeBlocked) return Promise.resolve(false);
+    const key = `${capability.codec}|${capability.bitstream ?? ""}|${capability.latencyMode ?? ""}`;
+    const cached = hardwareEncodeTrials.get(key);
+    if (cached) return cached;
+    const trial = (async () => {
+        if (typeof VideoEncoder === "undefined" || typeof VideoFrame === "undefined") return false;
+        const width = 1280;
+        const height = 720;
+        const chromaWidth = width / 2;
+        const chromaHeight = height / 2;
+        const data = new Uint8Array(width * height + chromaWidth * chromaHeight * 2).fill(128);
+        let encoder: VideoEncoder | undefined;
+        let frame: VideoFrame | undefined;
+        let chunks = 0;
+        let failed = false;
+        try {
+            frame = new VideoFrame(data, {
+                format: "I420",
+                codedWidth: width,
+                codedHeight: height,
+                timestamp: 0,
+                layout: [
+                    { offset: 0, stride: width },
+                    { offset: width * height, stride: chromaWidth },
+                    { offset: width * height + chromaWidth * chromaHeight, stride: chromaWidth },
+                ],
+            });
+            encoder = new VideoEncoder({
+                output: () => {
+                    chunks++;
+                },
+                error: () => {
+                    failed = true;
+                },
+            });
+            encoder.configure({
+                ...encoderCodecExtras(capability.codec, capability.bitstream),
+                codec: capability.codec,
+                width,
+                height,
+                bitrate: 2_000_000,
+                framerate: 30,
+                ...(capability.latencyMode === "quality" ? {} : { latencyMode: "realtime" as const }),
+                hardwareAcceleration: "prefer-hardware",
+            });
+            encoder.encode(frame, { keyFrame: true });
+            await Promise.race([encoder.flush(), new Promise<void>((resolve) => setTimeout(resolve, 1000))]);
+        } catch {
+            return false;
+        } finally {
+            try {
+                frame?.close();
+            } catch {
+                // 已经关闭
+            }
+            try {
+                encoder?.close();
+            } catch {
+                // 已经关闭
+            }
+        }
+        return chunks > 0 && !failed;
+    })();
+    hardwareEncodeTrials.set(key, trial);
+    return trial;
+}
 
 /** 接收端允许领先解码的帧数；超过后 `write` 不 resolve，流层就不会 ack。 */
 const MAX_DECODE_QUEUE = 2;
@@ -952,12 +1029,16 @@ export class WindowShareHub {
         let maxFps = clamp(options.maxFps || 60, 1, 60);
         let maxWidth = options.maxWidth ?? 1280;
         let maxHeight = options.maxHeight ?? 960;
+        /** 接收方请求的帧率上限；硬件编码只在 30fps 可用时，运行期失败要恢复到它 */
+        let requestedFps = maxFps;
         /**
          * 软件编码时按压力缩小的分辨率系数。
          * 接收方按 1:1 物理像素拉流，2880×1800 这类窗口软件编码跟不上，
          * 先降分辨率比直接降帧率更有效（像素数按平方下降）。
          */
         let resolutionScale = 1;
+        /** 最近一次运动时稳定下来的分辨率系数；静止补全分辨率后重新运动时直接回到它 */
+        let lastMotionScale = 1;
         let lastScaleAt = 0;
         let paused = false;
         let epoch = 1;
@@ -976,6 +1057,8 @@ export class WindowShareHub {
         let encoderBitstream: "annexb" | "avc" | "hevc" | undefined;
         let decoderDescription: string | undefined;
         let videoInfo: SourceWindowMaskVideo | undefined;
+        /** 平台报告有硬件编码、但试编/实际编码失败；mask 上标注原因 */
+        let hardwareUnavailable = false;
         /** 当前尺寸/码率下可用的软件编码 codec（不含硬件） */
         let fallbackCodec: VideoCodecCapability | undefined;
         let stableFeedback = 0;
@@ -1078,6 +1161,8 @@ export class WindowShareHub {
                 );
                 const size = { width: even2(fitted.width), height: even2(fitted.height) };
                 maxFps = clamp(op.maxFps || 60, 1, 60);
+                requestedFps = maxFps;
+                hardwareUnavailable = hardwareEncodeBlocked;
                 bitrate = Math.max(200_000, op.maxBitrate || 4_000_000);
                 // 两端各自探测：接收方把可解码列表放在 op.codecs，源端探测可编码列表后求交。
                 const encoders = await encoderCodecsFor({
@@ -1094,21 +1179,31 @@ export class WindowShareHub {
                       : op.codec && op.codec !== "raw"
                         ? [{ codec: op.codec }]
                         : [];
-                let selected = selectVideoCodec(encoders, requested);
                 let softwareEncoders = encoders.filter((entry) => entry.hardware !== true);
+                let selected = selectVideoCodec(encoders, requested);
+                // isConfigSupported 说支持不等于真的能编；第一次选中硬件时先试编一帧
+                if (selected?.hardware === true && !(await hardwareEncoderUsable(selected))) {
+                    hardwareUnavailable = true;
+                    selected = selectVideoCodec(softwareEncoders, requested);
+                }
                 // 有些硬编只开放到 30fps（当前 Electron/Intel VAAPI 的 H.264 就是如此）。
-                // 60fps 探不到硬件时再按 30fps 探一次；探到就接受 30fps 硬编，而不是回退软件。
-                if (selected?.hardware !== true && maxFps > 30) {
+                // 60fps 探不到硬件时再按 30fps 探一次；试编通过才接受 30fps 硬编。
+                if (selected?.hardware !== true && maxFps > 30 && !hardwareEncodeBlocked) {
                     const hardware30 = await encoderCodecsFor({
                         width: size.width,
                         height: size.height,
                         bitrate,
                         framerate: 30,
                     });
-                    const selected30 = selectVideoCodec(hardware30, requested);
-                    if (selected30?.hardware === true) {
+                    const selected30 = selectVideoCodec(
+                        hardware30.filter((entry) => entry.hardware === true),
+                        requested,
+                    );
+                    if (selected30?.hardware === true && (await hardwareEncoderUsable(selected30))) {
                         selected = selected30;
                         maxFps = 30;
+                    } else if (selected30?.hardware === true) {
+                        hardwareUnavailable = true;
                     }
                     softwareEncoders = softwareEncoders.concat(hardware30.filter((entry) => entry.hardware !== true));
                 }
@@ -1123,6 +1218,9 @@ export class WindowShareHub {
                 hardware = selected?.hardware === true;
                 encoderLatencyMode = selected?.latencyMode ?? "realtime";
                 encoderBitstream = selected?.bitstream;
+                console.info(
+                    `[window-share] probe ${size.width}x${size.height}@${maxFps} ${Math.round(bitrate / 1_000_000)}Mbps hardware=${hardwareEncodeBlocked ? "blocked" : hardware ? "usable" : "software"} selected=${selected?.codec ?? "none"} encoders=${encoders.map((entry) => `${entry.codec}${entry.hardware ? "*" : ""}`).join(",")} requested=${requested.map((entry) => entry.codec).join(",")}`,
+                );
                 targetFps = codec === "raw" ? Math.min(maxFps, 15) : maxFps;
                 targetBitrate = bitrate;
                 videoInfo = {
@@ -1132,6 +1230,7 @@ export class WindowShareHub {
                     fps: targetFps,
                     bitrate: codec === "raw" ? 0 : targetBitrate,
                     hardware,
+                    ...(hardwareUnavailable ? { hardwareUnavailable: true } : {}),
                 };
                 this.updateSourceStats(options.windowId, { video: videoInfo });
                 return {
@@ -1218,6 +1317,9 @@ export class WindowShareHub {
 
                     /** 硬件编码在运行期失败时切到软件编码；同 codec 没有软件实现时换 fallbackCodec */
                     const fallBackToSoftware = () => {
+                        // 实际帧 encode 失败说明这套硬件路径不可用；本次运行不再尝试
+                        hardwareEncodeBlocked = true;
+                        hardwareUnavailable = true;
                         hardware = false;
                         if (encoder) {
                             try {
@@ -1230,9 +1332,21 @@ export class WindowShareHub {
                             encoderBitstream = fallbackCodec.bitstream;
                             encoderLatencyMode = fallbackCodec.latencyMode ?? "realtime";
                         }
+                        // 硬编可能只在 30fps 可用；失败后软件编码恢复接收方请求的帧率上限
+                        maxFps = requestedFps;
+                        targetFps = maxFps;
+                        targetBitrate = bitrate;
+                        this.op.setWindowFrameRate?.(windowId, maxFps);
                         forceKeyframe = true;
                         if (videoInfo) {
-                            videoInfo = { ...videoInfo, codec, hardware: false };
+                            videoInfo = {
+                                ...videoInfo,
+                                codec,
+                                hardware: false,
+                                hardwareUnavailable: true,
+                                fps: targetFps,
+                                bitrate: targetBitrate,
+                            };
                             this.updateSourceStats(windowId, { video: videoInfo });
                         }
                     };
@@ -1270,7 +1384,7 @@ export class WindowShareHub {
                                 }
                             },
                             error: (error) => {
-                                console.warn("[window-share] encode failed", error);
+                                console.warn("[window-share] encode failed", error?.name, error?.message, error);
                                 if (!useHardware) return;
                                 // 强制 VAAPI 后运行期失败：优先同 codec 软件，没有就换 fallbackCodec
                                 if (encoder === next) encoder = undefined;
@@ -1481,6 +1595,7 @@ export class WindowShareHub {
                                     } else if (!hardware && codec !== "raw" && resolutionScale > MOTION_MIN_SCALE) {
                                         // 已经到舒适线：降分辨率把像素需求降下来，而不是继续压码率
                                         resolutionScale = Math.max(MOTION_MIN_SCALE, resolutionScale * 0.85);
+                                        lastMotionScale = resolutionScale;
                                         lastScaleAt = nowBlocked;
                                         forceKeyframe = true;
                                     } else if (nowBlocked - backpressureSince > 2500) {
@@ -1492,12 +1607,17 @@ export class WindowShareHub {
                             backpressureSince = 0;
                         }
                         const started = performance.now();
+                        const sinceLast = lastCaptureAt > 0 ? started - lastCaptureAt : Number.POSITIVE_INFINITY;
+                        // 连续出帧才算运动；光标闪烁这类低频更新仍按静止处理，静止后补全分辨率
+                        const motion = sinceLast < MOTION_FRAME_MS;
+                        if (motion && !hardware && codec !== "raw" && resolutionScale > lastMotionScale + 0.02) {
+                            // 静止补帧用了全分辨率；重新运动时先回到上次跟得上帧率的系数，避免先慢编一帧
+                            resolutionScale = lastMotionScale;
+                            forceKeyframe = true;
+                        }
                         const captured = capture();
                         if (captured) {
-                            const sinceLast = lastCaptureAt > 0 ? started - lastCaptureAt : Number.POSITIVE_INFINITY;
                             lastCaptureAt = started;
-                            // 连续出帧才算运动；光标闪烁这类低频更新仍按静止处理，静止后补全分辨率
-                            const motion = sinceLast < MOTION_FRAME_MS;
                             if (motion) {
                                 lastMotionAt = started;
                                 // 用实际出帧间隔而不是目标帧率算编码预算：15fps 的视频不必按 60fps 降分辨率
@@ -1562,6 +1682,7 @@ export class WindowShareHub {
                                         );
                                         if (next < resolutionScale - 0.02) {
                                             resolutionScale = next;
+                                            lastMotionScale = next;
                                             lastScaleAt = adjustAt;
                                             forceKeyframe = true;
                                         }
@@ -1577,6 +1698,7 @@ export class WindowShareHub {
                                         );
                                         if (Math.abs(next - resolutionScale) > 0.02) {
                                             resolutionScale = next;
+                                            lastMotionScale = next;
                                             lastScaleAt = adjustAt;
                                             forceKeyframe = true;
                                         }
@@ -1596,6 +1718,7 @@ export class WindowShareHub {
                                             predicted < contentInterval * UPSCALE_MARGIN
                                         ) {
                                             resolutionScale = nextScale;
+                                            lastMotionScale = nextScale;
                                             lastScaleAt = adjustAt;
                                             forceKeyframe = true;
                                         }
@@ -1684,6 +1807,7 @@ export class WindowShareHub {
                         const comfort = comfortBitrate(videoInfo?.width ?? 1, videoInfo?.height ?? 1, fps);
                         if (queue > 1 && !hardware && codec !== "raw" && resolutionScale > MOTION_MIN_SCALE) {
                             resolutionScale = Math.max(MOTION_MIN_SCALE, resolutionScale * 0.9);
+                            lastMotionScale = resolutionScale;
                             lastScaleAt = now;
                             forceKeyframe = true;
                         }
@@ -1703,7 +1827,8 @@ export class WindowShareHub {
                             const fps = frameIntervalMs > 0 ? 1000 / frameIntervalMs : Math.max(1, targetFps);
                             const comfort = comfortBitrate(videoInfo?.width ?? 1, videoInfo?.height ?? 1, fps);
                             targetBitrate = Math.min(bitrate, Math.max(comfort, Math.round(targetBitrate * 1.25)));
-                            targetFps = Math.min(maxFps, targetFps + 2);
+                            const fpsStep = Math.max(2, Math.round(maxFps / 15));
+                            targetFps = Math.min(maxFps, targetFps + fpsStep);
                         }
                     }
                 }
