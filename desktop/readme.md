@@ -291,7 +291,7 @@ portal.on("screencast.request", async (req) => {
 | --- | --- |
 | `multiple=false` | 一个整屏源，不看 `types`（window-only 也给整屏） |
 | `multiple=true`，允许 monitor | 一个整屏源（MyDE 只有一个输出） |
-| `multiple=true`，允许 window | 当前所有顶层、未最小化的窗口，每个窗口一个源 |
+| `multiple=true`，允许 window | 当前所有顶层窗口，每个窗口一个源 |
 | `multiple=true`，同时允许 monitor/window | 整屏 + 所有窗口（内容有重叠） |
 | `multiple=true`，没有匹配窗口 | 回退为一个整屏源 |
 
