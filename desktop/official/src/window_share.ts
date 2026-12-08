@@ -967,6 +967,8 @@ export class WindowShareHub {
         let encoderBitstream: "annexb" | "avc" | "hevc" | undefined;
         let decoderDescription: string | undefined;
         let videoInfo: SourceWindowMaskVideo | undefined;
+        /** 当前尺寸/码率下可用的软件编码 codec（不含硬件） */
+        let fallbackCodec: VideoCodecCapability | undefined;
         let stableFeedback = 0;
         let lastReduceAt = 0;
         /** 提交编码到拿到码流的耗时（EMA），自适应和 mask 共用 */
@@ -1021,29 +1023,34 @@ export class WindowShareHub {
             };
         };
 
+        /** 硬编一般要求偶数尺寸；窗口逻辑尺寸经常是奇数，先对齐再编码 */
+        const even2 = (value: number) => Math.max(2, value - (value % 2));
+
         const capture = () => {
             const preview = this.op.server.windows.preview(options.windowId, { contentOnly: true });
             if (!preview || preview.width <= 1 || preview.height <= 1) return undefined;
             const limit = streamLimit();
-            const size = fitSize(
+            const fitted = fitSize(
                 preview.width,
                 preview.height,
                 Math.max(1, Math.round(limit.width * resolutionScale)),
                 Math.max(1, Math.round(limit.height * resolutionScale)),
             );
+            const width = even2(fitted.width);
+            const height = even2(fitted.height);
             let source: OffscreenCanvas = preview;
-            if (size.width !== preview.width || size.height !== preview.height) {
-                if (!scaledCanvas || scaledCanvas.width !== size.width || scaledCanvas.height !== size.height) {
-                    scaledCanvas = new OffscreenCanvas(size.width, size.height);
+            if (width !== preview.width || height !== preview.height) {
+                if (!scaledCanvas || scaledCanvas.width !== width || scaledCanvas.height !== height) {
+                    scaledCanvas = new OffscreenCanvas(width, height);
                     scaledCtx = scaledCanvas.getContext("2d") ?? undefined;
                 }
                 if (!scaledCtx) return undefined;
                 scaledCtx.imageSmoothingEnabled = true;
                 scaledCtx.imageSmoothingQuality = "high";
-                scaledCtx.drawImage(preview, 0, 0, preview.width, preview.height, 0, 0, size.width, size.height);
+                scaledCtx.drawImage(preview, 0, 0, preview.width, preview.height, 0, 0, width, height);
                 source = scaledCanvas;
             }
-            return { source, width: size.width, height: size.height };
+            return { source, width, height };
         };
 
         return {
@@ -1054,12 +1061,13 @@ export class WindowShareHub {
                 maxWidth = op.maxWidth ?? 1280;
                 maxHeight = op.maxHeight ?? 960;
                 const limit = streamLimit();
-                const size = fitSize(
+                const fitted = fitSize(
                     width,
                     height,
                     Math.max(1, Math.round(limit.width * resolutionScale)),
                     Math.max(1, Math.round(limit.height * resolutionScale)),
                 );
+                const size = { width: even2(fitted.width), height: even2(fitted.height) };
                 maxFps = clamp(op.maxFps || 60, 1, 60);
                 bitrate = Math.max(200_000, op.maxBitrate || 4_000_000);
                 // 两端各自探测：接收方把可解码列表放在 op.codecs，源端探测可编码列表后求交。
@@ -1077,7 +1085,31 @@ export class WindowShareHub {
                       : op.codec && op.codec !== "raw"
                         ? [{ codec: op.codec }]
                         : [];
-                const selected = selectVideoCodec(encoders, requested);
+                let selected = selectVideoCodec(encoders, requested);
+                let softwareEncoders = encoders.filter((entry) => entry.hardware !== true);
+                // 有些硬编只开放到 30fps（当前 Electron/Intel VAAPI 的 H.264 就是如此）。
+                // 60fps 探不到硬件时再按 30fps 探一次；探到就接受 30fps 硬编，而不是回退软件。
+                if (selected?.hardware !== true && maxFps > 30) {
+                    const hardware30 = await encoderCodecsFor({
+                        width: size.width,
+                        height: size.height,
+                        bitrate,
+                        framerate: 30,
+                    });
+                    const selected30 = selectVideoCodec(hardware30, requested);
+                    if (selected30?.hardware === true) {
+                        selected = selected30;
+                        maxFps = 30;
+                    }
+                    softwareEncoders = softwareEncoders.concat(hardware30.filter((entry) => entry.hardware !== true));
+                }
+                const seenSoftware = new Set<string>();
+                softwareEncoders = softwareEncoders.filter((entry) => {
+                    if (seenSoftware.has(entry.codec)) return false;
+                    seenSoftware.add(entry.codec);
+                    return true;
+                });
+                fallbackCodec = selectVideoCodec(softwareEncoders, requested);
                 codec = selected?.codec ?? "raw";
                 hardware = selected?.hardware === true;
                 encoderLatencyMode = selected?.latencyMode ?? "realtime";
@@ -1141,6 +1173,8 @@ export class WindowShareHub {
                     description: string | undefined;
                     width: number;
                     height: number;
+                    codec: string;
+                    epoch: number;
                 }) => {
                     pendingWrites++;
                     writeChain = writeChain
@@ -1150,8 +1184,8 @@ export class WindowShareHub {
                                 data: chunk.data,
                                 pts: chunk.timestamp,
                                 keyframe: chunk.keyframe,
-                                codec,
-                                epoch,
+                                codec: chunk.codec,
+                                epoch: chunk.epoch,
                                 width: chunk.width,
                                 height: chunk.height,
                                 description: chunk.description,
@@ -1169,46 +1203,105 @@ export class WindowShareHub {
 
                 const configureEncoder = (width: number, height: number) => {
                     encoder?.close();
+                    encoder = undefined;
                     submittedAt.clear();
                     decoderDescription = undefined;
-                    encoder = new VideoEncoder({
-                        output: (chunk, metadata) => {
-                            const description = metadata?.decoderConfig?.description;
-                            if (description && (encoderBitstream === "avc" || encoderBitstream === "hevc")) {
-                                decoderDescription = bytesToBase64(toUint8Array(description));
-                            }
-                            const data = new Uint8Array(chunk.byteLength);
-                            chunk.copyTo(data);
-                            const submitted = submittedAt.get(chunk.timestamp);
-                            if (submitted) submittedAt.delete(chunk.timestamp);
-                            queueChunk({
-                                data,
-                                keyframe: chunk.type === "key",
-                                timestamp: chunk.timestamp,
-                                description: decoderDescription,
-                                width: submitted?.width ?? encodedWidth,
-                                height: submitted?.height ?? encodedHeight,
-                            });
-                            if (submitted) {
-                                const latency = performance.now() - submitted.at;
-                                encodeMs = encodeMs > 0 ? encodeMs * 0.8 + latency * 0.2 : latency;
-                                if (chunk.type !== "key") {
-                                    encodeMsDelta = encodeMsDelta > 0 ? encodeMsDelta * 0.8 + latency * 0.2 : latency;
+
+                    /** 硬件编码在运行期失败时切到软件编码；同 codec 没有软件实现时换 fallbackCodec */
+                    const fallBackToSoftware = () => {
+                        hardware = false;
+                        if (encoder) {
+                            try {
+                                encoder.close();
+                            } catch {}
+                            encoder = undefined;
+                        }
+                        if (fallbackCodec) {
+                            codec = fallbackCodec.codec;
+                            encoderBitstream = fallbackCodec.bitstream;
+                            encoderLatencyMode = fallbackCodec.latencyMode ?? "realtime";
+                        }
+                        forceKeyframe = true;
+                        if (videoInfo) {
+                            videoInfo = { ...videoInfo, codec, hardware: false };
+                            this.updateSourceStats(windowId, { video: videoInfo });
+                        }
+                    };
+
+                    const build = (useHardware: boolean): VideoEncoder => {
+                        const streamCodec = codec;
+                        const streamEpoch = epoch;
+                        const next = new VideoEncoder({
+                            output: (chunk, metadata) => {
+                                const description = metadata?.decoderConfig?.description;
+                                if (description && (encoderBitstream === "avc" || encoderBitstream === "hevc")) {
+                                    decoderDescription = bytesToBase64(toUint8Array(description));
                                 }
-                            }
-                        },
-                        error: (error) => console.warn("[window-share] encode failed", error),
-                    });
-                    encoder.configure({
-                        ...encoderCodecExtras(codec, encoderBitstream),
-                        codec,
-                        width,
-                        height,
-                        bitrate: targetBitrate,
-                        framerate: targetFps,
-                        ...(encoderLatencyMode === "realtime" ? { latencyMode: "realtime" as const } : {}),
-                        hardwareAcceleration: hardware ? "prefer-hardware" : "no-preference",
-                    });
+                                const data = new Uint8Array(chunk.byteLength);
+                                chunk.copyTo(data);
+                                const submitted = submittedAt.get(chunk.timestamp);
+                                if (submitted) submittedAt.delete(chunk.timestamp);
+                                queueChunk({
+                                    data,
+                                    keyframe: chunk.type === "key",
+                                    timestamp: chunk.timestamp,
+                                    description: decoderDescription,
+                                    width: submitted?.width ?? encodedWidth,
+                                    height: submitted?.height ?? encodedHeight,
+                                    codec: streamCodec,
+                                    epoch: streamEpoch,
+                                });
+                                if (submitted) {
+                                    const latency = performance.now() - submitted.at;
+                                    encodeMs = encodeMs > 0 ? encodeMs * 0.8 + latency * 0.2 : latency;
+                                    if (chunk.type !== "key") {
+                                        encodeMsDelta =
+                                            encodeMsDelta > 0 ? encodeMsDelta * 0.8 + latency * 0.2 : latency;
+                                    }
+                                }
+                            },
+                            error: (error) => {
+                                console.warn("[window-share] encode failed", error);
+                                if (!useHardware) return;
+                                // 强制 VAAPI 后运行期失败：优先同 codec 软件，没有就换 fallbackCodec
+                                if (encoder === next) encoder = undefined;
+                                try {
+                                    next.close();
+                                } catch {}
+                                fallBackToSoftware();
+                            },
+                        });
+                        try {
+                            next.configure({
+                                ...encoderCodecExtras(codec, encoderBitstream),
+                                codec,
+                                width,
+                                height,
+                                bitrate: targetBitrate,
+                                framerate: targetFps,
+                                ...(encoderLatencyMode === "realtime" ? { latencyMode: "realtime" as const } : {}),
+                                hardwareAcceleration: useHardware ? "prefer-hardware" : "no-preference",
+                            });
+                        } catch (error) {
+                            try {
+                                next.close();
+                            } catch {}
+                            throw error;
+                        }
+                        return next;
+                    };
+
+                    try {
+                        encoder = build(hardware);
+                    } catch (error) {
+                        if (!hardware) {
+                            encoder = undefined;
+                            throw error;
+                        }
+                        console.warn("[window-share] hardware encoder unavailable, falling back to software", error);
+                        fallBackToSoftware();
+                        throw error;
+                    }
                     encodedWidth = width;
                     encodedHeight = height;
                     appliedBitrate = targetBitrate;
@@ -1412,7 +1505,13 @@ export class WindowShareHub {
                             }
                             if (codec !== "raw") {
                                 if (!encoder || captured.width !== encodedWidth || captured.height !== encodedHeight) {
-                                    configureEncoder(captured.width, captured.height);
+                                    try {
+                                        configureEncoder(captured.width, captured.height);
+                                    } catch (error) {
+                                        console.warn("[window-share] encoder setup failed", error);
+                                        await sleep(200);
+                                        continue;
+                                    }
                                 }
                                 const timestamp = Math.round(started * 1000);
                                 const videoFrame = new VideoFrame(captured.source, { timestamp });
@@ -1883,7 +1982,7 @@ export class WindowShareHub {
             decodeCtx = decodeCanvas.getContext("2d") ?? undefined;
         };
 
-        const openDecoder = () => {
+        const openDecoder = (allowHardwareFallback = true) => {
             if (typeof VideoDecoder === "undefined") {
                 console.warn("[window-share] VideoDecoder unavailable", codec);
                 return;
@@ -1893,49 +1992,92 @@ export class WindowShareHub {
             decodeStarts.length = 0;
             lastOutputAt = performance.now();
             wakeWaiters();
-            decoder = new VideoDecoder({
-                output: (frame) => {
-                    try {
-                        if (this.streams.get(entry.key) !== entry || entry.generation !== generation) return;
-                        const frameWidth = Math.max(1, frame.displayWidth);
-                        const frameHeight = Math.max(1, frame.displayHeight);
-                        const started = decodeStarts.shift();
-                        if (started !== undefined) {
-                            const sample = performance.now() - started;
-                            decodeMs = decodeMs > 0 ? decodeMs * 0.8 + sample * 0.2 : sample;
+
+            const build = (useHardware: boolean): VideoDecoder => {
+                const next = new VideoDecoder({
+                    output: (frame) => {
+                        try {
+                            if (this.streams.get(entry.key) !== entry || entry.generation !== generation) return;
+                            const frameWidth = Math.max(1, frame.displayWidth);
+                            const frameHeight = Math.max(1, frame.displayHeight);
+                            const started = decodeStarts.shift();
+                            if (started !== undefined) {
+                                const sample = performance.now() - started;
+                                decodeMs = decodeMs > 0 ? decodeMs * 0.8 + sample * 0.2 : sample;
+                            }
+                            ensureDecodeCanvas(frameWidth, frameHeight);
+                            if (!decodeCtx || !decodeCanvas) return;
+                            decodeCtx.drawImage(frame, 0, 0, frameWidth, frameHeight);
+                            decodedFrames++;
+                            lastOutputAt = performance.now();
+                            // 直接共享 OffscreenCanvas，由界面 drawImage；不做 getImageData 全帧回读，
+                            // 否则每帧几次 MB 的主线程拷贝会阻塞光标和输入。
+                            emitFrame(decodeCanvas, frameWidth, frameHeight);
+                        } finally {
+                            frame.close();
+                            releasePending();
                         }
-                        ensureDecodeCanvas(frameWidth, frameHeight);
-                        if (!decodeCtx || !decodeCanvas) return;
-                        decodeCtx.drawImage(frame, 0, 0, frameWidth, frameHeight);
-                        decodedFrames++;
-                        lastOutputAt = performance.now();
-                        // 直接共享 OffscreenCanvas，由界面 drawImage；不做 getImageData 全帧回读，
-                        // 否则每帧几次 MB 的主线程拷贝会阻塞光标和输入。
-                        emitFrame(decodeCanvas, frameWidth, frameHeight);
-                    } finally {
-                        frame.close();
-                        releasePending();
+                    },
+                    error: (error) => {
+                        console.warn("[window-share] decode failed", error);
+                        if (useHardware && decoder === next) {
+                            // 强制 VAAPI 解码失败：同一个 codec 退回软件解码
+                            preferHardware = false;
+                            decoder = undefined;
+                            try {
+                                next.close();
+                            } catch {}
+                            pending = 0;
+                            decodeStarts.length = 0;
+                            wakeWaiters();
+                            openDecoder(false);
+                            entry.subscription?.requestKeyframe();
+                            return;
+                        }
+                        needsKeyframe = true;
+                        pending = 0;
+                        decodeStarts.length = 0;
+                        wakeWaiters();
+                        if (decoder === next) decoder = undefined;
+                        sendFeedback(true);
+                        entry.subscription?.requestKeyframe();
+                    },
+                });
+                try {
+                    next.configure({
+                        codec,
+                        codedWidth: width,
+                        codedHeight: height,
+                        optimizeForLatency: true,
+                        hardwareAcceleration: useHardware ? "prefer-hardware" : "no-preference",
+                        ...(decoderDescription ? { description: base64ToBytes(decoderDescription) } : {}),
+                    });
+                } catch (error) {
+                    try {
+                        next.close();
+                    } catch {}
+                    throw error;
+                }
+                return next;
+            };
+
+            try {
+                decoder = build(preferHardware);
+            } catch (error) {
+                if (preferHardware && allowHardwareFallback) {
+                    console.warn("[window-share] hardware decoder unavailable, falling back to software", error);
+                    preferHardware = false;
+                    try {
+                        decoder = build(false);
+                    } catch (softwareError) {
+                        console.warn("[window-share] decoder setup failed", softwareError);
+                        decoder = undefined;
                     }
-                },
-                error: (error) => {
-                    console.warn("[window-share] decode failed", error);
-                    needsKeyframe = true;
-                    pending = 0;
-                    decodeStarts.length = 0;
-                    wakeWaiters();
+                } else {
+                    console.warn("[window-share] decoder setup failed", error);
                     decoder = undefined;
-                    sendFeedback(true);
-                    entry.subscription?.requestKeyframe();
-                },
-            });
-            decoder.configure({
-                codec,
-                codedWidth: width,
-                codedHeight: height,
-                optimizeForLatency: true,
-                hardwareAcceleration: preferHardware ? "prefer-hardware" : "no-preference",
-                ...(decoderDescription ? { description: base64ToBytes(decoderDescription) } : {}),
-            });
+                }
+            }
         };
 
         return {
@@ -1963,6 +2105,20 @@ export class WindowShareHub {
                     height = image.height;
                     emitFrame(image, image.width, image.height);
                     return;
+                }
+                if (frame.codec && frame.codec !== codec) {
+                    // 源端硬件编码失败后可能换到软件 codec；按帧里的 codec 重建解码器
+                    codec = frame.codec;
+                    preferHardware = decoderHardware.get(codec) === true;
+                    decoderDescription = undefined;
+                    width = Math.max(1, frame.width ?? width);
+                    height = Math.max(1, frame.height ?? height);
+                    decoder?.close();
+                    decoder = undefined;
+                    pending = 0;
+                    decodeStarts.length = 0;
+                    wakeWaiters();
+                    openDecoder();
                 }
                 if (frame.width && frame.height && (frame.width !== width || frame.height !== height)) {
                     width = frame.width;

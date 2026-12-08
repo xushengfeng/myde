@@ -97,7 +97,7 @@ async function probeEncoder(candidate: Candidate, q: VideoCodecQuery): Promise<V
         framerate: Math.max(1, q.framerate ?? 30),
     };
     const formats: Array<"annexb" | "avc" | "hevc"> =
-        candidate.family === "avc" ? ["annexb", "avc"] : candidate.family === "hevc" ? ["annexb", "hevc"] : [];
+        candidate.family === "avc" ? ["avc", "annexb"] : candidate.family === "hevc" ? ["hevc", "annexb"] : [];
     const supported = async (config: Record<string, unknown>): Promise<boolean> => {
         try {
             return isHardware(await VideoEncoder.isConfigSupported(config as unknown as VideoEncoderConfig));

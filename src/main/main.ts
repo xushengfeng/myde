@@ -387,6 +387,36 @@ if (!runAsDesktop) {
 
 app.commandLine.appendSwitch("enable-experimental-web-platform-features", "enable");
 
+/**
+ * 强制打开 VAAPI 硬解/硬编，跳过 Chromium 的驱动检查和 GPU 黑名单。
+ * Intel 的 Chrome Linux 默认会因驱动检查关掉编码；运行时报错由 window_share 回退软件。
+ * MYDE_VAAPI=0 关闭整组开关；MYDE_GPU_BLOCKLIST=0 只关闭 ignore-gpu-blocklist。
+ */
+if (!isTestMode) {
+    const flagValue = (name: string, fallback: string) => (process.env[name] ?? fallback).trim().toLowerCase();
+    const off = (value: string) => value === "0" || value === "off" || value === "false" || value === "no";
+    const vaapi = flagValue("MYDE_VAAPI", "1");
+    if (!off(vaapi)) {
+        const existing = app.commandLine.getSwitchValue("enable-features");
+        const features = [
+            existing,
+            "VaapiVideoDecoder",
+            "AcceleratedVideoEncoder",
+            "VaapiIgnoreDriverChecks",
+            "AcceleratedVideoDecodeLinuxGL",
+            "AcceleratedVideoDecodeLinuxZeroCopyGL",
+        ]
+            .filter(Boolean)
+            .join(",");
+        app.commandLine.appendSwitch("enable-features", features);
+        const blocklist = flagValue("MYDE_GPU_BLOCKLIST", "1");
+        if (!off(blocklist)) app.commandLine.appendSwitch("ignore-gpu-blocklist");
+        mainLog("info", `vaapi enabled (MYDE_VAAPI=${vaapi}, MYDE_GPU_BLOCKLIST=${blocklist})`);
+    } else {
+        mainLog("info", "vaapi disabled by MYDE_VAAPI");
+    }
+}
+
 app.whenReady().then(async () => {
     if (useInternalPortal) {
         try {
