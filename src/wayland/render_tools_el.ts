@@ -27,10 +27,14 @@ type CanvasEntry = {
 type XdgEntry = {
     warpEl: ElType<HTMLElement>;
     canvasWrap: ElType<HTMLElement>;
+    /** 根 surface 的 canvas id；geometry 变化时要同步 canvas 偏移 */
+    canvasId: string;
     /** xdg window geometry（逻辑坐标）：w/h 是窗口尺寸，ox/oy 是 surface 相对几何原点的偏移 */
     logical?: { width: number; height: number; offsetX: number; offsetY: number };
     /** popup 在父 xdg surface 中的位置（逻辑坐标） */
     popup?: { x: number; y: number };
+    /** popup 层：桌面提供的、在装饰层外面的宿主；没设置时挂回 xdg 根元素 */
+    popupHost?: HTMLElement;
 };
 
 export class renderToolsHtmlEl implements renderTools {
@@ -83,6 +87,8 @@ export class renderToolsHtmlEl implements renderTools {
                 height: `${entry.logical.height * this.scale}px`,
             });
         }
+        // 顶层根 surface 的 buffer 可能带客户端阴影，比 window geometry 大；
+        // 桌面把根 surface 放进统一的装饰层里裁剪。
         entry.canvas.style({
             left: `${entry.offset.x * this.scale}px`,
             top: `${entry.offset.y * this.scale}px`,
@@ -228,6 +234,7 @@ export class renderToolsHtmlEl implements renderTools {
                 top: `${-entry.logical.offsetY * this.scale}px`,
                 left: `${-entry.logical.offsetX * this.scale}px`,
             });
+            this.applyCanvas(entry.canvasId);
         }
         if (entry.popup) {
             entry.warpEl.style({
@@ -243,11 +250,12 @@ export class renderToolsHtmlEl implements renderTools {
             console.error("error");
             return;
         }
+        // popup 用桌面提供的 popupHost（在装饰层外面）；没有时挂在 xdg 根元素上。
         const el = view().attr({ id: id }).style({ position: "absolute" }).add(canvasEl.warpEl);
         canvasEl.xdgRoot = true;
         canvasEl.xdgId = id;
 
-        this.xdgElMap.set(id, { warpEl: el, canvasWrap: canvasEl.warpEl });
+        this.xdgElMap.set(id, { warpEl: el, canvasWrap: canvasEl.warpEl, canvasId });
     }
     getXdgSurfaceEle(id: string) {
         return this.xdgElMap.get(id)?.warpEl.el;
@@ -284,6 +292,19 @@ export class renderToolsHtmlEl implements renderTools {
         }
         this._on.onToplevelCreate?.(id);
     }
+    setPopupHost(id: string, host: HTMLElement | undefined): void {
+        const entry = this.xdgElMap.get(id);
+        if (!entry) return;
+        entry.popupHost = host;
+        // 已经创建的 popup 也迁到新宿主；桌面在窗口内容创建后才设置宿主。
+        if (host) {
+            for (const popup of this.xdgElMap.values()) {
+                if (popup.popup && popup.warpEl.el.parentElement === entry.warpEl.el) {
+                    host.appendChild(popup.warpEl.el);
+                }
+            }
+        }
+    }
     addPopupToXdgSurface(popupId: string, toplevelId: string) {
         const popup = this.xdgElMap.get(popupId);
         const toplevel = this.xdgElMap.get(toplevelId);
@@ -291,7 +312,7 @@ export class renderToolsHtmlEl implements renderTools {
             console.error("error");
             return;
         }
-        toplevel.warpEl.add(popup.warpEl);
+        (toplevel.popupHost ?? toplevel.warpEl.el).appendChild(popup.warpEl.el);
     }
     setPopupPosi(popupId: string, x: number, y: number) {
         const popup = this.xdgElMap.get(popupId);

@@ -81,7 +81,7 @@ async function startSampler() {
                 if (phase && content) {
                     const f = frame.getBoundingClientRect();
                     const c = canvas ? canvas.getBoundingClientRect() : null;
-                    const ghost = [...frame.children].find((el) => el instanceof HTMLCanvasElement) ?? null;
+                    const ghost = [...frame.querySelectorAll("canvas")].find((el) => !el.closest("[data-frame-body]")) ?? null;
                     samples.push({
                         phase,
                         t: performance.now() - started,
@@ -301,7 +301,7 @@ describe("全屏动画", () => {
                     if (!frame) return;
                     const content = frame.querySelector("[data-frame-body]");
                     const canvas = content?.querySelector("canvas");
-                    const ghost = [...frame.children].find((el) => el instanceof HTMLCanvasElement) ?? null;
+                    const ghost = [...frame.querySelectorAll("canvas")].find((el) => !el.closest("[data-frame-body]")) ?? null;
                     const blur = content
                         ? [...content.querySelectorAll("div")].find(
                               (el) => getComputedStyle(el).backdropFilter !== "none",

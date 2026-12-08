@@ -45,6 +45,8 @@ export interface renderTools {
     destroyXdgSurfaceEle(id: string, type: "toplevel" | "popup"): void;
     setXdgSurfaceGeo(id: string, width: number, height: number, offsetX: number, offsetY: number): void;
     asToplevel(id: string): void;
+    /** 桌面提供 popup 宿主（在窗口装饰层外面）；不设置时 popup 挂在 xdg 根元素上 */
+    setPopupHost?(id: string, host: HTMLElement | undefined): void;
     addPopupToXdgSurface(popupSurfaceId: string, parentSurfaceId: string): void;
     setPopupPosi(popupSurfaceId: string, x: number, y: number): void;
     // canvas为string时是语义光标（wp_cursor_shape_device_v1.shape的枚举名，热点为0），undefined表示隐藏光标

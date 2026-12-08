@@ -3419,35 +3419,29 @@ addStyle({
     "[data-content-fade] canvas": {
         opacity: "var(--content-fade-opacity, 1)",
     },
-    // 服务端装饰：阴影/圆角和标题栏都属于 content，不再挂在 frame 外壳上
-    "[data-frame-content][data-decorated]": {
+    // 服务端装饰：标题栏和主体都放在 [data-frame-decor] 里，圆角、阴影、裁剪由同一个 DOM 负责。
+    // --frame-radius 由 content 创建时按布局坐标系写入：
+    // - overlay（本地/mask）不在 zoom 里，值是缩放后的视觉圆角；
+    // - column（远端）在 inner 的 zoom 里，值是逻辑圆角。
+    "[data-frame-content][data-decorated] [data-frame-decor]": {
         boxShadow: gShadowStyle.window,
-        borderRadius: "calc(var(--window-radius, 18px) * var(--desktop-ui-scale, 1))",
+        borderRadius: "var(--frame-radius)",
+        overflow: "hidden",
     },
-    "[data-client-frame][data-active] [data-frame-content][data-decorated]": {
+    // 客户端 buffer 可能带自绘阴影/装饰；popup 已迁到装饰层外，这里只裁根 surface。
+    "[data-frame-content][data-decorated] [data-client-surface]": {
+        overflow: "hidden",
+    },
+    "[data-client-frame][data-active] [data-frame-content][data-decorated] [data-frame-decor]": {
         boxShadow: "0 16px 48px #00000044",
     },
-    "[data-internal-window] [data-frame-content][data-decorated][data-active]": {
+    "[data-internal-window] [data-frame-content][data-decorated][data-active] [data-frame-decor]": {
         boxShadow: "0 16px 48px #00000044",
     },
     // 最大化的内容与工作区边缘齐平：无圆角、无外阴影。客户端窗口和远端窗口共用同一规则
-    "[data-frame-content][data-decorated][data-maximized]": {
+    "[data-frame-content][data-decorated][data-maximized] [data-frame-decor]": {
         borderRadius: "0",
         boxShadow: "none !important",
-    },
-    "[data-frame-content][data-decorated][data-maximized] [data-client-titlebar]": {
-        borderTopLeftRadius: "0",
-        borderTopRightRadius: "0",
-    },
-    // 只给根 surface 的画布做底部圆角；popup/subsurface 的 canvas 层级更深，不会被选中
-    "[data-frame-content][data-decorated] > [id] > div > canvas": {
-        borderBottomLeftRadius: "calc(var(--window-radius, 18px) * var(--desktop-ui-scale, 1))",
-        borderBottomRightRadius: "calc(var(--window-radius, 18px) * var(--desktop-ui-scale, 1))",
-    },
-    // 必须和上面的根画布选择器同结构：否则普通状态的圆角选择器特异性更高，最大化仍会保留底部圆角
-    "[data-frame-content][data-decorated][data-maximized] > [id] > div > canvas": {
-        borderBottomLeftRadius: "0",
-        borderBottomRightRadius: "0",
     },
     // 标题栏由 view("x") 的 inline display:flex 创建，隐藏/显示要用 !important 压过它
     "[data-client-frame] [data-client-titlebar]": {
@@ -3455,9 +3449,6 @@ addStyle({
     },
     "[data-frame-content][data-decorated] [data-client-titlebar]": {
         display: "flex !important",
-        // 标题栏自己的顶部圆角要单独处理，否则最大化时 frame 直角了、标题栏还是圆的
-        borderTopLeftRadius: "var(--window-radius, 18px)",
-        borderTopRightRadius: "var(--window-radius, 18px)",
     },
     // 远端窗口没有客户端自绘标题栏时，内容里的通用标题栏不占位
     "[data-internal-window] [data-frame-content]:not([data-decorated]) [data-client-titlebar]": {
@@ -3989,6 +3980,10 @@ type FrameMode = "normal" | "maximized" | "fullscreen";
 type ClientFrameContent = {
     /** 整个内容根，铺满 frame */
     el: ElType<HTMLElement>;
+    /** 服务端装饰层：标题栏和主体都放在里面；圆角、阴影、裁剪由它统一负责 */
+    decor: ElType<HTMLElement>;
+    /** popup 层：在装饰层外面，菜单/提示可以超出窗口 */
+    popupHost?: ElType<HTMLElement>;
     /** 主体：用于尺寸测量和盒动画拉伸 */
     body: HTMLElement;
     /** 服务端装饰的标题栏；无装饰时不存在 */
@@ -4014,6 +4009,8 @@ type ClientWindowFrame = {
     title: ElType<HTMLElement>;
     /** 当前内容（装饰外壳 + 主体） */
     content: ClientFrameContent;
+    /** 当前内容的 popup 层；没有 popup 时不存在 */
+    popupHost?: ElType<HTMLElement>;
     /** 主体元素（render 的 xdg surface），尺寸和拉伸以它为准 */
     body: HTMLElement;
     /** 标题栏右上角的窗口控制按钮（最大化/恢复、关闭） */
@@ -4574,13 +4571,25 @@ function syncClientFrameMaximized(frame: ClientWindowFrame, maximized: boolean) 
 }
 
 function applyClientFrameChrome(frame: ClientWindowFrame) {
-    // 服务端装饰属于 content：阴影/圆角/标题栏都挂在内容根上，不挂在 frame 外壳上
+    // 服务端装饰属于 content：阴影/圆角/裁剪都挂在装饰层上，不挂在 frame 外壳上
     const decorated = frame.content.decorated ?? frame.decorated;
-    frame.content.el.el.toggleAttribute("data-decorated", decorated && !frame.fullscreen);
-    frame.content.el.el.toggleAttribute("data-maximized", frame.maximized && !frame.fullscreen);
+    const root = frame.content.el;
+    const decor = frame.content.decor;
+    if (decor !== root) {
+        // 服务端装饰时标题栏和主体进装饰层；客户端自绘装饰时直接放在 content 下。
+        if (decorated && decor.el.parentElement !== root.el) root.add(decor);
+        const target = decorated ? decor : root;
+        if (frame.header.el.parentElement !== target.el) target.add(frame.header);
+        if (frame.body.parentElement !== target.el) target.add(frame.body);
+        if (!decorated && decor.el.parentElement === root.el) decor.remove();
+    }
+    root.el.toggleAttribute("data-decorated", decorated && !frame.fullscreen);
+    root.el.toggleAttribute("data-maximized", frame.maximized && !frame.fullscreen);
     frame.el.el.toggleAttribute("data-fullscreen", frame.fullscreen);
     // 标题栏高度变化只在这里写一次；surface 尺寸回调只改 frame 宽高，不动内容布局
-    frame.body.style.top = `${titlebarPx(frame)}px`;
+    const bar = titlebarPx(frame);
+    frame.body.style.top = `${bar}px`;
+    frame.popupHost?.style({ top: `${bar}px` });
 }
 
 /**
@@ -4712,8 +4721,14 @@ function writeFrameBox(frame: ClientWindowFrame, left: number, top: number, widt
     const cw = painted.width;
     const ch = painted.height;
     // 内容基准 left=0、top=bar；origin 在左上角，缩放后正好铺满盒
+    const contentTransform = `scale(${w / cw}, ${Math.max(1, h - bar) / ch})`;
     frame.body.style.transformOrigin = "0 0";
-    frame.body.style.transform = `scale(${w / cw}, ${Math.max(1, h - bar) / ch})`;
+    frame.body.style.transform = contentTransform;
+    // popup 层和主体用同一套拉伸，菜单在动画中仍贴着窗口
+    if (frame.popupHost) {
+        frame.popupHost.el.style.transformOrigin = "0 0";
+        frame.popupHost.el.style.transform = contentTransform;
+    }
     // 旧内容快照和 content 用同一块内容区，各自按自己的自然尺寸拉伸
     const ghost = frame.ghost;
     if (ghost) {
@@ -4836,6 +4851,10 @@ function settleFrameContentStretch(frame: ClientWindowFrame) {
     if (Math.abs(painted.width - box.width) <= 0.5 && Math.abs(painted.height - (box.height - bar)) <= 0.5) {
         frame.body.style.transform = "";
         frame.body.style.transformOrigin = "";
+        if (frame.popupHost) {
+            frame.popupHost.el.style.transform = "";
+            frame.popupHost.el.style.transformOrigin = "";
+        }
         return;
     }
     writeFrameBox(frame, box.left, box.top, box.width, box.height);
@@ -4930,7 +4949,9 @@ function captureFrameGhost(frame: ClientWindowFrame): ClientWindowFrame["ghost"]
         return undefined;
     }
     ctx.drawImage(preview, 0, 0);
-    frame.el.add(el);
+    // 装饰层存在时 ghost 也要被同一个圆角裁；客户端自绘装饰时直接放内容根。
+    const decorated = frame.content.decorated ?? frame.decorated;
+    (decorated ? frame.content.decor : frame.content.el).add(el);
     return { el, width: size.width, height: size.height, alpha: estimatePreviewAlpha(preview) };
 }
 
@@ -5508,6 +5529,10 @@ function createClientFrameContent(op: {
     body: HTMLElement;
     layout: "overlay" | "column";
     decorated?: boolean;
+    /** 创建时先用它决定 body 放装饰层还是 content 下；本地内容之后跟随 frame.decorated */
+    initialDecorated?: boolean;
+    /** 是否给客户端 popup 留一层（本地窗口用；popup 不能被装饰层裁剪） */
+    popups?: boolean;
     onToggleMaximize(): void;
     onClose(): void;
     onTitlebarPointerDown?(e: PointerEvent): void;
@@ -5556,14 +5581,68 @@ function createClientFrameContent(op: {
             display: "flex",
             flexDirection: "column",
             boxSizing: "border-box",
-            // 远端窗口没有 popup；由内容根自己裁圆角，外壳不再提供装饰
-            overflow: "hidden",
         });
     }
+    // 标题栏和主体放进同一个装饰层：圆角、阴影、裁剪都由它负责。
+    const decor = view("y")
+        .data({ "frame-decor": "" })
+        .style(
+            op.layout === "overlay"
+                ? {
+                      position: "absolute",
+                      left: "0",
+                      top: "0",
+                      width: "100%",
+                      height: "100%",
+                      boxSizing: "border-box",
+                  }
+                : {
+                      position: "relative",
+                      width: "100%",
+                      height: "100%",
+                      display: "flex",
+                      flexDirection: "column",
+                      boxSizing: "border-box",
+                  },
+        );
     if (op.decorated) root.el.toggleAttribute("data-decorated", true);
-    root.add([bar.header, op.body]);
+    const serverDecorated = op.decorated ?? op.initialDecorated ?? false;
+    // 服务端装饰的圆角按内容坐标系写：column（远端）在 inner 的 zoom 子树里用逻辑值，
+    // overlay（本地/mask）不在 zoom 里用视觉值。装饰层和阴影读同一个值。
+    root.el.style.setProperty(
+        "--frame-radius",
+        op.layout === "column"
+            ? "var(--window-radius, 18px)"
+            : "calc(var(--window-radius, 18px) * var(--desktop-ui-scale, 1))",
+    );
+    if (serverDecorated) {
+        decor.add([bar.header, op.body]);
+        root.add(decor);
+    } else {
+        // 没有服务端装饰（包括客户端自绘装饰）：主体直接放在 content 下，
+        // 装饰层不参与布局，也不影响客户端自己画的阴影/圆角。
+        root.add([bar.header, op.body]);
+    }
+    // popup 层和装饰层同级：标题栏/主体被圆角裁剪，菜单/提示仍能超出窗口。
+    let popupHost: ElType<HTMLElement> | undefined;
+    if (op.popups) {
+        popupHost = view()
+            .data({ "frame-popup-host": "" })
+            .style({
+                position: "absolute",
+                left: "0px",
+                top: "0px",
+                width: "0px",
+                height: "0px",
+                overflow: "visible",
+                zIndex: "7",
+            });
+        root.add(popupHost);
+    }
     return {
         el: root,
+        decor,
+        popupHost,
         body: op.body,
         titlebar: bar.header,
         header: bar.header,
@@ -5581,6 +5660,9 @@ function createClientFrameContent(op: {
  * 无服务端装饰时标题栏仍存在但由样式表隐藏，主体铺满整个 content。
  */
 function createLocalFrameContent(frame: ClientWindowFrame, handle: string, body: HTMLElement): ClientFrameContent {
+    // 根 xdg surface 只放客户端内容；popup 会被渲染层迁到装饰层外面的 popupHost。
+    // 服务端装饰时这里裁掉 buffer 自带的阴影，圆角由外面统一装饰层负责。
+    body.setAttribute("data-client-surface", "");
     const icon = view().style({
         width: "18px",
         height: "18px",
@@ -5590,11 +5672,13 @@ function createLocalFrameContent(frame: ClientWindowFrame, handle: string, body:
         justifyContent: "center",
         overflow: "hidden",
     });
-    return createClientFrameContent({
+    const content = createClientFrameContent({
         title: "",
         icon,
         body,
         layout: "overlay",
+        popups: true,
+        initialDecorated: frame.decorated,
         onToggleMaximize: () => {
             viewData.focusWin(handle);
             toggleMaximizeWindow(handle);
@@ -5614,12 +5698,16 @@ function createLocalFrameContent(frame: ClientWindowFrame, handle: string, body:
             beginClientFrameMove(frame, handle, e, (up) => recordTitlebarClick(handle, up.clientX, up.clientY));
         },
     });
+    // 客户端 popup 挂到装饰层外面，不被窗口圆角/overflow 裁剪。
+    if (content.popupHost) render.setPopupHost(frame.renderId, content.popupHost.el);
+    return content;
 }
 
 /** 替换 frame 的内容；旧内容从 DOM 摘掉但不销毁，便于远端 mask 之后恢复 */
 function setFrameContent(frame: ClientWindowFrame, content: ClientFrameContent, keepOld = false): void {
     if (!keepOld) frame.content.el.remove();
     frame.content = content;
+    frame.popupHost = content.popupHost;
     frame.body = content.body;
     frame.header = content.header ?? view();
     frame.icon = content.icon ?? view();
@@ -5808,7 +5896,7 @@ function createClientWindowFrame(info: WindowInfo, content: HTMLElement): Client
         header: view(),
         icon: view(),
         title: txt(""),
-        content: { el: view(), body: content },
+        content: { el: view(), decor: view(), body: content },
         body: content,
         controls: [],
         maximizeIcon: view(),
@@ -5871,7 +5959,7 @@ function createPendingWindowFrame(
         header: view(),
         icon: view(),
         title: txt(name || appid || ""),
-        content: { el: mask.panel, body: mask.panel.el },
+        content: { el: mask.panel, decor: mask.panel, body: mask.panel.el },
         body: mask.panel.el,
         controls: [],
         maximizeIcon: view(),

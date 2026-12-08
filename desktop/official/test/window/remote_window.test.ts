@@ -39,12 +39,12 @@ describe("远端窗口 content", () => {
             body: boolean;
             width: number;
             height: number;
-            contentRadius: number;
-            titlebarRadius: number;
+            decorRadius: number;
+            decorOverflow: string;
         }>(`
             (() => {
                 const root = document.querySelector("[data-internal-window='${id}']");
-                const contentRoot = root?.querySelector("[data-frame-content]");
+                const decor = root?.querySelector("[data-frame-decor]");
                 const header = root?.querySelector("[data-internal-window-header]");
                 const body = root?.querySelector("[data-frame-body]");
                 const canvas = body?.querySelector("canvas");
@@ -55,8 +55,8 @@ describe("远端窗口 content", () => {
                     body: !!body,
                     width: root?.getBoundingClientRect().width ?? 0,
                     height: root?.getBoundingClientRect().height ?? 0,
-                    contentRadius: contentRoot ? Number.parseFloat(getComputedStyle(contentRoot).borderRadius) : 0,
-                    titlebarRadius: header ? Number.parseFloat(getComputedStyle(header).borderTopLeftRadius) : 0,
+                    decorRadius: decor ? Number.parseFloat(getComputedStyle(decor).borderRadius) : 0,
+                    decorOverflow: decor ? getComputedStyle(decor).overflow : "",
                 };
             })()
         `);
@@ -66,8 +66,8 @@ describe("远端窗口 content", () => {
         expect(content.body, "canvas 应放在 content body 里").toBe(true);
         expect(content.width).toBeGreaterThan(300);
         expect(content.height).toBeGreaterThan(200);
-        expect(content.contentRadius, "普通远端窗口内容应有圆角").toBeGreaterThan(0);
-        expect(content.titlebarRadius, "普通远端窗口标题栏应有圆角").toBeGreaterThan(0);
+        expect(content.decorRadius, "普通远端窗口装饰层应有圆角").toBeGreaterThan(0);
+        expect(content.decorOverflow, "装饰层应裁剪标题栏和主体").toBe("hidden");
 
         await desktop.evaluate(`__mydeTest.toggleMaximize(${JSON.stringify(id)})`);
         await desktop.waitFor(
@@ -82,19 +82,16 @@ describe("远端窗口 content", () => {
         );
         const available = (await state(desktop)).available.width;
         expect(Math.abs(maximizedWidth - available)).toBeLessThan(2);
-        const maximizedChrome = await desktop.evaluate<{ contentRadius: number; titlebarRadius: number }>(`
+        const maximizedChrome = await desktop.evaluate<{ decorRadius: number }>(`
             (() => {
                 const root = document.querySelector("[data-internal-window='${id}']");
-                const contentRoot = root?.querySelector("[data-frame-content]");
-                const header = root?.querySelector("[data-internal-window-header]");
+                const decor = root?.querySelector("[data-frame-decor]");
                 return {
-                    contentRadius: contentRoot ? Number.parseFloat(getComputedStyle(contentRoot).borderRadius) : -1,
-                    titlebarRadius: header ? Number.parseFloat(getComputedStyle(header).borderTopLeftRadius) : -1,
+                    decorRadius: decor ? Number.parseFloat(getComputedStyle(decor).borderRadius) : -1,
                 };
             })()
         `);
-        expect(maximizedChrome.contentRadius, "最大化的远端内容应与本地窗口一样去掉圆角").toBe(0);
-        expect(maximizedChrome.titlebarRadius, "最大化的远端标题栏应与本地窗口一样去掉圆角").toBe(0);
+        expect(maximizedChrome.decorRadius, "最大化的远端装饰层应与本地窗口一样去掉圆角").toBe(0);
 
         await desktop.evaluate(`__mydeTest.toggleMaximize(${JSON.stringify(id)})`);
         await desktop.waitFor(
