@@ -122,7 +122,10 @@ export class renderToolsHtmlEl implements renderTools {
             return;
         }
         if (!entry.blurEl) {
-            entry.blurEl = view().style({ position: "absolute", pointerEvents: "none" });
+            // 标记出来，桌面在尺寸动画里据此跳过 ghost：快照不含模糊层，盖上去会把它淡掉。
+            entry.blurEl = view()
+                .data({ "background-blur": "" })
+                .style({ position: "absolute", pointerEvents: "none" });
         }
         const el = entry.blurEl.el;
         // 保持在 canvas 之前：模糊必须是「背后的内容」，不能盖住 surface 自己。

@@ -259,7 +259,7 @@ describe("全屏动画", () => {
         expectContentFitsFrame(samples, "半透明全屏动画");
     });
 
-    run("背景模糊窗口过渡时 blur 层保持常亮", { timeout: 60000 }, async () => {
+    run("背景模糊窗口尺寸过渡时模糊层保持不透明", { timeout: 60000 }, async () => {
         await resetDesktop(desktop);
         await desktop.evaluate("__mydeTest.setAnimationSpeed(1)");
         await desktop.evaluate(`
@@ -279,13 +279,10 @@ describe("全屏动画", () => {
         await desktop.waitFor(
             `(() => {
                 const content = document.querySelector("[data-client-frame] [data-frame-body]");
-                return !!content && [...content.querySelectorAll("div")].some(
-                    (el) => getComputedStyle(el).backdropFilter !== "none",
-                );
+                return !!content && !!content.querySelector("[data-background-blur]");
             })()`,
             5000,
         );
-        // 启动飞行动画结束前窗口还不能接自动 resize；否则这次最大化不会产生旧内容快照
         await desktop.waitFor("__mydeTest.state().launches.length === 0", 5000);
 
         await desktop.evaluate(`
@@ -302,17 +299,24 @@ describe("全屏动画", () => {
                     const content = frame.querySelector("[data-frame-body]");
                     const canvas = content?.querySelector("canvas");
                     const ghost = [...frame.querySelectorAll("canvas")].find((el) => !el.closest("[data-frame-body]")) ?? null;
-                    const blur = content
-                        ? [...content.querySelectorAll("div")].find(
-                              (el) => getComputedStyle(el).backdropFilter !== "none",
-                          ) ?? null
-                        : null;
+                    const blur = content?.querySelector("[data-background-blur]") ?? null;
+                    let effectiveOpacity = null;
+                    if (blur) {
+                        effectiveOpacity = 1;
+                        for (let node = blur; node; node = node.parentElement) {
+                            const value = number(getComputedStyle(node).opacity);
+                            if (value !== null) effectiveOpacity *= value;
+                            if (node === frame) break;
+                        }
+                    }
                     samples.push({
                         t: performance.now() - started,
+                        width: frame.getBoundingClientRect().width,
                         ghost: !!ghost,
-                        ghostOpacity: ghost ? number(getComputedStyle(ghost).opacity) : null,
                         surfaceOpacity: canvas ? number(getComputedStyle(canvas).opacity) : null,
+                        blur: !!blur,
                         blurOpacity: blur ? number(getComputedStyle(blur).opacity) : null,
+                        blurEffectiveOpacity: effectiveOpacity,
                         blurFilter: blur ? getComputedStyle(blur).backdropFilter : null,
                     });
                     requestAnimationFrame(loop);
@@ -321,38 +325,44 @@ describe("全屏动画", () => {
             })()
         `);
 
+        // 最大化再恢复：两个方向都应该只拉伸实时内容，不能淡掉模糊层。
         await desktop.evaluate(`__mydeTest.toggleMaximize(${JSON.stringify(win.handle)})`);
         await waitState(desktop, (next) => {
             const current = windowByAppid(next, "background_effect_test");
             return !!current && current.maximized && !current.resizing;
         });
         await sleep(150);
+        await desktop.evaluate(`__mydeTest.toggleMaximize(${JSON.stringify(win.handle)})`);
+        await waitState(desktop, (next) => {
+            const current = windowByAppid(next, "background_effect_test");
+            return !!current && !current.maximized && !current.resizing;
+        });
+        await sleep(200);
 
         const samples =
             await desktop.evaluate<
                 {
                     t: number;
+                    width: number;
                     ghost: boolean;
-                    ghostOpacity: number | null;
                     surfaceOpacity: number | null;
+                    blur: boolean;
                     blurOpacity: number | null;
+                    blurEffectiveOpacity: number | null;
                     blurFilter: string | null;
                 }[]
             >("window.__blurSamples ?? []");
-        const ghosting = samples.filter((sample) => sample.ghost);
-        expect(ghosting.length, "没有采到背景模糊窗口的旧内容快照").toBeGreaterThan(0);
-        expect(
-            ghosting.some((sample) => (sample.ghostOpacity ?? 1) > 0.1 && (sample.ghostOpacity ?? 1) < 0.9),
-            "没有采到背景模糊窗口的 ghost 淡出",
-        ).toBe(true);
-        expect(
-            ghosting.some((sample) => sample.surfaceOpacity !== null && sample.surfaceOpacity < 0.99),
-            "半透明内容应该出现淡化",
-        ).toBe(true);
-        for (const sample of ghosting) {
-            expect(sample.blurOpacity, `@${sample.t.toFixed(0)}ms blur 层不应消失`).toBe(1);
-            expect(sample.blurFilter, `@${sample.t.toFixed(0)}ms blur 层应保持生效`).not.toBe("none");
+        expect(samples.length, "应该采到尺寸过渡").toBeGreaterThan(10);
+        for (const sample of samples) {
+            expect(sample.ghost, `@${sample.t.toFixed(0)}ms 模糊窗口不应使用 ghost 快照`).toBe(false);
+            expect(sample.blur, `@${sample.t.toFixed(0)}ms 模糊层不应消失`).toBe(true);
+            expect(sample.blurFilter, `@${sample.t.toFixed(0)}ms 模糊层应保持生效`).not.toBe("none");
+            expect(sample.blurOpacity, `@${sample.t.toFixed(0)}ms 模糊层自身不应变透明`).toBe(1);
+            expect(sample.blurEffectiveOpacity, `@${sample.t.toFixed(0)}ms 模糊层及祖先不应变透明`).toBeCloseTo(1, 3);
+            expect(sample.surfaceOpacity, `@${sample.t.toFixed(0)}ms surface 不应淡化`).toBeCloseTo(1, 3);
         }
+        const widths = samples.map((sample) => sample.width);
+        expect(Math.max(...widths) - Math.min(...widths), "最大化/恢复应该真的发生尺寸变化").toBeGreaterThan(200);
     });
 
     run("恢复动画中途进入全屏仍然铺满整块输出", { timeout: 60000 }, async () => {

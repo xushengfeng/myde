@@ -521,6 +521,15 @@ export class WindowShareHub {
         this.emitChange();
     }
 
+    /** 测试用：模拟源窗口列表里的尺寸/标题更新 */
+    updateTestRemoteWindow(deviceId: string, window: Partial<SharedWindowInfo> & { id: string }): void {
+        const key = `${deviceId}/${window.id}`;
+        const existing = this.windows.get(key);
+        if (!existing) return;
+        Object.assign(existing.window, window);
+        this.emitChange();
+    }
+
     /** 源端窗口被远端显示器占用/取回时通知桌面盖遮罩或移除遮罩 */
     onMask(handler: (state: SourceWindowMask) => void): () => void {
         this.maskListeners.add(handler);

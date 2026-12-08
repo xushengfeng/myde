@@ -432,7 +432,7 @@ describe("鼠标窗口操作", () => {
                 const frame = document.querySelector("[data-client-frame]");
                 const content = frame?.querySelector("[data-frame-body]") ?? null;
                 const ghostEl = frame
-                    ? ([...frame.children].find((el) => el.tagName === "CANVAS") ?? null)
+                    ? ([...frame.querySelectorAll("canvas")].find((el) => !el.closest("[data-frame-body]")) ?? null)
                     : null;
                 const surface = content?.querySelector("canvas") ?? null;
                 const rect = frame?.getBoundingClientRect();
@@ -495,7 +495,9 @@ describe("鼠标窗口操作", () => {
             const content = frame?.querySelector("[data-frame-body]") ?? null;
             const surface = content?.querySelector("canvas") ?? null;
             return {
-                ghost: frame ? [...frame.children].filter((el) => el.tagName === "CANVAS").length : 0,
+                ghost: frame
+                    ? [...frame.querySelectorAll("canvas")].filter((el) => !el.closest("[data-frame-body]")).length
+                    : 0,
                 opacity: surface ? Number(getComputedStyle(surface).opacity) : null,
                 w: frame?.getBoundingClientRect().width ?? 0,
             };

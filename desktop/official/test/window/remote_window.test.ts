@@ -11,6 +11,17 @@ describe("远端窗口 content", () => {
     });
 
     afterEach(async () => {
+        // 任一用例失败时也先收掉残留的远端镜像，避免 resetDesktop 等不到空桌面
+        await desktop
+            .evaluate(`
+                (() => {
+                    for (const el of document.querySelectorAll("[data-internal-window^='remote-window:']")) {
+                        const id = el.getAttribute("data-internal-window");
+                        if (id) __mydeTest.closeInternalWindow(id);
+                    }
+                })()
+            `)
+            .catch(() => {});
         await resetDesktop(desktop);
     });
 
@@ -41,6 +52,8 @@ describe("远端窗口 content", () => {
             height: number;
             decorRadius: number;
             decorOverflow: string;
+            canvasFit: string;
+            bodyBackground: string;
         }>(`
             (() => {
                 const root = document.querySelector("[data-internal-window='${id}']");
@@ -57,6 +70,8 @@ describe("远端窗口 content", () => {
                     height: root?.getBoundingClientRect().height ?? 0,
                     decorRadius: decor ? Number.parseFloat(getComputedStyle(decor).borderRadius) : 0,
                     decorOverflow: decor ? getComputedStyle(decor).overflow : "",
+                    canvasFit: canvas ? getComputedStyle(canvas).objectFit : "",
+                    bodyBackground: body ? getComputedStyle(body).backgroundColor : "",
                 };
             })()
         `);
@@ -68,20 +83,18 @@ describe("远端窗口 content", () => {
         expect(content.height).toBeGreaterThan(200);
         expect(content.decorRadius, "普通远端窗口装饰层应有圆角").toBeGreaterThan(0);
         expect(content.decorOverflow, "装饰层应裁剪标题栏和主体").toBe("hidden");
+        expect(content.canvasFit, "远端 canvas 应拉伸铺满，不露背景").toBe("fill");
+        expect(content.bodyBackground, "远端主体不应有常驻背景").toBe("rgba(0, 0, 0, 0)");
 
         await desktop.evaluate(`__mydeTest.toggleMaximize(${JSON.stringify(id)})`);
+        const available = (await state(desktop)).available.width;
         await desktop.waitFor(
             `(() => {
                 const root = document.querySelector("[data-internal-window='${id}']");
-                return (root?.getBoundingClientRect().width ?? 0) > ${content.width + 100};
+                return Math.abs((root?.getBoundingClientRect().width ?? 0) - ${available}) < 2;
             })()`,
             5000,
         );
-        const maximizedWidth = await desktop.evaluate<number>(
-            `document.querySelector("[data-internal-window='${id}']")?.getBoundingClientRect().width ?? 0`,
-        );
-        const available = (await state(desktop)).available.width;
-        expect(Math.abs(maximizedWidth - available)).toBeLessThan(2);
         const maximizedChrome = await desktop.evaluate<{ decorRadius: number }>(`
             (() => {
                 const root = document.querySelector("[data-internal-window='${id}']");
@@ -97,7 +110,7 @@ describe("远端窗口 content", () => {
         await desktop.waitFor(
             `(() => {
                 const root = document.querySelector("[data-internal-window='${id}']");
-                return (root?.getBoundingClientRect().width ?? 0) < ${maximizedWidth - 100};
+                return Math.abs((root?.getBoundingClientRect().width ?? 0) - ${content.width}) < 2;
             })()`,
             5000,
         );
@@ -121,6 +134,85 @@ describe("远端窗口 content", () => {
         expect(fullscreen.width).toBeGreaterThan(0);
 
         await desktop.evaluate(`__mydeTest.toggleFullscreen(${JSON.stringify(id)})`);
+        await desktop.evaluate(`__mydeTest.closeInternalWindow(${JSON.stringify(id)})`);
+        await desktop.waitFor(`!document.querySelector("[data-internal-window='${id}']")`, 5000);
+    });
+
+    it("拖拽只更新位置并等待源窗口的尺寸提交", async () => {
+        await desktop.evaluate(`
+            __mydeTest.addRemoteTestWindow({
+                id: "w3",
+                title: "拖拽测试",
+                appid: "remote-drag",
+                decorated: true,
+                width: 800,
+                height: 600,
+            })
+        `);
+        const id = "remote-window:test-device/w3";
+        await desktop.waitFor(`!!document.querySelector("[data-internal-window='${id}']")`, 5000);
+        // 打开时会短暂忽略在途的旧元数据
+        await new Promise((resolve) => setTimeout(resolve, 800));
+        const uiScale = await desktop.evaluate<number>(
+            `Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--desktop-ui-scale")) || 1`,
+        );
+        const before = await desktop.evaluate<{
+            width: number;
+            height: number;
+            titlebar: number;
+            x: number;
+            y: number;
+        }>(`
+            (() => {
+                const root = document.querySelector("[data-internal-window='${id}']");
+                const handle = root?.querySelector("[data-resize-edge='se']");
+                const bar = root?.querySelector("[data-client-titlebar]");
+                const rect = root?.getBoundingClientRect();
+                const h = handle?.getBoundingClientRect();
+                return {
+                    width: rect?.width ?? 0,
+                    height: rect?.height ?? 0,
+                    titlebar: bar?.getBoundingClientRect().height ?? 0,
+                    x: h ? h.left + h.width / 2 : -1,
+                    y: h ? h.top + h.height / 2 : -1,
+                };
+            })()
+        `);
+        expect(before.width).toBeGreaterThan(300);
+        expect(before.x).toBeGreaterThan(0);
+
+        // 向右下拖 80/60：位置/请求立即发生，但宽高等源窗口提交。
+        await desktop.mouse({ type: "move", x: before.x, y: before.y });
+        await desktop.mouse({ type: "down", x: before.x, y: before.y });
+        await desktop.mouse({ type: "move", x: before.x + 80, y: before.y + 60 });
+        await desktop.mouse({ type: "up", x: before.x + 80, y: before.y + 60 });
+        const afterDrag = await desktop.evaluate<{ width: number; height: number }>(`
+            (() => {
+                const rect = document.querySelector("[data-internal-window='${id}']")?.getBoundingClientRect();
+                return { width: rect?.width ?? 0, height: rect?.height ?? 0 };
+            })()
+        `);
+        expect(afterDrag.width, "拖拽本身不写宽").toBeCloseTo(before.width, 0);
+        expect(afterDrag.height, "拖拽本身不写高").toBeCloseTo(before.height, 0);
+
+        // 模拟源窗口按请求重排后，window.list 提交的新内容尺寸。
+        await desktop.evaluate(`__mydeTest.setRemoteTestWindowSize("test-device/w3", 900, 700)`);
+        await desktop.waitFor(
+            `(() => {
+                const rect = document.querySelector("[data-internal-window='${id}']")?.getBoundingClientRect();
+                return Math.abs((rect?.width ?? 0) - ${900 * uiScale}) < 2;
+            })()`,
+            5000,
+        );
+        const afterCommit = await desktop.evaluate<{ width: number; height: number }>(`
+            (() => {
+                const rect = document.querySelector("[data-internal-window='${id}']")?.getBoundingClientRect();
+                return { width: rect?.width ?? 0, height: rect?.height ?? 0 };
+            })()
+        `);
+        expect(afterCommit.width, "宽度跟源窗口提交").toBeCloseTo(900 * uiScale, 0);
+        expect(afterCommit.height, "高度跟源窗口提交").toBeCloseTo(700 * uiScale + before.titlebar, 0);
+
         await desktop.evaluate(`__mydeTest.closeInternalWindow(${JSON.stringify(id)})`);
         await desktop.waitFor(`!document.querySelector("[data-internal-window='${id}']")`, 5000);
     });

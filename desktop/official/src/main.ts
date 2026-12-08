@@ -2765,7 +2765,7 @@ class ViewData {
                     /** 渲染轴的盒/整框/图像过渡正在跑（可能发生在启动收尾之后） */
                     resizing:
                         (frame?.boxGear?.getRunningAnimation().isRunning ?? false) ||
-                        (frame?.layoutGear?.getRunningAnimation().isRunning ?? false) ||
+                        (frame?.box.gear?.getRunningAnimation().isRunning ?? false) ||
                         frame?.image !== undefined,
                     /** 已经拿到客户端首帧的真实 surface 尺寸（此前是占位尺寸） */
                     painted: frame?.painted ?? false,
@@ -3551,6 +3551,10 @@ function resizeCursorForTarget(target: EventTarget | null): string | undefined {
     const handle = target instanceof Element ? target.closest<HTMLElement>("[data-resize-cursor]") : undefined;
     if (!handle || viewData.overview) return undefined;
     const windowId = handle.closest<HTMLElement>("[data-window-id]")?.dataset.windowId;
+    if (windowId !== undefined) {
+        const adapter = windowResizeAdapters.get(windowId);
+        if (adapter && !adapter.canResize()) return undefined;
+    }
     const info = windowId === undefined ? undefined : server.server.windows.get(windowId);
     if (info?.states.maximized || info?.states.fullscreen) return undefined;
     return handle.dataset.resizeCursor;
@@ -3615,6 +3619,23 @@ function removeResizeHandles(windowId: string) {
 }
 
 /**
+ * 窗口自己的缩放适配器。
+ * 有适配器的窗口（远端镜像）拖拽只写位置并发出尺寸请求，宽高等窗口自己的 commit；
+ * 没有适配器的本地客户端窗口走 configure，内部窗口直接写 DOM。
+ */
+type WindowResizeAdapter = {
+    /** false 时不出缩放光标、不允许开始拖拽（最大化/全屏） */
+    canResize(): boolean;
+    /** 拖拽中只请求尺寸；位置由通用缩放逻辑写 */
+    requestSize(target: WindowBox): void;
+    /** 抬手时把最后一次请求发出去 */
+    flushSize?(): void;
+};
+
+/** 按窗口 id 注册的缩放适配器；没有的窗口沿用原来的 wayland/内部窗口分支 */
+const windowResizeAdapters = new Map<string, WindowResizeAdapter>();
+
+/**
  * 给窗口元素加一圈缩放热区。
  * `wayland` 为 true 时，拖拽中通过 `window.setSize` 把逻辑尺寸下发给客户端；否则只改 DOM 尺寸
  * （设置窗口这类桌面自己创建的窗口）。
@@ -3633,7 +3654,7 @@ function addResizeHandles(el: HTMLElement, windowId: string, wayland: boolean, c
                 zIndex: corner ? "10" : "9",
                 touchAction: "none",
             })
-            .data({ "resize-cursor": resizeCursors[edge], "desktop-ui": "resize-handle" });
+            .data({ "resize-cursor": resizeCursors[edge], "resize-edge": edge, "desktop-ui": "resize-handle" });
 
         // 热区跨在窗口边界上：内外各占一半，避免靠边的客户端内容被整条挡住；
         // 边热区贯通整条边，角热区最后添加且层级更高，盖住交叠处
@@ -3671,6 +3692,8 @@ function beginWindowResize(
     contentEl: HTMLElement = el,
 ) {
     if (e.button !== 0 || e.isPrimary === false || viewData.overview || resizingWindowId !== undefined) return;
+    const adapter = windowResizeAdapters.get(windowId);
+    if (adapter && !adapter.canResize()) return;
     const info = wayland ? server.server.windows.get(windowId) : undefined;
     if (wayland && (!info || info.states.maximized || info.states.fullscreen)) return;
 
@@ -3830,7 +3853,10 @@ function beginWindowResize(
         } else {
             el.style.left = `${Math.round(left)}px`;
             el.style.top = `${Math.round(top)}px`;
-            if (wayland) {
+            if (adapter) {
+                // 远端镜像：尺寸由源窗口自己的 commit 决定，这里只发请求。
+                adapter.requestSize({ left, top, width, height });
+            } else if (wayland) {
                 el.setAttribute("data-resize-preview", "");
                 el.style.setProperty("--resize-preview-width", `${width}px`);
                 el.style.setProperty("--resize-preview-height", `${height}px`);
@@ -3845,6 +3871,7 @@ function beginWindowResize(
         window.removeEventListener("pointermove", onPointerMove);
         window.removeEventListener("pointerup", finish);
         window.removeEventListener("pointercancel", finish);
+        adapter?.flushSize?.();
         if (wayland) {
             flushSize();
             if (resized) {
@@ -3898,6 +3925,11 @@ function beginWindowResize(
                         width: Math.max(1, Math.round(width / scale)),
                         height: Math.max(1, Math.round(height / scale)),
                     });
+                } else if (adapter) {
+                    el.style.left = `${Math.round(left)}px`;
+                    el.style.top = `${Math.round(top)}px`;
+                    adapter.requestSize({ left, top, width, height });
+                    adapter.flushSize?.();
                 } else {
                     el.style.width = `${Math.round(width)}px`;
                     el.style.height = `${Math.round(height)}px`;
@@ -4000,6 +4032,30 @@ type ClientFrameContent = {
     dispose?(): void;
 };
 
+/** 视觉外框：盒动画、本地客户端窗口和远端镜像共用 */
+type WindowBox = { left: number; top: number; width: number; height: number };
+
+/**
+ * 外框动画状态。BoxHost 负责实际写 DOM；BoxState 只保存这次过渡。
+ * 内容过渡（ghost/淡化/客户端 buffer 拉伸）不属于这里，由窗口类型自己的写入实现处理。
+ */
+type WindowBoxState = {
+    gear?: AnimationGear<WindowBox>;
+    target?: WindowBox;
+    /** 动画中是否按当前尺寸重新居中 */
+    centered: boolean;
+    /** 这次动画自己加的居中暂停，结束时要还回去 */
+    pausedCentering: boolean;
+    onFinish?: () => void;
+};
+
+type WindowBoxHost = {
+    handle: MWinId;
+    current(): WindowBox | undefined;
+    write(box: WindowBox): void;
+    centeredPosition?(width: number, height: number): { left: number; top: number };
+};
+
 type ClientWindowFrame = {
     /** 全局窗口身份；父子关系/命中测试按它查 */
     handle: WinHandle;
@@ -4052,15 +4108,10 @@ type ClientWindowFrame = {
     /** 真实目标外框（surface + 标题栏），盒动画的终点 */
     boxTarget?: { width: number; height: number };
     /**
-     * 自动 resize 的整框动画：最大化/恢复/全屏/界面缩放/客户端自己改尺寸。
-     * 和 boxGear 分开：它只写位置和尺寸，内容淡化由 image 独立驱动。
+     * 自动 resize 的外框动画：最大化/恢复/全屏/界面缩放/客户端自己改尺寸。
+     * 和启动的 boxGear 分开；内容淡化由 image 独立驱动。
      */
-    layoutGear?: AnimationGear<{ left: number; top: number; width: number; height: number }>;
-    layoutTarget?: { left: number; top: number; width: number; height: number };
-    /** 自动 resize 结束后是否由居中管理器接管位置 */
-    layoutCentered?: boolean;
-    /** 这次自动 resize 自己加的居中暂停，结束时要还回去 */
-    layoutPausedCentering?: boolean;
+    box: WindowBoxState;
     /** 旧内容快照：和 content 一起拉伸，由 image 过渡控制透明度 */
     ghost?: { el: ElType<HTMLCanvasElement>; width: number; height: number; alpha: number };
     /** 图像淡化状态机；盒动画结束后可以继续等待/淡化 */
@@ -4627,6 +4678,8 @@ function framePaintedContentSize(frame: ClientWindowFrame) {
 function applyFrameSurfaceSize(frame: ClientWindowFrame, width?: number, height?: number, allowAnimate = true) {
     // 被远端占用的窗口：本地 frame 由 mask 自己管，源客户端的尺寸变化不能带动它
     if (sourceMasks.has(frame.handle)) return;
+    // 背景模糊层不能跟着 surface 一起淡化；尺寸动画只拉伸实时内容。
+    if (frame.image && frameHasBackgroundBlur(frame)) cancelImageTransition(frame);
     if (width !== undefined) frame.surfaceWidth = Math.max(1, width);
     if (height !== undefined) frame.surfaceHeight = Math.max(1, height);
     if (width === undefined && height === undefined) {
@@ -4655,10 +4708,10 @@ function applyFrameSurfaceSize(frame: ClientWindowFrame, width?: number, height?
         return;
     }
     // 整框过渡中：位置不动，只更新尺寸目标
-    if (frame.layoutGear) {
-        if (frame.layoutTarget) {
-            frame.layoutTarget = {
-                ...frame.layoutTarget,
+    if (frame.box.gear) {
+        if (frame.box.target) {
+            frame.box.target = {
+                ...frame.box.target,
                 width: frame.boxTarget.width,
                 height: frame.boxTarget.height,
             };
@@ -4694,19 +4747,15 @@ function launchStateForFrame(frame: ClientWindowFrame): PendingLaunch | undefine
 }
 
 /** 盒动画当前写进外框的内联矩形；没有动画时也能读到最后一次布局 */
-function currentFrameBox(frame: ClientWindowFrame): LaunchRect | undefined {
-    const style = frame.el.el.style;
-    const left = Number.parseFloat(style.left);
-    const top = Number.parseFloat(style.top);
-    const width = Number.parseFloat(style.width);
-    const height = Number.parseFloat(style.height);
-    if (![left, top, width, height].every((value) => Number.isFinite(value))) return undefined;
-    return { left, top, width, height };
+function currentFrameBox(frame: ClientWindowFrame): WindowBox | undefined {
+    return currentWindowBox(frame.el.el);
 }
 
 /**
  * 盒动画写当前外框，内容非等比拉伸到盒内：宽按盒宽、高按盒高减标题栏。
  * 用 transform 缩放（GPU），不重排、不重栅格大 buffer，也不需要裁切/溢出处理。
+ * 这里只写几何，不碰透明度；背景模糊层会跟着 transform 拉伸（允许），
+ * 透明度由 applyImageOpacity 只作用于 canvas，模糊层始终不透明。
  */
 function writeFrameBox(frame: ClientWindowFrame, left: number, top: number, width: number, height: number) {
     // mask 替换后，正在跑的盒动画也不能继续写本地 frame
@@ -4742,7 +4791,7 @@ function writeFrameBox(frame: ClientWindowFrame, left: number, top: number, widt
 
 /** 当前盒的目标位置：动画中取目标，静止时取已经写进 DOM 的矩形 */
 function currentFrameTargetPosition(frame: ClientWindowFrame) {
-    if (frame.layoutTarget) return { left: frame.layoutTarget.left, top: frame.layoutTarget.top };
+    if (frame.box.target) return { left: frame.box.target.left, top: frame.box.target.top };
     const box = currentFrameBox(frame);
     return box ? { left: box.left, top: box.top } : undefined;
 }
@@ -4809,7 +4858,7 @@ function restoreFramePosition(frame: ClientWindowFrame) {
     if (!saved) {
         // 一直自动居中的窗口：动画目标也按恢复后的尺寸居中，避免先缩在左上角再跳到中间
         const centered = frameWillAutoCenter(frame);
-        if (frame.layoutGear && frame.layoutTarget) frame.layoutCentered = centered;
+        if (frame.box.gear && frame.box.target) frame.box.centered = centered;
         const position = centered ? windowCenterManager.centeredPosition(width, height) : { left: wino.l, top: wino.t };
         setClientFramePosition(frame, position.left, position.top);
         return;
@@ -4818,8 +4867,8 @@ function restoreFramePosition(frame: ClientWindowFrame) {
     // 记忆位置是显式位置：像用户手动摆过一样固定住，后续尺寸变化也不再自动居中
     windowCenterManager.pauseCentering(frame.handle);
     // 正在跑的整框动画按这个位置走；结束后也不把居中交还回去
-    frame.layoutCentered = false;
-    frame.layoutPausedCentering = false;
+    frame.box.centered = false;
+    frame.box.pausedCentering = false;
     // 恢复后的窗口可能比原来大，位置贴边时收回可用区
     const maxLeft = Math.max(available.x, available.x + available.width - width);
     const maxTop = Math.max(available.y, available.y + available.height - height);
@@ -4842,7 +4891,7 @@ function settleFrameContentStretch(frame: ClientWindowFrame) {
     if (!box) return;
     // 盒动画中：新 buffer 刚到，立刻按当前盒重算缩放，不等下一次动画回调，
     // 否则会有一帧拿新画布配旧缩放。
-    if (frame.boxGear || frame.layoutGear) {
+    if (frame.boxGear || frame.box.gear) {
         writeFrameBox(frame, box.left, box.top, box.width, box.height);
         return;
     }
@@ -4896,7 +4945,7 @@ function releaseFrameBox(frame: ClientWindowFrame) {
 
 /** 自动 resize 是否该走动画：手动拖拽、启动和已有动画都交给原来的路径 */
 function canAnimateFrameLayout(frame: ClientWindowFrame) {
-    if (frame.pending || frame.launching || frame.boxGear || frame.layoutGear) return false;
+    if (frame.pending || frame.launching || frame.boxGear || frame.box.gear) return false;
     if (resizingWindowId === frame.handle || resizeSettleTimers.has(frame.handle)) return false;
     return clientWindowFrames.has(frame.handle);
 }
@@ -4924,8 +4973,16 @@ function estimatePreviewAlpha(preview: OffscreenCanvas): number {
     }
 }
 
+/** 渲染器为 surface 准备了背景模糊层（桌面 DOM，不在 contentOnly 快照里） */
+function frameHasBackgroundBlur(frame: ClientWindowFrame): boolean {
+    return frame.body.querySelector("[data-background-blur]") !== null;
+}
+
 /** 截一张当前内容快照，作为自动 resize 交叉淡出的旧层；没画过就跳过淡化 */
 function captureFrameGhost(frame: ClientWindowFrame): ClientWindowFrame["ghost"] | undefined {
+    // 背景模糊层不在快照里，ghost 盖上去会让模糊消失/变透明；
+    // 这类窗口直接拉伸实时内容，模糊半径跟着外框拉伸（允许）。
+    if (frameHasBackgroundBlur(frame)) return undefined;
     // 只要窗口内容：Firefox 的根 surface 还带着 shadow，整张缩略图塞进内容区会把旧画面缩小
     const preview = server.server.windows.preview(frame.handle, { contentOnly: true });
     const size = frameContentDisplaySize(frame);
@@ -5045,8 +5102,9 @@ function finishImageTransition(frame: ClientWindowFrame, image: ClientImageTrans
     frame.ghost?.el.remove();
     frame.ghost = undefined;
     clearImageContentFade(frame);
-    // 内容可能刚换过尺寸：用实际 surface 收一次尾，避免残留拉伸
-    applyFrameSurfaceSize(frame, undefined, undefined, false);
+    // 按当前盒收尾；不要从 body 反推尺寸，否则客户端没按 configure 重排时
+    // 会把已经动画到的最大化盒缩回旧内容尺寸。
+    settleFrameContentStretch(frame);
 }
 
 function cancelImageTransition(frame: ClientWindowFrame) {
@@ -5069,15 +5127,112 @@ function notifyImageFrame(frame: ClientWindowFrame) {
     if (framePaintedAtImageTarget(frame, image)) startImageFade(frame);
 }
 
+/** 从元素当前内联样式读外框；没有完整写入时返回 undefined */
+function currentWindowBox(el: HTMLElement): WindowBox | undefined {
+    const style = el.style;
+    const left = Number.parseFloat(style.left);
+    const top = Number.parseFloat(style.top);
+    const width = Number.parseFloat(style.width);
+    const height = Number.parseFloat(style.height);
+    if (![left, top, width, height].every((value) => Number.isFinite(value))) return undefined;
+    return { left, top, width, height };
+}
+
+/**
+ * 通用外框动画。只负责几何；写成什么（拉伸内容、写镜像 DOM）由 host.write 决定。
+ * 调用方在 start 之前处理自己的内容过渡（本地的 ghost/淡化）。
+ */
+function startWindowBoxTransition(
+    host: WindowBoxHost,
+    state: WindowBoxState,
+    target: WindowBox,
+    opts: { centered?: boolean; pauseCentering?: boolean; onFinish?: () => void } = {},
+) {
+    const from = host.current();
+    if (!from) return false;
+    state.target = { ...target };
+    state.centered = opts.centered === true;
+    state.onFinish = opts.onFinish;
+    if (opts.pauseCentering) {
+        windowCenterManager.pauseCentering(host.handle);
+        state.pausedCentering = true;
+    }
+    // 内容尺寸刚改过：先按当前盒渲染，避免动画第一帧以自然尺寸溢出
+    host.write(from);
+    const gear = createAnimationGear(from, { transition: { ...FRAME_LAYOUT_TRANSITION } });
+    state.gear = gear;
+    gear.setUpdateCallback((value) => {
+        if (state.gear !== gear) return;
+        // 会自动居中的窗口跟着当前尺寸居中，别的窗口按动画目标走
+        const position =
+            state.centered && host.centeredPosition
+                ? host.centeredPosition(value.width, value.height)
+                : { left: value.left, top: value.top };
+        host.write({ left: position.left, top: position.top, width: value.width, height: value.height });
+    });
+    retimeWindowBoxTransition(host, state, FRAME_LAYOUT_TRANSITION.duration);
+    return true;
+}
+
+/** 重新瞄准：位置/尺寸变了就按剩余时间走完 */
+function retimeWindowBoxTransition(host: WindowBoxHost, state: WindowBoxState, duration?: number) {
+    const gear = state.gear;
+    const target = state.target;
+    if (!gear || !target) return;
+    const running = gear.getRunningAnimation();
+    const time =
+        duration ?? (running.isRunning ? Math.max(1, running.remainingTime) : FRAME_LAYOUT_TRANSITION.duration);
+    gear.moveTo(
+        { ...target },
+        {
+            duration: time,
+            map: FRAME_LAYOUT_TRANSITION.map,
+            onComplete: () => finishWindowBoxTransition(host, state),
+        },
+    );
+}
+
+/** 取消盒动画（关闭/回收时）：只清理状态，不写最终尺寸 */
+function cancelWindowBoxTransition(state: WindowBoxState) {
+    state.gear = undefined;
+    state.target = undefined;
+    state.pausedCentering = false;
+    state.onFinish = undefined;
+}
+
+/** 盒动画结束：先交还窗口自己的收尾（写最终盒/内容），再恢复这次自己暂停的居中 */
+function finishWindowBoxTransition(host: WindowBoxHost, state: WindowBoxState) {
+    if (!state.gear) return;
+    state.gear = undefined;
+    state.target = undefined;
+    const onFinish = state.onFinish;
+    state.onFinish = undefined;
+    onFinish?.();
+    if (state.pausedCentering) {
+        state.pausedCentering = false;
+        windowCenterManager.resumeCentering(host.handle);
+    }
+}
+
 /** 整框动画是否按当前尺寸逐帧居中；全屏和已暂停居中的窗口按目标位置走 */
 function frameLayoutCentered(frame: ClientWindowFrame, center: boolean) {
     return center && !windowCenterManager.isPaused(frame.handle) && windowCenterManager.willCenter(frame.handle);
 }
 
+/** 本地客户端窗口的 BoxHost：写外框时顺带拉伸内容/ghost */
+function frameBoxHost(frame: ClientWindowFrame): WindowBoxHost {
+    return {
+        handle: frame.handle,
+        current: () => currentFrameBox(frame),
+        write: (box) => writeFrameBox(frame, box.left, box.top, box.width, box.height),
+        centeredPosition: (width, height) => windowCenterManager.centeredPosition(width, height),
+    };
+}
+
 /** 自动 resize：盒动画先走；图像淡化由 image 状态机在客户端提交新尺寸后独立驱动 */
 function startFrameLayoutTransition(
     frame: ClientWindowFrame,
-    target: { left: number; top: number; width: number; height: number },
+    target: WindowBox,
     ghost: ClientWindowFrame["ghost"],
     center = true,
 ) {
@@ -5092,70 +5247,41 @@ function startFrameLayoutTransition(
         frame.ghost = ghost;
         startImageTransition(frame, ghost);
     }
-    frame.layoutTarget = { ...target };
-    // 全屏必须铺到 0,0：不能按窗口可用区（工具栏内缩）重新居中；
-    // 已暂停居中的窗口（用户摆过、刚从最大化/全屏恢复）也按目标位置走
-    frame.layoutCentered = frameLayoutCentered(frame, center);
-    if (!windowCenterManager.isPaused(frame.handle)) {
-        windowCenterManager.pauseCentering(frame.handle);
-        frame.layoutPausedCentering = true;
-    }
-    // 内容尺寸刚改过：先按当前盒拉伸，避免动画第一帧以自然尺寸溢出
-    writeFrameBox(frame, from.left, from.top, from.width, from.height);
-    const gear = createAnimationGear(
-        { left: from.left, top: from.top, width: from.width, height: from.height },
-        { transition: { ...FRAME_LAYOUT_TRANSITION } },
-    );
-    frame.layoutGear = gear;
-    gear.setUpdateCallback((value) => {
-        if (frame.layoutGear !== gear) return;
-        // 会自动居中的窗口跟着当前尺寸居中，别的窗口按动画目标走
-        const position = frame.layoutCentered
-            ? windowCenterManager.centeredPosition(value.width, value.height)
-            : { left: value.left, top: value.top };
-        writeFrameBox(frame, position.left, position.top, value.width, value.height);
+    startWindowBoxTransition(frameBoxHost(frame), frame.box, target, {
+        // 全屏必须铺到 0,0：不能按窗口可用区（工具栏内缩）重新居中；
+        // 已暂停居中的窗口（用户摆过、刚从最大化/全屏恢复）也按目标位置走
+        centered: frameLayoutCentered(frame, center),
+        pauseCentering: !windowCenterManager.isPaused(frame.handle),
+        onFinish: () => finishFrameLayoutTransition(frame),
     });
-    retimeFrameLayout(frame, FRAME_LAYOUT_TRANSITION.duration);
 }
 
 /** 自动 resize 重新瞄准：位置/尺寸变了就按剩余时间走完 */
 function retimeFrameLayout(frame: ClientWindowFrame, duration?: number) {
-    const gear = frame.layoutGear;
-    const target = frame.layoutTarget;
-    if (!gear || !target) return;
-    const running = gear.getRunningAnimation();
-    const time =
-        duration ?? (running.isRunning ? Math.max(1, running.remainingTime) : FRAME_LAYOUT_TRANSITION.duration);
-    gear.moveTo(
-        { ...target },
-        {
-            duration: time,
-            map: FRAME_LAYOUT_TRANSITION.map,
-            onComplete: () => finishFrameLayoutTransition(frame),
-        },
-    );
+    retimeWindowBoxTransition(frameBoxHost(frame), frame.box, duration);
 }
 
 /** 取消自动 resize（关闭/回收时）：只清理状态，不写最终尺寸 */
 function cancelFrameLayoutTransition(frame: ClientWindowFrame) {
-    frame.layoutGear = undefined;
-    frame.layoutTarget = undefined;
-    frame.layoutPausedCentering = false;
+    cancelWindowBoxTransition(frame.box);
     cancelImageTransition(frame);
 }
 
-/** 自动 resize 结束：盒回到正常尺寸布局，图像淡化继续由 image 状态机负责 */
+/** 自动 resize 结束：盒停在这次的目标，图像淡化继续由 image 状态机负责 */
 function finishFrameLayoutTransition(frame: ClientWindowFrame) {
-    if (!frame.layoutGear) return;
-    frame.layoutGear = undefined;
-    frame.layoutTarget = undefined;
     frame.body.style.left = "0px";
     applyClientFrameChrome(frame);
-    applyFrameSurfaceSize(frame, undefined, undefined, false);
-    if (frame.layoutPausedCentering) {
-        frame.layoutPausedCentering = false;
-        windowCenterManager.resumeCentering(frame.handle);
+    // 目标是桌面这次请求的盒；客户端还没按目标提交时不能从 body 反推回去，
+    // 否则会把已经动画到的最大化/全屏盒缩回旧内容尺寸。
+    const target = frame.boxTarget;
+    if (target) {
+        const bar = titlebarPx(frame);
+        frame.el.style({ width: `${target.width}px`, height: `${target.height}px` });
+        frame.surfaceWidth = target.width;
+        frame.surfaceHeight = Math.max(1, target.height - bar);
     }
+    settleFrameContentStretch(frame);
+    windowCenterManager.centerWindowIfAuto(frame.handle);
 }
 
 /**
@@ -5190,15 +5316,18 @@ function setClientFrameLayout(
     // mask 替换期间本地 frame 的位置/尺寸只由 mask 自己写
     if (sourceMasks.has(frame.handle)) return;
     const fullscreen = opts.fullscreen ?? false;
-    const animate = opts.animate !== false && !frame.layoutGear && canAnimateFrameLayout(frame);
+    const animate = opts.animate !== false && !frame.box.gear && canAnimateFrameLayout(frame);
+    // 背景模糊依赖实时 DOM 层；一旦开始尺寸过渡，停掉可能残留的 surface 淡化。
+    const backgroundBlur = frameHasBackgroundBlur(frame);
+    if (backgroundBlur) cancelImageTransition(frame);
     // 已有图像过渡时复用它，不抓新快照：抓的也只是客户端 surface，接不上正在混合的画面
-    const ghost = animate && !frame.image ? captureFrameGhost(frame) : undefined;
+    const ghost = animate && !backgroundBlur && !frame.image ? captureFrameGhost(frame) : undefined;
     frame.fullscreen = fullscreen;
     const width = Math.max(1, contentWidth);
     const height = Math.max(1, contentHeight);
     frame.body.style.left = "0px";
-    frame.body.style.width = `${width}px`;
-    frame.body.style.height = `${height}px`;
+    // body 的实际尺寸由渲染层按客户端提交的 window geometry 写；这里只写目标盒。
+    // 提前把 body 改成目标尺寸会让「已画内容按实际尺寸拉伸」失去基准，过渡时出现空隙/闪烁。
     applyClientFrameChrome(frame);
     const bar = titlebarPx(frame);
     frame.surfaceWidth = width;
@@ -5213,12 +5342,12 @@ function setClientFrameLayout(
     }
 
     // 过渡中又改了布局：保留原快照，只更新目标尺寸
-    if (frame.layoutGear) {
-        if (frame.layoutTarget) {
-            frame.layoutTarget = { ...frame.layoutTarget, width, height: height + bar };
+    if (frame.box.gear) {
+        if (frame.box.target) {
+            frame.box.target = { ...frame.box.target, width, height: height + bar };
             // 动画还在跑时也要按这次布局的语义决定是否居中：
             // 从恢复居中的动画切进全屏，如果继续居中，全屏尺寸会被放到可用区中心（顶部冒出去）
-            frame.layoutCentered = frameLayoutCentered(frame, !fullscreen);
+            frame.box.centered = frameLayoutCentered(frame, !fullscreen);
             retimeFrameLayout(frame);
         }
         return;
@@ -5251,9 +5380,9 @@ function setClientFrameLayout(
 function setClientFramePosition(frame: ClientWindowFrame, left: number, top: number) {
     if (sourceMasks.has(frame.handle)) return;
     // 整框动画中的位置也是动画目标的一部分：直接写内联位置会先跳到终点，下一帧又被打回动画值
-    if (frame.layoutGear && frame.layoutTarget) {
-        if (Math.abs(frame.layoutTarget.left - left) > 0.01 || Math.abs(frame.layoutTarget.top - top) > 0.01) {
-            frame.layoutTarget = { ...frame.layoutTarget, left, top };
+    if (frame.box.gear && frame.box.target) {
+        if (Math.abs(frame.box.target.left - left) > 0.01 || Math.abs(frame.box.target.top - top) > 0.01) {
+            frame.box.target = { ...frame.box.target, left, top };
             retimeFrameLayout(frame);
         }
         return;
@@ -5626,17 +5755,15 @@ function createClientFrameContent(op: {
     // popup 层和装饰层同级：标题栏/主体被圆角裁剪，菜单/提示仍能超出窗口。
     let popupHost: ElType<HTMLElement> | undefined;
     if (op.popups) {
-        popupHost = view()
-            .data({ "frame-popup-host": "" })
-            .style({
-                position: "absolute",
-                left: "0px",
-                top: "0px",
-                width: "0px",
-                height: "0px",
-                overflow: "visible",
-                zIndex: "7",
-            });
+        popupHost = view().data({ "frame-popup-host": "" }).style({
+            position: "absolute",
+            left: "0px",
+            top: "0px",
+            width: "0px",
+            height: "0px",
+            overflow: "visible",
+            zIndex: "7",
+        });
         root.add(popupHost);
     }
     return {
@@ -5910,6 +6037,7 @@ function createClientWindowFrame(info: WindowInfo, content: HTMLElement): Client
         surfaceHeight: 1,
         paintedWidth: 1,
         paintedHeight: 1,
+        box: { centered: false, pausedCentering: false },
     };
     setFrameContent(frame, createLocalFrameContent(frame, info.handle, content));
     updateClientFrameInfo(frame, info);
@@ -5973,6 +6101,7 @@ function createPendingWindowFrame(
         surfaceHeight: 1,
         paintedWidth: 1,
         paintedHeight: 1,
+        box: { centered: false, pausedCentering: false },
         launching: true,
         pending: true,
         mask: mask.panel,
@@ -12030,14 +12159,24 @@ type RemoteMirror = {
     el: ElType<HTMLDivElement>;
     header: HTMLElement | null;
     display: RemoteDisplay;
+    /** 外框动画状态；模式切换和恢复都走同一条盒动画路径 */
+    box: WindowBoxState;
+    /** 普通模式下最近一次源窗口提交的内容逻辑尺寸 */
+    committed: { width: number; height: number };
+    /** restore 盒保存时的 uiScale；界面缩放后按比例换算 */
+    layoutScale: number;
     maximized: boolean;
     fullscreen: boolean;
-    restore: { left: number; top: number; width: number; height: number };
+    restore: WindowBox;
     maximize(): void;
     restoreLayout(): void;
     toggleFullscreen(): void;
     syncFullscreen(): void;
     syncMaximized(): void;
+    /** 源窗口列表更新：普通模式下把窗口提交的尺寸落成外框 */
+    syncWindowInfo(): void;
+    /** 界面缩放变化：按逻辑尺寸重算视觉外框 */
+    syncScale(): void;
     beginMove(): void;
     applyState(state: { maximized: boolean; fullscreen: boolean }): void;
     /** 镜像内容区在视口里的位置和缩放；输入法候选窗跟着源窗口的光标走 */
@@ -12074,25 +12213,6 @@ remoteImeTargetOf = (id) => {
     };
 };
 
-/**
- * 镜像内容区尺寸（CSS px）→ 源窗口 surface 逻辑尺寸。
- *
- * 源窗口在新显示器上的逻辑尺寸应与接收方的逻辑尺寸一致：镜像的 CSS 尺寸
- * 除以接收方输出缩放，就是窗口应该重排到的 surface 逻辑尺寸。
- * 源端自己的输出缩放只影响一帧的像素密度，不参与这里的尺寸换算。
- * `viewScale` 是虚拟屏当前的视觉缩放（切屏/手势时会小于 1），也要除掉。
- */
-function mirrorLogicalSize(content: HTMLElement, viewScale: number): { width: number; height: number; scale: number } {
-    const scale = uiScale > 0 ? uiScale : 1;
-    const rect = content.getBoundingClientRect();
-    const visual = viewScale > 0.01 ? viewScale : 1;
-    return {
-        width: Math.max(1, Math.round(rect.width / visual / scale)),
-        height: Math.max(1, Math.round(rect.height / visual / scale)),
-        scale,
-    };
-}
-
 function pullRemoteWindow(key: string): void {
     const remote = windowShare.get(key);
     if (!remote) return;
@@ -12120,14 +12240,14 @@ function pullRemoteWindow(key: string): void {
     }
 
     let offFrame = () => {};
-    let frameSize = { w: remote.window.width, h: remote.window.height };
     let canvas: HTMLCanvasElement | undefined;
     let imeFrame: () => ImeWindowFrame | undefined = () => undefined;
-    let contentRoot: ElType<HTMLDivElement> | undefined;
     let contentEl: ElType<HTMLElement> | undefined;
     let handle: InternalWindowHandle | undefined;
-    let resizeObserver: ResizeObserver | undefined;
-    let syncTimer: ReturnType<typeof setTimeout> | undefined;
+    let requestTimer: ReturnType<typeof setTimeout> | undefined;
+    let pendingRequest: RemoteDisplay | undefined;
+    /** 打开/恢复时桌面先定盒，等源端按请求重排；这段时间忽略在途的旧元数据 */
+    let metadataSuppressUntil = 0;
     let mirror: RemoteMirror;
     const display: RemoteDisplay = {
         width: startW,
@@ -12142,79 +12262,140 @@ function pullRemoteWindow(key: string): void {
         handle?.close();
     };
 
-    const syncDisplay = () => {
-        if (!contentRoot || !remoteMirrors.has(key)) return;
-        // 全局预览里内容被 transform 缩小，此时窗口尺寸不由用户调整，跳过即可
-        if (viewData.overview || viewData.overviewProgress > 0.001) return;
-        const size = mirrorLogicalSize(contentRoot.el, viewData.screenOf(id)?.visual.scale ?? 1);
-        const next: RemoteDisplay = {
-            width: size.width,
-            height: size.height,
-            scale: size.scale,
-            maximized: mirror.maximized,
-            fullscreen: mirror.fullscreen,
-        };
-        if (
-            next.width === mirror.display.width &&
-            next.height === mirror.display.height &&
-            next.scale === mirror.display.scale &&
-            next.maximized === mirror.display.maximized &&
-            next.fullscreen === mirror.display.fullscreen
-        ) {
-            return;
-        }
-        mirror.display = next;
-        // 用户手动改过尺寸后，新的普通尺寸就是下次恢复的落点
-        if (!mirror.maximized && !mirror.fullscreen) {
-            mirror.restore = {
-                left: mirror.el.el.offsetLeft,
-                top: mirror.el.el.offsetTop,
-                width: mirror.el.el.offsetWidth,
-                height: mirror.el.el.offsetHeight,
-            };
-        }
-        windowShare.move(key, next);
+    const currentMode = (): MirrorMode =>
+        mirror.fullscreen ? "fullscreen" : mirror.maximized ? "maximized" : "normal";
+
+    /** 当前外框。初始 root 可能是 calc()，读不到内联 px 时退回 offset。 */
+    const mirrorBoxNow = (): WindowBox | undefined => {
+        if (!mirror) return undefined;
+        const el = mirror.el.el;
+        const styled = currentWindowBox(el);
+        if (styled) return styled;
+        return { left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight };
     };
 
-    const scheduleSync = () => {
-        if (syncTimer !== undefined) clearTimeout(syncTimer);
-        syncTimer = setTimeout(() => {
-            syncTimer = undefined;
-            syncDisplay();
-        }, 90);
-    };
-
-    const applyLayout = (mode: MirrorMode) => {
+    const writeMirrorBox = (box: WindowBox) => {
         if (!mirror) return;
-        let left = 0;
-        let top = 0;
-        let width = 1;
-        let height = 1;
-        if (mode === "fullscreen") {
-            const out = fullOutputSize();
-            width = out.width;
-            height = out.height;
-        } else if (mode === "maximized") {
-            const area = availableStageSize();
-            left = area.x;
-            top = area.y;
-            width = area.width;
-            height = area.height;
-        } else {
-            left = mirror.restore.left;
-            top = mirror.restore.top;
-            width = mirror.restore.width;
-            height = mirror.restore.height;
-        }
         mirror.el.style({
-            left: `${Math.round(left)}px`,
-            top: `${Math.round(top)}px`,
-            width: `${Math.round(width)}px`,
-            height: `${Math.round(height)}px`,
+            left: `${Math.round(box.left)}px`,
+            top: `${Math.round(box.top)}px`,
+            width: `${Math.max(1, Math.round(box.width))}px`,
+            height: `${Math.max(1, Math.round(box.height))}px`,
             // 全屏/最大化必须能盖过工具栏占位；普通尺寸本来就在视口内
             maxWidth: "none",
             maxHeight: "none",
         });
+    };
+
+    const mirrorBoxHost: WindowBoxHost = {
+        handle: id,
+        current: mirrorBoxNow,
+        write: writeMirrorBox,
+    };
+
+    const titlebarLogical = (mode: MirrorMode) =>
+        remote.window.decorated && mode !== "fullscreen" ? CLIENT_TITLEBAR_HEIGHT : 0;
+
+    /** 视觉外框 → 源窗口内容逻辑尺寸（不含标题栏） */
+    const logicalContentForBox = (box: WindowBox, mode: MirrorMode) => {
+        const s = uiScale > 0 ? uiScale : 1;
+        const bar = titlebarLogical(mode);
+        return {
+            width: Math.max(1, Math.round(box.width / s)),
+            height: Math.max(1, Math.round(box.height / s - bar)),
+        };
+    };
+
+    /** 源窗口内容逻辑尺寸 → 视觉外框尺寸（不含位置） */
+    const contentBoxSize = (width: number, height: number, mode: MirrorMode) => {
+        const s = uiScale > 0 ? uiScale : 1;
+        return {
+            width: Math.max(1, width * s),
+            height: Math.max(1, (height + titlebarLogical(mode)) * s),
+        };
+    };
+
+    const displayForBox = (box: WindowBox, mode: MirrorMode): RemoteDisplay => {
+        const logical = logicalContentForBox(box, mode);
+        return {
+            width: logical.width,
+            height: logical.height,
+            scale: uiScale > 0 ? uiScale : 1,
+            maximized: mode === "maximized",
+            fullscreen: mode === "fullscreen",
+        };
+    };
+
+    /**
+     * 向源端发一次“新显示器”请求。这里只更新请求状态，不写外框：
+     * 外框等源窗口自己的 commit（window.list 的 width/height）。
+     */
+    const requestRemoteDisplay = (next: RemoteDisplay) => {
+        if (!mirror) return;
+        const normalized: RemoteDisplay = {
+            width: Math.max(1, Math.round(next.width)),
+            height: Math.max(1, Math.round(next.height)),
+            scale: next.scale > 0 ? next.scale : 1,
+            maximized: next.maximized === true,
+            fullscreen: next.fullscreen === true,
+        };
+        if (
+            normalized.width === mirror.display.width &&
+            normalized.height === mirror.display.height &&
+            normalized.scale === mirror.display.scale &&
+            normalized.maximized === mirror.display.maximized &&
+            normalized.fullscreen === mirror.display.fullscreen
+        ) {
+            return;
+        }
+        mirror.display = normalized;
+        windowShare.move(key, normalized);
+    };
+
+    /** 拖拽期间合并请求，避免每个 pointermove 都让源端重排/重编码 */
+    const queueDisplayRequest = (next: RemoteDisplay) => {
+        pendingRequest = next;
+        if (requestTimer !== undefined) return;
+        requestTimer = setTimeout(() => {
+            requestTimer = undefined;
+            const request = pendingRequest;
+            pendingRequest = undefined;
+            if (request) requestRemoteDisplay(request);
+        }, 90);
+    };
+
+    const flushDisplayRequest = () => {
+        if (requestTimer !== undefined) {
+            clearTimeout(requestTimer);
+            requestTimer = undefined;
+        }
+        const request = pendingRequest;
+        pendingRequest = undefined;
+        if (request) requestRemoteDisplay(request);
+    };
+
+    const cancelDisplayRequest = () => {
+        if (requestTimer !== undefined) {
+            clearTimeout(requestTimer);
+            requestTimer = undefined;
+        }
+        pendingRequest = undefined;
+    };
+
+    const targetBoxForMode = (mode: MirrorMode): WindowBox => {
+        if (mode === "fullscreen") {
+            const out = fullOutputSize();
+            return { left: 0, top: 0, width: out.width, height: out.height };
+        }
+        if (mode === "maximized") {
+            const area = availableStageSize();
+            return { left: area.x, top: area.y, width: area.width, height: area.height };
+        }
+        return { ...mirror.restore };
+    };
+
+    const applyMirrorChrome = (mode: MirrorMode) => {
+        if (!mirror) return;
         if (mirror.header) mirror.header.style.display = mode === "fullscreen" ? "none" : "flex";
         mirror.el.el.toggleAttribute("data-fullscreen", mode === "fullscreen");
         // 远端窗口的装饰属于 content：最大化/全屏和本地窗口一样收掉圆角/阴影
@@ -12223,29 +12404,69 @@ function pullRemoteWindow(key: string): void {
         for (const control of mirror.el.el.querySelectorAll<HTMLElement>("[data-desktop-ui='window-control']")) {
             control.style.display = mode === "fullscreen" ? "none" : "flex";
         }
-        scheduleSync();
+    };
+
+    /**
+     * 桌面侧的盒 commit：模式切换/恢复/界面缩放直接写（或动画写）外框。
+     * 拖拽不走这里；拖拽只发请求，等源窗口的 commit。
+     */
+    const applyLayout = (
+        mode: MirrorMode,
+        options: { animate?: boolean; request?: boolean; suppressMetadata?: boolean } = {},
+    ) => {
+        if (!mirror) return;
+        const target = targetBoxForMode(mode);
+        applyMirrorChrome(mode);
+        const state = mirror.box;
+        if (state.gear) {
+            state.target = { ...target };
+            state.centered = false;
+            retimeWindowBoxTransition(mirrorBoxHost, state);
+        } else {
+            const from = mirrorBoxNow();
+            const changed =
+                !from ||
+                Math.abs(from.left - target.left) > 0.5 ||
+                Math.abs(from.top - target.top) > 0.5 ||
+                Math.abs(from.width - target.width) > 0.5 ||
+                Math.abs(from.height - target.height) > 0.5;
+            if (options.animate === true && changed) {
+                startWindowBoxTransition(mirrorBoxHost, state, target, {
+                    centered: false,
+                    onFinish: () => {
+                        if (mode === "normal" && mirror) mirror.restore = { ...target };
+                    },
+                });
+            } else {
+                writeMirrorBox(target);
+                if (mode === "normal") mirror.restore = { ...target };
+            }
+        }
+        if (options.request !== false) {
+            cancelDisplayRequest();
+            requestRemoteDisplay(displayForBox(target, mode));
+        }
+        if (options.suppressMetadata && mode === "normal") {
+            metadataSuppressUntil = performance.now() + 600;
+        }
     };
 
     const saveLayout = () => {
         if (!mirror) return;
-        mirror.restore = {
-            left: mirror.el.el.offsetLeft,
-            top: mirror.el.el.offsetTop,
-            width: mirror.el.el.offsetWidth,
-            height: mirror.el.el.offsetHeight,
-        };
+        const box = mirrorBoxNow();
+        if (!box) return;
+        mirror.restore = { ...box };
+        mirror.layoutScale = uiScale > 0 ? uiScale : 1;
+        mirror.committed = logicalContentForBox(box, "normal");
     };
 
     /**
      * 镜像窗口的唯一模式切换入口。进入最大化/全屏前记下普通尺寸，
-     * 从全屏退出到最大化时保留最大化的记忆；动画只跟着全屏走。
+     * 从全屏退出到最大化时保留最大化的记忆；盒动画统一走 WindowBoxState。
      */
-    const setMode = (
-        next: MirrorMode,
-        options: { animate: boolean; preserveMaximized?: boolean } = { animate: false },
-    ) => {
+    const setMode = (next: MirrorMode, options: { animate?: boolean; preserveMaximized?: boolean } = {}) => {
         if (!mirror) return;
-        const previous: MirrorMode = mirror.fullscreen ? "fullscreen" : mirror.maximized ? "maximized" : "normal";
+        const previous = currentMode();
         if (previous === next) return;
         if (next !== "normal" && previous === "normal") {
             saveLayout();
@@ -12255,8 +12476,12 @@ function pullRemoteWindow(key: string): void {
         mirror.maximized =
             next === "maximized" || (next === "fullscreen" && options.preserveMaximized === true && mirror.maximized);
         handle?.setMaximized?.(mirror.maximized);
-        applyLayout(next);
-        syncFullscreenChrome(options.animate);
+        applyLayout(next, {
+            animate: options.animate === true,
+            request: true,
+            suppressMetadata: next === "normal",
+        });
+        syncFullscreenChrome(options.animate === true);
     };
 
     const toggleMaximize = () => {
@@ -12270,46 +12495,45 @@ function pullRemoteWindow(key: string): void {
             position: "relative",
             flex: "1",
             minHeight: "0",
-            background: "#1b2028",
         });
-        contentRoot = body;
+        // fit 会把外框动画/源端尺寸延迟暴露成变化的背景，统一拉伸铺满。
         const canvasEl = ele("canvas").style({
             width: "100%",
             height: "100%",
             display: "block",
-            objectFit: "contain",
+            objectFit: "fill",
         });
         // 指针在镜像内容上时，用源窗口转发过来的光标
         canvasEl.el.dataset.remoteCursor = key;
         canvasEl.addInto(body);
         canvas = canvasEl.el;
+        // 首帧前只保留加载占位；之后 body 不专门画背景，由 canvas 铺满。
         const hint = txt("正在拉取窗口…")
             .style({
                 position: "absolute",
-                left: "50%",
-                top: "50%",
-                transform: "translate(-50%, -50%)",
+                inset: "0",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                background: "#1b2028",
                 color: "#ffffff",
                 fontSize: "13px",
-                textShadow: "0 1px 3px #00000088",
                 pointerEvents: "none",
             })
             .addInto(body);
 
         const remotePoint = (e: PointerEvent) => {
             const c = canvas;
-            if (!c || frameSize.w <= 0 || frameSize.h <= 0) return undefined;
+            if (!c) return undefined;
             const rect = c.getBoundingClientRect();
-            const scale = Math.min(rect.width / frameSize.w, rect.height / frameSize.h);
-            if (!Number.isFinite(scale) || scale <= 0) return undefined;
-            const shownW = frameSize.w * scale;
-            const shownH = frameSize.h * scale;
-            const x = e.clientX - (rect.left + (rect.width - shownW) / 2);
-            const y = e.clientY - (rect.top + (rect.height - shownH) / 2);
-            if (x < 0 || y < 0 || x > shownW || y > shownH) return undefined;
+            if (rect.width <= 0 || rect.height <= 0) return undefined;
+            // fill：整个 canvas 盒就是内容区，归一化坐标直接映射回源窗口逻辑尺寸。
+            const nx = (e.clientX - rect.left) / rect.width;
+            const ny = (e.clientY - rect.top) / rect.height;
+            if (nx < 0 || ny < 0 || nx > 1 || ny > 1) return undefined;
             return {
-                x: (x / scale / frameSize.w) * remote.window.width,
-                y: (y / scale / frameSize.h) * remote.window.height,
+                x: nx * remote.window.width,
+                y: ny * remote.window.height,
             };
         };
 
@@ -12361,9 +12585,10 @@ function pullRemoteWindow(key: string): void {
         });
 
         const showFrame = (frame: RemoteWindowFrame) => {
-            frameSize = { w: frame.width, h: frame.height };
             drawRemoteFrame(canvasEl.el, frame);
             hint.style({ display: "none" });
+            // TODO: 盒尺寸已经变化（例如最大化）但源端不再提交匹配尺寸的帧时，
+            // 旧帧会一直按 fill 拉伸。现在接受这个行为，不在这里做超时/占位处理。
         };
         const initial = windowShare.getFrame(key);
         if (initial) showFrame(initial);
@@ -12376,20 +12601,15 @@ function pullRemoteWindow(key: string): void {
             if (!el) return undefined;
             const rect = el.getBoundingClientRect();
             if (rect.width <= 0 || rect.height <= 0) return undefined;
-            // canvas 用 object-fit: contain 居中显示，取实际画面区域；帧像素和源窗口逻辑尺寸
-            // 可能不同（自适应降分辨率），所以按宽高比换算回源窗口逻辑坐标。
-            const fw = Math.max(1, frameSize.w);
-            const fh = Math.max(1, frameSize.h);
-            const display = Math.min(rect.width / fw, rect.height / fh);
-            const shownW = fw * display;
-            const shownH = fh * display;
+            // fill：画面区域就是 canvas 盒。稳态下盒和源窗口比例一致；
+            // 只有在外框动画/尺寸延迟期间 X/Y 缩放才可能不同，先用宽度缩放定位。
             const logicalW = Math.max(1, remote.window.width);
             return {
-                left: rect.left + (rect.width - shownW) / 2,
-                top: rect.top + (rect.height - shownH) / 2,
-                width: shownW,
-                height: shownH,
-                scale: shownW / logicalW,
+                left: rect.left,
+                top: rect.top,
+                width: rect.width,
+                height: rect.height,
+                scale: rect.width / logicalW,
                 offsetX: 0,
                 offsetY: 0,
             };
@@ -12425,8 +12645,9 @@ function pullRemoteWindow(key: string): void {
         onOverviewClose: requestClose,
         content: remoteContent,
         onClose: () => {
-            if (syncTimer !== undefined) clearTimeout(syncTimer);
-            resizeObserver?.disconnect();
+            cancelDisplayRequest();
+            windowResizeAdapters.delete(id);
+            if (mirror) cancelWindowBoxTransition(mirror.box);
             offFrame();
             remoteCursorStates.delete(key);
             syncRemoteCursor();
@@ -12440,8 +12661,7 @@ function pullRemoteWindow(key: string): void {
         },
     });
 
-    if (!handle || !contentRoot) {
-        handle?.close();
+    if (!handle) {
         return;
     }
 
@@ -12452,6 +12672,9 @@ function pullRemoteWindow(key: string): void {
         el: rootEl,
         header: rootEl.el.querySelector<HTMLElement>("[data-internal-window-header]"),
         display,
+        box: { centered: false, pausedCentering: false },
+        committed: { width: display.width, height: display.height },
+        layoutScale: scale,
         maximized: false,
         fullscreen: false,
         restore: {
@@ -12461,12 +12684,10 @@ function pullRemoteWindow(key: string): void {
             height: rootEl.el.offsetHeight,
         },
         maximize: () => {
-            setMode("maximized", { animate: mirror.fullscreen });
+            setMode("maximized", { animate: true });
         },
         restoreLayout: () => {
-            setMode(mirror.fullscreen && mirror.maximized ? "maximized" : "normal", {
-                animate: mirror.fullscreen,
-            });
+            setMode(mirror.fullscreen && mirror.maximized ? "maximized" : "normal", { animate: true });
         },
         toggleFullscreen: () => {
             const next: MirrorMode = mirror.fullscreen ? (mirror.maximized ? "maximized" : "normal") : "fullscreen";
@@ -12474,27 +12695,57 @@ function pullRemoteWindow(key: string): void {
         },
         syncFullscreen: () => {
             if (!mirror.fullscreen) return;
-            const out = fullOutputSize();
-            if (mirror.el.el.offsetWidth === out.width && mirror.el.el.offsetHeight === out.height) return;
-            applyLayout("fullscreen");
+            applyLayout("fullscreen", { animate: false, request: true });
         },
         syncMaximized: () => {
             if (!mirror.maximized || mirror.fullscreen) return;
-            const area = availableStageSize();
-            const el = mirror.el.el;
-            if (
-                el.offsetWidth === area.width &&
-                el.offsetHeight === area.height &&
-                el.offsetLeft === Math.round(area.x) &&
-                el.offsetTop === Math.round(area.y)
-            ) {
-                return;
+            applyLayout("maximized", { animate: false, request: true });
+        },
+        syncWindowInfo: () => {
+            if (!mirror) return;
+            if (mirror.maximized || mirror.fullscreen) return;
+            if (mirror.box.gear) return;
+            if (performance.now() < metadataSuppressUntil) return;
+            const next = {
+                width: Math.max(1, Math.round(remote.window.width)),
+                height: Math.max(1, Math.round(remote.window.height)),
+            };
+            if (next.width === mirror.committed.width && next.height === mirror.committed.height) return;
+            const from = mirrorBoxNow();
+            if (!from) return;
+            const size = contentBoxSize(next.width, next.height, "normal");
+            const box = { left: from.left, top: from.top, width: size.width, height: size.height };
+            mirror.committed = next;
+            mirror.layoutScale = uiScale > 0 ? uiScale : 1;
+            mirror.restore = { ...box };
+            mirror.display = {
+                width: next.width,
+                height: next.height,
+                scale: mirror.layoutScale,
+                maximized: false,
+                fullscreen: false,
+            };
+            writeMirrorBox(box);
+        },
+        syncScale: () => {
+            if (!mirror) return;
+            const nextScale = uiScale > 0 ? uiScale : 1;
+            const previous = mirror.layoutScale > 0 ? mirror.layoutScale : nextScale;
+            if (!mirror.maximized && !mirror.fullscreen) {
+                const ratio = nextScale / previous;
+                mirror.restore = {
+                    left: mirror.restore.left,
+                    top: mirror.restore.top,
+                    width: Math.max(1, mirror.restore.width * ratio),
+                    height: Math.max(1, mirror.restore.height * ratio),
+                };
             }
-            applyLayout("maximized");
+            mirror.layoutScale = nextScale;
+            applyLayout(currentMode(), { animate: false, request: true });
         },
         applyState: (state) => {
             const next: MirrorMode = state.fullscreen ? "fullscreen" : state.maximized ? "maximized" : "normal";
-            setMode(next, { animate: state.fullscreen || state.maximized });
+            setMode(next, { animate: true });
         },
         imeFrame: () => imeFrame(),
         beginMove: () => {
@@ -12515,13 +12766,7 @@ function pullRemoteWindow(key: string): void {
                 window.removeEventListener("pointermove", onMove, true);
                 window.removeEventListener("pointerup", finish, true);
                 window.removeEventListener("pointercancel", finish, true);
-                mirror.restore = {
-                    left: el.offsetLeft,
-                    top: el.offsetTop,
-                    width: el.offsetWidth,
-                    height: el.offsetHeight,
-                };
-                scheduleSync();
+                saveLayout();
             };
             window.addEventListener("pointermove", onMove, true);
             window.addEventListener("pointerup", finish, true);
@@ -12530,31 +12775,35 @@ function pullRemoteWindow(key: string): void {
     };
     remoteMirrors.set(key, mirror);
     remoteMirrorByWindowId.set(id, mirror);
+    windowResizeAdapters.set(id, {
+        canResize: () => !mirror.maximized && !mirror.fullscreen && !mirror.box.gear,
+        requestSize: (target) => {
+            // 拖拽只产生请求；宽高等源窗口的 commit（window.list 的 width/height）。
+            // 用户已经开始拖：之前打开/恢复时的旧元数据抑制不再适用。
+            metadataSuppressUntil = 0;
+            const logical = logicalContentForBox(target, "normal");
+            queueDisplayRequest({
+                width: logical.width,
+                height: logical.height,
+                scale: uiScale > 0 ? uiScale : 1,
+                maximized: false,
+                fullscreen: false,
+            });
+        },
+        flushSize: flushDisplayRequest,
+    });
     // 打开镜像时窗口已经拿到焦点，但那时它还没登记成输入法目标；补一次焦点
     if (viewData.focusHandle === id) viewData.focusWin(id);
-    // 拖缩放热区时退出最大化，和普通窗口拖边缘恢复的行为一致
-    mirror.el.el.addEventListener(
-        "pointerdown",
-        (e) => {
-            if (!mirror.maximized || mirror.fullscreen) return;
-            const target = e.target;
-            if (!(target instanceof Element) || !target.closest("[data-desktop-ui='resize-handle']")) return;
-            mirror.maximized = false;
-            handle?.setMaximized?.(false);
-        },
-        true,
-    );
-    resizeObserver = new ResizeObserver(scheduleSync);
-    resizeObserver.observe(contentRoot.el);
     if (!windowShare.pull(key, display)) {
         handle.close();
         return;
     }
+    // 打开时桌面先按可用区定普通尺寸；等源端按请求重排，期间忽略在途的旧尺寸。
+    metadataSuppressUntil = performance.now() + 600;
     // 等居中完成后记住普通尺寸，最大化/全屏恢复时用
     requestAnimationFrame(() => {
         if (!remoteMirrors.has(key)) return;
         saveLayout();
-        scheduleSync();
     });
 
     createOverviewWindowUnsubscribeButton(handle.close).addInto(handle.el);
@@ -12792,6 +13041,8 @@ windowShare.onCursor((key, remoteCursor) => {
 windowShare.onChange(() => {
     refreshRemoteStrip();
     updateOverviewRemoteInset();
+    // 源窗口列表里的 width/height 是远端镜像的尺寸 commit：普通模式下直接落成外框。
+    for (const mirror of remoteMirrors.values()) mirror.syncWindowInfo();
 });
 refreshRemoteStrip();
 updateOverviewRemoteInset();
@@ -16616,6 +16867,8 @@ function applyUiScale(scale: number) {
         if (frame.decorated || info.rect.w <= 0 || info.rect.h <= 0) applyFrameSurfaceSize(frame);
         else setClientFrameLayout(frame, info.rect.w * info.scale, info.rect.h * info.scale);
     }
+    // 远端镜像按源窗口的逻辑尺寸重算视觉外框，并同步新的显示缩放
+    for (const mirror of remoteMirrorByWindowId.values()) mirror.syncScale();
     // 界面缩放会改变内部窗口的外层尺寸；只重排未被用户拖动的内部窗口，不动应用窗口
     for (const id of internalWindows.keys()) {
         if (!windowCenterManager.isPaused(id)) windowCenterManager.centerWindow(id);
@@ -17523,6 +17776,11 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
         }) => {
             windowShare.addTestRemoteWindow("test-device", window);
             pullRemoteWindow(`test-device/${window.id}`);
+        },
+        setRemoteTestWindowSize: (key: string, width: number, height: number) => {
+            const [deviceId, windowId] = key.split("/");
+            if (!deviceId || !windowId) return;
+            windowShare.updateTestRemoteWindow(deviceId, { id: windowId, width, height });
         },
         closeInternalWindow: (id: string) => internalWindows.get(id)?.close(),
         touchpadFeed,
