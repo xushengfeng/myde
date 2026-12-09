@@ -160,9 +160,16 @@ async function loadDesktop(p: string) {
     const computeEnv = getEnv();
     if (computeEnv.MYDE_COMPUTE !== "0") {
         try {
-            const wasmWorkers = Number.parseInt(computeEnv.MYDE_COMPUTE_WASM_WORKERS ?? "", 10);
+            const workerSetting = computeEnv.MYDE_COMPUTE_WASM_WORKERS?.trim();
+            const requestedWorkers =
+                workerSetting && workerSetting !== "auto" ? Number.parseInt(workerSetting, 10) : "auto";
             const local = new LocalWorkerExecutor({
-                wasmWorkers: Number.isSafeInteger(wasmWorkers) ? wasmWorkers : undefined,
+                wasmWorkers:
+                    typeof requestedWorkers === "number" &&
+                    Number.isSafeInteger(requestedWorkers) &&
+                    requestedWorkers > 0
+                        ? requestedWorkers
+                        : "auto",
             });
             let executor: import("../../sys_api/compute/types").ComputeExecutor = local;
             try {

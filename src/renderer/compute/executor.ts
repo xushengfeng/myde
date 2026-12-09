@@ -66,6 +66,7 @@ class WorkerSlot {
     readonly kind: "wasm" | "webgpu";
     worker: Worker;
     busy = true;
+    idleTimer: ReturnType<typeof setTimeout> | undefined;
 
     constructor(kind: "wasm" | "webgpu") {
         this.kind = kind;
@@ -73,8 +74,16 @@ class WorkerSlot {
     }
 
     replace() {
+        this.clearIdle();
         this.worker.terminate();
         this.worker = this.create();
+    }
+
+    clearIdle() {
+        if (this.idleTimer !== undefined) {
+            clearTimeout(this.idleTimer);
+            this.idleTimer = undefined;
+        }
     }
 
     private create(): Worker {
@@ -85,10 +94,20 @@ class WorkerSlot {
     }
 }
 
+export interface LocalWorkerExecutorOptions {
+    /** Wasm Worker 上限；auto 使用 navigator.hardwareConcurrency。 */
+    wasmWorkers?: number | "auto";
+    /** 空闲缩容时保留的 Wasm Worker 数，默认 2。 */
+    wasmMinWorkers?: number;
+    /** 空闲多久后缩容，0 表示不缩容，默认 30 秒。 */
+    wasmIdleTimeoutMs?: number;
+}
+
 /**
  * 本地 Worker 执行器。
  *
- * Wasm 默认用 2 个 Worker 的池，可由调用方配置；WebGPU 用 1 个 Worker 串行。
+ * Wasm 池按需增长到上限（默认 auto = 硬件线程数），空闲后缩容；
+ * WebGPU 用 1 个 Worker 串行。
  * 每个 Worker 同时只跑一个任务；取消/超时直接 terminate 并换一个新的。
  */
 export class LocalWorkerExecutor implements ComputeExecutor {
@@ -96,13 +115,23 @@ export class LocalWorkerExecutor implements ComputeExecutor {
     private readonly gpuSlots: WorkerSlot[] = [];
     private readonly waiters: Waiter[] = [];
     private readonly active = new Set<(error: Error) => void>();
-    private readonly wasmWorkers: number;
+    private readonly maxWasmWorkers: number;
+    private readonly minWasmWorkers: number;
+    private readonly wasmIdleTimeoutMs: number;
     private nextRequest = 1;
     private closed = false;
 
-    constructor(options?: { wasmWorkers?: number }) {
-        const requested = options?.wasmWorkers ?? 2;
-        this.wasmWorkers = Math.min(64, Math.max(1, Math.floor(requested)));
+    constructor(options?: LocalWorkerExecutorOptions) {
+        const hardware = typeof navigator === "undefined" ? 0 : navigator.hardwareConcurrency;
+        const requested = options?.wasmWorkers ?? "auto";
+        const limit = requested === "auto" ? hardware || 2 : requested;
+        this.maxWasmWorkers = Math.min(64, Math.max(1, Math.floor(Number.isFinite(limit) ? limit : 2)));
+        const minimum = options?.wasmMinWorkers ?? 2;
+        this.minWasmWorkers = Math.min(
+            this.maxWasmWorkers,
+            Math.max(1, Math.floor(Number.isFinite(minimum) ? minimum : 1)),
+        );
+        this.wasmIdleTimeoutMs = Math.max(0, options?.wasmIdleTimeoutMs ?? 30_000);
     }
 
     devices(): ComputeDevice[] {
@@ -265,7 +294,10 @@ export class LocalWorkerExecutor implements ComputeExecutor {
 
     async close() {
         this.closed = true;
-        for (const slot of [...this.wasmSlots, ...this.gpuSlots]) slot.worker.terminate();
+        for (const slot of [...this.wasmSlots, ...this.gpuSlots]) {
+            slot.clearIdle();
+            slot.worker.terminate();
+        }
         for (const waiter of this.waiters.splice(0)) {
             waiter.reject(new ComputeError("ExecutorLost", "执行器已关闭"));
         }
@@ -277,9 +309,10 @@ export class LocalWorkerExecutor implements ComputeExecutor {
 
     private acquire(kind: "wasm" | "webgpu"): Promise<WorkerSlot> {
         const pool = kind === "wasm" ? this.wasmSlots : this.gpuSlots;
-        const limit = kind === "wasm" ? this.wasmWorkers : 1;
+        const limit = kind === "wasm" ? this.maxWasmWorkers : 1;
         const idle = pool.find((slot) => !slot.busy);
         if (idle) {
+            idle.clearIdle();
             idle.busy = true;
             return Promise.resolve(idle);
         }
@@ -301,5 +334,20 @@ export class LocalWorkerExecutor implements ComputeExecutor {
             return;
         }
         slot.busy = false;
+        this.scheduleIdleShrink(slot);
+    }
+
+    private scheduleIdleShrink(slot: WorkerSlot) {
+        slot.clearIdle();
+        if (this.closed || this.wasmIdleTimeoutMs <= 0 || slot.kind !== "wasm") return;
+        slot.idleTimer = setTimeout(() => {
+            slot.idleTimer = undefined;
+            if (this.closed || slot.busy) return;
+            if (this.wasmSlots.length <= this.minWasmWorkers) return;
+            const index = this.wasmSlots.indexOf(slot);
+            if (index < 0) return;
+            this.wasmSlots.splice(index, 1);
+            slot.worker.terminate();
+        }, this.wasmIdleTimeoutMs);
     }
 }

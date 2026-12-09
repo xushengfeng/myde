@@ -348,9 +348,9 @@ interface ComputeExecutor {
 
 ### 6.2 Worker 与超时
 
-- Wasm：Worker 池，默认 2 个，可用 `MYDE_COMPUTE_WASM_WORKERS` 调整；每个 Worker 同时只跑一个任务。
+- Wasm：Worker 池，默认 `auto`：按需增长到 `navigator.hardwareConcurrency`，空闲 30 秒后缩回 2 个；`MYDE_COMPUTE_WASM_WORKERS` 可设固定上限，`auto` 或不设表示自动。每个 Worker 同时只跑一个任务。
 - WebGPU：1 个 Worker，串行执行。
-- Worker 按 `codeHash` 复用编译结果：Wasm 缓存 `WebAssembly.Module`，WebGPU 缓存 compute pipeline，最多 8 条；队列、缓冲区、linear memory 和 bind group 仍每任务新建。
+- Worker 按 `codeHash` 复用编译结果：Wasm 缓存 `WebAssembly.Module`，WebGPU 缓存 compute pipeline，最多 8 条；队列、缓冲区、linear memory 和 bind group 仍每任务新建。缩容时被终止的 Worker 会丢掉自己的模块缓存。
 - 本地任务和远程 provider 共用同一个执行器，因此同一个 Worker 上的编译缓存也共用。
 - 超时/取消时终止对应 Worker；同 Worker 上的任务一起失败，broker 重建 Worker。
 - Wasm 池里其他 Worker 不受影响；WebGPU 串行，被杀时只有当前任务，排队任务回到队列。

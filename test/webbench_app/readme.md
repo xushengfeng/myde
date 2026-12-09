@@ -63,7 +63,7 @@ test/webbench_app/target/debug/webbench_app --device all --bus unix:path=/run/us
 - `--device all|local|peer|<id>`，可以重复或逗号分隔；默认 `all`
 - `--samples N`，默认 200（官方值）
 - `--runs N`，默认 1
-- `--parallel N`，同时在途的任务数；默认 `设备数 * 4`
+- `--parallel N`，同时在途的任务数；默认 `设备数 * 16`
 - `--limit N`，只跑前 N 个 tile；默认 0 表示全部 1024 个
 - `--wasm PATH`，guest wasm 路径；默认使用构建产物
 - `--ppm PATH`，输出 P6 PPM 图片
@@ -74,7 +74,7 @@ test/webbench_app/target/debug/webbench_app --device all --bus unix:path=/run/us
 
 ```text
 run 1/1 devices=local:wasm,peer:abc/local:wasm
-tiles=1024 samples=200 devices=2 parallel=8 wall=...s rays=... score=... Mrad/s checksum=...
+tiles=1024 samples=200 devices=2 parallel=32 wall=...s rays=... score=... Mrad/s checksum=...
   local:wasm jobs=512 rays=... share=...%
   peer:abc/local:wasm jobs=512 rays=... share=...%
 summary: runs=1 score min=... avg=... max=... Mrad/s wall_avg=...s checksum=...
@@ -87,18 +87,23 @@ summary: runs=1 score min=... avg=... max=... Mrad/s wall_avg=...s checksum=...
 
 ## 和官方分数的关系
 
-官方 WebBench 默认按 `navigator.hardwareConcurrency` 开线程，跑满 CPU。MyDE 算力服务默认每个设备只有 **2 个 Wasm Worker**，所以默认分数不能直接和官方 120–140 分比较。
+官方 WebBench 默认按 `navigator.hardwareConcurrency` 开线程，跑满 CPU。MyDE 算力服务的 Wasm 池默认 `auto`：按需增长到 `navigator.hardwareConcurrency`，空闲 30 秒后缩回 2 个。因此完整参数会自动接近官方分数，不需要额外设置 Worker 数。
 
-要接近官方分数，启动桌面时提高本机 Worker 数：
+可以用 `MYDE_COMPUTE_WASM_WORKERS` 限制上限，例如只允许 4 个：
 
 ```bash
-MYDE_COMPUTE_WASM_WORKERS=16 pnpm dev
-test/webbench_app/target/debug/webbench_app --device local --samples 200 --parallel 32
+MYDE_COMPUTE_WASM_WORKERS=4 pnpm dev
 ```
 
-远程 peer 也要用同样的环境变量启动，它才会贡献更多 Worker。提高 Worker 数后记得同时提高 `--parallel`，否则在途任务不足以占满 Worker。默认值仍是 2，不会影响日常桌面。
+或者显式保持自动：
 
-在 16 核机器、16 个 Worker、`--parallel 32` 下，完整 1024 tile / 200 spp 的实测约 128 Mrad/s，落在官方 120–140 区间；不同 CPU 和桌面负载会不同。
+```bash
+MYDE_COMPUTE_WASM_WORKERS=auto pnpm dev
+```
+
+`--parallel` 要足够大，才能让池子长到上限；默认 `设备数 * 16` 已覆盖常见 16 核机器。远程 peer 也使用自己的 auto 策略。
+
+在 16 核机器、默认 `auto`、`--parallel 32` 下，完整 1024 tile / 200 spp 的实测约 128 Mrad/s，落在官方 120–140 区间；不同 CPU 和桌面负载会不同。
 
 ## 说明
 

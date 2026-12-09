@@ -151,6 +151,7 @@ export interface RunJob {
     id: string;
     kind: ComputeBackend;
     codeId: string;
+    /** 执行器可能 transfer 这个 buffer；需要复用的调用方必须先复制。 */
     code: Uint8Array;
     codeHash: string;
     inputs: RunInput[];

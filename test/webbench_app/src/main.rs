@@ -441,7 +441,7 @@ fn run_once(
     devices: &[Device],
     args: &Args,
 ) -> Result<RunSummary> {
-    let parallel = args.parallel.unwrap_or_else(|| (devices.len() * 4).max(2));
+    let parallel = args.parallel.unwrap_or_else(|| (devices.len() * 16).max(2));
     let mut active: Vec<Pending> = Vec::new();
     let mut next_tile = 0usize;
     let mut next_device = 0usize;

@@ -527,7 +527,9 @@ export class RemoteCompute {
                 id: job.id,
                 kind: job.submit.kind,
                 codeId: job.submit.artifact.hash,
-                code,
+                // 执行器会把 code 的 ArrayBuffer transfer 给 Worker；provider 的 codeCache
+                // 会被后续任务复用，所以这里必须传副本，不能把缓存本身交出去。
+                code: new Uint8Array(code),
                 codeHash: job.submit.artifact.hash,
                 inputs: job.submit.inputs.map((input, index) => ({
                     name: input.name,

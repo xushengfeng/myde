@@ -41,6 +41,15 @@ class EchoExecutor implements ComputeExecutor {
     async close() {}
 }
 
+/** 模拟 LocalWorkerExecutor：把 code 的 ArrayBuffer transfer 给 Worker。 */
+class TransferCodeExecutor extends EchoExecutor {
+    override async execute(job: RunJob): Promise<Map<string, Uint8Array>> {
+        if (job.code.byteLength === 0) throw new Error("code buffer already detached");
+        structuredClone(job.code, { transfer: [job.code.buffer as ArrayBuffer] });
+        return super.execute(job);
+    }
+}
+
 describe("remote compute", () => {
     it("lists peer devices and runs a job end to end", { timeout: 15000 }, async () => {
         const { a, b } = await createConnectPair();
@@ -95,6 +104,44 @@ describe("remote compute", () => {
             expect([...(secondOutputs.get("out") ?? [])]).toEqual([1, 2, 3, 4]);
             // 代码命中 provider 缓存，只上传新的输入。
             expect(secondUploads).not.toContain(code.byteLength);
+        } finally {
+            await remoteA.close();
+            await remoteB.close();
+        }
+    });
+
+    it("keeps the provider code cache when a worker transfers code", { timeout: 15000 }, async () => {
+        const { a, b } = await createConnectPair();
+        const remoteA = new RemoteCompute({ connect: a, local: new EchoExecutor(), provide: false });
+        const remoteB = new RemoteCompute({ connect: b, local: new TransferCodeExecutor(), provide: true });
+        try {
+            await waitFor(() => remoteA.devices().some((device) => device.peerId === "B"));
+            const code = Uint8Array.from([0, 97, 115, 109, 9, 9, 9]);
+            const base: RunJob = {
+                id: "cache-transfer",
+                kind: "wasm",
+                codeId: "code-transfer",
+                code,
+                codeHash: hashBytes(code),
+                inputs: [],
+                outputs: [{ name: "out", resourceId: "output-transfer", byteLength: 4 }],
+                device: "peer:B/local:wasm",
+                deadlineMs: 5000,
+            };
+            let codeUploads = 0;
+            const run = async (id: string) => {
+                const job: RunJob = { ...base, id };
+                job.onTransfer = (_resourceId, _target, direction, _bytes, total) => {
+                    if (direction === "upload" && total === code.byteLength) codeUploads++;
+                };
+                const outputs = await remoteA.execute(job, new AbortController().signal);
+                expect([...(outputs.get("out") ?? [])]).toEqual([1, 2, 3, 4]);
+            };
+            await run("warm");
+            await run("cached-1");
+            await run("cached-2");
+            // 三次任务只应上传一次代码；后续命中 provider 的 codeCache。
+            expect(codeUploads).toBe(1);
         } finally {
             await remoteA.close();
             await remoteB.close();

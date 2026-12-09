@@ -817,7 +817,7 @@ resource.Release(false)
 
 远程 provider 默认接受，可通过 `MYDE_COMPUTE_PROVIDE=never` 关闭；按 peer 的 ask/auto/never 和授权弹窗后续接入。远程 WebGPU 的 GPU hang 风险无法完全消除。
 
-设置 `MYDE_COMPUTE=0` 可以关闭桌面上的算力服务。每个设备的 Wasm Worker 默认 2 个，可用 `MYDE_COMPUTE_WASM_WORKERS` 调整（最高 64）。执行器在 `src/renderer/compute/`，服务与状态机在 `src/sys_api/compute/`，完整接口见 [`src/sys_api/compute/design.md`](../src/sys_api/compute/design.md)。本地/远程测试应用在 [`test/compute_app`](../test/compute_app/readme.md)，会打印本机和 peer 的耗时统计；分布式 WebBench 在 [`test/webbench_app`](../test/webbench_app/readme.md)。
+设置 `MYDE_COMPUTE=0` 可以关闭桌面上的算力服务。每个设备的 Wasm Worker 默认 `auto`：按需增长到 `navigator.hardwareConcurrency`，空闲 30 秒后缩回 2 个；`MYDE_COMPUTE_WASM_WORKERS` 可设上限（最高 64，`auto` 或不设表示自动）。执行器在 `src/renderer/compute/`，服务与状态机在 `src/sys_api/compute/`，完整接口见 [`src/sys_api/compute/design.md`](../src/sys_api/compute/design.md)。本地/远程测试应用在 [`test/compute_app`](../test/compute_app/readme.md)，会打印本机和 peer 的耗时统计；分布式 WebBench 在 [`test/webbench_app`](../test/webbench_app/readme.md)。
 
 ## MUtils
 
