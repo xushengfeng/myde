@@ -47,6 +47,48 @@ export type FingerprintEvents = {
     "device-removed": [path: string];
 };
 
+/** 验证结果；原始 fprintd 字符串在 `rawResult` 里 */
+export type FingerprintVerifyResult = "match" | "no-match" | "retry" | "disconnected" | "unknown";
+
+/** 共享验证会话的状态 */
+export type FingerprintVerifyState = {
+    state: "idle" | "starting" | "verifying" | "matched" | "failed" | "done" | "unavailable";
+    /** 归一化结果 */
+    result?: FingerprintVerifyResult;
+    /** fprintd 原始 verify-* 字符串，桌面用它对提示文案 */
+    rawResult?: string;
+    match: boolean;
+    done: boolean;
+    /** 失败后已安排重试 */
+    retrying: boolean;
+    active: boolean;
+    owners: string[];
+    /** 本次会话结束/暂停的原因 */
+    reason?: "timeout" | "stopped" | "matched" | "unavailable";
+    /** 触发 reason 的命名空间 */
+    endedOwner?: string;
+    error?: string;
+    device?: string;
+};
+
+export type FingerprintVerifySessionEvents = {
+    state: [state: FingerprintVerifyState];
+    /** 某个命名空间租约超时；需要继续的一方重新 acquire */
+    timeout: [owner: string];
+};
+
+export type FingerprintVerifySessionOptions = {
+    /** 测试环境不连接 fprintd，只接受 injectStatus */
+    testMode?: boolean;
+    /** 默认命名空间租约，默认 30 秒 */
+    ttlMs?: number;
+};
+
+export type FingerprintVerifyLease = {
+    readonly owner: string;
+    release(): Promise<void>;
+};
+
 const ERROR_PREFIX = "net.reactivated.Fprint.Error.";
 
 /** 从 myde-dbus 抛出的 `[net.reactivated.Fprint.Error.Xxx] 消息` 中取出 Xxx */
@@ -210,6 +252,11 @@ export class fingerprintDevice extends EventEmitter<FingerprintDeviceEvents> {
         }
     }
 
+    /** 当前用户是否有已录入的指纹 */
+    async hasEnrolledFingers(username = "") {
+        return (await this.listEnrolledFingers(username)).length > 0;
+    }
+
     /** 开始验证；device 必须已经 claim，finger 通常传 "any" */
     async verifyStart(finger: FingerprintFingerName | string = "any") {
         await this.infc.call("VerifyStart", "s", finger).await();
@@ -238,6 +285,512 @@ export class fingerprintDevice extends EventEmitter<FingerprintDeviceEvents> {
     }
 }
 
+/** fprintd/驱动异常时调用可能一直不返回，所有设备调用都要有超时，否则指纹队列会永久卡死 */
+const VERIFY_CALL_TIMEOUT = 4000;
+/** 连续失败多少次后释放并重新 claim，避免长时间保留 claim 时驱动进入异常状态 */
+const VERIFY_FAST_RETRY_MAX = 3;
+/** 初始化失败重试次数 */
+const VERIFY_SETUP_RETRY_MAX = 4;
+/** 默认命名空间租约 */
+const VERIFY_LEASE_TIMEOUT = 30_000;
+
+function normalizeVerifyResult(result: string): FingerprintVerifyResult {
+    switch (result) {
+        case "verify-match":
+            return "match";
+        case "verify-no-match":
+            return "no-match";
+        case "verify-disconnected":
+            return "disconnected";
+        case "verify-retry-scan":
+        case "verify-swipe-too-short":
+        case "verify-finger-not-centered":
+        case "verify-remove-and-retry":
+        case "verify-too-fast":
+            return "retry";
+        default:
+            return "unknown";
+    }
+}
+
+/**
+ * 多个消费者共享的一条指纹验证流。
+ *
+ * - `acquire(owner)` 申请会话，同名 owner 重复申请只续租；
+ * - 最后一个 owner 结束时才 VerifyStop/Release；
+ * - 每个 owner 是租约，超时会发出 `timeout` 并移除，需要继续的一方重新 acquire；
+ * - 设备一律只使用默认设备，验证失败后自动快速重试。
+ */
+export class fingerprintVerifySession extends EventEmitter<FingerprintVerifySessionEvents> {
+    private manager: fingerprint;
+    private testMode: boolean;
+    private defaultTtl: number;
+    private activeDevice: fingerprintDevice | undefined;
+    private ready = false;
+    private running = false;
+    private starting = false;
+    /** fprintd 已经开始了验证、还没收到 VerifyStop；结束后也必须 VerifyStop 才能开始下一次 */
+    private verifyActive = false;
+    private unlocking = false;
+    private retryTimer: ReturnType<typeof setTimeout> | undefined;
+    private setupPromise: Promise<void> | undefined;
+    private setupErrorLogged = false;
+    private setupRetries = 0;
+    private failureStreak = 0;
+    private queue: Promise<void> = Promise.resolve();
+    private state: FingerprintVerifyState["state"] = "idle";
+    private result: FingerprintVerifyResult | undefined;
+    private rawResult: string | undefined;
+    private match = false;
+    private done = false;
+    private retrying = false;
+    private error: string | undefined;
+    private reason: FingerprintVerifyState["reason"];
+    private endedOwner: string | undefined;
+    private leases = new Map<string, ReturnType<typeof setTimeout>>();
+    private disposed = false;
+    /** 已排队停止/释放，新的 acquire 要等它完成后再开始 */
+    private stopping = false;
+
+    constructor(manager: fingerprint, op: FingerprintVerifySessionOptions = {}) {
+        super();
+        this.manager = manager;
+        this.testMode = op.testMode === true;
+        this.defaultTtl = op.ttlMs ?? VERIFY_LEASE_TIMEOUT;
+    }
+
+    getState(): FingerprintVerifyState {
+        return {
+            state: this.state,
+            result: this.result,
+            rawResult: this.rawResult,
+            match: this.match,
+            done: this.done,
+            retrying: this.retrying,
+            active: this.leases.size > 0,
+            owners: [...this.leases.keys()],
+            reason: this.reason,
+            endedOwner: this.endedOwner,
+            error: this.error,
+            device: this.activeDevice?.getPath(),
+        };
+    }
+
+    /** 以命名空间申请验证；重复调用同一个 owner 只续租 */
+    acquire(owner: string, op: { ttlMs?: number } = {}): FingerprintVerifyLease {
+        if (owner === "") throw new Error("fingerprint acquire 需要 owner");
+        if (this.disposed) return { owner, release: () => Promise.resolve() };
+        this.renewLease(owner, op.ttlMs ?? this.defaultTtl);
+        if (this.unlocking || this.stopping) {
+            // 上一次会话正在释放：现在重新申请，重置成新一轮并排队重新开始
+            this.match = false;
+            this.done = false;
+            this.result = undefined;
+            this.rawResult = undefined;
+            this.error = undefined;
+            this.reason = undefined;
+            this.endedOwner = undefined;
+            this.retrying = false;
+            this.state = this.ready ? "verifying" : "starting";
+            this.emitState();
+            void this.enqueue(async () => {
+                await this.prepare();
+                await this.startVerify();
+            });
+        } else if (this.running || this.starting) {
+            this.emitState();
+        } else {
+            this.clearRetry();
+            this.reason = undefined;
+            this.endedOwner = undefined;
+            this.result = undefined;
+            this.rawResult = undefined;
+            this.match = false;
+            this.done = false;
+            this.error = undefined;
+            this.retrying = false;
+            this.state = this.ready ? "verifying" : "starting";
+            this.emitState();
+            void this.enqueue(async () => {
+                await this.prepare();
+                await this.startVerify();
+            });
+        }
+        return { owner, release: () => this.release(owner) };
+    }
+
+    /** 结束某个 owner 的申请；最后一个 owner 结束时停止并释放设备 */
+    release(owner: string): Promise<void> {
+        const timer = this.leases.get(owner);
+        if (timer === undefined) return Promise.resolve();
+        clearTimeout(timer);
+        this.leases.delete(owner);
+        this.reason = "stopped";
+        this.endedOwner = owner;
+        this.emitState();
+        if (this.leases.size > 0) return Promise.resolve();
+        this.clearRetry();
+        this.stopping = true;
+        return this.enqueue(async () => {
+            try {
+                await this.stopVerify();
+            } finally {
+                this.stopping = false;
+            }
+        });
+    }
+
+    /** 重新枚举设备；调用方刷新自己的设备列表 */
+    async refresh() {
+        try {
+            await this.manager.refreshDevices();
+            this.error = undefined;
+        } catch (failure) {
+            this.error = fingerprintErrorName(failure) ?? String(failure);
+        }
+        this.emitState();
+    }
+
+    /** 测试用：模拟一次 verify 状态，仅在 testMode 下生效 */
+    injectStatus(result: string, done: boolean) {
+        if (!this.testMode || this.disposed) return;
+        this.ready = true;
+        this.running = true;
+        this.verifyActive = true;
+        this.handleVerifyStatus({ result, done });
+    }
+
+    async dispose() {
+        if (this.disposed) return;
+        this.disposed = true;
+        for (const timer of this.leases.values()) clearTimeout(timer);
+        this.leases.clear();
+        this.clearRetry();
+        this.removeAllListeners("state");
+        this.removeAllListeners("timeout");
+        await this.stopVerify();
+    }
+
+    private emitState() {
+        this.emit("state", this.getState());
+    }
+
+    private enqueue(task: () => Promise<void>): Promise<void> {
+        const next = this.queue.then(task, task);
+        this.queue = next.catch(() => {});
+        return next;
+    }
+
+    private clearRetry() {
+        if (this.retryTimer === undefined) return;
+        clearTimeout(this.retryTimer);
+        this.retryTimer = undefined;
+    }
+
+    private renewLease(owner: string, ttlMs: number) {
+        const existing = this.leases.get(owner);
+        if (existing !== undefined) clearTimeout(existing);
+        this.leases.set(
+            owner,
+            setTimeout(() => this.expireLease(owner), ttlMs),
+        );
+    }
+
+    private expireLease(owner: string) {
+        if (!this.leases.delete(owner)) return;
+        this.reason = "timeout";
+        this.endedOwner = owner;
+        this.emitState();
+        this.emit("timeout", owner);
+        if (this.leases.size > 0) return;
+        this.clearRetry();
+        this.stopping = true;
+        void this.enqueue(async () => {
+            try {
+                await this.stopVerify();
+            } finally {
+                this.stopping = false;
+            }
+        });
+    }
+
+    private clearLeases() {
+        for (const timer of this.leases.values()) clearTimeout(timer);
+        this.leases.clear();
+    }
+
+    private resetDevice(message: string, failure?: unknown) {
+        if (failure === undefined) console.warn(message);
+        else console.warn(message, failure);
+        this.clearRetry();
+        this.activeDevice?.off("verify-status", this.handleVerifyStatus);
+        this.activeDevice = undefined;
+        this.ready = false;
+        this.running = false;
+        this.starting = false;
+        this.verifyActive = false;
+        this.unlocking = false;
+        this.setupPromise = undefined;
+        this.failureStreak = 0;
+        this.state = "unavailable";
+        this.result = undefined;
+        this.rawResult = undefined;
+        this.match = false;
+        this.done = false;
+        this.retrying = false;
+        this.error = failure === undefined ? undefined : (fingerprintErrorName(failure) ?? String(failure));
+        this.reason = "unavailable";
+        this.endedOwner = undefined;
+        this.manager.reset();
+        this.emitState();
+    }
+
+    private scheduleStart(delay: number) {
+        if (this.retryTimer !== undefined) return;
+        this.retryTimer = setTimeout(() => {
+            this.retryTimer = undefined;
+            void this.enqueue(() => this.startVerify());
+        }, delay);
+    }
+
+    private scheduleSetupRetry() {
+        if (this.retryTimer !== undefined) return;
+        if (this.setupRetries >= VERIFY_SETUP_RETRY_MAX) {
+            this.state = "unavailable";
+            this.error = "setup-retry-exhausted";
+            this.retrying = false;
+            this.emitState();
+            return;
+        }
+        this.setupRetries++;
+        this.retryTimer = setTimeout(() => {
+            this.retryTimer = undefined;
+            void this.enqueue(async () => {
+                if (!this.sessionWanted()) return;
+                await this.prepare();
+                if (!this.ready) {
+                    this.scheduleSetupRetry();
+                    return;
+                }
+                await this.startVerify();
+            });
+        }, 3000);
+    }
+
+    private sessionWanted() {
+        return this.leases.size > 0;
+    }
+
+    private async setupFingerprint() {
+        if (this.testMode) {
+            this.state = "unavailable";
+            this.error = "testMode";
+            this.retrying = false;
+            this.emitState();
+            return;
+        }
+        try {
+            await this.call("init", this.manager.init());
+            const device = await this.call("getDefaultDevice", this.manager.getDefaultDevice());
+            const enrolled = device ? await this.call("listEnrolledFingers", device.listEnrolledFingers("")) : [];
+            if (!device || enrolled.length === 0) {
+                this.state = "unavailable";
+                this.error = undefined;
+                this.retrying = false;
+                this.emitState();
+                return;
+            }
+            this.activeDevice?.off("verify-status", this.handleVerifyStatus);
+            device.on("verify-status", this.handleVerifyStatus);
+            this.activeDevice = device;
+            this.ready = true;
+            this.setupRetries = 0;
+            this.failureStreak = 0;
+            this.state = this.running ? "verifying" : "idle";
+            this.error = undefined;
+            this.emitState();
+        } catch (failure) {
+            this.state = "unavailable";
+            this.error = fingerprintErrorName(failure) ?? String(failure);
+            this.retrying = false;
+            this.emitState();
+            if (!this.setupErrorLogged) {
+                this.setupErrorLogged = true;
+                console.log("[fingerprint] 不可用:", failure);
+            }
+        }
+    }
+
+    private async prepare() {
+        if (this.ready) return;
+        this.setupPromise ??= this.setupFingerprint();
+        await this.setupPromise;
+        // 没有设备/没有录入时允许下次 acquire 重新尝试
+        if (!this.ready) this.setupPromise = undefined;
+    }
+
+    private async startVerify() {
+        const device = this.activeDevice;
+        if (!device || !this.ready || this.running || this.starting) return;
+        if (!this.sessionWanted() || this.unlocking) return;
+        this.starting = true;
+        this.done = false;
+        this.match = false;
+        this.result = undefined;
+        this.rawResult = undefined;
+        this.retrying = false;
+        this.state = "starting";
+        this.reason = undefined;
+        this.endedOwner = undefined;
+        this.emitState();
+        try {
+            if (!device.isClaimed()) await this.call("claim", device.claim(""));
+            if (!this.sessionWanted()) {
+                if (device.isClaimed()) {
+                    await this.call("release", device.release()).catch((failure) =>
+                        console.warn("[fingerprint] 释放设备失败:", failure),
+                    );
+                }
+                return;
+            }
+            // 先标记运行：手指已经放在传感器上时，fprintd 可能在方法返回前就发出状态信号
+            this.running = true;
+            this.verifyActive = true;
+            this.state = "verifying";
+            this.emitState();
+            await this.call("verifyStart", device.verifyStart("any"));
+        } catch (failure) {
+            this.running = false;
+            this.verifyActive = false;
+            this.state = "failed";
+            this.result = undefined;
+            this.rawResult = undefined;
+            this.error = fingerprintErrorName(failure) ?? String(failure);
+            this.done = true;
+            this.retrying = false;
+            this.emitState();
+            console.warn("[fingerprint] 启动验证失败:", failure);
+            if (device.isClaimed()) {
+                await this.call("release", device.release()).catch((releaseError) =>
+                    console.warn("[fingerprint] 释放设备失败:", releaseError),
+                );
+            }
+            if (!this.sessionWanted()) return;
+            const name = fingerprintErrorName(failure);
+            if (name === "AlreadyInUse") {
+                // 别的程序（登录管理器、sudo 等）正占着设备，稍后再试
+                this.retrying = true;
+                this.emitState();
+                this.scheduleStart(3000);
+                return;
+            }
+            if (name === "NoEnrolledPrints" || name === "PermissionDenied") {
+                this.resetDevice("[fingerprint] 指纹不可用，停止指纹");
+                return;
+            }
+            // 其余错误（fprintd 重启、设备已打开但未 claim、驱动卡住等）重新初始化后再试
+            this.resetDevice("[fingerprint] 重新初始化指纹设备", failure);
+            this.scheduleSetupRetry();
+        } finally {
+            this.starting = false;
+        }
+    }
+
+    /** 停止本次验证；keepClaim=true 时保留设备占用，用于失败后的快速重试 */
+    private async stopVerify(keepClaim = false) {
+        this.clearRetry();
+        const device = this.activeDevice;
+        const needsStop = this.verifyActive;
+        this.running = false;
+        this.verifyActive = false;
+        this.unlocking = false;
+        this.done = true;
+        this.retrying = false;
+        this.state = this.match ? "matched" : "done";
+        this.emitState();
+        if (!device) return;
+        if (needsStop) {
+            await this.call("verifyStop", device.verifyStop()).catch((failure) =>
+                console.warn("[fingerprint] 停止验证失败:", failure),
+            );
+        }
+        if (!keepClaim && device.isClaimed()) {
+            await this.call("release", device.release()).catch((failure) =>
+                console.warn("[fingerprint] 释放设备失败:", failure),
+            );
+        }
+        this.emitState();
+    }
+
+    private readonly handleVerifyStatus = (status: { result: string; done: boolean }) => {
+        if (!this.running || this.unlocking || !this.sessionWanted()) return;
+        this.rawResult = status.result;
+        this.result = normalizeVerifyResult(status.result);
+        if (status.result === "verify-match") {
+            this.unlocking = true;
+            this.failureStreak = 0;
+            this.match = true;
+            this.done = true;
+            this.retrying = false;
+            this.state = "matched";
+            this.reason = "matched";
+            this.endedOwner = undefined;
+            this.clearLeases();
+            this.emitState();
+            // 验证成功就是本次会话的终点：释放租约并停止，观察者看到 matched 后自行重新 acquire
+            void this.enqueue(() => this.stopVerify());
+            return;
+        }
+        if (status.result === "verify-disconnected") {
+            this.resetDevice("[fingerprint] 指纹设备已断开");
+            return;
+        }
+        if (!status.done) {
+            this.state = "verifying";
+            this.emitState();
+            return;
+        }
+        // 本次验证已结束（匹配失败或错误）：fprintd 仍需要 VerifyStop 才能开始下一次
+        this.running = false;
+        this.match = false;
+        this.done = true;
+        this.retrying = false;
+        this.state = "failed";
+        this.emitState();
+        this.failureStreak++;
+        void this.enqueue(async () => {
+            if (!this.sessionWanted() || !this.ready) {
+                await this.stopVerify();
+                return;
+            }
+            // 失败后保留 claim 快速重试；连续失败多次才释放重开，避免驱动长时间卡在同一会话
+            const keepClaim = this.failureStreak < VERIFY_FAST_RETRY_MAX;
+            await this.stopVerify(keepClaim);
+            if (!this.sessionWanted() || !this.ready) return;
+            if (!keepClaim) this.failureStreak = 0;
+            this.retrying = true;
+            this.emitState();
+            this.scheduleStart(keepClaim ? 250 : 400);
+        });
+    };
+
+    private call<T>(label: string, task: Promise<T>): Promise<T> {
+        return new Promise<T>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error(`[fingerprint] ${label} 超时`)), VERIFY_CALL_TIMEOUT);
+            task.then(
+                (value) => {
+                    clearTimeout(timer);
+                    resolve(value);
+                },
+                (failure) => {
+                    clearTimeout(timer);
+                    reject(failure);
+                },
+            );
+        });
+    }
+}
+
 /**
  * fprintd 指纹识别。
  *
@@ -252,6 +805,7 @@ export class fingerprint extends EventEmitter<FingerprintEvents> {
     private infc: dbusInterface;
     private devices = new Map<string, fingerprintDevice>();
     private ready = false;
+    private verifySessionInstance: fingerprintVerifySession | undefined;
 
     constructor(dbus: dbusIO) {
         super();
@@ -274,6 +828,23 @@ export class fingerprint extends EventEmitter<FingerprintEvents> {
 
     getDevices() {
         return Array.from(this.devices.values());
+    }
+
+    /** 已 init 且至少枚举到一个设备；不代表已录入指纹 */
+    isAvailable() {
+        return this.ready && this.devices.size > 0;
+    }
+
+    /** 默认设备上当前用户是否有已录入的指纹 */
+    async hasEnrolledFingers(username = "") {
+        const device = await this.getDefaultDevice();
+        return device ? device.hasEnrolledFingers(username) : false;
+    }
+
+    /** 所有消费者共享的验证会话；同一个 fingerprint 实例只有一个 */
+    verifySession(op?: FingerprintVerifySessionOptions): fingerprintVerifySession {
+        this.verifySessionInstance ??= new fingerprintVerifySession(this, op);
+        return this.verifySessionInstance;
     }
 
     /** 默认指纹设备；没有设备或 fprintd 不可用时返回 undefined */
@@ -318,10 +889,17 @@ export class fingerprint extends EventEmitter<FingerprintEvents> {
         return device;
     }
 
-    destroy() {
+    /** 丢弃设备缓存，下次 init/getDefaultDevice 重新连接；不清理 manager 事件订阅 */
+    reset() {
         for (const device of this.devices.values()) device.destroy();
         this.devices.clear();
         this.ready = false;
+    }
+
+    destroy() {
+        void this.verifySessionInstance?.dispose();
+        this.verifySessionInstance = undefined;
+        this.reset();
         this.removeAllListeners("device-added");
         this.removeAllListeners("device-removed");
     }

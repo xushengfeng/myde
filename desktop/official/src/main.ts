@@ -17,7 +17,6 @@ import type {
 } from "../../../src/desktop-api";
 import { InputEventCodes } from "../../../src/input_codes/types";
 import type { blueDevice } from "../../../src/sys_api/blue";
-import { type fingerprintDevice, fingerprintErrorName } from "../../../src/sys_api/fingerprint";
 import type { wifiDevice } from "../../../src/sys_api/network";
 import type { NotificationData } from "../../../src/sys_api/notification";
 import type { powerDevice } from "../../../src/sys_api/power";
@@ -31,6 +30,7 @@ import { clipboardPreview, clipboardTime, createClipboardStationTool } from "./c
 import { Cursor } from "./cursor";
 import { DragIcon } from "./drag_icon";
 import { createFileChooserContent, fileChooserHeaderIcon, fileChooserTitle } from "./file_chooser";
+import { installFingerprintRegistry } from "./fingerprint_registry";
 import { createHub } from "./hub";
 import { getIconX, getIconXEl } from "./icon";
 import { contentOpacityForGhost } from "./image_fade";
@@ -9659,19 +9659,19 @@ let focusLockPassword: (() => void) | undefined;
 let clearLockPassword: (() => void) | undefined;
 /** 测试读取密码输入；正常桌面不暴露 */
 let lockPasswordValue: (() => string) | undefined;
-/** 锁屏状态变化通知指纹；锁屏 UI 在下方创建后接管 */
-let fingerprintLockHook: ((event: "lock" | "passwd" | "xipin" | "out") => void) | undefined;
-/** 测试模拟一次指纹验证成功；只在 testMode 的 __mydeTest 里暴露 */
-let fingerprintTestMatch: (() => void) | undefined;
-/** 测试模拟一次指纹状态；只在 testMode 的 __mydeTest 里暴露 */
-let fingerprintTestStatus: ((result: string, done: boolean) => void) | undefined;
-/** 测试读取锁屏指纹提示状态；只在 testMode 的 __mydeTest 里暴露 */
-let fingerprintTestInfo: (() => { ready: boolean; running: boolean; hint: string; visible: boolean }) | undefined;
-/** registry 指纹动作；锁屏和 AI/自动化共用同一个 fprintd 会话 */
-let fingerprintRequest: (() => void) | undefined;
-let fingerprintStop: (() => void) | undefined;
-let fingerprintRefresh: (() => void) | undefined;
-let fingerprintPublish: (() => void) | undefined;
+
+/** 锁屏在 registry 里的命名空间；指纹会话由 request/stop 驱动 */
+const LOCK_FINGERPRINT_NAMESPACE = "lock";
+/** registry 还没创建时 stateLock 初始化会触发 out，先忽略 */
+let fingerprintRegistryReady = false;
+function requestLockFingerprint() {
+    if (!fingerprintRegistryReady) return;
+    void userRegistry.get("fingerprint.verify.request").set?.(LOCK_FINGERPRINT_NAMESPACE);
+}
+function stopLockFingerprint() {
+    if (!fingerprintRegistryReady) return;
+    void userRegistry.get("fingerprint.verify.stop").set?.(LOCK_FINGERPRINT_NAMESPACE);
+}
 
 /** 桌面其它区域的焦点（搜索框、内部窗口）不能留在锁屏下面 */
 function blurDesktopDomFocus() {
@@ -9679,7 +9679,7 @@ function blurDesktopDomFocus() {
 }
 
 stateLock.on("xipin", ({ nextTrigger, leave }) => {
-    fingerprintLockHook?.("xipin");
+    stopLockFingerprint();
     // 息屏动画结束后再关 DPMS；动画被输入打断时不会执行
     lockScreenAnimate.moveTo("xipin", undefined, () => {
         void setScreenOff(true);
@@ -9696,7 +9696,7 @@ lock2xipinTimer.on(() => {
     stateLock.setState("xipin");
 });
 stateLock.on("lock", ({ nextTrigger, leave }) => {
-    fingerprintLockHook?.("lock");
+    requestLockFingerprint();
     const wakingFromXipin = lockScreenAnimate.currentStateName === "xipin";
     // 盖住后补一次光标重判：滑入过程中指针下可能还是客户端窗口
     lockScreenAnimate.moveTo("lockview", wakingFromXipin ? WAKE_ANIMATION_DURATION : undefined, () =>
@@ -9716,7 +9716,7 @@ passwd2lock.on(() => {
     stateLock.setState("lock");
 });
 stateLock.on("passwd", ({ leave }) => {
-    fingerprintLockHook?.("passwd");
+    requestLockFingerprint();
     lockScreenAnimate.moveTo("password");
     focusLockPassword?.();
     passwd2lock.start();
@@ -9725,7 +9725,7 @@ stateLock.on("passwd", ({ leave }) => {
     });
 });
 stateLock.on("out", () => {
-    fingerprintLockHook?.("out");
+    stopLockFingerprint();
     blurDesktopDomFocus();
     clearLockPassword?.();
     state.setState("normal");
@@ -10504,13 +10504,17 @@ for (const key of rawRegistry.keys()) {
 
 createLidPowerPolicy(hub);
 installActionCallbacks();
-rawRegistry.setData("fingerprint.devices", []);
-rawRegistry.setData("fingerprint.verify", {
-    state: "idle",
-    match: false,
-    done: false,
-    hint: "",
+
+const fingerprintRegistry = installFingerprintRegistry({
+    api: MSysApi.fingerprint,
+    raw: rawRegistry,
+    user: userRegistry,
+    // 自动化测试注入指纹状态，不能连接宿主 fprintd（会占用真实设备）
+    testMode:
+        (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.testMode === "on",
 });
+fingerprintRegistryReady = true;
+
 void refreshAppList();
 void syncDisplayScreens();
 clipboard?.subscribe(publishClipboard);
@@ -11385,15 +11389,6 @@ function installActionCallbacks() {
         if (value === "clipboard" || value === "drag" || value === "all") {
             clipboard?.clear(value === "all" ? undefined : value);
         }
-    });
-    userRegistry.setSetCallback("fingerprint.verify.request", async (value) => {
-        if (value) fingerprintRequest?.();
-    });
-    userRegistry.setSetCallback("fingerprint.verify.stop", async (value) => {
-        if (value) fingerprintStop?.();
-    });
-    userRegistry.setSetCallback("fingerprint.refresh", async (value) => {
-        if (value) fingerprintRefresh?.();
     });
 }
 
@@ -15050,479 +15045,25 @@ tools.registerTool(
     lockScreenView.add(clockFingerprintHint.el);
     lockScreenPassword.add(passwordFingerprintHint.el);
 
-    // 自动化测试用 __mydeTest 注入指纹状态，不能连接宿主 fprintd（会占用真实设备）
-    const fingerprintTestMode =
-        (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.testMode === "on";
-    let activeFingerprintDevice: fingerprintDevice | undefined;
-    let fingerprintReady = false;
-    let fingerprintRunning = false;
-    let fingerprintStarting = false;
-    /** fprintd 已经开始了验证、还没收到 VerifyStop；结束后也必须 VerifyStop 才能开始下一次 */
-    let fingerprintVerifyActive = false;
-    let fingerprintUnlocking = false;
-    let fingerprintRetry: ReturnType<typeof setTimeout> | undefined;
-    let fingerprintSetup: Promise<void> | undefined;
-    let fingerprintSetupErrorLogged = false;
-    let fingerprintSetupRetries = 0;
-    let fingerprintFailureStreak = 0;
-    let fingerprintQueue: Promise<void> = Promise.resolve();
-    let fingerprintHintText = "";
-    let fingerprintHintVisible = false;
-    /** 锁屏之外的 registry/AI 请求；和锁屏共用同一个设备会话 */
-    let fingerprintExternal = false;
-    let fingerprintState: "idle" | "starting" | "verifying" | "matched" | "failed" | "done" | "unavailable" = "idle";
-    let fingerprintResult: string | undefined;
-    let fingerprintMatch = false;
-    let fingerprintDone = false;
-    let fingerprintError: string | undefined;
+    // 指纹只通过 registry 使用：request/stop 由锁屏状态驱动，提示和解锁订阅发布状态。
+    const fingerprintLockVisible = () =>
+        state.getState() === "lock" && (stateLock.getState() === "lock" || stateLock.getState() === "passwd");
 
-    /** fprintd/驱动异常时调用可能一直不返回，所有设备调用都要有超时，否则指纹队列会永久卡死 */
-    const FINGERPRINT_CALL_TIMEOUT = 4000;
-    /** 连续失败多少次后释放并重新 claim，避免长时间保留 claim 时驱动进入异常状态 */
-    const FINGERPRINT_FAST_RETRY_MAX = 3;
+    rawRegistry.get("fingerprint.verify").getAndSubscribe((verify, isFirst) => {
+        const visible = verify.hint !== "" && fingerprintLockVisible();
+        clockFingerprintHint.set(verify.hint, visible);
+        passwordFingerprintHint.set(verify.hint, visible);
 
-    function fingerprintCall<T>(label: string, task: Promise<T>): Promise<T> {
-        return new Promise<T>((resolve, reject) => {
-            const timer = setTimeout(() => reject(new Error(`[fingerprint] ${label} 超时`)), FINGERPRINT_CALL_TIMEOUT);
-            task.then(
-                (value) => {
-                    clearTimeout(timer);
-                    resolve(value);
-                },
-                (error) => {
-                    clearTimeout(timer);
-                    reject(error);
-                },
-            );
-        });
-    }
-
-    function setFingerprintHint(text: string, visible = fingerprintReady) {
-        const show = visible && text !== "";
-        fingerprintHintText = show ? text : "";
-        fingerprintHintVisible = show;
-        clockFingerprintHint.set(text, show);
-        passwordFingerprintHint.set(text, show);
-        fingerprintPublish?.();
-    }
-
-    /** 锁屏界面正在显示（时钟或密码视图），指纹才应该占用设备 */
-    function fingerprintScreenActive() {
-        if (state.getState() !== "lock") return false;
-        const lockState = stateLock.getState();
-        return lockState === "lock" || lockState === "passwd";
-    }
-
-    /** 锁屏或 registry/AI 任一方需要会话；两者共用同一个 claim，match 广播给所有观察者 */
-    function fingerprintSessionActive() {
-        return fingerprintExternal || fingerprintScreenActive();
-    }
-
-    function publishFingerprint() {
-        rawRegistry.setData("fingerprint.verify", {
-            state: fingerprintState,
-            device: activeFingerprintDevice?.getPath(),
-            result: fingerprintResult,
-            match: fingerprintMatch,
-            done: fingerprintDone,
-            hint: fingerprintHintText,
-            error: fingerprintError,
-        });
-    }
-
-    const knownFingerprintPaths = new Set<string>();
-    async function publishFingerprintDevices() {
-        const api = myde.MSysApi.fingerprint;
-        if (!api) return;
-        let defaultPath: string | undefined;
-        try {
-            defaultPath = (await api.getDefaultDevice())?.getPath();
-        } catch {
-            // 没有默认设备
-        }
-        const ids: id<"fingerprint.devices[]">[] = [];
-        const alive = new Set<string>();
-        for (const device of api.getDevices()) {
-            const path = device.getPath();
-            alive.add(path);
-            const [name, scanType, numEnrollStages, enrolledFingers, fingerPresent, fingerNeeded] = await Promise.all([
-                device.getName().catch(() => ""),
-                device.getScanType().catch(() => ""),
-                device.getNumEnrollStages().catch(() => -1),
-                device.listEnrolledFingers("").catch(() => [] as string[]),
-                device.isFingerPresent().catch(() => false),
-                device.isFingerNeeded().catch(() => false),
-            ]);
-            rawRegistry.setData(rawRegistry.buildVarId("fingerprint.devices[]", [path]), {
-                id: path,
-                path,
-                name,
-                scanType,
-                numEnrollStages,
-                enrolledFingers,
-                fingerPresent,
-                fingerNeeded,
-                claimed: device.isClaimed(),
-                default: path === defaultPath,
-            });
-            ids.push(path as id<"fingerprint.devices[]">);
-        }
-        for (const path of knownFingerprintPaths) {
-            if (!alive.has(path)) rawRegistry.deleteData(`fingerprint.devices.${path}`);
-        }
-        knownFingerprintPaths.clear();
-        for (const path of alive) knownFingerprintPaths.add(path);
-        rawRegistry.setData("fingerprint.devices", ids);
-    }
-
-    async function refreshFingerprintDevices() {
-        try {
-            await myde.MSysApi.fingerprint?.refreshDevices();
-            fingerprintError = undefined;
-        } catch (error) {
-            fingerprintError = fingerprintErrorName(error) ?? String(error);
-        }
-        await publishFingerprintDevices();
-        publishFingerprint();
-    }
-
-    fingerprintPublish = publishFingerprint;
-    fingerprintRefresh = () => void refreshFingerprintDevices();
-    fingerprintRequest = () => {
-        fingerprintExternal = true;
-        // 已有会话时直接加入，不重置状态；match 会广播给所有观察者
-        if (fingerprintRunning || fingerprintStarting) {
-            publishFingerprint();
-            return;
-        }
-        clearFingerprintRetry();
-        setFingerprintHint("", false);
-        fingerprintResult = undefined;
-        fingerprintMatch = false;
-        fingerprintDone = false;
-        fingerprintError = undefined;
-        fingerprintState = fingerprintReady ? "verifying" : "starting";
-        publishFingerprint();
-        queueFingerprint(async () => {
-            await prepareFingerprint();
-            await startFingerprintVerify();
-        });
-    };
-    fingerprintStop = () => {
-        fingerprintExternal = false;
-        clearFingerprintRetry();
-        queueFingerprint(async () => {
-            await stopFingerprintVerify();
-            fingerprintDone = true;
-            fingerprintState = fingerprintMatch ? "matched" : "done";
-            publishFingerprint();
-        });
-    };
-
-    function queueFingerprint(task: () => Promise<void>) {
-        fingerprintQueue = fingerprintQueue.then(task, task).catch(() => {});
-    }
-
-    function clearFingerprintRetry() {
-        if (fingerprintRetry === undefined) return;
-        clearTimeout(fingerprintRetry);
-        fingerprintRetry = undefined;
-    }
-
-    /** 丢弃本地设备和 D-Bus 缓存，下次重新 init；fprintd 重启或设备状态异常后必须重建 */
-    function resetFingerprint(reason: string, error?: unknown) {
-        if (error === undefined) console.warn(reason);
-        else console.warn(reason, error);
-        clearFingerprintRetry();
-        activeFingerprintDevice?.off("verify-status", handleFingerprintVerifyStatus);
-        activeFingerprintDevice = undefined;
-        fingerprintReady = false;
-        fingerprintRunning = false;
-        fingerprintStarting = false;
-        fingerprintVerifyActive = false;
-        fingerprintUnlocking = false;
-        fingerprintSetup = undefined;
-        fingerprintFailureStreak = 0;
-        fingerprintState = "unavailable";
-        fingerprintResult = undefined;
-        fingerprintMatch = false;
-        fingerprintDone = false;
-        fingerprintError = error === undefined ? undefined : (fingerprintErrorName(error) ?? String(error));
-        for (const path of knownFingerprintPaths) rawRegistry.deleteData(`fingerprint.devices.${path}`);
-        knownFingerprintPaths.clear();
-        rawRegistry.setData("fingerprint.devices", []);
-        setFingerprintHint("", false);
-        myde.MSysApi.fingerprint?.destroy();
-    }
-
-    function scheduleFingerprintStart(delay: number) {
-        if (fingerprintRetry !== undefined) return;
-        fingerprintRetry = setTimeout(() => {
-            fingerprintRetry = undefined;
-            queueFingerprint(startFingerprintVerify);
-        }, delay);
-    }
-
-    function scheduleFingerprintSetupRetry() {
-        if (fingerprintRetry !== undefined) return;
-        // 设备状态异常时最多重试几次，避免锁屏期间无限刷日志；下次锁屏会重新开始
-        if (fingerprintSetupRetries >= 4) {
-            setFingerprintHint("指纹暂不可用，请用密码", true);
-            return;
-        }
-        fingerprintSetupRetries++;
-        fingerprintRetry = setTimeout(() => {
-            fingerprintRetry = undefined;
-            queueFingerprint(async () => {
-                if (!fingerprintSessionActive()) return;
-                await prepareFingerprint();
-                if (!fingerprintReady) {
-                    scheduleFingerprintSetupRetry();
-                    return;
-                }
-                await startFingerprintVerify();
-            });
-        }, 3000);
-    }
-
-    async function setupFingerprint() {
-        if (fingerprintTestMode) {
-            fingerprintState = "unavailable";
-            fingerprintError = "testMode";
-            publishFingerprint();
-            return;
-        }
-        const api = myde.MSysApi.fingerprint;
-        if (!api) return;
-        try {
-            await fingerprintCall("init", api.init());
-            const device = await fingerprintCall("getDefaultDevice", api.getDefaultDevice());
-            const enrolled = device ? await fingerprintCall("listEnrolledFingers", device.listEnrolledFingers("")) : [];
-            if (!device || enrolled.length === 0) {
-                fingerprintState = "unavailable";
-                fingerprintError = undefined;
-                publishFingerprint();
-                void publishFingerprintDevices();
-                return;
-            }
-            activeFingerprintDevice?.off("verify-status", handleFingerprintVerifyStatus);
-            device.on("verify-status", handleFingerprintVerifyStatus);
-            activeFingerprintDevice = device;
-            fingerprintReady = true;
-            fingerprintSetupRetries = 0;
-            fingerprintFailureStreak = 0;
-            fingerprintState = fingerprintRunning ? "verifying" : "idle";
-            fingerprintError = undefined;
-            setFingerprintHint("触摸指纹传感器解锁");
-            publishFingerprint();
-            void publishFingerprintDevices();
-        } catch (error) {
-            fingerprintState = "unavailable";
-            fingerprintError = fingerprintErrorName(error) ?? String(error);
-            publishFingerprint();
-            if (!fingerprintSetupErrorLogged) {
-                fingerprintSetupErrorLogged = true;
-                console.log("[fingerprint] 不可用:", error);
-            }
-        }
-    }
-
-    async function prepareFingerprint() {
-        if (fingerprintReady) return;
-        fingerprintSetup ??= setupFingerprint();
-        await fingerprintSetup;
-        // 没有设备/没有录入时允许下次锁屏重新尝试，插入指纹仪后不用重启桌面
-        if (!fingerprintReady) fingerprintSetup = undefined;
-    }
-
-    async function startFingerprintVerify() {
-        const device = activeFingerprintDevice;
-        if (!device || !fingerprintReady || fingerprintRunning || fingerprintStarting) return;
-        if (!fingerprintSessionActive() || fingerprintUnlocking) return;
-        fingerprintStarting = true;
-        fingerprintDone = false;
-        fingerprintMatch = false;
-        fingerprintResult = undefined;
-        fingerprintState = "starting";
-        publishFingerprint();
-        try {
-            if (!device.isClaimed()) await fingerprintCall("claim", device.claim(""));
-            if (!fingerprintSessionActive()) {
-                if (device.isClaimed()) {
-                    await fingerprintCall("release", device.release()).catch((error) =>
-                        console.warn("[fingerprint] 释放设备失败:", error),
-                    );
-                }
-                return;
-            }
-            // 先标记运行：手指已经放在传感器上时，fprintd 可能在方法返回前就发出状态信号
-            fingerprintRunning = true;
-            fingerprintVerifyActive = true;
-            fingerprintState = "verifying";
-            publishFingerprint();
-            await fingerprintCall("verifyStart", device.verifyStart("any"));
-            if (!fingerprintUnlocking && fingerprintScreenActive()) setFingerprintHint("触摸指纹传感器解锁");
-        } catch (error) {
-            fingerprintRunning = false;
-            fingerprintVerifyActive = false;
-            const name = fingerprintErrorName(error);
-            fingerprintState = "failed";
-            fingerprintResult = name;
-            fingerprintError = name ?? String(error);
-            fingerprintDone = true;
-            publishFingerprint();
-            console.warn("[fingerprint] 启动验证失败:", error);
-            if (device.isClaimed()) {
-                await fingerprintCall("release", device.release()).catch((releaseError) =>
-                    console.warn("[fingerprint] 释放设备失败:", releaseError),
-                );
-            }
-            if (!fingerprintSessionActive()) return;
-            if (name === "AlreadyInUse") {
-                // 别的程序（登录管理器、sudo 等）正占着设备，稍后再试
-                scheduleFingerprintStart(3000);
-                return;
-            }
-            if (name === "NoEnrolledPrints" || name === "PermissionDenied") {
-                resetFingerprint("[fingerprint] 指纹不可用，停止锁屏指纹");
-                return;
-            }
-            // 其余错误（fprintd 重启、设备已打开但未 claim、驱动卡住等）重新初始化后再试
-            resetFingerprint("[fingerprint] 重新初始化指纹设备", error);
-            setFingerprintHint("指纹暂不可用，请用密码", true);
-            scheduleFingerprintSetupRetry();
-        } finally {
-            fingerprintStarting = false;
-        }
-    }
-
-    /** 停止本次验证；keepClaim=true 时保留设备占用，用于失败后的快速重试 */
-    async function stopFingerprintVerify(keepClaim = false) {
-        clearFingerprintRetry();
-        const device = activeFingerprintDevice;
-        const needsStop = fingerprintVerifyActive;
-        fingerprintRunning = false;
-        fingerprintVerifyActive = false;
-        fingerprintUnlocking = false;
-        fingerprintDone = true;
-        fingerprintState = fingerprintMatch ? "matched" : "done";
-        publishFingerprint();
-        if (!device) return;
-        if (needsStop) {
-            await fingerprintCall("verifyStop", device.verifyStop()).catch((error) =>
-                console.warn("[fingerprint] 停止验证失败:", error),
-            );
-        }
-        if (!keepClaim && device.isClaimed()) {
-            await fingerprintCall("release", device.release()).catch((error) =>
-                console.warn("[fingerprint] 释放设备失败:", error),
-            );
-        }
-        publishFingerprint();
-    }
-
-    const FINGERPRINT_STATUS_TEXT: Record<string, string> = {
-        "verify-retry-scan": "请再试一次",
-        "verify-swipe-too-short": "滑动距离太短，请重试",
-        "verify-finger-not-centered": "手指未放正，请重试",
-        "verify-remove-and-retry": "请移开手指后重试",
-        "verify-too-fast": "扫描太快，请重试",
-        "verify-no-match": "指纹不匹配，请重试",
-        "verify-disconnected": "指纹设备已断开",
-        "verify-unknown-error": "指纹识别失败",
-    };
-
-    function handleFingerprintVerifyStatus(status: { result: string; done: boolean }) {
-        if (!fingerprintRunning || fingerprintUnlocking || !fingerprintSessionActive()) return;
-        fingerprintResult = status.result;
-        if (status.result === "verify-match") {
-            fingerprintUnlocking = true;
-            fingerprintFailureStreak = 0;
-            fingerprintMatch = true;
-            fingerprintDone = true;
-            fingerprintState = "matched";
-            fingerprintExternal = false;
-            setFingerprintHint("指纹验证成功");
-            // 先解锁再停验证：fprintd 停止/释放慢或设备断开时不能把用户卡在锁屏
-            queueFingerprint(stopFingerprintVerify);
-            if (!fingerprintScreenActive()) {
-                publishFingerprint();
-                return;
-            }
+        if (isFirst) return;
+        if (verify.state === "matched" && verify.match && fingerprintLockVisible()) {
             clearLockPassword?.();
             stateLock.setState("out");
             return;
         }
-        const text = FINGERPRINT_STATUS_TEXT[status.result];
-        if (text) setFingerprintHint(text);
-        if (status.result === "verify-disconnected") {
-            resetFingerprint("[fingerprint] 指纹设备已断开");
-            return;
-        }
-        if (!status.done) {
-            fingerprintState = "verifying";
-            publishFingerprint();
-            return;
-        }
-        // 本次验证已结束（匹配失败或错误）：fprintd 仍需要 VerifyStop 才能开始下一次
-        fingerprintRunning = false;
-        fingerprintMatch = false;
-        fingerprintDone = true;
-        fingerprintState = "failed";
-        publishFingerprint();
-        // 锁屏外的一次性请求失败后不自动重试，由调用方重新 request
-        if (!fingerprintScreenActive()) {
-            fingerprintExternal = false;
-            queueFingerprint(stopFingerprintVerify);
-            return;
-        }
-        fingerprintFailureStreak++;
-        queueFingerprint(async () => {
-            if (!fingerprintSessionActive() || !fingerprintReady) {
-                await stopFingerprintVerify();
-                return;
-            }
-            // 失败后保留 claim 快速重试；连续失败多次才释放重开，避免驱动长时间卡在同一会话
-            const keepClaim = fingerprintFailureStreak < FINGERPRINT_FAST_RETRY_MAX;
-            await stopFingerprintVerify(keepClaim);
-            if (!fingerprintSessionActive() || !fingerprintReady) return;
-            if (!keepClaim) fingerprintFailureStreak = 0;
-            setFingerprintHint("触摸指纹传感器解锁");
-            scheduleFingerprintStart(keepClaim ? 250 : 400);
-        });
-    }
-
-    fingerprintTestMatch = () => {
-        fingerprintReady = true;
-        fingerprintRunning = true;
-        handleFingerprintVerifyStatus({ result: "verify-match", done: true });
-    };
-
-    fingerprintTestStatus = (result: string, done: boolean) => {
-        fingerprintReady = true;
-        fingerprintRunning = true;
-        fingerprintVerifyActive = true;
-        handleFingerprintVerifyStatus({ result, done });
-    };
-    fingerprintTestInfo = () => ({
-        ready: fingerprintReady,
-        running: fingerprintRunning,
-        hint: fingerprintHintText,
-        visible: fingerprintHintVisible,
+        // 自己的命名空间租约超时或会话已结束：锁屏还显示就重新申请
+        const timedOut = verify.reason === "timeout" && verify.endedOwner === "lock";
+        if (fingerprintLockVisible() && (timedOut || !verify.active)) requestLockFingerprint();
     });
-
-    fingerprintLockHook = (event) => {
-        if (event === "lock") {
-            fingerprintSetupRetries = 0;
-            fingerprintFailureStreak = 0;
-            if (fingerprintReady) setFingerprintHint("触摸指纹传感器解锁");
-            void prepareFingerprint().then(() => queueFingerprint(startFingerprintVerify));
-        } else if (event === "passwd") {
-            queueFingerprint(startFingerprintVerify);
-        } else {
-            queueFingerprint(stopFingerprintVerify);
-        }
-    };
 })();
 
 // ── 输入聚合层 ────────────────────────────────────────────────────────────────────────────────────
@@ -17410,9 +16951,10 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
             sub: stateLock.getState(),
             password: lockPasswordValue?.() ?? "",
         }),
-        fingerprintMatch: () => fingerprintTestMatch?.(),
-        fingerprintStatus: (result: string, done: boolean) => fingerprintTestStatus?.(result, done),
-        fingerprintInfo: () => fingerprintTestInfo?.(),
+        fingerprintMatch: () => fingerprintRegistry.match(),
+        fingerprintStatus: (result: string, done: boolean) => fingerprintRegistry.status(result, done),
+        fingerprintInfo: () => fingerprintRegistry.info(),
+        fingerprintLease: (timeoutMs: number) => fingerprintRegistry.lease(timeoutMs),
         setApps: (apps?: DesktopApp[]) => setApps(apps),
         setReorderDelay: (ms: number) => {
             reorderDelay = normalizeReorderDelay(ms);

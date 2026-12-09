@@ -215,11 +215,19 @@ export interface RegistrySchema {
         done: boolean;
         hint: string;
         error?: string;
+        /** 是否还有命名空间在申请验证 */
+        active: boolean;
+        /** 当前申请的命名空间 */
+        owners: string[];
+        /** 本次会话结束的原因；timeout 后需要继续的一方重新 request */
+        reason?: "timeout" | "stopped" | "matched" | "unavailable";
+        /** 触发 reason 的命名空间（超时/主动停止时） */
+        endedOwner?: string;
     };
-    /** user 动作：开始识别；已有会话时直接加入并共享 match */
-    "fingerprint.verify.request": boolean;
-    /** user 动作：结束本次识别 */
-    "fingerprint.verify.stop": boolean;
+    /** user 动作：以命名空间申请识别；重复写同一个名字只续租，不重启验证 */
+    "fingerprint.verify.request": string;
+    /** user 动作：结束该命名空间的申请；最后一个命名空间结束才释放设备 */
+    "fingerprint.verify.stop": string;
     /** user 动作：重新枚举设备 */
     "fingerprint.refresh": boolean;
     "brightness.displays": id<"brightness.displays[]">[];

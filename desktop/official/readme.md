@@ -321,7 +321,7 @@ resize ↔ `move` / `all_scroll` / `all_resize` 过渡时优先用十字的一�
 
 合盖沿用同一套流程：未锁屏时先锁屏，锁屏界面已显示时直接息屏；开盖回到锁屏界面。
 
-非息屏的锁屏界面都可用指纹解锁（如果可用）
+非息屏的锁屏界面都可用指纹解锁（如果可用）。指纹会话通过 registry 的 `fingerprint.verify.request` / `fingerprint.verify.stop` 以 `lock` 命名空间申请和结束；每个命名空间是租约，超时后锁屏还在显示就重新申请。
 
 ## 退出
 

@@ -154,7 +154,13 @@ export type {
     FingerprintEnrollStatus,
     FingerprintEvents,
     FingerprintFingerName,
+    FingerprintVerifyLease,
+    FingerprintVerifyResult,
+    FingerprintVerifySessionEvents,
+    FingerprintVerifySessionOptions,
+    FingerprintVerifyState,
     FingerprintVerifyStatus,
+    fingerprintVerifySession,
 } from "./sys_api/fingerprint";
 export type { PowerDeviceEvents, PowerEvents, PowerProfile, PowerProfilesEvents } from "./sys_api/power";
 export type { SessionApi } from "./sys_api/session_remote";

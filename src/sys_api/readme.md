@@ -8,7 +8,11 @@
 
 `brightness.ts` 控制屏幕亮度：内置屏读 `/sys/class/backlight/*`，写入优先直接写 sysfs、没有权限时走 logind 的 `org.freedesktop.login1.Session.SetBrightness`（目标取席位的当前前台会话 `Seat.ActiveSession`，切 VT 后自动跟随；logind 只放行前台会话，其他会话会返回 `NotYourDevice`）；外接屏调用 `ddcutil`（DDC/CI，VCP 0x10），需要 i2c 权限（udev `uaccess` 规则或 i2c 组），`ddcutil` 不可用时只影响外接屏。内置屏用 `fs.watch` 监听 sysfs，Fn 键或其他程序修改亮度也会发出 `changed`；外接屏不轮询，热插拔后调用 `refresh()`。
 
-`fingerprint.ts` 封装 fprintd（`net.reactivated.Fprint`）：枚举设备、读取已录入手指、claim/release、验证（verify）和录入（enroll）。设备同一时间只能被一个客户端 claim，验证结束要 `verifyStop()` 并 `release()`；没有录入手指时 `listEnrolledFingers()` 返回空数组。fprintd 没有设备热插拔信号，用 `refreshDevices()` 重新枚举。`fingerprintErrorName()` 从 myde-dbus 的错误信息里取出 fprintd 错误名（如 `AlreadyInUse`）。
+`fingerprint.ts` 封装 fprintd（`net.reactivated.Fprint`）：枚举设备、读取已录入手指、claim/release、验证（verify）和录入（enroll）。设备同一时间只能被一个客户端 claim，验证结束要 `verifyStop()` 并 `release()`；没有录入手指时 `listEnrolledFingers()` 返回空数组。`isAvailable()` 判断是否已初始化和有设备，`hasEnrolledFingers()` 查默认设备上当前用户是否录入。
+
+需要把验证会话共享给多个消费者时用 `verifySession()`：`acquire(owner, { ttlMs })` 以命名空间申请并返回租约，同一 owner 重复申请只续租；`state` 事件带归一化的 `result`、原始 `rawResult`、`owners`/`active` 和 `reason`；最后一个 owner `release()` 或租约超时才 `VerifyStop`/`Release`。验证失败后仍有 owner 时自动快速重试，匹配成功后结束本次会话并清空所有 owner。
+
+fprintd 没有设备热插拔信号，用 `refreshDevices()` 重新枚举。`fingerprintErrorName()` 从 myde-dbus 的错误信息里取出 fprintd 错误名（如 `AlreadyInUse`）。
 
 `polkit.ts` 是 polkit 的认证前端 agent：在系统总线注册 logind session，接收 polkitd 的认证请求并通过事件交给桌面；PAM 由 polkit-agent-helper-1 完成。`init({ register: false })` 只连接总线，`start()`/`ready()` 才注册 agent。桌面模式下的 agent 跑在主进程最早启动的 `session_helper` 里（它在 Chromium 搬 cgroup 之前 fork，留在登录会话里），桌面报告认证 UI 就绪后才注册；helper 同时代 `runApp` 启动应用，应用及其子进程因此属于该会话，polkit 的会话级 agent 才能接住它们的认证。
 

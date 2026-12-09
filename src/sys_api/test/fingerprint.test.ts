@@ -1,6 +1,6 @@
 import { dbusServer, dbusVariant } from "myde-dbus";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { fingerprint, fingerprintErrorName } from "../fingerprint";
+import { fingerprint, fingerprintErrorName, fingerprintVerifySession } from "../fingerprint";
 import { DBusTestEnv } from "./utils/dbus_env/dbus-env";
 
 const FPRINT_BUS = "net.reactivated.Fprint";
@@ -157,5 +157,107 @@ describe("fingerprint", () => {
             "AlreadyInUse",
         );
         expect(fingerprintErrorName(new Error("普通错误"))).toBeUndefined();
+    });
+
+    it("设备可用性与已录入指纹查询", { timeout: 20000 }, async () => {
+        expect(fp.isAvailable()).toBe(true);
+        expect(await fp.hasEnrolledFingers()).toBe(true);
+        noEnrolledPrints = true;
+        try {
+            expect(await fp.hasEnrolledFingers()).toBe(false);
+            const device = await fp.getDefaultDevice();
+            expect(await device?.hasEnrolledFingers()).toBe(false);
+        } finally {
+            noEnrolledPrints = false;
+        }
+    });
+
+    it("验证会话共享设备并广播 match", { timeout: 20000 }, async () => {
+        const session = fp.verifySession();
+        verifyFinger = undefined;
+        const releasedBefore = released;
+        const states: string[] = [];
+        session.on("state", (state) => states.push(state.state));
+
+        const leaseA = session.acquire("a");
+        const leaseB = session.acquire("b");
+        expect(session.getState().owners).toEqual(["a", "b"]);
+
+        await waitFor(() => (verifyFinger === "any" ? true : undefined));
+        await server.emitSignal(DEVICE_PATH, DEVICE_IFACE, "VerifyStatus", "sb", ["verify-match", true]);
+        await waitFor(() => (session.getState().state === "matched" ? true : undefined));
+
+        expect(session.getState()).toMatchObject({
+            state: "matched",
+            match: true,
+            active: false,
+            owners: [],
+            result: "match",
+            rawResult: "verify-match",
+        });
+        expect(states).toContain("verifying");
+        await waitFor(() => (released > releasedBefore ? true : undefined));
+        await leaseA.release();
+        await leaseB.release();
+    });
+
+    it("stop 只结束自己的 owner，最后一个 owner 才释放", { timeout: 20000 }, async () => {
+        const session = fp.verifySession();
+        const first = session.acquire("first");
+        const second = session.acquire("second");
+        expect(session.getState().active).toBe(true);
+
+        await first.release();
+        expect(session.getState()).toMatchObject({
+            active: true,
+            owners: ["second"],
+            reason: "stopped",
+            endedOwner: "first",
+        });
+
+        await second.release();
+        await waitFor(() => (session.getState().active === false ? true : undefined));
+        expect(session.getState().owners).toEqual([]);
+    });
+
+    it("owner 租约超时会移除该 owner", { timeout: 20000 }, async () => {
+        const session = fp.verifySession();
+        const timeouts: string[] = [];
+        session.on("timeout", (owner) => timeouts.push(owner));
+
+        session.acquire("short", { ttlMs: 50 });
+        await waitFor(() => (timeouts.includes("short") ? true : undefined));
+        expect(session.getState()).toMatchObject({
+            active: false,
+            owners: [],
+            reason: "timeout",
+            endedOwner: "short",
+        });
+
+        // 超时后重新申请应能重新开始验证
+        verifyFinger = undefined;
+        const lease = session.acquire("again");
+        await waitFor(() => (verifyFinger === "any" ? true : undefined));
+        await lease.release();
+        await waitFor(() => (session.getState().active === false ? true : undefined));
+    });
+
+    it("testMode 注入验证状态", async () => {
+        const session = new fingerprintVerifySession(fp, { testMode: true });
+        session.acquire("test");
+        session.injectStatus("verify-retry-scan", false);
+        expect(session.getState()).toMatchObject({
+            state: "verifying",
+            result: "retry",
+            rawResult: "verify-retry-scan",
+        });
+
+        session.injectStatus("verify-match", true);
+        expect(session.getState()).toMatchObject({
+            state: "matched",
+            match: true,
+            active: false,
+        });
+        await session.dispose();
     });
 });
