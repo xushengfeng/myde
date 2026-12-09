@@ -144,6 +144,7 @@ function isReferenceName(node: ts.Identifier): boolean {
     if (ts.isEnumMember(parent) && parent.name === node) return false;
     if (ts.isMethodSignature(parent) && parent.name === node) return false;
     if (ts.isQualifiedName(parent) && parent.right === node) return false;
+    if (ts.isImportSpecifier(parent) || ts.isImportClause(parent) || ts.isNamespaceImport(parent)) return false;
     if (ts.isExportSpecifier(parent) && parent.name === node) return false;
     return true;
 }
