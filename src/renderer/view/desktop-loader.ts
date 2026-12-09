@@ -157,15 +157,19 @@ async function loadDesktop(p: string) {
         console.warn("[portal] 初始化失败:", e);
     }
     // 算力共享：D-Bus 控制面 + 本地 Worker 执行器；失败不阻断桌面加载
-    if (getEnv().MYDE_COMPUTE !== "0") {
+    const computeEnv = getEnv();
+    if (computeEnv.MYDE_COMPUTE !== "0") {
         try {
-            const local = new LocalWorkerExecutor();
+            const wasmWorkers = Number.parseInt(computeEnv.MYDE_COMPUTE_WASM_WORKERS ?? "", 10);
+            const local = new LocalWorkerExecutor({
+                wasmWorkers: Number.isSafeInteger(wasmWorkers) ? wasmWorkers : undefined,
+            });
             let executor: import("../../sys_api/compute/types").ComputeExecutor = local;
             try {
                 const remote = new RemoteCompute({
                     connect: myde.MConnect(),
                     local,
-                    provide: getEnv().MYDE_COMPUTE_PROVIDE !== "never",
+                    provide: computeEnv.MYDE_COMPUTE_PROVIDE !== "never",
                 });
                 executor = new HybridExecutor(local, remote);
             } catch (e) {

@@ -1,0 +1,13 @@
+[package]
+name = "webbench-app"
+version = "0.1.0"
+edition = "2021"
+description = "Distributed WebBench smallpt benchmark over the MyDE compute API"
+
+[[bin]]
+name = "webbench_app"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+dbus = "0.9"

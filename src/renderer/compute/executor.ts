@@ -88,7 +88,7 @@ class WorkerSlot {
 /**
  * 本地 Worker 执行器。
  *
- * Wasm 用 2 个 Worker 的池，WebGPU 用 1 个 Worker 串行。
+ * Wasm 默认用 2 个 Worker 的池，可由调用方配置；WebGPU 用 1 个 Worker 串行。
  * 每个 Worker 同时只跑一个任务；取消/超时直接 terminate 并换一个新的。
  */
 export class LocalWorkerExecutor implements ComputeExecutor {
@@ -96,8 +96,14 @@ export class LocalWorkerExecutor implements ComputeExecutor {
     private readonly gpuSlots: WorkerSlot[] = [];
     private readonly waiters: Waiter[] = [];
     private readonly active = new Set<(error: Error) => void>();
+    private readonly wasmWorkers: number;
     private nextRequest = 1;
     private closed = false;
+
+    constructor(options?: { wasmWorkers?: number }) {
+        const requested = options?.wasmWorkers ?? 2;
+        this.wasmWorkers = Math.min(64, Math.max(1, Math.floor(requested)));
+    }
 
     devices(): ComputeDevice[] {
         const wasmBusy = this.wasmSlots.filter((slot) => slot.busy).length;
@@ -271,7 +277,7 @@ export class LocalWorkerExecutor implements ComputeExecutor {
 
     private acquire(kind: "wasm" | "webgpu"): Promise<WorkerSlot> {
         const pool = kind === "wasm" ? this.wasmSlots : this.gpuSlots;
-        const limit = kind === "wasm" ? 2 : 1;
+        const limit = kind === "wasm" ? this.wasmWorkers : 1;
         const idle = pool.find((slot) => !slot.busy);
         if (idle) {
             idle.busy = true;
