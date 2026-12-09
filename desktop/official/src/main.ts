@@ -2594,6 +2594,9 @@ class ViewData {
         // 模态对话框存在时不能把焦点交给它下面的窗口：聚焦最内层的模态子窗口
         winid = this.modalTarget(winid);
         const internal = internalWindows.has(winid);
+        // 被远端占用的窗口按本地新窗口（mask）对待：只做本地激活外观，
+        // 键盘焦点仅归远端驱动，不给源客户端发 focus/blur
+        const masked = !internal && sourceMasks.has(winid);
         if (!internal && !server.server.windows.get(winid)) {
             console.warn("cant find window", winid);
             return;
@@ -2612,8 +2615,10 @@ class ViewData {
         for (const [id, frame] of clientWindowFrames) {
             frame.el.el.toggleAttribute("data-active", id === winid);
         }
-        // 目标聚焦、其余失焦，全部经 server 下发；内部窗口没有 Wayland 焦点，只清掉客户端焦点
+        // 目标聚焦、其余失焦，全部经 server 下发；内部窗口没有 Wayland 焦点，只清掉客户端焦点；
+        // mask 的源窗口仅归远端，本地既不给 focus 也不打扰它的远端会话
         for (const info of server.server.windows.list()) {
+            if (masked && info.handle === winid) continue;
             if (!internal && info.handle === winid) {
                 server.server.notify("window.focus", info.handle);
                 clipboard?.offer(info.handle);
@@ -2621,8 +2626,9 @@ class ViewData {
         }
         // 远端镜像窗口虽然也是内部窗口，但文本焦点在源客户端：交给输入法接管按键，
         // 并让源客户端跟着获得键盘/文本焦点（否则输入法查询不到 text-input）。
+        // mask 的文本焦点在远端的输入法上，本地不接管
         const remoteIme = internal ? remoteImeTargetOf(winid) : undefined;
-        if (internal && !remoteIme) void ime?.blur();
+        if ((internal && !remoteIme) || masked) void ime?.blur();
         else void ime?.focus(winid);
         remoteIme?.focus();
     }
@@ -3622,8 +3628,10 @@ function resizeCursorForTarget(target: EventTarget | null): string | undefined {
     if (!handle || viewData.overview) return undefined;
     const windowId = handle.closest<HTMLElement>("[data-window-id]")?.dataset.windowId;
     if (windowId !== undefined) {
-        // 被远端占用的窗口：尺寸归远端显示器管，本地不出缩放光标
-        if (sourceMasks.has(windowId)) return undefined;
+        // 被远端占用的窗口：本地是 mask（按本地新窗口走），手动缩放只动 mask 自己，
+        // 按 mask 的模式判；源窗口在远端的最大化/全屏不算数
+        const mask = sourceMasks.get(windowId);
+        if (mask) return mask.mode === "normal" ? handle.dataset.resizeCursor : undefined;
         const adapter = windowResizeAdapters.get(windowId);
         if (adapter && !adapter.canResize()) return undefined;
     }
@@ -3763,12 +3771,13 @@ function beginWindowResize(
     contentEl: HTMLElement = el,
 ) {
     if (e.button !== 0 || e.isPrimary === false || viewData.overview || resizingWindowId !== undefined) return;
-    // 被远端占用的窗口不接受本地缩放：尺寸由远端显示器驱动，本地拖拽会和它打架
-    if (sourceMasks.has(windowId)) return;
+    // 被远端占用的窗口：本地是 mask（按本地新窗口走），手动缩放只写本地盒子（适配器），源客户端不参与
+    const masked = sourceMasks.has(windowId);
+    const waylandMode = wayland && !masked;
     const adapter = windowResizeAdapters.get(windowId);
     if (adapter && !adapter.canResize()) return;
-    const info = wayland ? server.server.windows.get(windowId) : undefined;
-    if (wayland && (!info || info.states.maximized || info.states.fullscreen)) return;
+    const info = waylandMode ? server.server.windows.get(windowId) : undefined;
+    if (waylandMode && (!info || info.states.maximized || info.states.fullscreen)) return;
 
     // 热区属于桌面覆盖层：阻止冒泡，窗口层的 down/up 就不会转发给客户端
     e.stopPropagation();
@@ -3897,7 +3906,7 @@ function beginWindowResize(
         }
         resizeBlockedByOverlap = false;
 
-        if (wayland) {
+        if (waylandMode) {
             const logicalWidth = Math.max(1, Math.round(width / scale));
             const logicalHeight = Math.max(1, Math.round(height / scale));
             width = logicalWidth * scale;
@@ -3919,7 +3928,8 @@ function beginWindowResize(
         }
 
         resized = true;
-        const frame = wayland ? clientWindowFrames.get(windowId) : undefined;
+        // mask 走适配器分支（下面的 else）：setClientFramePosition 被回流守门挡着，不能写
+        const frame = waylandMode ? clientWindowFrames.get(windowId) : undefined;
         if (frame) {
             // 位置随指针走；尺寸等客户端提交后由渲染层回调同步，避免外框/阴影提前变大
             setClientFramePosition(frame, left, top);
@@ -3945,7 +3955,7 @@ function beginWindowResize(
         window.removeEventListener("pointerup", finish);
         window.removeEventListener("pointercancel", finish);
         adapter?.flushSize?.();
-        if (wayland) {
+        if (waylandMode) {
             flushSize();
             if (resized) {
                 // 客户端按新尺寸 commit 之前，忽略中间 configure 的 window.changed 覆盖预览尺寸
@@ -4751,7 +4761,7 @@ function framePaintedContentSize(frame: ClientWindowFrame) {
  */
 function applyFrameSurfaceSize(frame: ClientWindowFrame, width?: number, height?: number, allowAnimate = true) {
     // 被远端占用的窗口：本地 frame 由 mask 自己管，源客户端的尺寸变化不能带动它
-    if (sourceMasks.has(frame.handle)) return;
+    if (clientBackflowBlocked(frame.handle)) return;
     // 背景模糊层不能跟着 surface 一起淡化；尺寸动画只拉伸实时内容。
     if (frame.image && frameHasBackgroundBlur(frame)) cancelImageTransition(frame);
     if (width !== undefined) frame.surfaceWidth = Math.max(1, width);
@@ -4833,7 +4843,7 @@ function currentFrameBox(frame: ClientWindowFrame): WindowBox | undefined {
  */
 function writeFrameBox(frame: ClientWindowFrame, left: number, top: number, width: number, height: number) {
     // mask 替换后，正在跑的盒动画也不能继续写本地 frame
-    if (sourceMasks.has(frame.handle)) return;
+    if (clientBackflowBlocked(frame.handle)) return;
     const w = Math.max(1, width);
     const h = Math.max(1, height);
     frame.el.style({ left: `${left}px`, top: `${top}px`, width: `${w}px`, height: `${h}px` });
@@ -5388,7 +5398,7 @@ function setClientFrameLayout(
     opts: { fullscreen?: boolean; animate?: boolean } = {},
 ) {
     // mask 替换期间本地 frame 的位置/尺寸只由 mask 自己写
-    if (sourceMasks.has(frame.handle)) return;
+    if (clientBackflowBlocked(frame.handle)) return;
     const fullscreen = opts.fullscreen ?? false;
     const animate = opts.animate !== false && !frame.box.gear && canAnimateFrameLayout(frame);
     // 背景模糊依赖实时 DOM 层；一旦开始尺寸过渡，停掉可能残留的 surface 淡化。
@@ -5452,7 +5462,7 @@ function setClientFrameLayout(
 }
 
 function setClientFramePosition(frame: ClientWindowFrame, left: number, top: number) {
-    if (sourceMasks.has(frame.handle)) return;
+    if (clientBackflowBlocked(frame.handle)) return;
     // 整框动画中的位置也是动画目标的一部分：直接写内联位置会先跳到终点，下一帧又被打回动画值
     if (frame.box.gear && frame.box.target) {
         if (Math.abs(frame.box.target.left - left) > 0.01 || Math.abs(frame.box.target.top - top) > 0.01) {
@@ -8996,35 +9006,25 @@ type ScrollInput = {
 
 function sendScrollEvent(p: ScrollInput) {
     if (viewData.overview || viewData.gestureActive || resizingWindowId !== undefined) return;
-    // 只转发落在窗口层（windowEl）上的滚动；面板/任务栏/IME 候选窗等桌面 UI 不转发
+    // 模态对话框开着时，滚动只发给对话框本身（比命中测试的父子互斥更严）
     const target =
         p.target instanceof Element
             ? p.target
             : p.target instanceof Node
               ? p.target.parentElement
               : document.elementFromPoint(p.x, p.y);
-    if (isDesktopUiTarget(target)) return;
-    // 模态对话框开着时，滚动只发给对话框本身
     const modal = modalWindowInCurrentScreen();
     if (modal !== undefined) {
         const modalEl = windowElement(modal);
         if (!modalEl || !(target instanceof Node) || !modalEl.contains(target)) return;
     }
-    const handled = new Set<string>();
-    for (const info of windowsTopFirst()) {
-        if (!viewData.isCurrentWin(info.handle)) continue;
-        // 被远端显示器占用的源窗口由遮罩接管，本地滚动也不要穿透到客户端
-        if (sourceMasks.has(info.handle)) continue;
-        if (hasModalChild(info.handle)) continue;
-        if (handled.has(info.clientId)) continue;
-        const rootEl = render.getXdgSurfaceEle(info.renderId);
-        if (!rootEl) continue;
-        const rect = rootEl.getBoundingClientRect();
+    // 命中目标与指针/触摸/手势/DnD 共用同一聚合判断：桌面 UI、当前屏、mask、模态、每 client 最上层
+    for (const hit of pointerHits({ x: p.x, y: p.y, target })) {
+        const info = server.server.windows.get(hit.handle);
+        if (!info) continue;
+        const rect = render.getXdgSurfaceEle(info.renderId)?.getBoundingClientRect();
+        if (!rect) continue;
         const scale = info.scale || 1;
-        const nx = (p.x - rect.left) / scale;
-        const ny = (p.y - rect.top) / scale;
-        if (!server.server.windows.hitTest(info.handle, { x: nx, y: ny })) continue;
-        handled.add(info.clientId);
 
         // 行/页模式先换算成像素；触摸板的 delta 本身就是像素
         const unit = p.deltaMode === 1 ? 40 : p.deltaMode === 2 ? window.innerHeight : 1;
@@ -9253,7 +9253,7 @@ render.on({
         const frame = clientFrameByRenderId.get(xdgId);
         if (!frame) return;
         // 源窗口被远端占用时内容已替换成 mask：源客户端按远端尺寸重绘不能带动本地 frame
-        if (sourceMasks.has(frame.handle)) return;
+        if (clientBackflowBlocked(frame.handle)) return;
         // 记录真正画出来的尺寸；目标尺寸可能已经先写了，但拉伸要等这一帧
         frame.paintedWidth = Math.max(1, width);
         frame.paintedHeight = Math.max(1, height);
@@ -9546,6 +9546,20 @@ type SourceMaskEntry = {
  */
 const sourceMasks = new Map<string, SourceMaskEntry>();
 
+/**
+ * 客户端回流的唯一守门：客户端驱动的本地更新，在窗口被远端占用期间一律停写。
+ * 被占用（mask）期间原始窗口本地不显示、不触发事件、不接收本机事件，内容只供远端，
+ * 本地 frame 归 mask 所有（行为按本地新窗口走）。回流通道清单：
+ * - 状态回流 `window.changed`（最大化/全屏/装饰/尺寸）：只记账与恢复点（handler 的 mask 分支）
+ * - 几何回流：applyFrameSurfaceSize / writeFrameBox / setClientFrameLayout / setClientFramePosition /
+ *   onXdgSurfaceSize / syncFullscreenWindowBoxes / applyUiScale
+ * - 移动请求 `window.startMove`（客户端自绘装饰拖动）：由接收方移动镜像，本地不动
+ * - 光标回流 `cursor.changed`：applyClientCursorChanged
+ */
+function clientBackflowBlocked(handle: string): boolean {
+    return sourceMasks.has(handle);
+}
+
 /** 进入全屏：暂停自动居中，避免可用区变化时把铺满的窗口移到偏移位置 */
 function pauseCenteringForFullscreen(handle: WinHandle) {
     if (windowCenterManager.isPaused(handle)) return;
@@ -9707,7 +9721,7 @@ server.server.on("window.closed", (wid) => {
 
 server.server.on("window.startMove", (wid) => {
     // 远端显示器上的窗口：拖动由接收方移动镜像，源端本机不能跟着本地鼠标走
-    if (sourceMasks.has(wid)) return;
+    if (clientBackflowBlocked(wid)) return;
     const frame = clientWindowFrames.get(wid);
     if (!frame) return;
     const movingFrame = frame;
@@ -9775,8 +9789,8 @@ server.server.on("window.changed", (info) => {
         applyWindowModal(info.handle, info.modal);
     }
     const frame = clientWindowFrames.get(info.handle);
-    // 远端显示器占用的窗口：本地 content 已被 mask 替换，只更新快照和 mask 标题，
-    // 不再让源客户端的尺寸/装饰/状态改动驱动本地 frame。
+    // 状态回流归回流守门（clientBackflowBlocked）：只记账与恢复点、同步 mask 标题，
+    // 最大化/全屏/装饰/尺寸的源端改动都不驱动本地 frame
     const mask = sourceMasks.get(info.handle);
     if (mask) {
         const title = `${mask.deviceName} · ${info.title || "未命名窗口"}`;
@@ -12917,6 +12931,26 @@ function pullRemoteWindow(key: string): void {
     createOverviewWindowUnsubscribeButton(handle.close).addInto(handle.el);
 }
 
+/** mask 手动缩放/拖动只写本地盒子（行为按本地新窗口走）；源客户端不参与，也写不进来（回流守门） */
+function applyMaskBox(entry: SourceMaskEntry, box: WindowBox): void {
+    const bar = titlebarPx(entry.frame);
+    entry.frame.el.style({
+        left: `${Math.round(box.left)}px`,
+        top: `${Math.round(box.top)}px`,
+        width: `${Math.round(box.width)}px`,
+        height: `${Math.round(box.height + bar)}px`,
+        maxWidth: "none",
+        maxHeight: "none",
+    });
+    pack(entry.frame.body).style({
+        left: "0px",
+        width: `${Math.round(box.width)}px`,
+        height: `${Math.round(box.height)}px`,
+    });
+    entry.frame.surfaceWidth = Math.round(box.width);
+    entry.frame.surfaceHeight = Math.round(box.height);
+}
+
 /** 远端 mask 的模式切换只改本地 frame，不向源客户端发 maximize/setSize。 */
 function applyRemoteMaskMode(entry: SourceMaskEntry, next: FrameMode): void {
     const frame = entry.frame;
@@ -13091,6 +13125,15 @@ function showSourceMask(state: SourceWindowMask): void {
     entry.title.sv(title);
     entry.detail.sv(title);
     sourceMasks.set(state.windowId, entry);
+    // mask 是本地新窗口：手动缩放走适配器只写本地盒子，最大化/全屏模式下不出缩放光标
+    windowResizeAdapters.set(state.windowId, {
+        canResize: () => sourceMasks.get(state.windowId)?.mode === "normal",
+        requestSize: (target) => {
+            const current = sourceMasks.get(state.windowId);
+            if (current) applyMaskBox(current, target);
+        },
+        flushSize: () => updateMaskNormalBox(state.windowId),
+    });
     setFrameContent(frame, mask.content);
     entry.setMode(entry.mode);
 }
@@ -13099,6 +13142,7 @@ function hideSourceMask(windowId: string): void {
     const entry = sourceMasks.get(windowId);
     if (!entry) return;
     sourceMasks.delete(windowId);
+    windowResizeAdapters.delete(windowId);
     const frame = entry.frame;
     if (!clientWindowFrames.has(windowId)) return;
     const moved =
@@ -16416,7 +16460,7 @@ function syncFullscreenWindowBoxes() {
     for (const info of server.server.windows.list()) {
         if (!info.states.fullscreen) continue;
         // mask 替换的窗口不跟源窗口的全屏状态重排
-        if (sourceMasks.has(info.handle)) continue;
+        if (clientBackflowBlocked(info.handle)) continue;
         const frame = clientWindowFrames.get(info.handle);
         if (!frame) continue;
         setClientFrameLayout(frame, out.width, out.height, { fullscreen: true });
@@ -16782,6 +16826,12 @@ window.addEventListener(
             if (launcher.isVisible()) launcher.close();
             else launcher.blur();
         }
+        // mask 是本地新窗口：点它激活（键盘焦点不给源客户端，见 focusWin 的 mask 分支）
+        const maskHost = target?.closest<HTMLElement>("[data-client-window]")?.dataset.clientWindow;
+        if (maskHost !== undefined && sourceMasks.has(maskHost)) {
+            viewData.focusWin(maskHost);
+            return;
+        }
         if (!isInternalWindow(viewData.focusHandle)) return;
         if (!target?.closest("[data-internal-window]")) viewData.blurAll();
     },
@@ -16981,7 +17031,7 @@ function applyUiScale(scale: number) {
         const info = server.server.windows.get(handle);
         if (!info || info.states.maximized || info.states.fullscreen) continue;
         // mask 替换的窗口由 mask 自己排，源窗口的缩放变化不带动它
-        if (sourceMasks.has(handle)) continue;
+        if (clientBackflowBlocked(handle)) continue;
         applyClientFrameChrome(frame);
         // 还没有客户端几何（首帧之前是 0×0）时保持当前外框，不能按 0 摆成 1×1
         if (frame.decorated || info.rect.w <= 0 || info.rect.h <= 0) applyFrameSurfaceSize(frame);
@@ -17014,7 +17064,8 @@ function applyClientCursorChanged(clientId: string, state: CursorState) {
     if (!server.server.clients.get(clientId)) return;
     // 窗口被远端占用（mask）期间内容已经在别的设备上，那里的光标变化只出现在远端
     // （窗口共享照常转发给接收方）；本地不再响应这个客户端的光标事件
-    if (server.server.windows.list().some((info) => info.clientId === clientId && sourceMasks.has(info.handle))) return;
+    if (server.server.windows.list().some((info) => info.clientId === clientId && clientBackflowBlocked(info.handle)))
+        return;
     if (state.kind === "hidden") cursor.hide(clientId);
     else if (state.kind === "shape") cursor.setShape(clientId, state.shape);
     else if (state.canvas) {
@@ -17793,9 +17844,12 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
     const closeRequests: WinHandle[] = [];
     /** 测试读取输入落点用；只记输入和关窗，避免正常窗口操作把数组撑大 */
     const notifyCalls: { key: string; args: unknown[] }[] = [];
+    /** 测试读取尺寸命令落点用（mask 手动缩放断言源客户端不收 setSize） */
+    const setSizeCalls: WinHandle[] = [];
     const rawNotify = server.server.notify.bind(server.server) as (key: string, ...args: unknown[]) => void;
     server.server.notify = ((key: string, ...args: unknown[]) => {
         if (key === "window.close") closeRequests.push(args[0] as WinHandle);
+        if (key === "window.setSize") setSizeCalls.push(args[0] as WinHandle);
         if (key.startsWith("input.") || key === "window.close") notifyCalls.push({ key, args });
         rawNotify(key, ...args);
     }) as unknown as typeof server.server.notify;
@@ -17868,6 +17922,10 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
         notifyCalls: () => notifyCalls.map((call) => ({ key: call.key, args: call.args })),
         clearNotifyCalls: () => {
             notifyCalls.length = 0;
+        },
+        windowSetSizeCalls: () => [...setSizeCalls],
+        clearWindowSetSizeCalls: () => {
+            setSizeCalls.length = 0;
         },
         resetView: () => {
             for (const frame of [...clientWindowFrames.values()]) server.server.notify("window.close", frame.handle);

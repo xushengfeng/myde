@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
 import { sleep } from "../../../../src/test_runner/process_utils";
-import { frameBox, launchMock, mockAppPath, resetDesktop, state, waitState } from "./helpers";
+import { drag, frameBox, launchMock, mockAppPath, resetDesktop, state, waitState } from "./helpers";
 
 const entry = path.join(__dirname, "../../dist/index.js");
 const hasBuild = fs.existsSync(entry) && fs.existsSync(mockAppPath());
@@ -115,11 +115,24 @@ describe("光标判断", () => {
         );
         // 指针还停在窗口上：mask 接管后归属清空、客户端光标不上遮罩
         await waitCursor("c.client === undefined && c.state.type === 'default'");
-        // 缩放热区也不再出缩放光标：尺寸归远端显示器管
+
+        // mask 按本地新窗口走：点它激活，键盘焦点不给源客户端
+        await desktop.mouse({ type: "click", ...center });
+        await desktop.waitFor(`__mydeTest.state().focus === ${JSON.stringify(win.handle)}`, 5000);
+
+        // mask 自带手动 resize handle：边缘出缩放光标，拖拽只写本地盒子，源客户端不收 setSize
         const masked = await frameBox(desktop, win.handle);
         if (masked) {
-            await desktop.mouse({ type: "move", x: masked.x + masked.width - 2, y: masked.y + masked.height / 2 });
-            await waitCursor("c.localShape === undefined");
+            const edge = { x: masked.x + masked.width - 2, y: masked.y + masked.height / 2 };
+            await desktop.mouse({ type: "move", ...edge });
+            await waitCursor("c.localShape === 'ew-resize'");
+            await desktop.evaluate("__mydeTest.clearWindowSetSizeCalls()");
+            await drag(desktop, edge, { x: edge.x - 120, y: edge.y });
+            const resized = await frameBox(desktop, win.handle);
+            expect(resized?.width ?? 0, "mask 手动缩放只写本地盒子").toBeLessThan(masked.width - 60);
+            expect(await desktop.evaluate<string[]>("__mydeTest.windowSetSizeCalls()"), "源客户端不收 setSize").toEqual(
+                [],
+            );
             await desktop.mouse({ type: "move", ...center });
         }
         // 滚动不穿透到被占用的窗口
