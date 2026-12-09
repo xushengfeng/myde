@@ -25,6 +25,7 @@
         "biome": "biome check .",
         "biome:fix": "biome check --write .",
         "biome:format": "biome format --write .",
+        "find:single-use": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON script/find_single_use/find.ts",
         "wayland:gen-protocols": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON script/wayland/gen_protocols.ts",
         "desktop:simpletest": "export desktop=':test' && electron-vite --ignoreConfigWarning preview",
         "desktop:official": "pnpm build:desktop && export desktop='desktop/official' && electron-vite --ignoreConfigWarning preview",

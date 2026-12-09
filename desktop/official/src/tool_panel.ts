@@ -13,7 +13,7 @@ import { aLineText, aNumberText, gTextStyle, px, sSize, sSize2, ui, uToggleRow }
  * 改弹窗结构只改这里。
  */
 
-/** 开关行接受的控件；uSwitch 与 uipool 的 toggle 都满足 */
+/** 开关行接受的控件；uSwitch 的 toggle 满足 */
 export type ToggleControl = { el: ElType<HTMLElement>; toggle?: () => void };
 
 /** 弹窗的 L1 容器：固定宽度，列表隐藏时也不改变弹窗宽度 */

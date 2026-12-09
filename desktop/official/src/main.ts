@@ -13222,71 +13222,6 @@ window.addEventListener(
     { once: true },
 );
 
-// UI 对象池
-const uipool = {
-    "brightness.displays": () => {
-        const source = userRegistry.get("brightness.displays");
-        const grid = uBrightnessList();
-        const sliders = new Map<string, { el: ElType<HTMLElement>; unsubscribe: () => void }>();
-
-        const unsub = source.getAndSubscribe((ids) => {
-            const keep = new Set(ids.map((key) => key as string));
-            for (const [key, slider] of [...sliders]) {
-                if (keep.has(key)) continue;
-                slider.unsubscribe();
-                sliders.delete(key);
-            }
-
-            for (const key of ids) {
-                const mapKey = key as string;
-                if (sliders.has(mapKey)) continue;
-
-                const brightnessKey = userRegistry.buildVarId("brightness.displays[].brightness", [key]);
-                const brightnessSource = userRegistry.get(brightnessKey);
-                const setBrightness = MUtils.throttle((v: number) => {
-                    brightnessSource.set?.(v * 100)?.catch((error) => {
-                        console.warn("[brightness] 设置亮度失败", key, error);
-                    });
-                }, 50);
-                const slider = uBrightnessSlider({
-                    onChange: setBrightness,
-                    onEnd: () => setBrightness.flush(),
-                });
-
-                const itemKey = userRegistry.buildVarId("brightness.displays[]", [key]);
-                const unsubItem = userRegistry.get(itemKey).getAndSubscribe((v) => {
-                    slider.el.style({
-                        opacity: v.writable ? "1" : "0.5",
-                        pointerEvents: v.writable ? "auto" : "none",
-                    });
-                });
-                const unsubBrightness = brightnessSource.getAndSubscribe((v) => {
-                    slider.sv(v / 100);
-                });
-                sliders.set(mapKey, {
-                    el: slider.el,
-                    unsubscribe: () => {
-                        unsubItem();
-                        unsubBrightness();
-                    },
-                });
-            }
-
-            grid.setSliders(ids.map((key) => ({ key: key as string, el: sliders.get(key as string)?.el ?? view() })));
-        });
-        return {
-            id: "brightness.displays",
-            type: "dynamic-list",
-            el: grid.el,
-            unmount: () => {
-                unsub();
-                for (const slider of sliders.values()) slider.unsubscribe();
-                sliders.clear();
-            },
-        };
-    },
-};
-
 tools.registerTool("blank", () => {
     return view().style({ flexGrow: 1 });
 });
@@ -15271,6 +15206,68 @@ tools.registerTool(
     { selfBackground: true },
 );
 
+function createBrightnessDisplays() {
+    const source = userRegistry.get("brightness.displays");
+    const grid = uBrightnessList();
+    const sliders = new Map<string, { el: ElType<HTMLElement>; unsubscribe: () => void }>();
+
+    const unsub = source.getAndSubscribe((ids) => {
+        const keep = new Set(ids.map((key) => key as string));
+        for (const [key, slider] of [...sliders]) {
+            if (keep.has(key)) continue;
+            slider.unsubscribe();
+            sliders.delete(key);
+        }
+
+        for (const key of ids) {
+            const mapKey = key as string;
+            if (sliders.has(mapKey)) continue;
+
+            const brightnessKey = userRegistry.buildVarId("brightness.displays[].brightness", [key]);
+            const brightnessSource = userRegistry.get(brightnessKey);
+            const setBrightness = MUtils.throttle((v: number) => {
+                brightnessSource.set?.(v * 100)?.catch((error) => {
+                    console.warn("[brightness] 设置亮度失败", key, error);
+                });
+            }, 50);
+            const slider = uBrightnessSlider({
+                onChange: setBrightness,
+                onEnd: () => setBrightness.flush(),
+            });
+
+            const itemKey = userRegistry.buildVarId("brightness.displays[]", [key]);
+            const unsubItem = userRegistry.get(itemKey).getAndSubscribe((v) => {
+                slider.el.style({
+                    opacity: v.writable ? "1" : "0.5",
+                    pointerEvents: v.writable ? "auto" : "none",
+                });
+            });
+            const unsubBrightness = brightnessSource.getAndSubscribe((v) => {
+                slider.sv(v / 100);
+            });
+            sliders.set(mapKey, {
+                el: slider.el,
+                unsubscribe: () => {
+                    unsubItem();
+                    unsubBrightness();
+                },
+            });
+        }
+
+        grid.setSliders(ids.map((key) => ({ key: key as string, el: sliders.get(key as string)?.el ?? view() })));
+    });
+    return {
+        id: "brightness.displays",
+        type: "dynamic-list",
+        el: grid.el,
+        unmount: () => {
+            unsub();
+            for (const slider of sliders.values()) slider.unsubscribe();
+            sliders.clear();
+        },
+    };
+}
+
 tools.registerTool(
     "brightness",
     ({ tipEl, showTip, showToast }) => {
@@ -15278,7 +15275,7 @@ tools.registerTool(
             showTip();
         });
 
-        const displays = uipool["brightness.displays"]();
+        const displays = createBrightnessDisplays();
         displays.el.addInto(tipEl);
 
         const toastUnsubs = new Map<string, () => void>();
