@@ -1324,14 +1324,19 @@ class ViewData {
         return screen;
     }
 
-    /** 把真实窗口绑到启动动画预先创建的应用屏；`focus/used` 供原地转换的待拉取 mask 用 */
-    attachWindowToScreen(winid: MWinId, screen: ViewScreen, options: { focus?: boolean; used?: boolean } = {}) {
+    /** 把真实窗口绑到启动动画预先创建的应用屏；选项供原地转换的待拉取 mask 用 */
+    attachWindowToScreen(
+        winid: MWinId,
+        screen: ViewScreen,
+        options: { focus?: boolean; used?: boolean; keepOverview?: boolean } = {},
+    ) {
         this.cancelGesture();
         screen.empty = false;
         if (!screen.winIds.includes(winid)) screen.winIds.push(winid);
         if (options.used !== false) screen.used = ++this.usedSeq;
         this.win2Screen.set(winid, screen);
-        this.setOverview(false, false);
+        // 待拉取 mask 可能只是在总览里原地换内容，不能把总览一起关掉
+        if (!options.keepOverview) this.setOverview(false, false);
         if (options.focus !== false) this.setFocusById(screen.id, true);
         this.scheduleReorder();
         this.render(options.focus !== false);
@@ -6418,6 +6423,7 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
         ? viewData.attachWindowToScreen(op.id, op.screen, {
               focus: !op.pendingRemote && op.focus !== false,
               used: !op.pendingRemote,
+              keepOverview: op.pendingRemote === true,
           })
         : op.pendingRemote
           ? viewData.addPendingWindowScreen(op.id)
@@ -12773,22 +12779,25 @@ function pullRemoteWindow(key: string): void {
         saveLayout();
     });
 
-    // 取消订阅：源窗口恢复原来的尺寸/状态，本机退回待拉取 mask（仍在这张屏上）
+    // 取消订阅：源窗口恢复原来的尺寸/状态，本机原地退回待拉取 mask。
+    // 全局预览里点击时，按“点击这张虚拟屏”的路径退出预览，动画和选屏一致。
     createOverviewWindowUnsubscribeButton(() => {
+        const wasOverview = viewData.overviewActive;
         windowShare.release(key);
-        revertRemoteMirrorToPending(key);
+        const screen = revertRemoteMirrorToPending(key);
+        if (wasOverview && screen) viewData.switchScreen(screen.id);
     }).addInto(handle.el);
 }
 
 /**
  * 镜像退出为待拉取 mask：源端已被别的设备接管（takeback）或本机取消订阅时使用。
- * 不向源端发 leave/close，保持同一张虚拟屏，mask 回到待拉取排序。
+ * 不向源端发 leave/close，只换窗口内容，保持同一张虚拟屏。
  */
-function revertRemoteMirrorToPending(key: string): void {
+function revertRemoteMirrorToPending(key: string): ViewScreen | undefined {
     const mirror = remoteMirrors.get(key);
-    if (!mirror) return;
+    if (!mirror) return undefined;
     const remote = windowShare.get(key);
-    if (!remote) return;
+    if (!remote) return undefined;
     const mirrorId = `remote-window:${key}`;
     const screen = viewData.screenOf(mirrorId);
     const keepBox = { ...mirror.restore };
@@ -12797,6 +12806,7 @@ function revertRemoteMirrorToPending(key: string): void {
     mirror.handle.close();
     const targetScreen = screen ?? (mask ? viewData.screenOf(mask.id) : undefined);
     if (targetScreen) viewData.demotePendingScreen(targetScreen);
+    return targetScreen;
 }
 
 /** mask 的普通内容尺寸和装饰信息；模式盒子和限制都交给窗口管理 */

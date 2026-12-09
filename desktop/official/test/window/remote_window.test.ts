@@ -385,6 +385,42 @@ describe("远端窗口 content", () => {
         await desktop.waitFor(`!document.querySelector("[data-internal-window='${mirrorId}']")`, 5000);
     }, 20000);
 
+    it("全局预览里取消订阅原地换成待拉取 mask，并按选屏动画退出预览", async () => {
+        await desktop.evaluate(`
+            __mydeTest.addRemoteTestWindow({
+                id: "w7",
+                title: "取消订阅测试",
+                appid: "remote-unsubscribe",
+                decorated: true,
+                width: 700,
+                height: 500,
+            })
+        `);
+        const mirrorId = "remote-window:test-device/w7";
+        const pendingId = "remote-pending:test-device/w7";
+        await desktop.waitFor(`!!document.querySelector("[data-internal-window='${mirrorId}']")`, 5000);
+
+        await desktop.key("Tab", { modifiers: 4 });
+        const overviewState = await waitState(desktop, (value) => value.overview, 8000, "进入全局预览");
+        const mirrorScreen = overviewState.screens.find((screen) => screen.windows.includes(mirrorId));
+        expect(mirrorScreen).toBeTruthy();
+
+        await desktop.evaluate(
+            `document.querySelector("[data-internal-window='${mirrorId}'] [data-desktop-ui='window-unsubscribe']")?.click()`,
+        );
+        await desktop.waitFor(`!!document.querySelector("[data-internal-window='${pendingId}']")`, 5000);
+        await desktop.waitFor(`!document.querySelector("[data-internal-window='${mirrorId}']")`, 5000);
+        const reverted = await state(desktop);
+        // 只换内容：同一张屏退回待拉取 mask，并按“点击这张虚拟屏”的路径退出预览
+        const pendingScreen = reverted.screens.find((screen) => screen.windows.includes(pendingId));
+        expect(pendingScreen?.id, "原地退回同一张屏").toBe(mirrorScreen?.id);
+        expect(pendingScreen?.pendingRemote, "退回后重新成为待拉取屏").toBe(true);
+        expect(reverted.overview, "退出预览").toBe(false);
+        expect(reverted.current, "退出后落到该屏").toBe(mirrorScreen?.id);
+        expect(reverted.overviewProgress, "退出预览仍按选屏动画过渡").toBeGreaterThan(0.05);
+        await waitState(desktop, (value) => value.overviewProgress < 0.01, 8000, "预览动画结束");
+    });
+
     it("客户端自绘装饰的远端内容不额外显示服务端标题栏", async () => {
         await desktop.evaluate(`
             __mydeTest.addRemoteTestWindow({
