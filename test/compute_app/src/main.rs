@@ -10,7 +10,6 @@ use anyhow::{bail, Context, Result};
 use dbus::arg::{PropMap, RefArg, Variant};
 use dbus::blocking::{Connection, Proxy};
 use dbus::Path;
-use serde::Deserialize;
 
 const BUS_NAME: &str = "org.myde.Compute";
 const OBJECT_PATH: &str = "/org/myde/Compute";
@@ -250,24 +249,16 @@ fn run_once(
     })
 }
 
-#[derive(Deserialize)]
-struct DeviceInfo {
-    id: String,
-    name: String,
-    #[serde(rename = "peerId")]
-    peer_id: String,
-}
-
 fn list_devices(manager: &Proxy<&Connection>) -> Result<Vec<(String, String, String)>> {
-    // 服务用 as + JSON 返回，避开 myde-dbus 对 aa{sv} 返回值的编码问题。
-    let (devices,): (Vec<String>,) = manager
+    let (devices,): (Vec<PropMap>,) = manager
         .method_call(MANAGER_IFACE, "ListDevices", ())
         .context("ListDevices 失败")?;
     let mut result = Vec::new();
-    for raw in devices {
-        let device: DeviceInfo =
-            serde_json::from_str(&raw).with_context(|| format!("设备 JSON 无效: {raw}"))?;
-        result.push((device.id, device.name, device.peer_id));
+    for device in devices {
+        let id = prop_str(&device, "id").context("设备缺少 id")?.to_string();
+        let name = prop_str(&device, "name").unwrap_or("").to_string();
+        let peer = prop_str(&device, "peerId").unwrap_or("").to_string();
+        result.push((id, name, peer));
     }
     Ok(result)
 }

@@ -811,7 +811,7 @@ resource.Release(false)
 - `Resource.Ping()` 判断存活；对象被移除后调用会返回 `NotFound`，不抛错的检查用 `Session.ResourceAlive(path)`。
 - 本地单次二进制上限默认 4 MiB（单个资源、任务输入合计、任务输出合计），`Read` 单次 1 MiB；超限返回 `LimitExceeded`。远程走 Connect 的二进制流，不引入 fd。
 - 会话绑定调用者的 D-Bus 唯一名；应用断开总线后，会话、任务、资源自动清理。
-- `ListDevices` 和 `GetJobs` 返回 `as`，每个元素是 JSON；这是为了避开 `myde-dbus` 当前对 `aa{sv}` 返回值的编码问题。设备字段和任务字段与设计文档一致。
+- `ListDevices` 和 `GetJobs` 返回 `aa{sv}`，每个元素是一个字典；设备字段和任务字段与设计文档一致。
 
 权限按应用记录 `wasm` / `webgpu`，默认都允许；`CreateSession` 的 `backends` 为空会直接拒绝，求交为空返回 `Unauthorized`。后续会增加类似 xdg 的“勾选 wasm / webgpu，至少选一个”授权弹窗。
 

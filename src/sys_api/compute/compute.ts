@@ -136,7 +136,8 @@ export class compute extends EventEmitter<ComputeEvents> {
         this.limits = { ...DEFAULT_LIMITS, ...options?.limits };
         this.permission = options?.permission ?? new PermissionStore();
 
-        // dbusServer 的 handler 只拿 body；在它之前记录当前 MethodCall 的 sender。
+        // dbusServer 的 handler 只拿方法参数，不传 sender；在它之前记录当前 MethodCall 的 sender。
+        // myde-dbus 0.5.4 仍是这个行为。
         this.currentSender = undefined;
         dbus.addMessageHandler((message) => {
             if (message.getType() === MessageType.MethodCall) this.currentSender = message.getSender();
@@ -149,12 +150,10 @@ export class compute extends EventEmitter<ComputeEvents> {
         await this.server.init();
         this.server.addObject(this.objectPath, MANAGER_IFACE, {
             GetInfo: () => ret("a{sv}", this.managerInfoDict()),
-            // myde-dbus 目前对返回 aa{sv} 的编码会生成让 dbus-daemon 断开的报文，
-            // 这里用 as + JSON 字符串，保持设备字段完整且能跨语言解析。
             ListDevices: () =>
                 ret(
-                    "as",
-                    this.devices().map((device) => JSON.stringify(this.deviceJson(device))),
+                    "aa{sv}",
+                    this.devices().map((device) => this.deviceDict(device)),
                 ),
             CreateSession: (options: unknown) => this.createSession(options).then((path) => ret("o", path)),
         });
@@ -282,8 +281,8 @@ export class compute extends EventEmitter<ComputeEvents> {
             GetJobs: () => {
                 this.requireSender(session);
                 return ret(
-                    "as",
-                    session.getJobs().map((job) => JSON.stringify(job.info())),
+                    "aa{sv}",
+                    session.getJobs().map((job) => this.jobDict(job)),
                 );
             },
             ResourceAlive: (resourceId: string) => {
@@ -556,24 +555,24 @@ export class compute extends EventEmitter<ComputeEvents> {
         ];
     }
 
-    private deviceJson(device: ComputeDevice): Record<string, unknown> {
-        return {
-            id: device.id,
-            peerId: device.peerId,
-            kind: device.kind,
-            name: device.name,
-            backends: device.backends,
-            memoryBytes: device.memoryBytes,
-            maxJobBytes: device.maxJobBytes,
-            state: device.state,
-            queueDepth: device.queueDepth,
-            etaMs: device.etaMs,
-            thermalC: device.thermalC,
-            power: device.power,
-            batteryPercent: device.batteryPercent,
-            cachedCode: device.cachedCode,
-            freshnessMs: device.freshnessMs,
-        };
+    private deviceDict(device: ComputeDevice): WireDict {
+        return [
+            ["id", variant("s", device.id)],
+            ["peerId", variant("s", device.peerId)],
+            ["kind", variant("s", device.kind)],
+            ["name", variant("s", device.name)],
+            ["backends", variant("as", device.backends)],
+            ["memoryBytes", variant("t", BigInt(device.memoryBytes))],
+            ["maxJobBytes", variant("t", BigInt(device.maxJobBytes))],
+            ["state", variant("s", device.state)],
+            ["queueDepth", variant("u", device.queueDepth)],
+            ["etaMs", variant("u", device.etaMs)],
+            ["thermalC", variant("d", device.thermalC)],
+            ["power", variant("s", device.power)],
+            ["batteryPercent", variant("u", device.batteryPercent)],
+            ["cachedCode", variant("as", device.cachedCode)],
+            ["freshnessMs", variant("u", device.freshnessMs)],
+        ];
     }
 
     private resourceDict(resource: Resource): WireDict {

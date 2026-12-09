@@ -42,7 +42,7 @@
     "dependencies": {
         "dkh-ui": "^0.14.6",
         "ini": "^5.0.0",
-        "myde-dbus": "^0.5.3",
+        "myde-dbus": "^0.5.4",
         "myde-drm": "workspace:*",
         "myde-input": "workspace:*",
         "myde-screencast": "workspace:*",

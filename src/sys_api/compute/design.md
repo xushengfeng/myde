@@ -76,15 +76,14 @@ GetInfo() -> a{sv}
   jobs: u
   limits: a{sv}                 # maxResourceBytes / maxJobBytes / maxJobMs / maxResourceTtlMs ...
 
-ListDevices() -> as
-  # 每个元素是一个设备 JSON 对象。myde-dbus 0.5.3 的 server 对 aa{sv}
-  # 返回值编码会让 dbus-daemon 断开连接，因此用 as + JSON 保持字段完整。
-  # id: "local:wasm" | "local:gpu0" | "peer:<peerId>/gpu0"
-  # peerId: 本机为空字符串；kind: "cpu"|"gpu"；name
-  # backends: ["wasm"|"webgpu"]；memoryBytes / maxJobBytes
-  # state: "available"|"busy"|"paused"|"offline"
-  # queueDepth / etaMs / thermalC / power / batteryPercent
-  # cachedCode: 已缓存代码 id；freshnessMs: 远程统计年龄
+ListDevices() -> aa{sv}
+  # 每个元素是一个设备字典
+  # id: s = "local:wasm" | "local:gpu0" | "peer:<peerId>/gpu0"
+  # peerId: s，本机为空字符串；kind: s = "cpu"|"gpu"；name: s
+  # backends: as = ["wasm"|"webgpu"]；memoryBytes / maxJobBytes: t
+  # state: s = "available"|"busy"|"paused"|"offline"
+  # queueDepth / etaMs / batteryPercent / freshnessMs: u；thermalC: d
+  # power: s；cachedCode: as
 
 Signal Changed(a{sv})
 ```
@@ -131,7 +130,7 @@ Submit(request: a{sv}) -> o
     workgroups: au              # webgpu，默认 [1,1,1]
 
 CancelJob(jobId: s) -> v
-GetJobs() -> as                 # 每个元素是任务 JSON
+GetJobs() -> aa{sv}             # 每个元素是任务字典，字段同 Job.GetState
 ResourceAlive(resource: o) -> b
 Renew() -> a{sv}                # { expiresInMs: u }
 Close() -> v
@@ -655,10 +654,10 @@ test/compute_app/               # Rust D-Bus 测试应用，输出本地/远程�
 
 外部依赖：
 
-- v1 不要求 `myde-dbus` 改动；`ay` 已经能携带二进制。
-- `myde-dbus 0.5.3` 的 server 返回 `aa{sv}` 时编码会让 dbus-daemon 断开连接，因此 `ListDevices` / `GetJobs` 改用 `as` + JSON；其他 `a{sv}` 返回正常。
-- 后续 fd 版本再补 `h` 类型、`UNIX_FDS`、`SCM_RIGHTS` 和 `Uint8Array` 解码快路径；接口字段已预留。
-- server handler 的 sender 上下文仍建议补上；v1 可以沿用 `appIndicator` 的 `currentSender` 做法，但必须在 handler 入口同步捕获，不能跨 `await` 再读。
+- 需要 `myde-dbus >= 0.5.4`；`ay` 携带二进制，`aa{sv}` 用于设备/任务列表。
+- `myde-dbus 0.5.4` 修复了嵌套数组（含 `aa{sv}`）的编码；`ListDevices` / `GetJobs` 直接返回 `aa{sv}`。
+- `myde-dbus 0.5.4` 已支持 `h` / SCM_RIGHTS；v1 仍走 `ay`，后续 fd/path 版本再启用。
+- server handler 仍只接收方法参数；v1 沿用 `appIndicator` 的 `currentSender` 做法，在 handler 入口同步捕获，不能跨 `await` 再读。
 - `createAppClient` 现在按 Connect 共享一个 AppClient，并用引用计数管理 dispose；桌面互联和算力不会各自创建一份导致消息重复处理。
 
 ## 13. 分阶段
@@ -675,4 +674,3 @@ test/compute_app/               # Rust D-Bus 测试应用，输出本地/远程�
 - 资源 TTL 由调用者设置、最大 7 天、不保证持久化，已确认。
 - 远程 provider 当前默认接受、`MYDE_COMPUTE_PROVIDE=never` 关闭；后续是否改为默认询问。
 - Wasm ABI 用固定 `wasmOffset`、只允许 `env.abort` 导入，是否够用。
-- `ListDevices` / `GetJobs` 先用 `as` + JSON；`myde-dbus` 修复后可改回 `aa{sv}`。

@@ -25,6 +25,23 @@ class FakeExecutor implements ComputeExecutor {
                 cachedCode: [],
                 freshnessMs: 0,
             },
+            {
+                id: "local:gpu0",
+                peerId: "",
+                kind: "gpu",
+                name: "WebGPU",
+                backends: ["webgpu"],
+                memoryBytes: 0,
+                maxJobBytes: DEFAULT_LIMITS.maxJobBytes,
+                state: "available",
+                queueDepth: 0,
+                etaMs: 0,
+                thermalC: -1,
+                power: "unknown",
+                batteryPercent: 255,
+                cachedCode: [],
+                freshnessMs: 0,
+            },
         ];
     }
 
@@ -177,6 +194,10 @@ describe("compute dbus service", () => {
         const [aliveAfter] = await session.call("ResourceAlive", "o", outputs[0]).as<"b">();
         expect(aliveAfter).toBe(false);
 
+        const [jobs] = await session.call("GetJobs").as<"aa{sv}">();
+        expect(jobs).toHaveLength(1);
+        expect(text(jobs[0], "state")).toBe("succeeded");
+
         await session.call("Close").await();
     });
 
@@ -218,9 +239,9 @@ describe("compute dbus service", () => {
     });
 
     it("lists devices", async () => {
-        const [devices] = await manager.call("ListDevices").as<"as">();
-        expect(devices).toHaveLength(1);
-        expect(JSON.parse(devices[0]).id).toBe("local:wasm");
+        const [devices] = await manager.call("ListDevices").as<"aa{sv}">();
+        expect(devices).toHaveLength(2);
+        expect(devices.map((device) => text(device, "id"))).toEqual(["local:wasm", "local:gpu0"]);
     });
 
     it("rejects an empty backend list", async () => {
