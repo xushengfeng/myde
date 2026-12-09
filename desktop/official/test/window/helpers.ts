@@ -21,6 +21,7 @@ export type ScreenState = {
 export type WindowState = {
     handle: string;
     screen: string;
+    clientId: string;
     appid: string;
     rect: Rect | undefined;
     maximized: boolean;

@@ -895,6 +895,16 @@ export class Cursor {
         this.apply(DEFAULT_STATE);
     }
 
+    /** 测试/调试快照：当前归属、生效内容和两层覆盖 */
+    snapshot() {
+        return {
+            client: this.clientId,
+            state: this.state,
+            localShape: this.localShape,
+            remote: this.remoteCursor,
+        };
+    }
+
     private contentOf(clientId: string | undefined): cursorState {
         if (clientId === undefined) return DEFAULT_STATE;
         return this.clientStates.get(clientId) ?? DEFAULT_STATE;

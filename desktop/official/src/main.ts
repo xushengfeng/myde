@@ -27,7 +27,7 @@ import type { powerDevice } from "../../../src/sys_api/power";
 import { createRemoteInputRouter } from "../../../src/sys_api/remote";
 import { normalizePointerSpeed } from "../../../src/utils/pointer_accel";
 import { TouchpadInput } from "../../../src/utils/touchpad";
-import type { DragStartInfo, GestureCommand, TextInputState, WindowInfo } from "../../../src/wayland";
+import type { CursorState, DragStartInfo, GestureCommand, TextInputState, WindowInfo } from "../../../src/wayland";
 import { createAnimationGear, setAnimationSpeed } from "./animation_time";
 import { type ClipboardItem, type ClipboardStation, initClipboard } from "./clipboard";
 import { clipboardPreview, clipboardTime, createClipboardStationTool } from "./clipboard_tool";
@@ -2211,6 +2211,12 @@ class ViewData {
             this.scheduleReorder();
             return;
         }
+        // 重排只在静止时发生：按住指针/触摸或缩放拖拽期间先压着，
+        // 否则屏下标突变会让手底下的窗口/热区/光标归属跟着跳
+        if (pointerRoutes.size > 0 || touchRoutes.size > 0 || resizingWindowId !== undefined) {
+            this.scheduleReorder();
+            return;
+        }
         const current = this.currentScreen();
         const anchor = this.currentId;
         if (current) current.used = ++this.usedSeq;
@@ -2766,6 +2772,7 @@ class ViewData {
                 return {
                     handle,
                     screen: screen.id,
+                    clientId: info?.clientId ?? "",
                     appid: frame?.appid ?? info?.appid ?? "",
                     rect: rect ? { ...rect } : undefined,
                     maximized: info?.states.maximized ?? false,
@@ -3331,7 +3338,7 @@ function mouseMove(x: number, y: number, p?: PointerEvent) {
     cursor.move(x, y);
     dragIcon.move(x, y);
     // 保留指针身份，按下时的归属才能按 pointerId 对上（触屏多指各自独立）
-    const target = sendPointerEvent(
+    sendPointerEvent(
         "move",
         new PointerEvent("pointermove", {
             clientX: x,
@@ -3341,9 +3348,9 @@ function mouseMove(x: number, y: number, p?: PointerEvent) {
             isPrimary: p?.isPrimary ?? true,
         }),
     );
-    // 指针移开surface或软件后恢复默认光标，重新进入时恢复对应客户端记忆的光标
-    cursor.setSurfaceFocus(target?.clientId);
-    syncRemoteCursor();
+    // 指针移开surface或软件后恢复默认光标，重新进入时恢复对应客户端记忆的光标；
+    // 归属判断与按下/抬起、布局同步共用同一口径
+    refreshPointerCursor();
 }
 
 /** 统一的窗口圆形控制按钮：白色圆底 + 图标，压在任意窗口内容上都能看清 */
@@ -3609,6 +3616,8 @@ function resizeCursorForTarget(target: EventTarget | null): string | undefined {
     if (!handle || viewData.overview) return undefined;
     const windowId = handle.closest<HTMLElement>("[data-window-id]")?.dataset.windowId;
     if (windowId !== undefined) {
+        // 被远端占用的窗口：尺寸归远端显示器管，本地不出缩放光标
+        if (sourceMasks.has(windowId)) return undefined;
         const adapter = windowResizeAdapters.get(windowId);
         if (adapter && !adapter.canResize()) return undefined;
     }
@@ -3629,9 +3638,8 @@ function syncResizeCursorAt(x = mousePos.x, y = mousePos.y) {
  */
 function syncCursorUnderPointer() {
     if (!cursorReady || viewData.gestureActive || resizingWindowId !== undefined) return;
-    cursor.setSurfaceFocus(pointerHits({ x: mousePos.x, y: mousePos.y })[0]?.clientId);
+    refreshPointerCursor();
     syncResizeCursorAt();
-    syncRemoteCursor();
 }
 
 /**
@@ -3749,6 +3757,8 @@ function beginWindowResize(
     contentEl: HTMLElement = el,
 ) {
     if (e.button !== 0 || e.isPrimary === false || viewData.overview || resizingWindowId !== undefined) return;
+    // 被远端占用的窗口不接受本地缩放：尺寸由远端显示器驱动，本地拖拽会和它打架
+    if (sourceMasks.has(windowId)) return;
     const adapter = windowResizeAdapters.get(windowId);
     if (adapter && !adapter.canResize()) return;
     const info = wayland ? server.server.windows.get(windowId) : undefined;
@@ -4001,6 +4011,7 @@ function beginWindowResize(
         resizingWindowId = undefined;
         // 抬手时指针可能还停在热区上：按当前热区恢复缩放光标，否则回到客户端光标
         syncResizeCursorAt(ev?.clientX ?? mousePos.x, ev?.clientY ?? mousePos.y);
+        refreshPointerCursor();
     }
 
     window.addEventListener("pointermove", onPointerMove);
@@ -8635,6 +8646,29 @@ function pointerHits(p: { x: number; y: number; target?: EventTarget | null }): 
     return hits;
 }
 
+/**
+ * 指针当前归属的客户端 id：光标记忆的唯一判断口径，与输入路由一致。
+ * 按住期间沿用按下时的归属（隐式 grab），布局变化（切屏/重排/mask）不中途换判；
+ * 没有按压才按坐标重判。被远端占用（mask）的窗口不算归属：内容已经不在本机。
+ */
+function pointerCursorClientId(): string | undefined {
+    if (activeDrag !== undefined) return undefined;
+    for (const route of pointerRoutes.values()) {
+        if (route.kind !== "client") return undefined;
+        return sourceMasks.has(route.hit.handle) ? undefined : route.hit.clientId;
+    }
+    for (const hit of touchRoutes.values()) {
+        return sourceMasks.has(hit.handle) ? undefined : hit.clientId;
+    }
+    return pointerHits({ x: mousePos.x, y: mousePos.y })[0]?.clientId;
+}
+
+/** 指针归属变化（移动/按下/抬起/布局变化）后按统一口径刷新光标内容 */
+function refreshPointerCursor() {
+    cursor.setSurfaceFocus(pointerCursorClientId());
+    syncRemoteCursor();
+}
+
 /** 触摸板手势落到指针所在客户端窗口 */
 function notifyGesture(handle: WinHandle, ev: GestureCommand): void {
     server.server.notify("input.gesture", handle, ev);
@@ -8973,6 +9007,8 @@ function sendScrollEvent(p: ScrollInput) {
     const handled = new Set<string>();
     for (const info of windowsTopFirst()) {
         if (!viewData.isCurrentWin(info.handle)) continue;
+        // 被远端显示器占用的源窗口由遮罩接管，本地滚动也不要穿透到客户端
+        if (sourceMasks.has(info.handle)) continue;
         if (hasModalChild(info.handle)) continue;
         if (handled.has(info.clientId)) continue;
         const rootEl = render.getXdgSurfaceEle(info.renderId);
@@ -10073,12 +10109,14 @@ lockScreenAnimate.setUpdateCallback((v) => {
 });
 
 state.on("normal", () => {
-    lockScreenAnimate.moveTo("normal(out)");
+    // 锁屏滑走后指针下的归属要重判（滑出中还盖着指针，落定才算数）
+    lockScreenAnimate.moveTo("normal(out)", undefined, () => scheduleCursorSync());
     vkb?.setSuspended(false);
     // 解锁后把键盘焦点还给当前屏；仍在总览/搜索里时不抢
     viewData?.restoreWaylandFocus();
     // 输入法上下文跟键盘焦点走，放在还焦点之后（resume 依赖焦点目标）
     void ime?.resume();
+    scheduleCursorSync();
 });
 state.on("lock", () => {
     stateLock.setState("lock");
@@ -10086,6 +10124,7 @@ state.on("lock", () => {
     vkb?.setSuspended(true);
     // 锁屏接管键盘：客户端全部失焦，core 在 leave 前补 release
     viewData?.beginOverlayKeyboard();
+    scheduleCursorSync();
 });
 state.setState("normal");
 
@@ -10133,7 +10172,10 @@ lock2xipinTimer.on(() => {
 stateLock.on("lock", ({ nextTrigger, leave }) => {
     fingerprintLockHook?.("lock");
     const wakingFromXipin = lockScreenAnimate.currentStateName === "xipin";
-    lockScreenAnimate.moveTo("lockview", wakingFromXipin ? WAKE_ANIMATION_DURATION : undefined);
+    // 盖住后补一次光标重判：滑入过程中指针下可能还是客户端窗口
+    lockScreenAnimate.moveTo("lockview", wakingFromXipin ? WAKE_ANIMATION_DURATION : undefined, () =>
+        scheduleCursorSync(),
+    );
     void setScreenOff(false);
     blurDesktopDomFocus();
     clearLockPassword?.();
@@ -12911,6 +12953,8 @@ function applyRemoteMaskMode(entry: SourceMaskEntry, next: FrameMode): void {
     applyClientFrameChrome(frame);
     entry.mode = next;
     syncFullscreenChrome();
+    // mask 外框同步写完：指针下可能是别的内容了，按新布局重判光标
+    scheduleCursorSync();
 }
 
 function toggleMaskMode(windowId: string): void {
@@ -13082,6 +13126,8 @@ function hideSourceMask(windowId: string): void {
     syncFullscreenChrome(false);
     // 取回的窗口回到本地：当作窗口回来，直接聚焦
     viewData.focusWin(windowId);
+    // 内容换回来后指针下的归属/缩放光标都要按新布局重判
+    scheduleCursorSync();
 }
 
 windowShare.onMask((state) => {
@@ -16701,6 +16747,8 @@ window.addEventListener(
     (e) => {
         if (e.isTrusted) return;
         sendPointerEvent("down", e);
+        // 按下建立 grab 归属，光标立刻跟上，不等下一次移动
+        refreshPointerCursor();
     },
     true,
 );
@@ -16709,6 +16757,8 @@ window.addEventListener(
     (e) => {
         if (e.isTrusted) return;
         sendPointerEvent("up", e);
+        // 抬起结束 grab：指针可能已经停在别处，按坐标重判
+        refreshPointerCursor();
     },
     true,
 );
@@ -16952,10 +17002,13 @@ function setWindowRadius(value: number) {
 uiScaleReady = true;
 applyUiScale(screenManager.getScale());
 
-// 光标形态改由 server 事件下发（renderToolsOn.onCursorUpdata 保留给渲染侧，语义相同）
-server.server.on("cursor.changed", (clientId, state) => {
+/** 客户端光标变化：按客户端记忆，指针归属在它上面时才显示 */
+function applyClientCursorChanged(clientId: string, state: CursorState) {
     // 客户端断开后 close 流程还会补发一次 hidden，忽略已经不在册的客户端
     if (!server.server.clients.get(clientId)) return;
+    // 窗口被远端占用（mask）期间内容已经在别的设备上，那里的光标变化只出现在远端
+    // （窗口共享照常转发给接收方）；本地不再响应这个客户端的光标事件
+    if (server.server.windows.list().some((info) => info.clientId === clientId && sourceMasks.has(info.handle))) return;
     if (state.kind === "hidden") cursor.hide(clientId);
     else if (state.kind === "shape") cursor.setShape(clientId, state.shape);
     else if (state.canvas) {
@@ -16966,7 +17019,10 @@ server.server.on("cursor.changed", (clientId, state) => {
             height: state.size.height * scale,
         });
     }
-});
+}
+
+// 光标形态改由 server 事件下发（renderToolsOn.onCursorUpdata 保留给渲染侧，语义相同）
+server.server.on("cursor.changed", applyClientCursorChanged);
 
 // ── 输入聚合层：evdev（input api）设备接入 ────────────────────────────────────────────────────────
 // 触摸 pointerId 全局递增，多个触屏同时接入也不会撞号；鼠标缺省 pointerId 是 1，触摸从 2 开始避让
@@ -17830,6 +17886,16 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
         showRemoteMask: (handle: WinHandle, deviceName = "设备 A", title = "远端窗口") =>
             showSourceMask({ windowId: handle, deviceName, title, active: true }),
         hideRemoteMask: (handle: WinHandle) => hideSourceMask(handle),
+        /** 光标归属/内容快照：断言 hover 归属、客户端光标记忆和覆盖层 */
+        cursorState: () => cursor.snapshot(),
+        /** 模拟窗口所属客户端设置光标（set_cursor / wp_cursor_shape）；不传按 hidden */
+        setWindowCursor: (handle: WinHandle, next?: CursorState) => {
+            const clientId = server.server.windows.get(handle)?.clientId;
+            if (!clientId) return;
+            applyClientCursorChanged(clientId, next ?? { kind: "hidden" });
+        },
+        /** 指定坐标上的一次滚轮：断言滚动转发（mask 期间应被丢弃） */
+        testScroll: (x: number, y: number, deltaY = -120) => sendScrollEvent({ x, y, deltaX: 0, deltaY }),
         addRemoteTestWindow: (window: {
             id: string;
             title: string;
