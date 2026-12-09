@@ -78,7 +78,8 @@ const off = app.msg.onText((message) => {
 
 `window` 协议承载顶层窗口列表、输入和"移动到新显示器"，元数据不进入 registry：
 
-- 源端广播 `window:list`：`{ windows: [{ id, title, appid, decorated, width, height }] }`
+- 源端广播 `window:list`：`{ windows: [{ id, title, appid, decorated, width, height, states, minSize, maxSize }] }`。
+  `states` 是源窗口当前的最大化/全屏状态，接收方按同样状态打开镜像；`minSize`/`maxSize` 是源客户端自己的内容尺寸限制（逻辑 px，0 表示不限制），和接收方可用区限制一起由接收方窗口管理计算
 - 接收端发 `window:input`：`{ window, event }`，event 是 `pointer` / `scroll` / `key` / `text` / `focus` / `close`；
   `text` 是输入法上屏/预编辑 `{ text, preedit }`，源端落成 `input.text`；`focus` 让源客户端跟着镜像窗口获得焦点
 - 接收端向源端请求 `window:textInput`：`{ window }`，返回 `{ window, state }`。

@@ -36,6 +36,42 @@ export interface SharedWindowInfo {
     /** 内容区逻辑尺寸 */
     width: number;
     height: number;
+    /** 源窗口当前的最大化/全屏状态；接收方按同样的状态打开镜像 */
+    states: { maximized: boolean; fullscreen: boolean };
+    /** 源客户端自己的最小/最大内容尺寸（逻辑 px，0 表示不限制）；接收方交给窗口管理统一夹取 */
+    minSize: { width: number; height: number };
+    maxSize: { width: number; height: number };
+}
+
+/** 源端窗口列表的直接输入；新增状态和 size hints 可以缺省，由 normalizeSharedWindowInfo 补默认值 */
+export type SharedWindowInfoInput = Omit<SharedWindowInfo, "states" | "minSize" | "maxSize"> & {
+    states?: Partial<SharedWindowInfo["states"]>;
+    minSize?: Partial<SharedWindowInfo["minSize"]>;
+    maxSize?: Partial<SharedWindowInfo["maxSize"]>;
+};
+
+/** 本地列表、远端列表和测试注入共用同一套字段默认值 */
+function normalizeSharedWindowInfo(window: SharedWindowInfoInput): SharedWindowInfo {
+    return {
+        id: window.id,
+        title: window.title || "未命名窗口",
+        appid: window.appid ?? "",
+        decorated: window.decorated === true,
+        width: Math.max(1, Number(window.width) || 1),
+        height: Math.max(1, Number(window.height) || 1),
+        states: {
+            maximized: window.states?.maximized === true,
+            fullscreen: window.states?.fullscreen === true,
+        },
+        minSize: {
+            width: Math.max(0, Number(window.minSize?.width) || 0),
+            height: Math.max(0, Number(window.minSize?.height) || 0),
+        },
+        maxSize: {
+            width: Math.max(0, Number(window.maxSize?.width) || 0),
+            height: Math.max(0, Number(window.maxSize?.height) || 0),
+        },
+    };
 }
 
 export type SharedWindowInput =
@@ -600,9 +636,10 @@ export class WindowShareHub {
     }
 
     /** 测试用：注入一条远端窗口，不建立真实的 video 订阅 */
-    addTestRemoteWindow(deviceId: string, window: SharedWindowInfo): void {
-        const key = `${deviceId}/${window.id}`;
-        this.windows.set(key, { key, deviceId, deviceName: this.deviceName(deviceId), window });
+    addTestRemoteWindow(deviceId: string, window: SharedWindowInfoInput): void {
+        const normalized = normalizeSharedWindowInfo(window);
+        const key = `${deviceId}/${normalized.id}`;
+        this.windows.set(key, { key, deviceId, deviceName: this.deviceName(deviceId), window: normalized });
         this.byDevice.set(deviceId, new Set([key]));
         this.emitChange();
     }
@@ -613,6 +650,7 @@ export class WindowShareHub {
         const existing = this.windows.get(key);
         if (!existing) return;
         Object.assign(existing.window, window);
+        existing.window = normalizeSharedWindowInfo(existing.window);
         this.emitChange();
     }
 
@@ -807,14 +845,19 @@ export class WindowShareHub {
         return this.op.server.windows
             .list()
             .filter((window) => window.parent === null)
-            .map((window) => ({
-                id: window.handle,
-                title: window.title || "未命名窗口",
-                appid: window.appid,
-                decorated: window.decorated,
-                width: Math.max(1, window.rect.w),
-                height: Math.max(1, window.rect.h),
-            }));
+            .map((window) =>
+                normalizeSharedWindowInfo({
+                    id: window.handle,
+                    title: window.title,
+                    appid: window.appid,
+                    decorated: window.decorated,
+                    width: window.rect.w,
+                    height: window.rect.h,
+                    states: window.states,
+                    minSize: window.minSize,
+                    maxSize: window.maxSize,
+                }),
+            );
     }
 
     private schedulePush(): void {
@@ -1916,14 +1959,7 @@ export class WindowShareHub {
         const next = new Map<string, SharedWindowInfo>();
         for (const window of windows) {
             if (typeof window.id !== "string" || !window.id) continue;
-            next.set(window.id, {
-                id: window.id,
-                title: window.title || "未命名窗口",
-                appid: window.appid ?? "",
-                decorated: window.decorated === true,
-                width: Math.max(1, Number(window.width) || 1),
-                height: Math.max(1, Number(window.height) || 1),
-            });
+            next.set(window.id, normalizeSharedWindowInfo(window));
         }
 
         const previous = this.byDevice.get(deviceId) ?? new Set<string>();

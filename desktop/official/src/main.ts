@@ -102,6 +102,13 @@ import {
 import { TouchpadMode } from "./virtual_keyboard/touchpad_mode";
 import { createWallpaperStore, type WallpaperSlot } from "./wallpaper";
 import {
+    createWindowLayoutSpec,
+    WindowLayoutManager,
+    type WindowLayoutSpec,
+    type WindowSize,
+    type WindowState,
+} from "./window_management";
+import {
     createWindowShareHub,
     fitSize,
     type RemoteDisplay,
@@ -1423,11 +1430,11 @@ class ViewData {
         const oldLeft = el?.offsetLeft ?? 0;
         const oldTop = el?.offsetTop ?? 0;
         // 全局拖放时用指针位置当落点，否则沿用窗口原来的屏内位置
-        const available = availableStageSize();
-        const minX = available.x;
-        const minY = available.y;
-        const maxX = Math.max(minX, available.x + available.width - width);
-        const maxY = Math.max(minY, available.y + available.height - height);
+        const area = windowManager.workArea();
+        const minX = area.left;
+        const minY = area.top;
+        const maxX = Math.max(minX, area.left + area.width - width);
+        const maxY = Math.max(minY, area.top + area.height - height);
         const spot = this.findFreeSpot(target, winid, {
             x: Math.min(Math.max(minX, at?.x ?? oldLeft), maxX),
             y: Math.min(Math.max(minY, at?.y ?? oldTop), maxY),
@@ -1493,21 +1500,21 @@ class ViewData {
     }
 
     private findFreeSpot(screen: ViewScreen, winid: MWinId, rect: ScreenRect): ScreenRect | undefined {
-        const available = availableStageSize();
-        const minX = available.x;
-        const minY = available.y;
-        const maxX = available.x + available.width;
-        const maxY = available.y + available.height;
+        const area = windowManager.workArea();
+        const minX = area.left;
+        const minY = area.top;
+        const maxX = area.left + area.width;
+        const maxY = area.top + area.height;
         const fits = (x: number, y: number) =>
             x >= minX &&
             y >= minY &&
             // 窗口本身比可用区还大时允许溢出，只保证左上角在可用区内
-            (rect.w > available.width || x + rect.w <= maxX) &&
-            (rect.h > available.height || y + rect.h <= maxY) &&
+            (rect.w > area.width || x + rect.w <= maxX) &&
+            (rect.h > area.height || y + rect.h <= maxY) &&
             !rectOverlapsTooMuch(screen, winid, { x, y, w: rect.w, h: rect.h });
         if (fits(rect.x, rect.y)) return rect;
-        const cx = Math.round(minX + (available.width - rect.w) / 2);
-        const cy = Math.round(minY + (available.height - rect.h) / 2);
+        const cx = Math.round(minX + (area.width - rect.w) / 2);
+        const cy = Math.round(minY + (area.height - rect.h) / 2);
         if (fits(cx, cy)) return { x: cx, y: cy, w: rect.w, h: rect.h };
         const step = 48;
         for (let y = minY; y <= maxY - rect.h; y += step) {
@@ -2722,9 +2729,10 @@ class ViewData {
 
     /** 只读状态快照：testMode 的 `__mydeTest.state()` 用，测试直接断言窗口管理结果 */
     snapshot() {
+        const area = windowManager.workArea();
         return {
             stage: { width: this.stageWidth, height: this.stageHeight },
-            available: availableStageSize(),
+            available: { x: area.left, y: area.top, width: area.width, height: area.height },
             screens: this.screens.map((screen) => ({
                 id: screen.id,
                 windows: [...screen.winIds],
@@ -3470,9 +3478,6 @@ const RESIZE_EDGE_SIZE = 6;
 const RESIZE_CORNER_SIZE = 14;
 /** 热区跨在窗口边界上时露在窗口外的比例，0.5 为居中 */
 const RESIZE_OUTSIDE_RATIO = 0.5;
-/** 最小窗口尺寸（逻辑 px，Wayland 窗口再按输出缩放换算成 CSS px） */
-const RESIZE_MIN_WIDTH = 200;
-const RESIZE_MIN_HEIGHT = 150;
 
 /** 热区是桌面 UI；窗口本身不缩放，只让热区尺寸跟随界面缩放 */
 function uiSized(px: number) {
@@ -3626,10 +3631,7 @@ function resizeCursorForTarget(target: EventTarget | null): string | undefined {
     if (!handle || viewData.overview) return undefined;
     const windowId = handle.closest<HTMLElement>("[data-window-id]")?.dataset.windowId;
     if (windowId !== undefined) {
-        // 被远端占用的窗口：本地是 mask（按本地新窗口走），手动缩放只动 mask 自己，
-        // 按 mask 的模式判；源窗口在远端的最大化/全屏不算数
-        const mask = sourceMasks.get(windowId);
-        if (mask) return mask.mode === "normal" ? handle.dataset.resizeCursor : undefined;
+        // 有自己的缩放适配器（mask/远端镜像）时按适配器判断；源窗口在远端的最大化/全屏不算数
         const adapter = windowResizeAdapters.get(windowId);
         if (adapter && !adapter.canResize()) return undefined;
     }
@@ -3707,10 +3709,37 @@ type WindowResizeAdapter = {
     requestSize(target: WindowBox): void;
     /** 抬手时把最后一次请求发出去 */
     flushSize?(): void;
+    /**
+     * 窗口自己的尺寸信息（远端窗口从源窗口同步）。
+     * 可用区等桌面限制由窗口管理统一加，这里只提供窗口内容自己的 min/max。
+     */
+    sizeHints?(): {
+        content: WindowSize;
+        scale: number;
+        decorated: boolean;
+        minSize?: WindowSize;
+        maxSize?: WindowSize;
+    };
 };
 
 /** 按窗口 id 注册的缩放适配器；没有的窗口沿用原来的 wayland/内部窗口分支 */
 const windowResizeAdapters = new Map<string, WindowResizeAdapter>();
+
+/**
+ * 不是 Wayland 客户端、但需要响应通用窗口状态命令（最大化/全屏/恢复）的窗口。
+ * 远端镜像在这里把命令转成自己的模式切换；桌面快捷键和全屏判断不再为它单独分支。
+ */
+type WindowStateAdapter = {
+    state(): WindowState;
+    maximize(): void;
+    toggleMaximize(): void;
+    toggleFullscreen(): void;
+    restore(): void;
+    /** 可用区/输出变化后重排（全屏/最大化窗口） */
+    relayout?(): void;
+};
+
+const windowStateAdapters = new Map<string, WindowStateAdapter>();
 
 /**
  * 给窗口元素加一圈缩放热区。
@@ -3811,13 +3840,21 @@ function beginWindowResize(
     const startX = e.clientX;
     const startY = e.clientY;
     // 逻辑尺寸按整数下发；DOM 尺寸是逻辑尺寸 × scale，避免缩放后窗口尺寸抖动。
-    // 客户端 set_min_size / set_max_size 优先于桌面兜底的最小尺寸。
-    const minLogicalWidth = Math.max(Math.ceil(RESIZE_MIN_WIDTH / scale), info?.minSize?.width ?? 0);
-    const minLogicalHeight = Math.max(Math.ceil(RESIZE_MIN_HEIGHT / scale), info?.minSize?.height ?? 0);
-    const minWidth = minLogicalWidth * scale;
-    const minHeight = minLogicalHeight * scale;
-    const maxWidth = info?.maxSize?.width ? info.maxSize.width * scale : Infinity;
-    const maxHeight = info?.maxSize?.height ? info.maxSize.height * scale : Infinity;
+    // 客户端 set_min_size / set_max_size（远端则来自源窗口）和桌面兜底、可用区一起由窗口管理夹取。
+    const hints = adapter?.sizeHints?.();
+    const layoutScale = hints?.scale ?? (info ? scale : uiScale > 0 ? uiScale : 1);
+    const layoutSpec = createWindowLayoutSpec({
+        content: hints?.content ?? { width: 1, height: 1 },
+        scale: layoutScale,
+        decorated: hints?.decorated ?? (info ? info.decorated : true),
+        minSize: hints?.minSize ?? info?.minSize,
+        maxSize: hints?.maxSize ?? info?.maxSize,
+    });
+    const limits = windowManager.limits(layoutSpec);
+    const minWidth = limits.min.width * layoutScale;
+    const minHeight = limits.min.height * layoutScale;
+    const maxWidth = limits.max.width * layoutScale;
+    const maxHeight = limits.max.height * layoutScale;
 
     resizingWindowId = windowId;
 
@@ -3873,22 +3910,12 @@ function beginWindowResize(
             height = minHeight;
         }
 
-        // 不越出窗口可用区（顶部工具栏等）
-        const available = availableStageSize();
-        const minX = available.x;
-        const minY = available.y;
-        const maxX = available.x + available.width;
-        const maxY = available.y + available.height;
-        if (left < minX) {
-            width += left - minX;
-            left = minX;
-        }
-        if (top < minY) {
-            height += top - minY;
-            top = minY;
-        }
-        width = Math.max(minWidth, Math.min(width, maxX - left));
-        height = Math.max(minHeight, Math.min(height, maxY - top));
+        // 不越出窗口可用区（顶部工具栏等）；边界同样由窗口管理夹取
+        const clamped = windowManager.clampContentBox({ left, top, width, height }, layoutSpec);
+        left = clamped.left;
+        top = clamped.top;
+        width = clamped.width;
+        height = clamped.height;
 
         // 缩放时先改层序，让覆盖冲突最少；没有零冲突层序才停在最后一个合法尺寸
         const overlapFrame = wayland ? clientWindowFrames.get(windowId) : undefined;
@@ -4456,11 +4483,11 @@ function findDodgeSpot(
     positions: Map<MWinId, ScreenRect>,
     selfId: MWinId,
 ): ScreenRect | undefined {
-    const available = availableStageSize();
-    const minX = available.x;
-    const minY = available.y;
-    const maxX = available.x + available.width;
-    const maxY = available.y + available.height;
+    const area = windowManager.workArea();
+    const minX = area.left;
+    const minY = area.top;
+    const maxX = area.left + area.width;
+    const maxY = area.top + area.height;
     const clampX = (x: number) => Math.min(Math.max(minX, Math.round(x)), Math.max(minX, maxX - self.w));
     const clampY = (y: number) => Math.min(Math.max(minY, Math.round(y)), Math.max(minY, maxY - self.h));
     const candidates: ScreenRect[] = [
@@ -4525,8 +4552,8 @@ function applyDodges(moves: DodgeMove[]) {
 function maximizeCoveredByOthers(winid: MWinId): boolean {
     const screen = viewData.screenOf(winid);
     if (!screen) return false;
-    const available = availableStageSize();
-    const maxRect: ScreenRect = { x: available.x, y: available.y, w: available.width, h: available.height };
+    const area = windowManager.workArea();
+    const maxRect: ScreenRect = { x: area.left, y: area.top, w: area.width, h: area.height };
     const covered: ScreenRect[] = [];
     for (const other of screen.winIds) {
         if (other === winid) continue;
@@ -4663,7 +4690,7 @@ function applyWindowModal(winid: MWinId, modal: boolean): void {
  */
 function decoratedTitlebarPx(frame: ClientWindowFrame) {
     const decorated = frame.content.decorated ?? frame.decorated;
-    return decorated ? Math.round(CLIENT_TITLEBAR_HEIGHT * uiScale) : 0;
+    return decorated ? windowManager.titlebarHeight() : 0;
 }
 
 /** 标题栏占用的视觉高度；全屏和未协商服务端装饰时为 0 */
@@ -4945,20 +4972,14 @@ function restoreFramePosition(frame: ClientWindowFrame) {
         setClientFramePosition(frame, position.left, position.top);
         return;
     }
-    const available = availableStageSize();
     // 记忆位置是显式位置：像用户手动摆过一样固定住，后续尺寸变化也不再自动居中
     windowCenterManager.pauseCentering(frame.handle);
     // 正在跑的整框动画按这个位置走；结束后也不把居中交还回去
     frame.box.centered = false;
     frame.box.pausedCentering = false;
     // 恢复后的窗口可能比原来大，位置贴边时收回可用区
-    const maxLeft = Math.max(available.x, available.x + available.width - width);
-    const maxTop = Math.max(available.y, available.y + available.height - height);
-    setClientFramePosition(
-        frame,
-        Math.min(Math.max(available.x, saved.left), maxLeft),
-        Math.min(Math.max(available.y, saved.top), maxTop),
-    );
+    const position = windowManager.clampPosition({ left: saved.left, top: saved.top, width, height });
+    setClientFramePosition(frame, position.left, position.top);
 }
 
 /**
@@ -5527,13 +5548,13 @@ function beginClientFrameMove(
         ) {
             dragged = true;
         }
-        const available = availableStageSize();
+        const area = windowManager.workArea();
         const width = frame.el.el.offsetWidth;
         const height = frame.el.el.offsetHeight;
-        const maxX = Math.max(available.x, available.x + available.width - width);
-        const maxY = Math.max(available.y, available.y + available.height - height);
-        const left = Math.min(Math.max(available.x, Math.round(ev.clientX - startX + origLeft)), maxX);
-        const top = Math.min(Math.max(available.y, Math.round(ev.clientY - startY + origTop)), maxY);
+        const maxX = Math.max(area.left, area.left + area.width - width);
+        const maxY = Math.max(area.top, area.top + area.height - height);
+        const left = Math.min(Math.max(area.left, Math.round(ev.clientX - startX + origLeft)), maxX);
+        const top = Math.min(Math.max(area.top, Math.round(ev.clientY - startY + origTop)), maxY);
         if (!windowParents.has(handle)) {
             const screen = viewData.screenOf(handle);
             if (screen) {
@@ -6251,6 +6272,8 @@ type InternalWindowOptions = {
 
 /** 内部窗口由桌面绘制的标题栏高度（逻辑 px；视觉高度再乘 desktop-ui-scale） */
 const INTERNAL_WINDOW_HEADER_HEIGHT = 48;
+/** 内部窗口离可用区边缘的最小留白（视觉 px） */
+const INTERNAL_WINDOW_MARGIN = 12;
 
 function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | undefined {
     if (viewData.overview) viewData.setOverview(false);
@@ -6275,8 +6298,8 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
             position: "absolute",
             width: `calc(${op.width}px * var(--desktop-ui-scale, 1))`,
             height: `calc(${op.height}px * var(--desktop-ui-scale, 1))`,
-            maxWidth: "calc(100vw - 24px)",
-            maxHeight: "calc(100vh - 24px)",
+            maxWidth: `calc(var(--window-work-area-width, 100vw) - ${INTERNAL_WINDOW_MARGIN * 2}px)`,
+            maxHeight: `calc(var(--window-work-area-height, 100vh) - ${INTERNAL_WINDOW_MARGIN * 2}px)`,
             borderRadius: "calc(var(--window-radius, 18px) * var(--desktop-ui-scale, 1))",
             background: "rgba(245, 245, 245, 0.97)",
             backdropFilter: "blur(18px)",
@@ -7312,12 +7335,12 @@ function launchTargetLocalRect(state: PendingLaunch): LaunchRect {
         const position = windowCenterManager.centeredPosition(width, height);
         return { left: position.left, top: position.top, width, height };
     }
-    const available = availableStageSize();
+    const area = windowManager.workArea();
     const width = Math.max(1, state.windowWidth ?? state.targetWidth);
     const height = Math.max(1, state.windowHeight ?? state.targetHeight);
     return {
-        left: Math.round(available.x + (available.width - width) / 2),
-        top: Math.round(available.y + (available.height - height) / 2),
+        left: Math.round(area.left + (area.width - width) / 2),
+        top: Math.round(area.top + (area.height - height) / 2),
         width,
         height,
     };
@@ -8644,6 +8667,8 @@ let touchpadSpeed = normalizePointerSpeed(desktopSetting.nget("touchpadSpeed"));
 let naturalScroll = desktopSetting.nget("naturalScroll") ?? true;
 /** 桌面自绘 UI 的缩放，跟随屏幕/客户端缩放；窗口模式和 winit 下由宿主 DPR 负责 */
 let uiScale = 1;
+/** 虚拟屏内窗口共用的布局和尺寸限制；普通/最大化/全屏以及远端镜像都从这里取盒子 */
+const windowManager = new WindowLayoutManager();
 /** 桌面 UI 元素是否已创建；屏幕缩放可能在初始化期间先到 */
 let uiScaleReady = false;
 document.documentElement.style.setProperty("--desktop-ui-scale", "1");
@@ -8856,21 +8881,58 @@ server.server.on("dnd.finished", (token) => {
 // 提前启动 xwayland-satellite；每次启动应用前再 await 一次，崩溃后也能重新拉起。
 void server.startXwayland();
 
-/** 窗口可用区（CSS px）：整块舞台内缩工具栏；最大化与普通窗口居中都用它 */
-function availableStageSize() {
-    return {
-        x: wino.l,
-        y: wino.t,
-        width: Math.max(1, windowEl.el.offsetWidth - wino.l - wino.r),
-        height: Math.max(1, windowEl.el.offsetHeight - wino.t - wino.b),
-    };
+/** 可用区/输出/界面缩放变化后同步给窗口管理；所有窗口布局都读同一份 */
+function syncWindowManagerMetrics() {
+    // 舞台铺满视口，窗口可用区再按工具栏缩进
+    const stageWidth = windowEl.el.offsetWidth;
+    const stageHeight = windowEl.el.offsetHeight;
+    const workWidth = Math.max(1, stageWidth - wino.l - wino.r);
+    const workHeight = Math.max(1, stageHeight - wino.t - wino.b);
+    windowManager.setMetrics({
+        workArea: { left: wino.l, top: wino.t, width: workWidth, height: workHeight },
+        output: { width: stageWidth, height: stageHeight },
+        titlebar: Math.round(CLIENT_TITLEBAR_HEIGHT * uiScale),
+    });
+    // 内部窗口的 CSS 上限也由窗口管理提供，随可用区/工具栏变化
+    const root = document.documentElement.style;
+    root.setProperty("--window-work-area-width", `${workWidth}px`);
+    root.setProperty("--window-work-area-height", `${workHeight}px`);
+}
+
+function windowLayoutSpec(info: WindowInfo, content: WindowSize, frame?: ClientWindowFrame): WindowLayoutSpec {
+    return createWindowLayoutSpec({
+        content,
+        scale: info.scale > 0 ? info.scale : 1,
+        decorated: frame ? decoratedTitlebarPx(frame) > 0 : info.decorated,
+        minSize: info.minSize,
+        maxSize: info.maxSize,
+    });
+}
+
+/** 最大化：内容和位置由窗口管理给出，返回下发给客户端的逻辑内容尺寸 */
+function applyMaximizedFrame(frame: ClientWindowFrame, info: WindowInfo): WindowSize {
+    const spec = windowLayoutSpec(info, currentFrameLogicalSize(frame, info), frame);
+    const content = windowManager.contentVisual("maximized", spec);
+    setClientFrameLayout(frame, content.width, content.height);
+    const box = windowManager.box("maximized", spec);
+    setClientFramePosition(frame, box.left, box.top);
+    return windowManager.content("maximized", spec);
+}
+
+/** 全屏：铺满整块输出，工具栏等 chrome 由全屏流程自行处理 */
+function applyFullscreenFrame(frame: ClientWindowFrame, info: WindowInfo): WindowSize {
+    const spec = windowLayoutSpec(info, currentFrameLogicalSize(frame, info), frame);
+    const content = windowManager.contentVisual("fullscreen", spec);
+    setClientFrameLayout(frame, content.width, content.height, { fullscreen: true });
+    const box = windowManager.box("fullscreen", spec);
+    setClientFramePosition(frame, box.left, box.top);
+    return windowManager.content("fullscreen", spec);
 }
 
 /** server 已更新窗口 DOM 尺寸；最大化/全屏窗口要用新的可用区重新 configure */
 function reconfigureMaximizedWindows() {
     requestAnimationFrame(() => {
         let hasFullscreen = false;
-        const available = availableStageSize();
         for (const info of server.server.windows.list()) {
             // 远端占用的窗口按远端显示器重排，本地可用区变化不参与
             if (sourceMasks.has(info.handle)) continue;
@@ -8879,17 +8941,13 @@ function reconfigureMaximizedWindows() {
                 continue;
             }
             if (!info.states.maximized) continue;
-            const scale = screenManager.getScale();
             const frame = clientWindowFrames.get(info.handle);
-            const contentHeight = Math.max(1, available.height - (frame ? decoratedTitlebarPx(frame) : 0));
-            if (frame) {
-                setClientFrameLayout(frame, available.width, contentHeight);
-                setClientFramePosition(frame, available.x, available.y);
-            }
-            server.server.notify("window.maximize", info.handle, {
-                width: Math.max(1, Math.floor(available.width / scale)),
-                height: Math.max(1, Math.floor(contentHeight / scale)),
-            });
+            const natural = frame
+                ? currentFrameLogicalSize(frame, info)
+                : { width: Math.max(1, info.rect.w), height: Math.max(1, info.rect.h) };
+            const spec = windowLayoutSpec(info, natural, frame);
+            if (frame) applyMaximizedFrame(frame, info);
+            server.server.notify("window.maximize", info.handle, windowManager.content("maximized", spec));
         }
         if (hasFullscreen) syncFullscreenWindowBoxes();
     });
@@ -9246,13 +9304,13 @@ server.server.on("window.startMove", (wid) => {
     let lastTop = Math.round(origTop);
 
     function onPointerMove() {
-        const available = availableStageSize();
+        const area = windowManager.workArea();
         const width = movingFrame.el.el.offsetWidth;
         const height = movingFrame.el.el.offsetHeight;
-        const maxX = Math.max(available.x, available.x + available.width - width);
-        const maxY = Math.max(available.y, available.y + available.height - height);
-        const newLeft = Math.min(Math.max(available.x, Math.round(mousePos.x - startX + origLeft)), maxX);
-        const newTop = Math.min(Math.max(available.y, Math.round(mousePos.y - startY + origTop)), maxY);
+        const maxX = Math.max(area.left, area.left + area.width - width);
+        const maxY = Math.max(area.top, area.top + area.height - height);
+        const newLeft = Math.min(Math.max(area.left, Math.round(mousePos.x - startX + origLeft)), maxX);
+        const newTop = Math.min(Math.max(area.top, Math.round(mousePos.y - startY + origTop)), maxY);
         if (!windowParents.has(wid)) {
             const screen = viewData.screenOf(wid);
             if (screen) {
@@ -9359,17 +9417,13 @@ server.server.on("window.changed", (info) => {
                 : { width: DEFAULT_WINDOW_WIDTH, height: DEFAULT_WINDOW_HEIGHT };
             server.server.notify("window.unfullscreen", info.handle, size);
         } else {
-            const available = availableStageSize();
-            const contentHeight = Math.max(1, available.height - (frame ? decoratedTitlebarPx(frame) : 0));
-            if (frame) {
-                setClientFrameLayout(frame, available.width, contentHeight);
-                setClientFramePosition(frame, available.x, available.y);
-            }
+            const natural = frame
+                ? currentFrameLogicalSize(frame, info)
+                : { width: Math.max(1, info.rect.w), height: Math.max(1, info.rect.h) };
+            const spec = windowLayoutSpec(info, natural, frame);
+            if (frame) applyMaximizedFrame(frame, info);
             // 退出全屏恢复到最大化时，模块里的盒子还停在全屏尺寸；这里按可用区重新下发
-            server.server.notify("window.unfullscreen", info.handle, {
-                width: Math.max(1, Math.floor(available.width / info.scale)),
-                height: Math.max(1, Math.floor(contentHeight / info.scale)),
-            });
+            server.server.notify("window.unfullscreen", info.handle, windowManager.content("maximized", spec));
         }
         syncFullscreenChrome();
     }
@@ -9384,13 +9438,7 @@ server.server.on("window.changed", (info) => {
         const previewingResize = resizingWindowId === info.handle || resizeSettleTimers.has(info.handle);
         if (frame && !previewingResize && !info.states.fullscreen) {
             if (info.states.maximized) {
-                const available = availableStageSize();
-                setClientFrameLayout(
-                    frame,
-                    available.width,
-                    Math.max(1, available.height - decoratedTitlebarPx(frame)),
-                );
-                setClientFramePosition(frame, available.x, available.y);
+                applyMaximizedFrame(frame, info);
             } else if (frame.surfaceWidth <= 1 || frame.surfaceHeight <= 1) {
                 // 还没拿到内部 surface 尺寸时先用客户端几何占位；之后以实际 DOM 为准
                 frame.surfaceWidth = Math.max(1, Math.round(info.rect.w * info.scale));
@@ -9416,14 +9464,7 @@ server.server.on("window.changed", (info) => {
             // 最大化按最底层算，被上层盖住才换屏
             viewData.sendWinToBottom(info.handle);
             if (maximizeCoveredByOthers(info.handle)) viewData.moveWindowToNewScreen(info.handle);
-            const available = availableStageSize();
-            const contentHeight = Math.max(1, available.height - decoratedTitlebarPx(frame));
-            setClientFrameLayout(frame, available.width, contentHeight);
-            setClientFramePosition(frame, available.x, available.y);
-            server.server.notify("window.maximize", info.handle, {
-                width: Math.max(1, Math.floor(available.width / info.scale)),
-                height: Math.max(1, Math.floor(contentHeight / info.scale)),
-            });
+            server.server.notify("window.maximize", info.handle, applyMaximizedFrame(frame, info));
         } else {
             // 恢复尺寸是内容逻辑尺寸；DOM 按输出缩放放大
             const size = restoreClientFrame(frame, info);
@@ -9435,14 +9476,7 @@ server.server.on("window.changed", (info) => {
     if (decorationChanged && frame && info.states.maximized && !info.states.fullscreen) {
         const previewingResize = resizingWindowId === info.handle || resizeSettleTimers.has(info.handle);
         if (!previewingResize) {
-            const available = availableStageSize();
-            const contentHeight = Math.max(1, available.height - decoratedTitlebarPx(frame));
-            setClientFrameLayout(frame, available.width, contentHeight);
-            setClientFramePosition(frame, available.x, available.y);
-            server.server.notify("window.maximize", info.handle, {
-                width: Math.max(1, Math.floor(available.width / info.scale)),
-                height: Math.max(1, Math.floor(contentHeight / info.scale)),
-            });
+            server.server.notify("window.maximize", info.handle, applyMaximizedFrame(frame, info));
         }
     }
 
@@ -9997,14 +10031,9 @@ function syncViewportSize() {
         Math.max(1, rect.height - wino.t - wino.b),
     );
     viewData.setStageSize(rect.width, rect.height);
-    // 最大化/全屏的远端镜像和 mask 跟随新的可用区
-    for (const mirror of remoteMirrorByWindowId.values()) {
-        mirror.syncFullscreen();
-        mirror.syncMaximized();
-    }
-    for (const mask of sourceMasks.values()) {
-        if (mask.mode !== "normal") mask.setMode(mask.mode);
-    }
+    syncWindowManagerMetrics();
+    // 最大化/全屏的窗口跟随新的可用区
+    for (const adapter of windowStateAdapters.values()) adapter.relayout?.();
     vkb?.relayout();
 }
 
@@ -11773,7 +11802,7 @@ function refreshRemoteStrip(): void {
 }
 
 /** 拉取后的远端窗口：本地镜像 + "新显示器"尺寸同步 */
-type MirrorMode = "normal" | "maximized" | "fullscreen";
+type MirrorMode = WindowState;
 
 type RemoteMirror = {
     key: string;
@@ -11845,22 +11874,26 @@ function pullRemoteWindow(key: string): void {
         return;
     }
 
-    // 源窗口按"新显示器"的逻辑尺寸重排：保持原来的宽高比，放入可用区的 72%。
-    // 逻辑尺寸对齐接收方，源端自己的输出缩放只影响帧的像素密度。
-    const scale = uiScale > 0 ? uiScale : 1;
-    const work = availableStageSize();
-    const headerLogical = remote.window.decorated ? CLIENT_TITLEBAR_HEIGHT : 0;
-    const maxW = Math.max(320, Math.floor((work.width / scale) * 0.72));
-    const maxH = Math.max(220, Math.floor((work.height / scale) * 0.72) - headerLogical);
-    const naturalW = Math.max(1, remote.window.width);
-    const naturalH = Math.max(1, remote.window.height);
-    const aspect = naturalW / naturalH;
-    let startW = Math.max(1, Math.min(naturalW, maxW));
-    let startH = Math.max(1, Math.round(startW / aspect));
-    if (startH > maxH) {
-        startH = maxH;
-        startW = Math.max(1, Math.round(startH * aspect));
-    }
+    // 源窗口按接收方的窗口管理重排：内容尺寸来自源窗口，可用区/最大化/全屏限制由 windowManager 统一给出。
+    const layoutSpec = (content: WindowSize, nextScale = uiScale > 0 ? uiScale : 1): WindowLayoutSpec =>
+        createWindowLayoutSpec({
+            content,
+            scale: nextScale,
+            decorated: remote.window.decorated,
+            minSize: remote.window.minSize,
+            maxSize: remote.window.maxSize,
+        });
+    /** 源窗口的普通内容尺寸；超过接收方限制的部分由窗口管理夹住 */
+    const startContent = windowManager.clampContent(
+        layoutSpec({ width: Math.max(1, remote.window.width), height: Math.max(1, remote.window.height) }),
+    );
+    /** 源窗口当前是最大化/全屏时，镜像按同样的状态打开 */
+    const initialMode: MirrorMode = remote.window.states.fullscreen
+        ? "fullscreen"
+        : remote.window.states.maximized
+          ? "maximized"
+          : "normal";
+    const initialContent = windowManager.content(initialMode, layoutSpec(startContent));
 
     let offFrame = () => {};
     let canvas: HTMLCanvasElement | undefined;
@@ -11873,11 +11906,11 @@ function pullRemoteWindow(key: string): void {
     let metadataSuppressUntil = 0;
     let mirror: RemoteMirror;
     const display: RemoteDisplay = {
-        width: startW,
-        height: startH,
-        scale,
-        maximized: false,
-        fullscreen: false,
+        width: initialContent.width,
+        height: initialContent.height,
+        scale: layoutSpec(startContent).scale,
+        maximized: initialMode === "maximized",
+        fullscreen: initialMode === "fullscreen",
     };
 
     const requestClose = () => {
@@ -11916,27 +11949,13 @@ function pullRemoteWindow(key: string): void {
         write: writeMirrorBox,
     };
 
-    const titlebarLogical = (mode: MirrorMode) =>
-        remote.window.decorated && mode !== "fullscreen" ? CLIENT_TITLEBAR_HEIGHT : 0;
-
     /** 视觉外框 → 源窗口内容逻辑尺寸（不含标题栏） */
-    const logicalContentForBox = (box: WindowBox, mode: MirrorMode) => {
-        const s = uiScale > 0 ? uiScale : 1;
-        const bar = titlebarLogical(mode);
-        return {
-            width: Math.max(1, Math.round(box.width / s)),
-            height: Math.max(1, Math.round(box.height / s - bar)),
-        };
-    };
+    const logicalContentForBox = (box: WindowBox, mode: MirrorMode) =>
+        windowManager.contentFromBox(mode, box, layoutSpec(mirror.committed));
 
     /** 源窗口内容逻辑尺寸 → 视觉外框尺寸（不含位置） */
-    const contentBoxSize = (width: number, height: number, mode: MirrorMode) => {
-        const s = uiScale > 0 ? uiScale : 1;
-        return {
-            width: Math.max(1, width * s),
-            height: Math.max(1, (height + titlebarLogical(mode)) * s),
-        };
-    };
+    const contentBoxSize = (width: number, height: number, mode: MirrorMode) =>
+        windowManager.outerSize(mode, layoutSpec({ width, height }));
 
     const displayForBox = (box: WindowBox, mode: MirrorMode): RemoteDisplay => {
         const logical = logicalContentForBox(box, mode);
@@ -12006,15 +12025,8 @@ function pullRemoteWindow(key: string): void {
     };
 
     const targetBoxForMode = (mode: MirrorMode): WindowBox => {
-        if (mode === "fullscreen") {
-            const out = fullOutputSize();
-            return { left: 0, top: 0, width: out.width, height: out.height };
-        }
-        if (mode === "maximized") {
-            const area = availableStageSize();
-            return { left: area.x, top: area.y, width: area.width, height: area.height };
-        }
-        return { ...mirror.restore };
+        if (mode === "normal") return { ...mirror.restore };
+        return windowManager.box(mode, layoutSpec(mirror.committed));
     };
 
     const applyMirrorChrome = (mode: MirrorMode) => {
@@ -12258,8 +12270,8 @@ function pullRemoteWindow(key: string): void {
         id,
         title: `${remote.deviceName} · ${remote.window.title}`,
         icon: getIconXEl("connect", { size: 18, width: 20, height: 20 }),
-        width: startW,
-        height: startH + headerLogical,
+        width: startContent.width,
+        height: startContent.height + windowManager.titlebarLogical(layoutSpec(startContent)),
         header: false,
         closeButton: false,
         clientTitlebar: remote.window.decorated,
@@ -12270,6 +12282,7 @@ function pullRemoteWindow(key: string): void {
         onClose: () => {
             cancelDisplayRequest();
             windowResizeAdapters.delete(id);
+            windowStateAdapters.delete(id);
             if (mirror) cancelWindowBoxTransition(mirror.box);
             offFrame();
             remoteCursorStates.delete(key);
@@ -12296,10 +12309,10 @@ function pullRemoteWindow(key: string): void {
         header: rootEl.el.querySelector<HTMLElement>("[data-internal-window-header]"),
         display,
         box: { centered: false, pausedCentering: false },
-        committed: { width: display.width, height: display.height },
-        layoutScale: scale,
-        maximized: false,
-        fullscreen: false,
+        committed: { width: startContent.width, height: startContent.height },
+        layoutScale: layoutSpec(startContent).scale,
+        maximized: initialMode === "maximized",
+        fullscreen: initialMode === "fullscreen",
         restore: {
             left: rootEl.el.offsetLeft,
             top: rootEl.el.offsetTop,
@@ -12329,38 +12342,41 @@ function pullRemoteWindow(key: string): void {
             if (mirror.maximized || mirror.fullscreen) return;
             if (mirror.box.gear) return;
             if (performance.now() < metadataSuppressUntil) return;
-            const next = {
+            const natural = {
                 width: Math.max(1, Math.round(remote.window.width)),
                 height: Math.max(1, Math.round(remote.window.height)),
             };
-            if (next.width === mirror.committed.width && next.height === mirror.committed.height) return;
+            const content = windowManager.clampContent(layoutSpec(natural));
+            if (content.width === mirror.committed.width && content.height === mirror.committed.height) return;
             const from = mirrorBoxNow();
             if (!from) return;
-            const size = contentBoxSize(next.width, next.height, "normal");
+            const size = contentBoxSize(content.width, content.height, "normal");
             const box = { left: from.left, top: from.top, width: size.width, height: size.height };
-            mirror.committed = next;
+            mirror.committed = content;
             mirror.layoutScale = uiScale > 0 ? uiScale : 1;
             mirror.restore = { ...box };
-            mirror.display = {
-                width: next.width,
-                height: next.height,
+            const nextDisplay: RemoteDisplay = {
+                width: content.width,
+                height: content.height,
                 scale: mirror.layoutScale,
                 maximized: false,
                 fullscreen: false,
             };
+            // 源窗口提交的尺寸超过接收方限制时，窗口管理夹住后请源窗口按夹取后的尺寸重排
+            if (content.width !== natural.width || content.height !== natural.height) requestRemoteDisplay(nextDisplay);
+            mirror.display = nextDisplay;
             writeMirrorBox(box);
         },
         syncScale: () => {
             if (!mirror) return;
             const nextScale = uiScale > 0 ? uiScale : 1;
-            const previous = mirror.layoutScale > 0 ? mirror.layoutScale : nextScale;
             if (!mirror.maximized && !mirror.fullscreen) {
-                const ratio = nextScale / previous;
+                const size = windowManager.outerSize("normal", layoutSpec(mirror.committed, nextScale));
                 mirror.restore = {
                     left: mirror.restore.left,
                     top: mirror.restore.top,
-                    width: Math.max(1, mirror.restore.width * ratio),
-                    height: Math.max(1, mirror.restore.height * ratio),
+                    width: size.width,
+                    height: size.height,
                 };
             }
             mirror.layoutScale = nextScale;
@@ -12398,17 +12414,48 @@ function pullRemoteWindow(key: string): void {
     };
     remoteMirrors.set(key, mirror);
     remoteMirrorByWindowId.set(id, mirror);
+    windowStateAdapters.set(id, {
+        state: () => currentMode(),
+        maximize: () => mirror.maximize(),
+        toggleMaximize: () => toggleMaximize(),
+        toggleFullscreen: () => mirror.toggleFullscreen(),
+        restore: () => mirror.restoreLayout(),
+        relayout: () => {
+            mirror.syncFullscreen();
+            mirror.syncMaximized();
+        },
+    });
+    // 源窗口可能已经是最大化/全屏：按源状态打开，尺寸和位置都走窗口管理，只把结果转发给源端。
+    handle.setMaximized?.(mirror.maximized);
+    applyLayout(initialMode, {
+        animate: false,
+        request: false,
+        suppressMetadata: initialMode === "normal",
+    });
+    if (initialMode === "fullscreen") syncFullscreenChrome(false);
     windowResizeAdapters.set(id, {
         canResize: () => !mirror.maximized && !mirror.fullscreen && !mirror.box.gear,
+        sizeHints: () => ({
+            content: mirror.committed,
+            scale: uiScale > 0 ? uiScale : 1,
+            decorated: remote.window.decorated,
+            minSize: remote.window.minSize,
+            maxSize: remote.window.maxSize,
+        }),
         requestSize: (target) => {
             // 拖拽只产生请求；宽高等源窗口的 commit（window.list 的 width/height）。
             // 用户已经开始拖：之前打开/恢复时的旧元数据抑制不再适用。
             metadataSuppressUntil = 0;
-            const logical = logicalContentForBox(target, "normal");
+            const nextScale = uiScale > 0 ? uiScale : 1;
+            const spec = layoutSpec(mirror.committed, nextScale);
+            const content = windowManager.clampContent({
+                ...spec,
+                content: windowManager.contentFromBox("normal", target, spec),
+            });
             queueDisplayRequest({
-                width: logical.width,
-                height: logical.height,
-                scale: uiScale > 0 ? uiScale : 1,
+                width: content.width,
+                height: content.height,
+                scale: nextScale,
                 maximized: false,
                 fullscreen: false,
             });
@@ -12421,35 +12468,54 @@ function pullRemoteWindow(key: string): void {
         handle.close();
         return;
     }
-    // 打开时桌面先按可用区定普通尺寸；等源端按请求重排，期间忽略在途的旧尺寸。
+    // 等源端按请求重排，期间忽略在途的旧尺寸。
     metadataSuppressUntil = performance.now() + 600;
-    // 等居中完成后记住普通尺寸，最大化/全屏恢复时用
+    // 等居中完成后记住普通尺寸，最大化/全屏恢复时用；按源状态打开的窗口保留打开时的普通尺寸
     requestAnimationFrame(() => {
         if (!remoteMirrors.has(key)) return;
+        if (mirror.maximized || mirror.fullscreen) return;
         saveLayout();
     });
 
     createOverviewWindowUnsubscribeButton(handle.close).addInto(handle.el);
 }
 
-/** mask 手动缩放/拖动只写本地盒子（行为按本地新窗口走）；源客户端不参与，也写不进来（回流守门） */
-function applyMaskBox(entry: SourceMaskEntry, box: WindowBox): void {
-    const bar = titlebarPx(entry.frame);
+/** mask 的普通内容尺寸和装饰信息；模式盒子和限制都交给窗口管理 */
+function maskLayoutSpec(entry: SourceMaskEntry): WindowLayoutSpec {
+    const scale = uiScale > 0 ? uiScale : 1;
+    return createWindowLayoutSpec({
+        content: {
+            width: Math.max(1, entry.normalSurface.width / scale),
+            height: Math.max(1, entry.normalSurface.height / scale),
+        },
+        scale,
+        decorated: entry.decorated,
+    });
+}
+
+/** 写 mask 外框和内容区；外框含标题栏，surface 是不含标题栏的内容尺寸 */
+function writeMaskBox(entry: SourceMaskEntry, box: WindowBox, surface: WindowSize): void {
     entry.frame.el.style({
         left: `${Math.round(box.left)}px`,
         top: `${Math.round(box.top)}px`,
         width: `${Math.round(box.width)}px`,
-        height: `${Math.round(box.height + bar)}px`,
+        height: `${Math.round(box.height)}px`,
         maxWidth: "none",
         maxHeight: "none",
     });
     pack(entry.frame.body).style({
         left: "0px",
-        width: `${Math.round(box.width)}px`,
-        height: `${Math.round(box.height)}px`,
+        width: `${Math.round(surface.width)}px`,
+        height: `${Math.round(surface.height)}px`,
     });
-    entry.frame.surfaceWidth = Math.round(box.width);
-    entry.frame.surfaceHeight = Math.round(box.height);
+    entry.frame.surfaceWidth = Math.round(surface.width);
+    entry.frame.surfaceHeight = Math.round(surface.height);
+}
+
+/** mask 手动缩放/拖动只写本地盒子（行为按本地新窗口走）；源客户端不参与，也写不进来（回流守门） */
+function applyMaskBox(entry: SourceMaskEntry, box: WindowBox): void {
+    const bar = titlebarPx(entry.frame);
+    writeMaskBox(entry, { left: box.left, top: box.top, width: box.width, height: box.height + bar }, box);
 }
 
 /** 远端 mask 的模式切换只改本地 frame，不向源客户端发 maximize/setSize。 */
@@ -12457,39 +12523,12 @@ function applyRemoteMaskMode(entry: SourceMaskEntry, next: FrameMode): void {
     const frame = entry.frame;
     frame.fullscreen = next === "fullscreen";
     frame.maximized = next === "maximized";
-    const bar = titlebarPx(frame);
-    let left = entry.normalBox.left;
-    let top = entry.normalBox.top;
-    let contentWidth = entry.normalSurface.width;
-    let contentHeight = entry.normalSurface.height;
-    if (next === "fullscreen") {
-        const out = fullOutputSize();
-        left = 0;
-        top = 0;
-        contentWidth = out.width;
-        contentHeight = out.height;
-    } else if (next === "maximized") {
-        const area = availableStageSize();
-        left = area.x;
-        top = area.y;
-        contentWidth = area.width;
-        contentHeight = Math.max(1, area.height - bar);
+    const spec = maskLayoutSpec(entry);
+    if (next === "normal") {
+        writeMaskBox(entry, entry.normalBox, entry.normalSurface);
+    } else {
+        writeMaskBox(entry, windowManager.box(next, spec), windowManager.contentVisual(next, spec));
     }
-    frame.el.style({
-        left: `${Math.round(left)}px`,
-        top: `${Math.round(top)}px`,
-        width: `${Math.round(contentWidth)}px`,
-        height: `${Math.round(contentHeight + bar)}px`,
-        maxWidth: "none",
-        maxHeight: "none",
-    });
-    pack(frame.body).style({
-        left: "0px",
-        width: `${Math.round(contentWidth)}px`,
-        height: `${Math.round(contentHeight)}px`,
-    });
-    frame.surfaceWidth = contentWidth;
-    frame.surfaceHeight = contentHeight;
     syncClientFrameMaximized(frame, frame.maximized);
     applyClientFrameChrome(frame);
     entry.mode = next;
@@ -12524,20 +12563,17 @@ function clampMaskLayout(
     box: { left: number; top: number; width: number; height: number },
     surface: { width: number; height: number },
 ) {
-    const area = availableStageSize();
-    const bar = decoratedTitlebarPx(frame);
-    const width = Math.max(1, Math.min(surface.width, area.width));
-    const height = Math.max(1, Math.min(surface.height, Math.max(1, area.height - bar)));
-    const outerWidth = width;
-    const outerHeight = height + bar;
+    const scale = uiScale > 0 ? uiScale : 1;
+    const spec = createWindowLayoutSpec({
+        content: { width: Math.max(1, surface.width / scale), height: Math.max(1, surface.height / scale) },
+        scale,
+        decorated: decoratedTitlebarPx(frame) > 0,
+    });
+    const outer = windowManager.clampOuterBox(box, spec);
+    const content = windowManager.contentFromBox("normal", outer, spec);
     return {
-        box: {
-            left: Math.min(Math.max(box.left, area.x), Math.max(area.x, area.x + area.width - outerWidth)),
-            top: Math.min(Math.max(box.top, area.y), Math.max(area.y, area.y + area.height - outerHeight)),
-            width: outerWidth,
-            height: outerHeight,
-        },
-        surface: { width, height },
+        box: outer,
+        surface: windowManager.contentVisual("normal", { ...spec, content }),
     };
 }
 
@@ -12582,18 +12618,12 @@ function showSourceMask(state: SourceWindowMask): void {
         const width = Math.max(1, frame.restoreSize.width * contentScale);
         const height = Math.max(1, frame.restoreSize.height * contentScale);
         const bar = decoratedTitlebarPx(frame);
-        const position = frame.restorePosition;
-        let left: number;
-        let top: number;
-        if (position) {
-            left = position.left;
-            top = position.top;
-        } else {
-            const area = availableStageSize();
-            left = area.x + Math.max(0, (area.width - width) / 2);
-            top = area.y + Math.max(0, (area.height - (height + bar)) / 2);
-        }
-        const normal = clampMaskLayout(frame, { left, top, width, height: height + bar }, { width, height });
+        const position = frame.restorePosition ?? windowCenterManager.centeredPosition(width, height + bar);
+        const normal = clampMaskLayout(
+            frame,
+            { left: position.left, top: position.top, width, height: height + bar },
+            { width, height },
+        );
         normalBox = normal.box;
         normalSurface = normal.surface;
     }
@@ -12626,6 +12656,19 @@ function showSourceMask(state: SourceWindowMask): void {
     entry.title.sv(title);
     entry.detail.sv(title);
     sourceMasks.set(state.windowId, entry);
+    // mask 也是窗口：最大化/全屏/恢复走通用窗口状态命令，盒子由窗口管理计算
+    windowStateAdapters.set(state.windowId, {
+        state: () => entry.mode,
+        maximize: () => {
+            if (entry.mode === "normal") entry.setMode("maximized");
+        },
+        toggleMaximize: () => entry.setMode(entry.mode === "maximized" ? "normal" : "maximized"),
+        toggleFullscreen: () => entry.setMode(entry.mode === "fullscreen" ? "normal" : "fullscreen"),
+        restore: () => entry.setMode("normal"),
+        relayout: () => {
+            if (entry.mode !== "normal") entry.setMode(entry.mode);
+        },
+    });
     // mask 是本地新窗口：手动缩放走适配器只写本地盒子，最大化/全屏模式下不出缩放光标
     windowResizeAdapters.set(state.windowId, {
         canResize: () => sourceMasks.get(state.windowId)?.mode === "normal",
@@ -12644,6 +12687,7 @@ function hideSourceMask(windowId: string): void {
     if (!entry) return;
     sourceMasks.delete(windowId);
     windowResizeAdapters.delete(windowId);
+    windowStateAdapters.delete(windowId);
     const frame = entry.frame;
     if (!clientWindowFrames.has(windowId)) return;
     const moved =
@@ -15458,6 +15502,7 @@ function measureChromeInsets() {
         Math.max(1, windowEl.el.offsetHeight - wino.t - wino.b),
         false,
     );
+    syncWindowManagerMetrics();
     viewData.setChromeInsets({ top: wino.t, bottom: wino.b, left: wino.l, right: wino.r });
     // 启动台内容避让工具栏；外层是未缩放的视觉 px，内部 grid 自己处理 zoom
     launchpadContentEl?.style({
@@ -15488,35 +15533,25 @@ const lastFullscreenBox = new Map<WinHandle, string>();
 /** 当前虚拟屏的窗口是否全屏；拉取的远端窗口也支持全屏 */
 function currentScreenFullscreen() {
     const winid = viewData.currentWinId();
-    if (winid !== undefined && remoteMirrorByWindowId.get(winid)?.fullscreen) return true;
-    if (winid !== undefined && sourceMasks.get(winid)?.mode === "fullscreen") return true;
+    if (winid !== undefined && windowStateAdapters.get(winid)?.state() === "fullscreen") return true;
     return winid !== undefined && server.server.windows.get(winid)?.states.fullscreen === true;
-}
-
-/** 整块输出尺寸（CSS px）；舞台固定铺满视口 */
-function fullOutputSize() {
-    return { width: windowEl.el.offsetWidth, height: windowEl.el.offsetHeight };
 }
 
 /** 把全屏窗口的 DOM 与客户端逻辑尺寸铺满整块输出 */
 function syncFullscreenWindowBoxes() {
-    const out = fullOutputSize();
     for (const info of server.server.windows.list()) {
         if (!info.states.fullscreen) continue;
         // mask 替换的窗口不跟源窗口的全屏状态重排
         if (clientBackflowBlocked(info.handle)) continue;
         const frame = clientWindowFrames.get(info.handle);
         if (!frame) continue;
-        setClientFrameLayout(frame, out.width, out.height, { fullscreen: true });
-        setClientFramePosition(frame, 0, 0);
-        const width = Math.max(1, Math.floor(out.width / info.scale));
-        const height = Math.max(1, Math.floor(out.height / info.scale));
-        const key = `${width}x${height}@${info.scale}`;
+        const size = applyFullscreenFrame(frame, info);
+        const key = `${size.width}x${size.height}@${info.scale}`;
         if (lastFullscreenBox.get(info.handle) === key) continue;
         lastFullscreenBox.set(info.handle, key);
         // 用 setSize 只改盒子并 configure：全屏 state 已在记录里，
         // 这样给后台虚拟屏的全屏窗口重新下发尺寸时不会顺带改变焦点状态
-        server.server.notify("window.setSize", info.handle, { width, height });
+        server.server.notify("window.setSize", info.handle, size);
     }
 }
 
@@ -15593,10 +15628,7 @@ function syncFullscreenChrome(animate = true, reflow = true) {
     if (currentFullscreen && reflow) {
         // 客户端后续的 set_window_geometry 可能把元素尺寸写回旧值，进入/停留全屏时都重新铺满
         syncFullscreenWindowBoxes();
-        for (const mirror of remoteMirrorByWindowId.values()) {
-            mirror.syncFullscreen();
-            mirror.syncMaximized();
-        }
+        for (const adapter of windowStateAdapters.values()) adapter.relayout?.();
     }
     // 全屏屏还在移动/手势中：逐帧复核，停稳后该隐藏的再隐藏（复核不重复重排窗口）
     if (currentFullscreen && !overviewing && (!atNormalView || gesturing)) scheduleFullscreenChromeRecheck();
@@ -15614,15 +15646,9 @@ function scheduleFullscreenChromeRecheck() {
 /** 标题栏最大化/恢复按钮：桌面主动下发，窗口命令不会回 window.changed */
 function toggleMaximizeWindow(winid = viewData.focusHandle) {
     if (winid === undefined) return;
-    const mirror = remoteMirrorByWindowId.get(winid);
-    if (mirror) {
-        if (mirror.maximized || mirror.fullscreen) mirror.restoreLayout();
-        else mirror.maximize();
-        return;
-    }
-    const mask = sourceMasks.get(winid);
-    if (mask) {
-        mask.setMode(mask.mode === "maximized" ? "normal" : "maximized");
+    const adapter = windowStateAdapters.get(winid);
+    if (adapter) {
+        adapter.toggleMaximize();
         return;
     }
     if (isInternalWindow(winid)) return;
@@ -15638,20 +15664,14 @@ function toggleMaximizeWindow(winid = viewData.focusHandle) {
         // 桌面命令不会回 window.changed；最大化按最底层算，被上层盖住才换屏
         viewData.sendWinToBottom(winid);
         if (maximizeCoveredByOthers(winid)) viewData.moveWindowToNewScreen(winid);
-        const available = availableStageSize();
-        const contentHeight = Math.max(1, available.height - decoratedTitlebarPx(frame));
-        setClientFrameLayout(frame, available.width, contentHeight);
-        setClientFramePosition(frame, available.x, available.y);
+        const content = applyMaximizedFrame(frame, info);
         if (applied) {
             applied.maximized = true;
-            applied.w = Math.max(1, Math.floor(available.width / info.scale));
-            applied.h = Math.max(1, Math.floor(contentHeight / info.scale));
+            applied.w = content.width;
+            applied.h = content.height;
             applied.scale = info.scale;
         }
-        server.server.notify("window.maximize", winid, {
-            width: Math.max(1, Math.floor(available.width / info.scale)),
-            height: Math.max(1, Math.floor(contentHeight / info.scale)),
-        });
+        server.server.notify("window.maximize", winid, content);
     } else {
         const size = restoreClientFrame(frame, info);
         if (applied) {
@@ -15667,14 +15687,9 @@ function toggleMaximizeWindow(winid = viewData.focusHandle) {
 /** 桌面主动切换当前聚焦窗口的全屏（Super+F） */
 function toggleFullscreen(winid = viewData.focusHandle) {
     if (winid === undefined) return;
-    const mirror = remoteMirrorByWindowId.get(winid);
-    if (mirror) {
-        mirror.toggleFullscreen();
-        return;
-    }
-    const mask = sourceMasks.get(winid);
-    if (mask) {
-        mask.setMode(mask.mode === "fullscreen" ? "normal" : "fullscreen");
+    const adapter = windowStateAdapters.get(winid);
+    if (adapter) {
+        adapter.toggleFullscreen();
         return;
     }
     if (isInternalWindow(winid)) return;
@@ -15688,13 +15703,16 @@ function toggleFullscreen(winid = viewData.focusHandle) {
         // 从普通窗口进全屏才记尺寸和位置；从最大化进全屏时沿用最大化前记下的值
         if (frame && !info.states.maximized) rememberFrameRestoreState(frame, info);
         // 先把全屏状态发给 server，再换屏：换屏里的 render 会按全屏状态直接开始隐藏工具栏
-        const out = fullOutputSize();
+        const natural = frame
+            ? currentFrameLogicalSize(frame, info)
+            : { width: Math.max(1, info.rect.w), height: Math.max(1, info.rect.h) };
         fullscreenChromeEntering = true;
         fullscreenChromeSawOffset = false;
-        server.server.notify("window.fullscreen", winid, {
-            width: Math.max(1, Math.floor(out.width / info.scale)),
-            height: Math.max(1, Math.floor(out.height / info.scale)),
-        });
+        server.server.notify(
+            "window.fullscreen",
+            winid,
+            windowManager.content("fullscreen", windowLayoutSpec(info, natural, frame)),
+        );
         // 先暂停居中，再换屏：换屏里的 render 会立刻开始全屏过渡
         pauseCenteringForFullscreen(winid);
         // 全屏总是换到新虚拟屏
@@ -15725,14 +15743,7 @@ function toggleFullscreen(winid = viewData.focusHandle) {
         // 先更新最大化状态：下面的整框动画据此判断不要按可用区居中
         syncClientFrameMaximized(frame, restoredMaximized);
         if (restoredMaximized) {
-            const available = availableStageSize();
-            const contentHeight = Math.max(1, available.height - decoratedTitlebarPx(frame));
-            setClientFrameLayout(frame, available.width, contentHeight);
-            setClientFramePosition(frame, available.x, available.y);
-            server.server.notify("window.maximize", winid, {
-                width: Math.max(1, Math.floor(available.width / info.scale)),
-                height: Math.max(1, Math.floor(contentHeight / info.scale)),
-            });
+            server.server.notify("window.maximize", winid, applyMaximizedFrame(frame, info));
         } else {
             restoreClientFrame(frame, info);
         }
@@ -15741,6 +15752,11 @@ function toggleFullscreen(winid = viewData.focusHandle) {
 
 /** 桌面主动下发的命令不会立刻回写 server 状态，优先看本地 frame */
 function focusedWindowState(winid: MWinId) {
+    const adapter = windowStateAdapters.get(winid);
+    if (adapter) {
+        const state = adapter.state();
+        return { maximized: state === "maximized", fullscreen: state === "fullscreen" };
+    }
     const info = server.server.windows.get(winid);
     if (!info) return undefined;
     const frame = clientWindowFrames.get(winid);
@@ -15754,14 +15770,9 @@ function focusedWindowState(winid: MWinId) {
 /** 最大化当前聚焦窗口（Super+↑）；全屏窗口不处理 */
 function maximizeFocusWindow(winid = viewData.focusHandle) {
     if (winid === undefined) return;
-    const mirror = remoteMirrorByWindowId.get(winid);
-    if (mirror) {
-        mirror.maximize();
-        return;
-    }
-    const mask = sourceMasks.get(winid);
-    if (mask) {
-        if (mask.mode === "normal") mask.setMode("maximized");
+    const adapter = windowStateAdapters.get(winid);
+    if (adapter) {
+        adapter.maximize();
         return;
     }
     if (isInternalWindow(winid)) return;
@@ -15773,14 +15784,9 @@ function maximizeFocusWindow(winid = viewData.focusHandle) {
 /** 恢复当前聚焦窗口到最大化/全屏前（Super+↓）；普通窗口不处理 */
 function restoreFocusWindow(winid = viewData.focusHandle) {
     if (winid === undefined) return;
-    const mirror = remoteMirrorByWindowId.get(winid);
-    if (mirror) {
-        mirror.restoreLayout();
-        return;
-    }
-    const mask = sourceMasks.get(winid);
-    if (mask) {
-        if (mask.mode !== "normal") mask.setMode("normal");
+    const adapter = windowStateAdapters.get(winid);
+    if (adapter) {
+        adapter.restore();
         return;
     }
     if (isInternalWindow(winid)) return;
@@ -17012,14 +17018,34 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
             decorated: boolean;
             width: number;
             height: number;
+            states?: { maximized?: boolean; fullscreen?: boolean };
+            minSize?: { width: number; height: number };
+            maxSize?: { width: number; height: number };
         }) => {
             windowShare.addTestRemoteWindow("test-device", window);
             pullRemoteWindow(`test-device/${window.id}`);
         },
-        setRemoteTestWindowSize: (key: string, width: number, height: number) => {
+        setRemoteTestWindowSize: (
+            key: string,
+            width: number,
+            height: number,
+            states?: { maximized?: boolean; fullscreen?: boolean },
+        ) => {
             const [deviceId, windowId] = key.split("/");
             if (!deviceId || !windowId) return;
-            windowShare.updateTestRemoteWindow(deviceId, { id: windowId, width, height });
+            windowShare.updateTestRemoteWindow(deviceId, {
+                id: windowId,
+                width,
+                height,
+                ...(states
+                    ? {
+                          states: {
+                              maximized: states.maximized === true,
+                              fullscreen: states.fullscreen === true,
+                          },
+                      }
+                    : {}),
+            });
         },
         closeInternalWindow: (id: string) => internalWindows.get(id)?.close(),
         touchpadFeed,

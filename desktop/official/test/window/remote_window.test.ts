@@ -196,7 +196,7 @@ describe("远端窗口 content", () => {
         expect(afterDrag.height, "拖拽本身不写高").toBeCloseTo(before.height, 0);
 
         // 模拟源窗口按请求重排后，window.list 提交的新内容尺寸。
-        await desktop.evaluate(`__mydeTest.setRemoteTestWindowSize("test-device/w3", 900, 700)`);
+        await desktop.evaluate(`__mydeTest.setRemoteTestWindowSize("test-device/w3", 900, 600)`);
         await desktop.waitFor(
             `(() => {
                 const rect = document.querySelector("[data-internal-window='${id}']")?.getBoundingClientRect();
@@ -211,7 +211,59 @@ describe("远端窗口 content", () => {
             })()
         `);
         expect(afterCommit.width, "宽度跟源窗口提交").toBeCloseTo(900 * uiScale, 0);
-        expect(afterCommit.height, "高度跟源窗口提交").toBeCloseTo(700 * uiScale + before.titlebar, 0);
+        expect(afterCommit.height, "高度跟源窗口提交").toBeCloseTo(600 * uiScale + before.titlebar, 0);
+
+        await desktop.evaluate(`__mydeTest.closeInternalWindow(${JSON.stringify(id)})`);
+        await desktop.waitFor(`!document.querySelector("[data-internal-window='${id}']")`, 5000);
+    });
+
+    it("源窗口最大化时按源状态打开，尺寸由窗口管理给出", async () => {
+        await desktop.evaluate(`
+            __mydeTest.addRemoteTestWindow({
+                id: "w4",
+                title: "源最大化",
+                appid: "remote-maximized",
+                decorated: true,
+                width: 800,
+                height: 600,
+                states: { maximized: true },
+            })
+        `);
+        const id = "remote-window:test-device/w4";
+        const available = (await state(desktop)).available;
+        await desktop.waitFor(
+            `(() => {
+                const rect = document.querySelector("[data-internal-window='${id}']")?.getBoundingClientRect();
+                return Math.abs((rect?.width ?? 0) - ${available.width}) < 2 &&
+                    Math.abs((rect?.height ?? 0) - ${available.height}) < 2;
+            })()`,
+            5000,
+        );
+
+        await desktop.evaluate(`__mydeTest.closeInternalWindow(${JSON.stringify(id)})`);
+        await desktop.waitFor(`!document.querySelector("[data-internal-window='${id}']")`, 5000);
+    });
+
+    it("源窗口超过可用区时由窗口管理夹取镜像尺寸", async () => {
+        await desktop.evaluate(`
+            __mydeTest.addRemoteTestWindow({
+                id: "w5",
+                title: "超大源窗口",
+                appid: "remote-oversize",
+                decorated: true,
+                width: 4000,
+                height: 3000,
+            })
+        `);
+        const id = "remote-window:test-device/w5";
+        const available = (await state(desktop)).available;
+        await desktop.waitFor(
+            `(() => {
+                const rect = document.querySelector("[data-internal-window='${id}']")?.getBoundingClientRect();
+                return !!rect && rect.width <= ${available.width} + 2 && rect.height <= ${available.height} + 2;
+            })()`,
+            5000,
+        );
 
         await desktop.evaluate(`__mydeTest.closeInternalWindow(${JSON.stringify(id)})`);
         await desktop.waitFor(`!document.querySelector("[data-internal-window='${id}']")`, 5000);
