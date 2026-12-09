@@ -772,7 +772,9 @@ type ViewScreen = {
     used: number;
     el: ElType<HTMLElement>;
     gear: AnimationGear<ViewTransform>;
+    /** 卡片当前变换（渲染缓存）：只由 gear 写入（构造初值 + update 回调镜像），其余代码一律只读 */
     visual: ViewTransform;
+    /** 卡片布局落点（渲染缓存）：只由 applyScreenLayout 写入，gear 负责追它 */
     target: ViewTransform;
     /** 预览展开时这张卡片的接力方式：跟手线性 / 定时去 grid / 打断后回线性 */
     pullMode: "tracked" | "grid" | "linear";
@@ -802,7 +804,7 @@ const DEFAULT_GESTURE_GAIN = 4;
 const DEFAULT_REORDER_DELAY = 3000;
 /** 总览卡片间距（CSS px） */
 const OVERVIEW_GAP = 24;
-/** 过了这段纵向进度就不再绑定 level，用固定时长把整排重排到 grid */
+/** 过了这段纵向进度就不再绑定 level，用固定时长把整排重排到 grid；它同时是「进入全局模式」的判定阈值 */
 const OVERVIEW_GRID_HANDOFF = 0.8;
 /** 跨过接力点后的固定重排动画；与手势速度无关，避免不同速度下观感差异过大 */
 const OVERVIEW_GRID_TRANSITION = { duration: 200, map: timingFunction.easeOut };
@@ -932,7 +934,7 @@ function updateVirtualKeyboardTool() {
 }
 
 class ViewData {
-    /** 所有虚拟屏，从左到右；空桌面永远在最后（最右） */
+    /** 所有虚拟屏，从左到右；启动台永远最右，空桌面在它左边，置顶屏在空桌面左边 */
     private screens: ViewScreen[] = [];
     private win2Screen = new Map<MWinId, ViewScreen>();
     /** 已下发的窗口帧率上限，避免每次布局都重复 notify */
@@ -1060,9 +1062,19 @@ class ViewData {
         return this.gesture !== undefined;
     }
 
-    /** 预览是否处于目标状态；手势途中看的是松手会落到哪一侧 */
+    /** 命令落点是不是全局预览（levelTarget 过阈值）；离散命令的开合方向和幂等判断用它，不看动画中的视觉值 */
     get overview() {
-        return this.levelTarget >= 0.5;
+        return this.levelTarget >= OVERVIEW_GRID_HANDOFF;
+    }
+
+    /** 按 level 实时值判定的全局模式：到排 grid 的阈值就算进入，与 grid 接力同一时刻，置顶卡片落位用它 */
+    get overviewLive() {
+        return this.levelValue >= OVERVIEW_GRID_HANDOFF;
+    }
+
+    /** 全局模式生效中：命令落点已是全局，或 level 已经过排 grid 的阈值；快捷键判断走它 */
+    get overviewActive() {
+        return this.overview || this.overviewLive;
     }
 
     /** 0 = 常规，1 = 全局预览；手势途中取实时值 */
@@ -1076,13 +1088,13 @@ class ViewData {
     }
 
     toggleLauncher() {
-        if (this.overview) return;
+        if (this.overviewActive) return;
         this.requestLauncherLevel(this.levelTarget <= -0.5 ? 0 : -1);
     }
 
     /** 启动器请求一个离散的常规/搜索位置；路径固定回 n-h-t 线 */
     requestLauncherLevel(target: number) {
-        if (this.overview) return;
+        if (this.overviewActive) return;
         this.cancelGesture();
         if (this.launcherRoute === "direct") {
             // 直连途中请求搜索：走完到 n，再折回 n-h-t 线
@@ -1243,7 +1255,7 @@ class ViewData {
     private createScreen(kind: "empty" | "launchpad" | "app" | "pinned", startFrom?: ViewTransform) {
         const id = `view-${this.nextId++}`;
         const el = createScreenEl(id, () => {
-            if (this.overview) this.selectFromOverview(id);
+            if (this.overviewActive) this.selectFromOverview(id);
         });
         const start = startFrom ? { ...startFrom } : { x: this.stageWidth, y: 0, scale: 1, opacity: 1, blur: 0 };
         const gear = createAnimationGear<ViewTransform>(start, { transition: SCREEN_TRANSITION });
@@ -1263,6 +1275,7 @@ class ViewData {
         // 从指定位置出现时先把 DOM 放到那里，避免第一帧从错误位置闪一下
         applyScreenTransform(el, start);
         gear.setUpdateCallback((value) => {
+            // visual 的唯一写入口：gear 的当前值镜像到缓存，供只读方（面板插值、窗口槽）逐帧取
             screen.visual = value;
             applyScreenTransform(el, value);
             this.renderWindowSlots();
@@ -1379,7 +1392,7 @@ class ViewData {
 
     /** 全局模式下切换窗口的置顶状态；进入/退出都不退出预览 */
     togglePinnedWindow(winid: MWinId) {
-        if (!this.overview) return;
+        if (!this.overviewActive) return;
         const screen = this.win2Screen.get(winid);
         if (!screen) return;
         if (screen.pinned) this.unpinWindow(winid);
@@ -1603,7 +1616,8 @@ class ViewData {
 
     /** 全局预览里拖动卡片：把这张屏最上层的窗口拖到指针下的另一张屏 */
     private beginOverviewCardDrag(e: PointerEvent, source: ViewScreen) {
-        if (!this.overview || e.button !== 0 || source.launchpad || source.pinned || source.winIds.length === 0) return;
+        if (!this.overviewActive || e.button !== 0 || source.launchpad || source.pinned || source.winIds.length === 0)
+            return;
         if (
             (e.target as HTMLElement | null)?.closest(
                 "[data-desktop-ui='window-close'], [data-desktop-ui='window-pin'], [data-desktop-ui='window-unsubscribe']",
@@ -1992,7 +2006,7 @@ class ViewData {
     }
 
     private syncOverviewChrome() {
-        windowEl.el.toggleAttribute("data-overview", this.overview);
+        windowEl.el.toggleAttribute("data-overview", this.overviewActive);
     }
 
     private selectFromOverview(id: string) {
@@ -2018,7 +2032,7 @@ class ViewData {
      * 预览完全展开时搜索栏接管键盘，这里只改焦点轴，不把客户端焦点抢回来。
      */
     moveOverviewFocus(delta: number) {
-        if (!this.overview) {
+        if (!this.overviewActive) {
             this.moveCurrent(delta);
             return;
         }
@@ -2310,15 +2324,12 @@ class ViewData {
     }
 
     /**
-     * 两轴到屏位置。0.8 之前线性跟手；跨过 0.8 后每张屏用固定 200ms 动画重排到 grid，
-     * 手势继续移动不再改写目标；拉回 0.8 以下时从当前视觉接着回线性（可打断）。
+     * 两轴 -> 屏 target -> 屏 gear 的唯一路径：手势跟手、按键/按钮的轴动画、松手吸附都走同一条。
+     * 0.8 之前按 level/focus 逐帧线性跟踪，运动由两轴提供（0 时长跟位）；跨过 0.8 后每张屏用固定 200ms
+     * 重排到 grid，之后不再跟随 level；拉回 0.8 以下时从当前视觉按上一动画剩余时间回线性（可打断）。
+     * 停稳后的结构变化（新增/回收屏、置顶）才给 320ms 过渡。
      */
     private applyScreenLayout(instant = false) {
-        // 按钮/快捷键不是跟手输入：直接朝停稳布局走固定时长，避免手势接力逻辑参与
-        if (!this.gesture) {
-            this.applyDirectScreenLayout(instant);
-            return;
-        }
         const p = clampNumber(this.levelValue, 0, 1);
         const normal = this.normalTargets(this.focusValue);
         const layout = this.overviewLayout();
@@ -2331,6 +2342,11 @@ class ViewData {
         const rowGap = OVERVIEW_GAP * (p < handoff ? Math.min(1, p * 4) : 1);
         const centerX = this.stageWidth / 2;
         const centerY = this.stageHeight / 2;
+        // 手势或两轴动画在飞：按帧跟踪，运动由两轴提供；停稳后是结构变化，走 320ms
+        const axesMoving =
+            this.gesture !== undefined ||
+            this.levelGear.getRunningAnimation().isRunning ||
+            this.focusGear.getRunningAnimation().isRunning;
 
         for (const screen of this.screens) {
             const from = normal.get(screen.id) ?? hidden;
@@ -2351,10 +2367,16 @@ class ViewData {
                     continue;
                 }
                 if (screen.pullMode !== "grid") {
+                    // 过接力点：固定时长排成 grid，之后不再跟随 level
                     screen.pullMode = "grid";
                     screen.target = target;
                     screen.gear.moveTo(target, OVERVIEW_GRID_TRANSITION);
+                    continue;
                 }
+                // grid 里结构变化（新增/回收屏、置顶）重新落位；level 变化不再跟随
+                if (sameTransform(screen.target, target)) continue;
+                screen.target = target;
+                screen.gear.moveTo(target, SCREEN_TRANSITION);
                 continue;
             }
 
@@ -2380,32 +2402,19 @@ class ViewData {
                     screen.gear.moveTo(linear, running.remainingTime);
                     continue;
                 }
-                screen.pullMode = "tracked";
-            }
-            screen.target = linear;
-            screen.gear.moveTo(linear, 0);
-        }
-    }
-
-    /** 非手势的离散过渡：直接朝停稳布局走 320ms，不经过 0.8 的线性跟手段 */
-    private applyDirectScreenLayout(instant: boolean) {
-        const targets = this.overview ? this.overviewLayout().targets : this.normalTargets(this.focusTarget);
-        const hidden = { x: -this.stageWidth * 2, y: 0, scale: 1, opacity: 0, blur: 0 };
-        for (const screen of this.screens) {
-            const target = targets.get(screen.id) ?? hidden;
-            if (instant) {
-                screen.pullMode = "tracked";
-                screen.target = target;
-                screen.gear.moveTo(target, 0);
-                continue;
-            }
-            const running = screen.gear.getRunningAnimation();
-            if (sameTransform(screen.target, target)) {
-                if (running.isRunning || sameTransform(screen.visual, target)) continue;
             }
             screen.pullMode = "tracked";
-            screen.target = target;
-            screen.gear.moveTo(target, SCREEN_TRANSITION);
+            if (axesMoving) {
+                screen.target = linear;
+                screen.gear.moveTo(linear, 0);
+                continue;
+            }
+            // 停稳布局：目标没变就不起新动画；视觉没跟上（动画被中止）才补一段
+            const changed = !sameTransform(screen.target, linear);
+            screen.target = linear;
+            if (!changed && (screen.gear.getRunningAnimation().isRunning || sameTransform(screen.visual, linear)))
+                continue;
+            screen.gear.moveTo(linear, SCREEN_TRANSITION);
         }
     }
 
@@ -2428,7 +2437,7 @@ class ViewData {
      * 置顶窗口的舞台坐标：
      * - 常规模式：固定覆盖在舞台上，不随虚拟屏滑动；
      * - 离开常规后跟随聚焦面板；
-     * - 进入 grid（或按钮进入预览）后移动到自己的屏卡片。
+     * - 进入 grid 后移动到自己的屏卡片。
      */
     private pinnedOverlayTransform(screen: ViewScreen): ViewTransform {
         if (this.levelValue <= 0) return { x: 0, y: 0, scale: 1, opacity: 1, blur: 0 };
@@ -2446,8 +2455,8 @@ class ViewData {
 
     /** 置顶窗口什么时候离开聚焦面板、落到自己的屏卡片上 */
     private syncPinnedCardMode(instant: boolean) {
-        // 手势在 0.8 接力到 grid；按钮/快捷键从按下起就直接朝停稳后的 grid 走
-        const onCard = this.gesture ? this.levelValue >= OVERVIEW_GRID_HANDOFF : this.overview;
+        // 与 grid 接力同一阈值：手势、按键、按钮都在 level 到 0.8 时落到自己的屏卡片
+        const onCard = this.overviewLive;
         if (onCard === this.pinnedCardTarget) return;
         this.pinnedCardTarget = onCard;
         const target = onCard ? 1 : 0;
@@ -2535,13 +2544,13 @@ class ViewData {
         this.launcher?.setLevel(this.levelValue, this.launcherRoute);
         this.launcher?.setRemoteProgress(this.overviewProgress);
         this.applyPanel();
-        windowEl.el.toggleAttribute("data-overview", this.overview);
+        windowEl.el.toggleAttribute("data-overview", this.overviewActive);
         windowEl.el.style.setProperty("--overview-close-opacity", `${this.overviewProgress}`);
     }
 
     /** 停稳后的屏位置：用命令目标算，不读动画中的当前值 */
     committedScreenTransform(screen: ViewScreen) {
-        if (this.levelTarget >= 0.5) return this.overviewLayout().targets.get(screen.id);
+        if (this.overview) return this.overviewLayout().targets.get(screen.id);
         return this.normalTargets(this.focusTarget).get(screen.id);
     }
 
@@ -4252,8 +4261,8 @@ function recordTitlebarClick(handle: WinHandle, x: number, y: number): void {
 }
 
 // ── 父子窗口 ──────────────────────────────────────────────────────────────────────────
-// 官方桌面「一屏一窗口」：顶层窗口各占一个虚拟屏，子窗口（对话框）不再占屏，
-// 而是叠在父窗口所在屏的上面。父子关系来自 xdg_toplevel.set_parent，
+// 官方桌面默认一个顶层窗口占一张虚拟屏，但虚拟屏允许窗口堆叠；
+// 子窗口（对话框）不占屏，叠在父窗口所在屏的上面。父子关系来自 xdg_toplevel.set_parent，
 // 模态提示来自 xdg-dialog-v1；桌面自己的内部窗口（文件选择器）也走同一套映射。
 
 /** 子窗口 → 父窗口；键和值都可能是客户端 handle 或 `internal:*` */
@@ -15915,7 +15924,7 @@ body.on("keydown", (e) => {
         launcher.copilot();
         return;
     }
-    if (viewData.overview) {
+    if (viewData.overviewActive) {
         // Super+Tab 是预览开关：搜索框拿到焦点后也要能直接退出，不能留给输入框忽略
         if (!e.repeat && e.code === "Tab" && matchBindings(e, DESKTOP_BINDINGS)) {
             e.preventDefault();
@@ -16028,7 +16037,7 @@ body.on("keyup", (e) => {
         return;
     }
     if (isLauncherInputFocused()) return;
-    if (viewData.overview) {
+    if (viewData.overviewActive) {
         e.preventDefault();
         return;
     }

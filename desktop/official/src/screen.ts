@@ -72,7 +72,7 @@ async function measureRefreshRate(samples = 20): Promise<number> {
 }
 
 /**
- * 屏幕数据管理器（当前单屏）。
+ * 物理显示器的数据管理器（当前单屏）。虚拟屏是桌面实现里的 `ViewScreen`，与这里无关。
  *
  * - 桌面模式从 myde-wrap 的 `display.getScreens()` 取物理模式；
  * - 窗口模式用当前窗口的 CSS 尺寸 × DPR 造一个虚拟模式；

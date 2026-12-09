@@ -131,15 +131,21 @@ function expectWindowsPresent(samples: Sample[], handles: string[]) {
     expect(missing.length, `有 ${missing.length} 帧缺少窗口几何`).toBe(0);
 }
 
-/** 至少有一帧屏还在动，避免只采到停稳后的终态 */
+/** 至少有一帧屏还在动，避免只采到停稳后的终态；跟踪式布局里 visual 每帧都贴着 target，按相邻帧位移判 */
 function expectScreenMotion(samples: Sample[]) {
-    const moving = samples.some((sample) =>
-        sample.screens.some(
-            (screen) =>
-                Math.abs(screen.visual.x - screen.target.x) > 0.5 ||
-                Math.abs(screen.visual.scale - screen.target.scale) > 0.001,
-        ),
-    );
+    const moving = samples.some((sample, index) => {
+        if (index === 0) return false;
+        const prev = samples[index - 1];
+        return sample.screens.some((screen) => {
+            const before = prev.screens.find((item) => item.id === screen.id);
+            if (!before) return false;
+            return (
+                Math.abs(screen.visual.x - before.visual.x) > 0.5 ||
+                Math.abs(screen.visual.y - before.visual.y) > 0.5 ||
+                Math.abs(screen.visual.scale - before.visual.scale) > 0.001
+            );
+        });
+    });
     expect(moving, "采样期间虚拟屏应该处于动画中").toBe(true);
 }
 
