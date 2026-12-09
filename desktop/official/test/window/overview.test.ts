@@ -310,6 +310,54 @@ describe("全局预览", () => {
         expect(closed.screens.some((screen) => screen.id === win.screen)).toBe(false);
     });
 
+    run("关闭面板所在的应用屏时聚焦面板滑动不跳变", { timeout: 30000 }, async () => {
+        const first = await launchMock(desktop, { appid: "panel-a", width: 480, height: 360 });
+        const second = await launchMock(desktop, { appid: "panel-b", width: 480, height: 360 });
+        await desktop.key("Tab", { modifiers: META });
+        await waitState(desktop, (value) => value.overview && value.launcher?.binding.level === 1);
+        // 面板停在最后一张应用屏（新窗口所在屏），关掉它触发回收
+        await waitState(desktop, (value) => value.current === second.screen, 8000, "面板在最后一张应用屏");
+        await desktop.evaluate(`(() => {
+            const samples = [];
+            window.__panelSamples = samples;
+            const read = () => {
+                const el = document.querySelector("[data-desktop-ui='focus-panel']");
+                const transform = el ? getComputedStyle(el).transform : "none";
+                const m = transform === "none" ? undefined : new DOMMatrix(transform);
+                samples.push(m ? { x: m.e, y: m.f } : null);
+            };
+            read();
+            const tick = () => { read(); requestAnimationFrame(tick); };
+            requestAnimationFrame(tick);
+            return true;
+        })()`);
+        await forceCloseWindow(desktop, second.handle);
+        await waitState(
+            desktop,
+            (value) => !value.screens.some((screen) => screen.id === second.screen),
+            8000,
+            "回收最后一张应用屏",
+        );
+        await sleep(600);
+        const samples = (
+            await desktop.evaluate<Array<{ x: number; y: number } | null>>("window.__panelSamples")
+        ).filter((item): item is { x: number; y: number } => item !== null);
+        let maxStep = 0;
+        for (let i = 1; i < samples.length; i++) {
+            maxStep = Math.max(maxStep, Math.hypot(samples[i].x - samples[i - 1].x, samples[i].y - samples[i - 1].y));
+        }
+        expect(maxStep, `面板滑动出现跳变（单帧位移 ${maxStep.toFixed(1)}px）`).toBeLessThan(100);
+        const after = await state(desktop);
+        const card = after.screens.find((screen) => screen.id === after.current);
+        expect(card, "回收后应有当前屏").toBeTruthy();
+        const last = samples[samples.length - 1];
+        if (card && last) {
+            // 面板最终贴住当前屏卡片（1.04 外扩的偏移只有百分之几）
+            expect(Math.abs(last.x - card.visual.x), "面板应停在当前屏卡片上").toBeLessThan(30);
+        }
+        expect(after.screens.some((screen) => screen.id === first.screen)).toBe(true);
+    });
+
     run("把卡片拖到另一张卡片：窗口换屏，预览保持", { timeout: 40000 }, async () => {
         const first = await launchMock(desktop, { appid: "overview-e", width: 640, height: 420 });
         const second = await launchMock(desktop, { appid: "overview-f", width: 640, height: 420 });

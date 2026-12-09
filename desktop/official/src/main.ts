@@ -810,8 +810,8 @@ const OVERVIEW_GRID_HANDOFF = 0.8;
 const OVERVIEW_GRID_TRANSITION = { duration: 200, map: timingFunction.easeOut };
 /** 聚焦面板比卡片略大 */
 const FOCUS_PANEL_SCALE = 1.04;
-/** 聚焦面板出现/消失的独立过渡时长（ms），不跟移动进度 */
-const FOCUS_PANEL_FADE = 180;
+/** 聚焦面板边框线宽（CSS px，再乘界面缩放）：按面板缩放逐帧补偿，屏幕像素恒定 */
+const FOCUS_PANEL_BORDER = 4;
 /** 三指手势每个轴各自生效前的死区（CSS px）；横竖两轴独立，不锁定方向 */
 const GESTURE_AXIS_DEADZONE = 12;
 /** 三指上下滑从常规到全局预览的完整行程，按可用高度比例 */
@@ -966,13 +966,19 @@ class ViewData {
     /** 从 t 程序化退出时回 n 还是 h；只有 direct 进入 t 才记 n */
     private tOrigin: "n" | "h" = "h";
 
-    /** 预览里的聚焦面板；位置由 focus 连续插值，透明度独立淡入淡出 */
+    /** 预览里的聚焦面板：只画外部边框线，位置由 focus 连续插值 */
     private readonly focusPanelEl: ElType<HTMLElement>;
     private readonly focusPanelGear: AnimationGear<{ opacity: number }>;
+    /** 面板锚点切换的补差：插值卡片换人（屏回收、下标瞬移）时把差值记下，320ms 衰减到 0 */
+    private readonly panelOffsetGear: AnimationGear<{ dx: number; dy: number; ds: number }>;
+    private panelOffset = { dx: 0, dy: 0, ds: 0 };
+    private panelLastTarget: { x: number; y: number; scale: number } | undefined;
+    private panelAnchor: string | undefined;
     /** 置顶窗口从“跟随聚焦面板”过渡到自己的屏卡片：0 面板，1 卡片 */
     private readonly pinnedCardGear: AnimationGear<{ v: number }>;
     private pinnedCardMix = 0;
-    private pinnedCardTarget = false;
+    /** grid 是否已经接力：置顶窗口落卡片、聚焦面板显隐共用一个触发点 */
+    private gridHandoffOn = false;
     private launcher?: LauncherController;
 
     private usedSeq = 0;
@@ -990,7 +996,6 @@ class ViewData {
               startFocus: number;
               totalX: number;
               totalY: number;
-              panelHold: boolean;
           }
         | undefined;
 
@@ -1013,17 +1018,22 @@ class ViewData {
                 opacity: "0",
                 willChange: "transform, opacity",
                 borderRadius: "calc((var(--window-radius, 18px) + 2px) * var(--desktop-ui-scale, 1))",
-                // 纯白不透明，避免 backdrop-filter 带来的合成压力
-                background: "#fff",
+                // 只画外部边框线，不填充
+                background: "transparent",
+                boxSizing: "border-box",
+                borderStyle: "solid",
+                borderColor: "#fff",
             })
             .data({ "desktop-ui": "focus-panel" })
             .addInto(windowEl);
-        this.focusPanelGear = createAnimationGear(
-            { opacity: 0 },
-            { transition: { duration: FOCUS_PANEL_FADE, map: timingFunction.easeOut } },
-        );
+        this.focusPanelGear = createAnimationGear({ opacity: 0 }, { transition: OVERVIEW_GRID_TRANSITION });
         this.focusPanelGear.setUpdateCallback((value) => {
             this.focusPanelEl.style({ opacity: `${value.opacity}` });
+        });
+        this.panelOffsetGear = createAnimationGear({ dx: 0, dy: 0, ds: 0 }, { transition: SCREEN_TRANSITION });
+        this.panelOffsetGear.setUpdateCallback((offset) => {
+            this.panelOffset = offset;
+            this.writePanel();
         });
         this.pinnedCardGear = createAnimationGear({ v: 0 }, { transition: OVERVIEW_GRID_TRANSITION });
         this.pinnedCardGear.setUpdateCallback(({ v }) => {
@@ -1939,7 +1949,6 @@ class ViewData {
             }
             this.cancelReorder();
             cursor.setLocalShape(undefined);
-            this.focusPanelGear.moveTo({ opacity: 1 }, animate ? FOCUS_PANEL_FADE : 0);
             this.animateLevel(1, animate, () => this.finishLevelSettle(1));
         } else {
             if (this.launcherRoute === "line") {
@@ -1949,7 +1958,6 @@ class ViewData {
                 }
             }
             this.scheduleReorder();
-            this.focusPanelGear.moveTo({ opacity: 0 }, animate ? FOCUS_PANEL_FADE : 0);
             this.animateLevel(0, animate, () => this.finishLevelSettle(0));
         }
         this.syncOverviewChrome();
@@ -2060,7 +2068,6 @@ class ViewData {
             startFocus: this.focusValue,
             totalX: 0,
             totalY: 0,
-            panelHold: this.overview,
         };
     }
 
@@ -2138,10 +2145,6 @@ class ViewData {
                     else this.blurAll();
                 }
             }
-            if (!gesture.panelHold) {
-                gesture.panelHold = true;
-                this.focusPanelGear.moveTo({ opacity: 1 }, FOCUS_PANEL_FADE);
-            }
         }
 
         // 两个轴各自走 0 时长；applyAxes 会同时读到新值
@@ -2177,7 +2180,6 @@ class ViewData {
         // 只有落回常规才提交 Wayland 焦点；总览/搜索里由搜索栏接管键盘，松手只改选择
         if (targetLevel === 0) this.commitScreenFocus();
         this.levelTarget = targetLevel;
-        this.focusPanelGear.moveTo({ opacity: targetLevel >= 0.5 ? 1 : 0 }, FOCUS_PANEL_FADE);
         if (targetLevel >= 0.5) {
             if (!wasOverview) this.cancelReorder();
         } else {
@@ -2205,7 +2207,6 @@ class ViewData {
         // 停在当前视觉，不跳到命令目标；后续 render/命令会从这里继续吸附
         this.levelGear.moveTo({ v: this.levelValue }, 0);
         this.focusGear.moveTo({ v: this.focusValue }, 0);
-        this.focusPanelGear.moveTo({ opacity: this.overview ? 1 : 0 }, 0);
         this.launcher?.setLevel(this.levelValue, this.launcherRoute);
         this.applyAxes();
         // 起手清过定时器：手势被命令打断也要重新计时，否则这次停留就不会重排了
@@ -2453,34 +2454,78 @@ class ViewData {
         };
     }
 
-    /** 置顶窗口什么时候离开聚焦面板、落到自己的屏卡片上 */
-    private syncPinnedCardMode(instant: boolean) {
-        // 与 grid 接力同一阈值：手势、按键、按钮都在 level 到 0.8 时落到自己的屏卡片
+    /**
+     * 进出 grid 的跟随量一起走：置顶窗口离开聚焦面板落到自己的屏卡片，聚焦面板显隐。
+     * 两者都不做独立动画，跟着 grid 的接力/回线动画。
+     */
+    private syncGridHandoff(instant: boolean) {
+        // 与 grid 接力同一阈值：手势、按键、按钮都在 level 到 0.8 时发生
         const onCard = this.overviewLive;
-        if (onCard === this.pinnedCardTarget) return;
-        this.pinnedCardTarget = onCard;
+        if (onCard === this.gridHandoffOn) return;
+        this.gridHandoffOn = onCard;
         const target = onCard ? 1 : 0;
         if (instant) {
             this.pinnedCardMix = target;
             this.pinnedCardGear.moveTo({ v: target }, 0);
+            this.focusPanelGear.moveTo({ opacity: target }, 0);
             return;
         }
-        // 和置顶屏自己的 grid 重排动画同步：打断时按剩余时间续接
+        // 和 grid 重排动画同步：打断时按剩余时间续接
         const screen = this.pinnedScreen;
         const running = screen?.gear.getRunningAnimation();
         const duration = running?.isRunning ? Math.max(0, running.remainingTime) : OVERVIEW_GRID_TRANSITION.duration;
         this.pinnedCardGear.moveTo({ v: target }, duration);
+        this.focusPanelGear.moveTo({ opacity: target }, duration);
     }
 
-    /** 聚焦面板位置从两张焦点卡片的当前视觉插值，跟着 grid 重排动画一起走 */
-    private applyPanel() {
+    /**
+     * 聚焦面板位置从两张焦点卡片的当前视觉插值，跟着 grid 重排动画一起走。
+     * 插值对象换人（屏回收、focus 下标瞬移）时位置会跳：把差值记进补差并 320ms 衰减，
+     * 期间面板贴着目标走——屏回收时面板原地不动，卡片滑到它下面。
+     */
+    private applyPanel(instant = false) {
         if (!this.focusPanelEl || this.screens.length === 0) return;
         const value = this.focusCardTransform();
         const panelScale = value.scale * FOCUS_PANEL_SCALE;
+        const target = {
+            x: value.x - (this.stageWidth * (panelScale - value.scale)) / 2,
+            y: value.y - (this.stageHeight * (panelScale - value.scale)) / 2,
+            scale: panelScale,
+        };
+        const p = clampNumber(this.focusValue, 0, this.screens.length - 1);
+        const i0 = Math.floor(p);
+        const i1 = Math.min(this.screens.length - 1, Math.ceil(p));
+        const anchor = `${this.screens[i0]?.id ?? ""}|${this.screens[i1]?.id ?? ""}|${this.screens.length}`;
+        const reanchor = this.panelAnchor !== undefined && this.panelAnchor !== anchor;
+        this.panelAnchor = anchor;
+        const last = this.panelLastTarget;
+        this.panelLastTarget = target;
+        if (instant || this.gesture !== undefined || reanchor) {
+            // 换锚点：面板保持已画位置，差值交给补差衰减；瞬时布局/手势直接贴住
+            const keep = !instant && this.gesture === undefined && last !== undefined;
+            const dx = keep ? this.panelOffset.dx + (last.x - target.x) : 0;
+            const dy = keep ? this.panelOffset.dy + (last.y - target.y) : 0;
+            const ds = keep ? this.panelOffset.ds + (last.scale - target.scale) : 0;
+            this.panelOffsetGear.moveTo({ dx, dy, ds }, 0);
+            if (keep) this.panelOffsetGear.moveTo({ dx: 0, dy: 0, ds: 0 }, SCREEN_TRANSITION);
+        }
+        this.writePanel();
+    }
+
+    /** 面板 DOM = 插值目标 + 补差；线宽/圆角跟着缩放走 */
+    private writePanel() {
+        const target = this.panelLastTarget;
+        if (!target) return;
+        const scale = Math.max(0.01, target.scale + this.panelOffset.ds);
+        const border = FOCUS_PANEL_BORDER / scale;
         this.focusPanelEl.style({
-            transform: `translate3d(${value.x - (this.stageWidth * (panelScale - value.scale)) / 2}px, ${
-                value.y - (this.stageHeight * (panelScale - value.scale)) / 2
-            }px, 0) scale(${panelScale})`,
+            transform: `translate3d(${target.x + this.panelOffset.dx}px, ${
+                target.y + this.panelOffset.dy
+            }px, 0) scale(${scale})`,
+            // 线宽按面板缩放逐帧补偿，再乘界面缩放：屏幕像素恒定，不随卡片缩小变细
+            borderWidth: `calc(${border}px * var(--desktop-ui-scale, 1))`,
+            // 圆角 = 线宽 + 原圆角：内圈圆角不被线宽吃掉，否则内角看着是直角
+            borderRadius: `calc((${border}px + var(--window-radius, 18px) + 2px) * var(--desktop-ui-scale, 1))`,
         });
     }
 
@@ -2531,7 +2576,7 @@ class ViewData {
     /** 唯一的布局出口：两轴当前值 -> 屏 target -> DOM，启动器/面板/关闭按钮透明度一起更新 */
     private applyAxes(instant = false) {
         this.applyScreenLayout(instant);
-        this.syncPinnedCardMode(instant);
+        this.syncGridHandoff(instant);
         const overviewVisual = this.overviewProgress > 0;
         const activeId = this.currentId;
         for (const screen of this.screens) {
@@ -2543,7 +2588,7 @@ class ViewData {
         this.syncWindowFrameRates();
         this.launcher?.setLevel(this.levelValue, this.launcherRoute);
         this.launcher?.setRemoteProgress(this.overviewProgress);
-        this.applyPanel();
+        this.applyPanel(instant);
         windowEl.el.toggleAttribute("data-overview", this.overviewActive);
         windowEl.el.style.setProperty("--overview-close-opacity", `${this.overviewProgress}`);
     }
@@ -2590,7 +2635,12 @@ class ViewData {
             this.focusValue = this.focusTarget;
             this.focusGear.moveTo({ v: this.focusTarget }, 0);
         } else if (!(running.isRunning && running.toValue.v === this.focusTarget)) {
-            this.focusGear.moveTo({ v: this.focusTarget }, SCREEN_TRANSITION);
+            // 已经在目标上就不起补间：空转的轴动画会被布局当成两轴在飞，把结构变化的滑动压成跳变
+            if (!running.isRunning && Math.abs(this.focusValue - this.focusTarget) < 0.001) {
+                this.focusValue = this.focusTarget;
+            } else {
+                this.focusGear.moveTo({ v: this.focusTarget }, SCREEN_TRANSITION);
+            }
         }
         this.applyAxes(!animate);
     }
@@ -2830,7 +2880,7 @@ class ViewData {
         this.levelTarget = 0;
         this.levelGear.moveTo({ v: 0 }, 0);
         this.focusPanelGear.moveTo({ opacity: 0 }, 0);
-        this.pinnedCardTarget = false;
+        this.gridHandoffOn = false;
         this.pinnedCardMix = 0;
         this.pinnedCardGear.moveTo({ v: 0 }, 0);
         const empty = this.screens.find((screen) => screen.empty);
