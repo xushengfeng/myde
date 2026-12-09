@@ -1,5 +1,7 @@
+import { LoopbackAdapterManager } from "myde-remote-connect/loopback_adapter_manager";
 import { describe, expect, it } from "vitest";
 import { createAppClient } from "../../../src/connect/app";
+import { Connect } from "../../../src/connect/connect";
 import { createConnectPair, sleep, waitFor } from "../../../src/connect/test_utils";
 import type { WaylandServer, WindowInfo } from "../../../src/wayland";
 import { createWindowShareHub, type SourceWindowMask } from "../src/window_share";
@@ -101,6 +103,78 @@ async function createPair() {
     });
     await sleep(100);
     return { a, b, appA, appB, serverA, serverB, hubA, hubB, frameRates, driven, released, drive };
+}
+
+/** A 同时连接 B、C；用于验证两个接收方互相接管同一个源窗口 */
+async function createTriple() {
+    const manager = new LoopbackAdapterManager();
+    const a = new Connect({ id: "A", adapter: () => manager.newAdapter() });
+    const b = new Connect({ id: "B", adapter: () => manager.newAdapter() });
+    const c = new Connect({ id: "C", adapter: () => manager.newAdapter() });
+    a.setConnectionConfig({
+        targetId: Connect.pointDeviceId("B"),
+        from: Connect.pointId("A-B"),
+        to: Connect.pointId("B-A"),
+        remoteDeviceName: "设备 B",
+        cert: "",
+    });
+    a.setConnectionConfig({
+        targetId: Connect.pointDeviceId("C"),
+        from: Connect.pointId("A-C"),
+        to: Connect.pointId("C-A"),
+        remoteDeviceName: "设备 C",
+        cert: "",
+    });
+    b.setConnectionConfig({
+        targetId: Connect.pointDeviceId("A"),
+        from: Connect.pointId("B-A"),
+        to: Connect.pointId("A-B"),
+        remoteDeviceName: "设备 A",
+        cert: "",
+    });
+    c.setConnectionConfig({
+        targetId: Connect.pointDeviceId("A"),
+        from: Connect.pointId("C-A"),
+        to: Connect.pointId("A-C"),
+        remoteDeviceName: "设备 A",
+        cert: "",
+    });
+    await a.init();
+    await b.init();
+    await c.init();
+    await a.connect({ targetId: "B" });
+    await a.connect({ targetId: "C" });
+    await sleep(50);
+
+    const serverA = new FakeServer();
+    const serverB = new FakeServer();
+    const serverC = new FakeServer();
+    const hubA = createWindowShareHub({
+        app: createAppClient(a),
+        connect: a,
+        server: serverA as unknown as WaylandServer,
+        deviceName: (id) => a.getConnection(id)?.remoteDeviceName,
+        driveWindow: () => true,
+        releaseWindow: () => {},
+    });
+    const hubB = createWindowShareHub({
+        app: createAppClient(b),
+        connect: b,
+        server: serverB as unknown as WaylandServer,
+        deviceName: (id) => b.getConnection(id)?.remoteDeviceName,
+        driveWindow: () => true,
+        releaseWindow: () => {},
+    });
+    const hubC = createWindowShareHub({
+        app: createAppClient(c),
+        connect: c,
+        server: serverC as unknown as WaylandServer,
+        deviceName: (id) => c.getConnection(id)?.remoteDeviceName,
+        driveWindow: () => true,
+        releaseWindow: () => {},
+    });
+    await sleep(100);
+    return { serverA, hubA, hubB, hubC };
 }
 
 describe("window share", () => {
@@ -302,6 +376,45 @@ describe("window share", () => {
 
         hubA.dispose();
         hubB.dispose();
+    });
+
+    it("另一个设备拉取时接管窗口，原设备迟到的 move/leave 不再生效", async () => {
+        const { serverA, hubA, hubB, hubC } = await createTriple();
+        serverA.windowsInfo.set("w1", windowInfo("w1", "远端窗口"));
+        serverA.emit("window.created", windowInfo("w1", "远端窗口"));
+        await waitFor(() => hubB.list().length === 1 && hubC.list().length === 1);
+
+        const remoteB = hubB.list()[0];
+        const remoteC = hubC.list()[0];
+        hubB.pull(remoteB.key, { width: 1000, height: 700, scale: 1, maximized: false, fullscreen: false });
+        await waitFor(() =>
+            serverA.notifications.some(
+                (item) => item.key === "window.setSize" && (item.args[1] as { width?: number }).width === 1000,
+            ),
+        );
+
+        const takebacks: string[] = [];
+        hubB.onTakeback((key) => takebacks.push(key));
+        // C 拉取：首条 move 带 takeover，源端把 B 退回待拉取
+        hubC.pull(remoteC.key, { width: 1200, height: 800, scale: 1, maximized: false, fullscreen: false });
+        await waitFor(() => takebacks.length === 1);
+        await waitFor(() =>
+            serverA.notifications.some(
+                (item) => item.key === "window.setSize" && (item.args[1] as { width?: number }).width === 1200,
+            ),
+        );
+
+        // B 接管后迟到的 resize 和 leave 都不能再收回源窗口
+        hubB.move(remoteB.key, { width: 999, height: 999, scale: 1, maximized: false, fullscreen: false });
+        hubB.release(remoteB.key);
+        await sleep(150);
+        const lastSize = serverA.notifications.filter((item) => item.key === "window.setSize").at(-1);
+        expect(lastSize?.args[1]).toEqual({ width: 1200, height: 800 });
+        expect(serverA.notifications.some((item) => item.key === "window.unmaximize")).toBe(false);
+
+        hubA.dispose();
+        hubB.dispose();
+        hubC.dispose();
     });
 
     it("源端断开后接收方关闭本地镜像", async () => {

@@ -180,7 +180,12 @@ type WindowListMessage = { windows: SharedWindowInfo[] };
 type WindowInputMessage = { window: string; event: SharedWindowInput };
 type WindowTextInputMessage = { window: string; state?: TextInputState };
 type WindowCursorMessage = { window: string; cursor: SharedWindowCursor };
-type WindowMoveMessage = { window: string; display: RemoteDisplay };
+type WindowMoveMessage = {
+    window: string;
+    display: RemoteDisplay;
+    /** 拉取时的首条 move：允许从其他设备手里接管；后续 resize/状态同步不允许换设备 */
+    takeover?: boolean;
+};
 type WindowLeaveMessage = { window: string };
 type WindowTakebackMessage = { window: string };
 type WindowStartMoveMessage = { window: string };
@@ -478,7 +483,7 @@ export class WindowShareHub {
         );
         this.cleanups.push(
             app.on<WindowInputMessage>("window", "input", (event) => {
-                if (event.data) this.applyInput(event.data);
+                if (event.data) this.applyInput(event.from, event.data);
             }),
         );
         this.cleanups.push(
@@ -486,7 +491,7 @@ export class WindowShareHub {
         );
         this.cleanups.push(
             app.onRequest<WindowInputMessage>("window", "input", (request) => {
-                if (request.data) this.applyInput(request.data);
+                if (request.data) this.applyInput(request.from, request.data);
                 return { ok: true };
             }),
         );
@@ -503,7 +508,11 @@ export class WindowShareHub {
         );
         this.cleanups.push(
             app.on<WindowLeaveMessage>("window", "leave", (event) => {
-                if (event.data) this.restoreRemoteDisplay(event.data.window);
+                if (!event.data) return;
+                // 窗口可能已经被别的设备接管：旧设备迟到的 leave 不能把源窗口收回来
+                const entry = this.remoteDisplays.get(event.data.window);
+                if (entry && entry.deviceId !== event.from) return;
+                this.restoreRemoteDisplay(event.data.window);
             }),
         );
         this.cleanups.push(
@@ -640,8 +649,15 @@ export class WindowShareHub {
         const normalized = normalizeSharedWindowInfo(window);
         const key = `${deviceId}/${normalized.id}`;
         this.windows.set(key, { key, deviceId, deviceName: this.deviceName(deviceId), window: normalized });
-        this.byDevice.set(deviceId, new Set([key]));
+        const keys = this.byDevice.get(deviceId) ?? new Set<string>();
+        keys.add(key);
+        this.byDevice.set(deviceId, keys);
         this.emitChange();
+    }
+
+    /** 测试用：清掉注入的远端窗口，模拟设备断开 */
+    clearTestRemotes(deviceId: string): void {
+        this.dropDevice(deviceId);
     }
 
     /** 测试用：模拟源窗口列表里的尺寸/标题更新 */
@@ -689,18 +705,20 @@ export class WindowShareHub {
         if (!window) return undefined;
         this.pulled.add(key);
         this.ensureStream(key);
-        if (display) this.move(key, display);
+        // 首条 move 标记为拉取：只有拉取才允许从别的设备手里接管窗口
+        if (display) this.move(key, display, true);
         return window;
     }
 
     /** 接收方把窗口的"新显示器"尺寸/状态同步给源端 */
-    move(key: string, display: RemoteDisplay): void {
+    move(key: string, display: RemoteDisplay, takeover = false): void {
         const window = this.windows.get(key);
         if (!window) return;
         void this.op.app
             .send(window.deviceId, "window", "move", {
                 window: window.window.id,
                 display: normalizeDisplay(display),
+                ...(takeover ? { takeover: true } : {}),
             } satisfies WindowMoveMessage)
             .catch((error: unknown) => console.warn("[window-share] move remote failed", error));
     }
@@ -714,6 +732,17 @@ export class WindowShareHub {
         void this.op.app
             .send(window.deviceId, "window", "leave", { window: window.window.id } satisfies WindowLeaveMessage)
             .catch((error: unknown) => console.warn("[window-share] leave remote failed", error));
+    }
+
+    /**
+     * 源端已被别的设备接管（takeback）：本机只释放本地订阅，不能再发 leave，
+     * 否则会把源窗口从新设备手里收回来。
+     */
+    abandon(key: string): void {
+        if (!this.pulled.delete(key)) return;
+        this.closeStream(key);
+        this.textInputCache.delete(key);
+        this.textInputRequests.delete(key);
     }
 
     /** 源端遮罩上的"断开"：本地恢复并通知接收方关闭镜像 */
@@ -911,6 +940,18 @@ export class WindowShareHub {
                 },
             };
             this.remoteDisplays.set(info.handle, entry);
+        } else if (entry.deviceId !== deviceId) {
+            // 只有新设备明确拉取才能接管；原设备迟到的 resize/状态 move 直接丢弃
+            if (message.takeover !== true) return;
+            const previousDevice = entry.deviceId;
+            entry.deviceId = deviceId;
+            entry.display = display;
+            this.sourceStats.delete(info.handle);
+            void this.op.app
+                .send(previousDevice, "window", "takeback", {
+                    window: info.handle,
+                } satisfies WindowTakebackMessage)
+                .catch((error: unknown) => console.warn("[window-share] takeover notify failed", error));
         } else {
             entry.deviceId = deviceId;
             entry.display = display;
@@ -1897,9 +1938,12 @@ export class WindowShareHub {
 
     // ── 源端：输入 ─────────────────────────────────────────────────────────────
 
-    private applyInput(message: WindowInputMessage): void {
+    private applyInput(from: string, message: WindowInputMessage): void {
         const info = this.op.server.windows.get(message.window);
         if (!info || info.parent !== null) return;
+        // 窗口已经被别的设备接管：旧设备迟到的输入/关闭不能作用到源窗口
+        const owner = this.remoteDisplays.get(info.handle);
+        if (owner && owner.deviceId !== from) return;
         const event = message.event;
         if (!event) return;
 
@@ -1983,6 +2027,7 @@ export class WindowShareHub {
             this.windows.delete(key);
             this.textInputCache.delete(key);
             this.textInputRequests.delete(key);
+            this.pulled.delete(key);
             this.closeStream(key);
         }
         this.byDevice.set(deviceId, current);
@@ -2001,6 +2046,7 @@ export class WindowShareHub {
             this.windows.delete(key);
             this.textInputCache.delete(key);
             this.textInputRequests.delete(key);
+            this.pulled.delete(key);
             this.closeStream(key);
         }
         this.emitChange();

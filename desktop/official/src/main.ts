@@ -768,6 +768,8 @@ type ViewScreen = {
     launchpad: boolean;
     /** 全局置顶窗口的专用屏：窗口在常规模式固定覆盖在所有屏之上 */
     pinned?: boolean;
+    /** 待拉取远端窗口的屏：始终排在最旧一端，拉取后才进入最近使用排序 */
+    pendingRemote?: boolean;
     /** 最近一次停留满缓冲期、成为当前屏的顺序，重排时从小到大（旧的到新的） */
     used: number;
     el: ElType<HTMLElement>;
@@ -831,10 +833,6 @@ const SEARCH_RESULT_PANEL_HEIGHT = SEARCH_RESULT_ITEM_HEIGHT * SEARCH_RESULT_ROW
 const OVERVIEW_LAUNCHER_TOP = 12;
 /** 全局预览 grid 顶部为启动器留出的高度 */
 const OVERVIEW_TOP_INSET = OVERVIEW_LAUNCHER_TOP + LAUNCHER_SHELL_HEIGHT + 24;
-/** 全局预览里远程窗口条额外占用的高度 */
-const OVERVIEW_REMOTE_STRIP_HEIGHT = 128;
-/** 全局预览里远程窗口条是否占用顶部空间 */
-let overviewRemoteInset = 0;
 
 /** 启动器两条连续路径：n-h-t 线与 n-t 直连 */
 type LauncherRoute = "line" | "direct";
@@ -866,9 +864,6 @@ type LauncherController = {
     setTopInset(px: number): void;
     /** 桌面 UI 缩放；内部按缩放后的局部像素计算位置 */
     setUiScale(scale: number): void;
-    /** 全局预览里搜索栏下方的远程窗口条 */
-    readonly remoteBar: ElType<HTMLElement>;
-    setRemoteProgress(progress: number): void;
 };
 
 /** 三指横滑的当前倍率 */
@@ -1329,18 +1324,55 @@ class ViewData {
         return screen;
     }
 
-    /** 把真实窗口绑到启动动画预先创建的应用屏 */
-    attachWindowToScreen(winid: MWinId, screen: ViewScreen) {
+    /** 把真实窗口绑到启动动画预先创建的应用屏；`focus/used` 供原地转换的待拉取 mask 用 */
+    attachWindowToScreen(winid: MWinId, screen: ViewScreen, options: { focus?: boolean; used?: boolean } = {}) {
         this.cancelGesture();
         screen.empty = false;
         if (!screen.winIds.includes(winid)) screen.winIds.push(winid);
-        screen.used = ++this.usedSeq;
+        if (options.used !== false) screen.used = ++this.usedSeq;
         this.win2Screen.set(winid, screen);
         this.setOverview(false, false);
-        this.setFocusById(screen.id, true);
+        if (options.focus !== false) this.setFocusById(screen.id, true);
         this.scheduleReorder();
-        this.render(true);
+        this.render(options.focus !== false);
         return screen;
+    }
+
+    /**
+     * 待拉取远端窗口占一张新屏，插在待拉取屏组的最右端（整体仍在所有应用屏左边）。
+     * 不切屏、不聚焦、不动画，避免远端列表变化打断本机操作。
+     */
+    addPendingWindowScreen(winid: MWinId) {
+        this.cancelGesture();
+        const screen = this.createScreen("app");
+        const anchor = this.currentId;
+        let index = this.screens.findIndex((s) => !s.pendingRemote);
+        if (index < 0) index = this.screens.length;
+        screen.pendingRemote = true;
+        screen.used = 0;
+        screen.winIds.push(winid);
+        this.win2Screen.set(winid, screen);
+        this.screens.splice(index, 0, screen);
+        this.setFocusById(anchor, false);
+        this.render(false);
+        return screen;
+    }
+
+    /** 待拉取屏拉取后转为普通屏：进入最近使用排序 */
+    promotePendingScreen(screen: ViewScreen) {
+        if (!screen.pendingRemote) return;
+        screen.pendingRemote = false;
+        screen.used = ++this.usedSeq;
+        this.scheduleReorder();
+    }
+
+    /** 镜像被别的设备接管/取消订阅：退回待拉取屏，重新排到最旧一端 */
+    demotePendingScreen(screen: ViewScreen) {
+        if (screen.pendingRemote) return;
+        screen.pendingRemote = true;
+        screen.used = 0;
+        if (this.currentId === screen.id) this.blurAll();
+        this.scheduleReorder();
     }
 
     /** 托盘面板关闭时回收没有窗口的应用屏 */
@@ -1412,7 +1444,7 @@ class ViewData {
     /** 把窗口放进共用的置顶屏；放不下（覆盖超限）时不加入 */
     private pinWindow(winid: MWinId) {
         const source = this.win2Screen.get(winid);
-        if (!source) return;
+        if (!source || source.pendingRemote) return;
         this.cancelGesture();
         let target = this.pinnedScreen;
         const created = target === undefined;
@@ -1445,7 +1477,8 @@ class ViewData {
      */
     moveWindowToScreen(winid: MWinId, target: ViewScreen, at?: { x: number; y: number }, allowPinned = false): boolean {
         const source = this.win2Screen.get(winid);
-        if (!source || source === target || target.launchpad) return false;
+        if (!source || source.pendingRemote || source === target || target.launchpad || target.pendingRemote)
+            return false;
         if (target.pinned && !allowPinned) return false;
         const el = windowElement(winid);
         const width = el?.offsetWidth ?? 0;
@@ -1626,7 +1659,14 @@ class ViewData {
 
     /** 全局预览里拖动卡片：把这张屏最上层的窗口拖到指针下的另一张屏 */
     private beginOverviewCardDrag(e: PointerEvent, source: ViewScreen) {
-        if (!this.overviewActive || e.button !== 0 || source.launchpad || source.pinned || source.winIds.length === 0)
+        if (
+            !this.overviewActive ||
+            e.button !== 0 ||
+            source.launchpad ||
+            source.pinned ||
+            source.pendingRemote ||
+            source.winIds.length === 0
+        )
             return;
         if (
             (e.target as HTMLElement | null)?.closest(
@@ -1685,7 +1725,7 @@ class ViewData {
         let best: ViewScreen | undefined;
         let bestZ = Number.NEGATIVE_INFINITY;
         for (const screen of this.screens) {
-            if (screen === exclude || screen.launchpad || screen.pinned) continue;
+            if (screen === exclude || screen.launchpad || screen.pinned || screen.pendingRemote) continue;
             const rect = screen.el.el.getBoundingClientRect();
             if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) continue;
             const z = Number(screen.el.el.style.zIndex) || 0;
@@ -1855,7 +1895,7 @@ class ViewData {
             return;
         }
         const previous = this.screens
-            .filter((s) => !s.empty && !s.launchpad && !s.pinned)
+            .filter((s) => !s.empty && !s.launchpad && !s.pinned && !s.pendingRemote)
             .sort((a, b) => b.used - a.used)[0];
         if (previous) this.switchScreen(previous.id);
     }
@@ -2245,7 +2285,8 @@ class ViewData {
         }
         const current = this.currentScreen();
         const anchor = this.currentId;
-        if (current) current.used = ++this.usedSeq;
+        // 待拉取屏不算一次使用：没拉取的远端窗口始终停在最旧一端
+        if (current && !current.pendingRemote) current.used = ++this.usedSeq;
         const empty = this.screens.find((s) => s.empty);
         const pinned = this.screens.find((s) => s.pinned);
         const launchpad = this.screens.find((s) => s.launchpad);
@@ -2298,7 +2339,7 @@ class ViewData {
         const topBound = insets.top;
         const availableWidth = Math.max(1, this.stageWidth - insets.left - insets.right);
         const availableHeight = Math.max(1, this.stageHeight - topBound - insets.bottom);
-        const topInset = OVERVIEW_TOP_INSET + overviewRemoteInset;
+        const topInset = OVERVIEW_TOP_INSET;
         const gridAreaHeight = Math.max(1, availableHeight - topInset);
         const cellWidth = (availableWidth - padding * 2 - gap * (cols - 1)) / cols;
         const cellHeight = (gridAreaHeight - padding * 2 - gap * (rows - 1)) / rows;
@@ -2587,7 +2628,6 @@ class ViewData {
         this.renderWindowSlots();
         this.syncWindowFrameRates();
         this.launcher?.setLevel(this.levelValue, this.launcherRoute);
-        this.launcher?.setRemoteProgress(this.overviewProgress);
         this.applyPanel(instant);
         windowEl.el.toggleAttribute("data-overview", this.overviewActive);
         windowEl.el.style.setProperty("--overview-close-opacity", `${this.overviewProgress}`);
@@ -2654,6 +2694,11 @@ class ViewData {
     focusWin(winid: MWinId) {
         // 锁屏期间客户端不得持有键盘焦点，也不改焦点记账：解锁后要把焦点还给锁屏前的窗口
         if (state.getState() !== "normal") return;
+        // 待拉取 mask 不是可操作窗口：切到它的屏也算空焦点（清掉可能已关闭的旧焦点）
+        if (pendingRemoteMaskByWindowId.has(winid)) {
+            if (this.focusHandle !== undefined) this.blurAll();
+            return;
+        }
         this.launcher?.blur();
         // 模态对话框存在时不能把焦点交给它下面的窗口：聚焦最内层的模态子窗口
         winid = this.modalTarget(winid);
@@ -2798,6 +2843,7 @@ class ViewData {
                 empty: screen.empty,
                 launchpad: screen.launchpad,
                 pinned: screen.pinned === true,
+                pendingRemote: screen.pendingRemote === true,
                 used: screen.used,
                 current: screen.id === this.currentId,
                 visual: { ...screen.visual },
@@ -2965,6 +3011,7 @@ class ViewData {
 
     /** 这张屏上次聚焦的窗口；窗口已经不在就退回最上层 */
     private screenFocus(screen: ViewScreen): MWinId | undefined {
+        if (screen.pendingRemote) return undefined;
         const remembered = screen.focusWindow;
         if (remembered !== undefined && this.win2Screen.get(remembered) === screen) return remembered;
         return topWin(screen);
@@ -3650,6 +3697,10 @@ addStyle({
     },
     "[data-overview] [data-desktop-ui='remote-source-mask-card']": {
         pointerEvents: "none",
+    },
+    // 待拉取 mask 的拉取按钮在总览里也能直接点；其它内容仍交给卡片切屏
+    "[data-overview] [data-window-slot] [data-desktop-ui='pending-pull']": {
+        pointerEvents: "auto",
     },
     "[data-overview] [data-view-id] [data-desktop-ui='window-close'], [data-overview] [data-view-id] [data-desktop-ui='window-pin'], [data-overview] [data-view-id] [data-desktop-ui='window-unsubscribe']":
         {
@@ -5744,6 +5795,8 @@ function createClientTitlebar(op: {
     titleStyle: Parameters<ElType<HTMLElement>["style"]>[0];
     onToggleMaximize(): void;
     onClose(): void;
+    /** 是否绘制最大化/关闭按钮；待拉取 mask 只显示标题 */
+    controls?: boolean;
 }): ClientTitlebarParts {
     const title = txt(op.title).style(op.titleStyle);
     const close = createTitlebarControl(getIconXEl("cross", { size: 12 }), op.onClose).data({
@@ -5762,7 +5815,8 @@ function createClientTitlebar(op: {
     const header = view("x")
         .data({ "client-titlebar": "" })
         .style({ alignItems: "center", gap: "6px", boxSizing: "border-box", cursor: "default", ...op.headerStyle })
-        .add([...(op.icon ? [op.icon] : []), title, maximize, close]);
+        .add([...(op.icon ? [op.icon] : []), title]);
+    if (op.controls !== false) header.add([maximize, close]);
     return {
         header,
         title,
@@ -5824,6 +5878,8 @@ function createClientFrameContent(op: {
     initialDecorated?: boolean;
     /** 是否给客户端 popup 留一层（本地窗口用；popup 不能被装饰层裁剪） */
     popups?: boolean;
+    /** 是否绘制最大化和关闭按钮，默认是 */
+    controls?: boolean;
     onToggleMaximize(): void;
     onClose(): void;
     onTitlebarPointerDown?(e: PointerEvent): void;
@@ -5849,6 +5905,7 @@ function createClientFrameContent(op: {
         titleStyle: CLIENT_FRAME_TITLE_STYLE,
         onToggleMaximize: op.onToggleMaximize,
         onClose: op.onClose,
+        controls: op.controls,
     });
     bar.header.data({ "desktop-ui": "client-titlebar" });
     op.onTitlebarPointerDown && bar.header.on("pointerdown", op.onTitlebarPointerDown);
@@ -5937,7 +5994,7 @@ function createClientFrameContent(op: {
         header: bar.header,
         icon: op.icon,
         title: bar.title,
-        controls: [bar.maximize, bar.close],
+        controls: op.controls === false ? [] : [bar.maximize, bar.close],
         maximizeIcon: bar.maximizeIcon,
         restoreIcon: bar.restoreIcon,
         decorated: op.decorated,
@@ -6327,6 +6384,17 @@ type InternalWindowOptions = {
     onClose?(): void;
     /** 窗口完全回收后调用，例如显示下一个排队请求 */
     onClosed?(): void;
+    /**
+     * 待拉取远端窗口：占一张待拉取虚拟屏，不切屏、不聚焦，
+     * 也没有拖动/缩放/关闭/总览按钮；尺寸和状态由远端窗口元数据驱动。
+     */
+    pendingRemote?: boolean;
+    /** 挂到已有虚拟屏（镜像原地替换待拉取 mask 时用）；缺省新建屏 */
+    screen?: ViewScreen;
+    /** 打开后是否聚焦，默认 true；待拉取 mask 为 false */
+    focus?: boolean;
+    /** 是否交给自动居中，默认 true；待拉取 mask 自己按源尺寸摆位 */
+    center?: boolean;
 };
 
 /** 内部窗口由桌面绘制的标题栏高度（逻辑 px；视觉高度再乘 desktop-ui-scale） */
@@ -6335,7 +6403,7 @@ const INTERNAL_WINDOW_HEADER_HEIGHT = 48;
 const INTERNAL_WINDOW_MARGIN = 12;
 
 function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | undefined {
-    if (viewData.overview) viewData.setOverview(false);
+    if (!op.pendingRemote && viewData.overview) viewData.setOverview(false);
     if (internalWindows.has(op.id)) {
         jump2Win(op.id);
         const existing = internalWindows.get(op.id);
@@ -6346,7 +6414,14 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
     let parent = op.parent === undefined ? undefined : rootWindow(op.parent);
     if (parent !== undefined && !internalWindows.has(parent) && !server.server.windows.get(parent)) parent = undefined;
 
-    const screen = viewData.addWindowScreen(op.id, parent);
+    const screen = op.screen
+        ? viewData.attachWindowToScreen(op.id, op.screen, {
+              focus: !op.pendingRemote && op.focus !== false,
+              used: !op.pendingRemote,
+          })
+        : op.pendingRemote
+          ? viewData.addPendingWindowScreen(op.id)
+          : viewData.addWindowScreen(op.id, parent);
     if (parent !== undefined) {
         windowParents.set(op.id, parent);
         if (op.modal) modalWindows.add(op.id);
@@ -6390,6 +6465,11 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
     function closeWindow() {
         const entry = internalWindows.get(op.id);
         if (!entry) return;
+        const pending = pendingRemoteMaskByWindowId.get(op.id);
+        if (pending) {
+            pendingRemoteMasks.delete(pending.key);
+            pendingRemoteMaskByWindowId.delete(op.id);
+        }
         internalWindows.delete(op.id);
         op.onClose?.();
         // closeWin 里要按父窗口恢复焦点，映射在它之后清
@@ -6489,53 +6569,55 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
             ...(op.closeButton === false ? [] : [closeBtn]),
         ]);
     }
-    root.on("pointerdown", () => viewData.focusWin(op.id));
+    if (!op.pendingRemote) root.on("pointerdown", () => viewData.focusWin(op.id));
 
     // 标题栏拖动。拖动后暂停自动居中，避免父容器变化时把窗口拽回中间。
-    header.on("pointerdown", (e) => {
-        if ((e.target as HTMLElement).closest("button, input, select, textarea")) return;
-        if (op.clientTitlebar && op.onToggleMaximize && e.button === 0) {
-            if (isTitlebarDoubleClick(op.id, e.clientX, e.clientY)) {
-                e.preventDefault();
-                lastTitlebarClick = undefined;
-                op.onToggleMaximize();
-                return;
+    // 待拉取 mask 的标题栏只是显示，不参与拖动；位置不跟随源窗口，也不允许本机修改。
+    if (!op.pendingRemote)
+        header.on("pointerdown", (e) => {
+            if ((e.target as HTMLElement).closest("button, input, select, textarea")) return;
+            if (op.clientTitlebar && op.onToggleMaximize && e.button === 0) {
+                if (isTitlebarDoubleClick(op.id, e.clientX, e.clientY)) {
+                    e.preventDefault();
+                    lastTitlebarClick = undefined;
+                    op.onToggleMaximize();
+                    return;
+                }
             }
-        }
-        windowCenterManager.pauseCentering(op.id);
-        if (windowParents.has(op.id)) childWindowPinned.add(op.id);
-        const startX = e.clientX;
-        const startY = e.clientY;
-        let moved = false;
-        const rect = root.el.getBoundingClientRect();
-        const parentRect = root.el.parentElement?.getBoundingClientRect() ?? { left: 0, top: 0 };
-        const origLeft = rect.left - parentRect.left;
-        const origTop = rect.top - parentRect.top;
-        let lastLeft = Math.round(origLeft);
-        let lastTop = Math.round(origTop);
+            windowCenterManager.pauseCentering(op.id);
+            if (windowParents.has(op.id)) childWindowPinned.add(op.id);
+            const startX = e.clientX;
+            const startY = e.clientY;
+            let moved = false;
+            const rect = root.el.getBoundingClientRect();
+            const parentRect = root.el.parentElement?.getBoundingClientRect() ?? { left: 0, top: 0 };
+            const origLeft = rect.left - parentRect.left;
+            const origTop = rect.top - parentRect.top;
+            let lastLeft = Math.round(origLeft);
+            let lastTop = Math.round(origTop);
 
-        function onPointerMove(ev: PointerEvent) {
-            if (Math.abs(ev.clientX - startX) > TITLEBAR_CLICK_MOVE_TOLERANCE) moved = true;
-            if (Math.abs(ev.clientY - startY) > TITLEBAR_CLICK_MOVE_TOLERANCE) moved = true;
-            const left = Math.round(ev.clientX - startX + origLeft);
-            const top = Math.round(ev.clientY - startY + origTop);
-            root.style({ left: `${left}px`, top: `${top}px` });
-            moveChildWindows(op.id, left - lastLeft, top - lastTop);
-            lastLeft = left;
-            lastTop = top;
-        }
-        function cleanup() {
-            window.removeEventListener("pointermove", onPointerMove);
-            window.removeEventListener("pointerup", cleanup);
-            window.removeEventListener("pointercancel", cleanup);
-            if (!moved && op.clientTitlebar && op.onToggleMaximize) {
-                recordTitlebarClick(op.id, startX, startY);
+            function onPointerMove(ev: PointerEvent) {
+                if (Math.abs(ev.clientX - startX) > TITLEBAR_CLICK_MOVE_TOLERANCE) moved = true;
+                if (Math.abs(ev.clientY - startY) > TITLEBAR_CLICK_MOVE_TOLERANCE) moved = true;
+                const left = Math.round(ev.clientX - startX + origLeft);
+                const top = Math.round(ev.clientY - startY + origTop);
+                root.style({ left: `${left}px`, top: `${top}px` });
+                moveChildWindows(op.id, left - lastLeft, top - lastTop);
+                lastLeft = left;
+                lastTop = top;
             }
-        }
-        window.addEventListener("pointermove", onPointerMove);
-        window.addEventListener("pointerup", cleanup, { once: true });
-        window.addEventListener("pointercancel", cleanup, { once: true });
-    });
+            function cleanup() {
+                window.removeEventListener("pointermove", onPointerMove);
+                window.removeEventListener("pointerup", cleanup);
+                window.removeEventListener("pointercancel", cleanup);
+                if (!moved && op.clientTitlebar && op.onToggleMaximize) {
+                    recordTitlebarClick(op.id, startX, startY);
+                }
+            }
+            window.addEventListener("pointermove", onPointerMove);
+            window.addEventListener("pointerup", cleanup, { once: true });
+            window.addEventListener("pointercancel", cleanup, { once: true });
+        });
 
     internalWindows.set(op.id, {
         el: root,
@@ -6545,14 +6627,16 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
         setMaximized,
         dispose: content.dispose,
     });
-    addWindow(screen, root.el, op.id, parent === undefined);
-    addResizeHandles(root.el, op.id, false);
-    // 子窗口不在总览里单独成卡，关闭按钮由父窗口那张卡负责
-    if (parent === undefined) {
-        createOverviewWindowCloseButton(op.onOverviewClose ?? closeWindow).addInto(root.el);
-        createOverviewWindowPinButton(op.id).addInto(root.el);
-    } else placeChildWindow(op.id, true);
-    viewData.focusWin(op.id);
+    addWindow(screen, root.el, op.id, parent === undefined && op.center !== false);
+    if (!op.pendingRemote) {
+        addResizeHandles(root.el, op.id, false);
+        // 子窗口不在总览里单独成卡，关闭按钮由父窗口那张卡负责
+        if (parent === undefined) {
+            createOverviewWindowCloseButton(op.onOverviewClose ?? closeWindow).addInto(root.el);
+            createOverviewWindowPinButton(op.id).addInto(root.el);
+        } else placeChildWindow(op.id, true);
+    }
+    if (op.pendingRemote !== true && op.focus !== false) viewData.focusWin(op.id);
     return { el: root, close: closeWindow, setMaximized };
 }
 
@@ -11701,30 +11785,9 @@ const windowShare = createWindowShareHub({
     releaseWindow: (handle) => viewData.remoteReleaseWin(handle),
 });
 
-const remoteStripCards = new Map<
-    string,
-    {
-        el: ElType<HTMLElement>;
-        device: ElType<HTMLElement>;
-        title: ElType<HTMLElement>;
-        canvas: HTMLCanvasElement;
-        empty: ElType<HTMLElement>;
-        offFrame: () => void;
-    }
->();
-
-function drawRemoteFrame(
-    canvas: HTMLCanvasElement,
-    frame: RemoteWindowFrame,
-    maxSize?: { width: number; height: number },
-): void {
-    let width = frame.width;
-    let height = frame.height;
-    if (maxSize && (width > maxSize.width || height > maxSize.height)) {
-        const scale = Math.min(maxSize.width / width, maxSize.height / height);
-        width = Math.max(1, Math.round(width * scale));
-        height = Math.max(1, Math.round(height * scale));
-    }
+function drawRemoteFrame(canvas: HTMLCanvasElement, frame: RemoteWindowFrame): void {
+    const width = frame.width;
+    const height = frame.height;
     if (canvas.width !== width || canvas.height !== height) {
         canvas.width = width;
         canvas.height = height;
@@ -11752,111 +11815,265 @@ function drawRemoteFrame(
     ctx.drawImage(frame.image, 0, 0, canvas.width, canvas.height);
 }
 
-const REMOTE_THUMBNAIL_MAX = { width: 320, height: 200 };
-
-/** raw 回退帧缩放到缩略图时复用的中转画布 */
+/** raw 回退帧尺寸和画布不一致时的中转画布；复用避免每帧分配 */
 let rawFrameCanvas: OffscreenCanvas | undefined;
 
-function updateOverviewRemoteInset(): void {
-    const next = windowShare.list().length > 0 ? OVERVIEW_REMOTE_STRIP_HEIGHT : 0;
-    if (next === overviewRemoteInset) return;
-    overviewRemoteInset = next;
-    viewData.render(true);
+/** 待拉取远端窗口：占一张虚拟屏，尺寸/状态跟随源窗口，位置和本机交互都不由它决定 */
+type PendingRemoteMask = {
+    key: string;
+    id: string;
+    handle: InternalWindowHandle;
+    remote: RemoteWindow;
+    el: ElType<HTMLDivElement>;
+    contentEl: ElType<HTMLElement>;
+    titlebar: ElType<HTMLElement>;
+    titleEl: ElType<HTMLElement>;
+    deviceEl: ElType<HTMLElement>;
+    sizeEl: ElType<HTMLElement>;
+    /** 普通状态外框；最大化/全屏回来后回到这里 */
+    normalBox: WindowBox;
+    mode: MirrorMode;
+    /** 元数据变化时重算外框、状态和文字 */
+    sync(): void;
+};
+
+const pendingRemoteMasks = new Map<string, PendingRemoteMask>();
+const pendingRemoteMaskByWindowId = new Map<MWinId, PendingRemoteMask>();
+
+function pendingRemoteWindowId(key: string) {
+    return `remote-pending:${key}`;
 }
 
-function createRemoteStripCard(remote: RemoteWindow) {
-    const el = view("y").style({
-        width: "176px",
-        height: "112px",
-        flexShrink: "0",
-        padding: "8px",
-        borderRadius: "12px",
-        background: "rgba(255, 255, 255, 0.96)",
-        boxShadow: "0 6px 20px #00000022",
-        boxSizing: "border-box",
-        display: "flex",
-        flexDirection: "column",
-        gap: "5px",
-        cursor: "pointer",
-        overflow: "hidden",
+function pendingRemoteLayoutSpec(remote: RemoteWindow): WindowLayoutSpec {
+    return createWindowLayoutSpec({
+        content: {
+            width: Math.max(1, remote.window.width),
+            height: Math.max(1, remote.window.height),
+        },
+        scale: uiScale > 0 ? uiScale : 1,
+        decorated: remote.window.decorated,
+        minSize: remote.window.minSize,
+        maxSize: remote.window.maxSize,
     });
-    const device = txt(remote.deviceName).style({
+}
+
+function pendingRemoteMode(remote: RemoteWindow): MirrorMode {
+    return remote.window.states.fullscreen ? "fullscreen" : remote.window.states.maximized ? "maximized" : "normal";
+}
+
+/** 源窗口尺寸/状态变化后，待拉取 mask 跟着重排；位置只在普通状态保留，不读源窗口位置 */
+function syncPendingMaskLayout(mask: PendingRemoteMask, initial?: WindowBox) {
+    const spec = pendingRemoteLayoutSpec(mask.remote);
+    const content = windowManager.clampContent(spec);
+    const normalSpec = { ...spec, content };
+    const normalSize = windowManager.outerSize("normal", normalSpec);
+
+    const base = initial ?? mask.normalBox;
+    const normalBox = windowManager.clampPosition({
+        left: base.left,
+        top: base.top,
+        width: normalSize.width,
+        height: normalSize.height,
+    });
+    mask.normalBox = normalBox;
+
+    const mode = pendingRemoteMode(mask.remote);
+    const target = mode === "normal" ? normalBox : windowManager.box(mode, normalSpec);
+    mask.mode = mode;
+    mask.el.style({
+        left: `${Math.round(target.left)}px`,
+        top: `${Math.round(target.top)}px`,
+        width: `${Math.max(1, Math.round(target.width))}px`,
+        height: `${Math.max(1, Math.round(target.height))}px`,
+        maxWidth: "none",
+        maxHeight: "none",
+    });
+    const decorated = mask.remote.window.decorated && mode !== "fullscreen";
+    mask.el.el.toggleAttribute("data-maximized", mode === "maximized");
+    mask.el.el.toggleAttribute("data-fullscreen", mode === "fullscreen");
+    mask.contentEl.el.toggleAttribute("data-decorated", decorated);
+    mask.contentEl.el.toggleAttribute("data-maximized", mode === "maximized");
+    mask.titlebar.style({ display: mode === "fullscreen" ? "none" : "flex" });
+
+    mask.titleEl.sv(mask.remote.window.title || "未命名窗口");
+    mask.deviceEl.sv(mask.remote.deviceName);
+    mask.sizeEl.sv(`${Math.max(1, mask.remote.window.width)} × ${Math.max(1, mask.remote.window.height)} · 待拉取`);
+    if (mode !== "normal" || initial) syncFullscreenChrome(false);
+}
+
+function createPendingRemoteMask(
+    remote: RemoteWindow,
+    screen?: ViewScreen,
+    initialBox?: WindowBox,
+): PendingRemoteMask | undefined {
+    const id = pendingRemoteWindowId(remote.key);
+    const existing = pendingRemoteMasks.get(remote.key);
+    if (existing) {
+        existing.remote = remote;
+        existing.sync();
+        return existing;
+    }
+
+    const spec = pendingRemoteLayoutSpec(remote);
+    const content = windowManager.clampContent(spec);
+    const normalSpec = { ...spec, content };
+    const area = windowManager.workArea();
+    const normalSize = windowManager.outerSize("normal", normalSpec);
+    const normalBox = windowManager.clampPosition({
+        left: area.left + Math.max(0, (area.width - normalSize.width) / 2),
+        top: area.top + Math.max(0, (area.height - normalSize.height) / 2),
+        width: normalSize.width,
+        height: normalSize.height,
+    });
+
+    const deviceEl = txt(remote.deviceName).style({
         fontSize: "11px",
-        lineHeight: "14px",
-        color: gTextStyle.color.secondary,
+        lineHeight: "15px",
+        color: "#9aa6b6",
+        maxWidth: "100%",
         overflow: "hidden",
         textOverflow: "ellipsis",
         whiteSpace: "nowrap",
-        flexShrink: "0",
     });
-    const title = txt(remote.window.title).style({
-        ...gTextStyle.captionStrong,
-        color: gTextStyle.color.primary,
+    const titleEl = txt(remote.window.title).style({
+        fontSize: "17px",
+        lineHeight: "24px",
+        fontWeight: "600",
+        color: "#ffffff",
+        maxWidth: "100%",
         overflow: "hidden",
         textOverflow: "ellipsis",
         whiteSpace: "nowrap",
-        flexShrink: "0",
     });
-    const thumb = view().style({
-        position: "relative",
-        flex: "1",
-        minHeight: "0",
-        borderRadius: "7px",
-        overflow: "hidden",
-        background: "#eef0f3",
+    const sizeEl = txt("").style({
+        fontSize: "11px",
+        lineHeight: "16px",
+        fontFamily: "monospace",
+        color: "#9aa6b6",
     });
-    const canvas = ele("canvas").style({
-        width: "100%",
-        height: "100%",
-        display: "block",
-        objectFit: "contain",
+    const pull = button("拉取窗口").data({ "desktop-ui": "pending-pull" }).style({
+        marginTop: "6px",
+        padding: "9px 18px",
+        border: "none",
+        borderRadius: "10px",
+        background: "#ffffff",
+        color: "#111111",
+        fontSize: "13px",
+        cursor: "pointer",
     });
-    const empty = txt("点击拉取")
+    pull.on("click", (e) => {
+        e.stopPropagation();
+        pullRemoteWindow(remote.key);
+    });
+    const card = view("y")
+        .style({
+            width: "min(360px, 100%)",
+            padding: "22px",
+            borderRadius: "18px",
+            background: "rgba(24, 28, 36, 0.94)",
+            boxShadow: "0 20px 60px #00000055",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            gap: "6px",
+            textAlign: "center",
+            boxSizing: "border-box",
+        })
+        .add([deviceEl, titleEl, sizeEl, pull]);
+    // 和源窗口远端 mask 一样：整块窗口内容是深色半透明 + 背景模糊，卡片居中
+    const body = view()
         .style({
             position: "absolute",
-            left: "50%",
-            top: "50%",
-            transform: "translate(-50%, -50%)",
-            fontSize: "11px",
-            color: gTextStyle.color.muted,
-            whiteSpace: "nowrap",
+            inset: "0",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            boxSizing: "border-box",
+            padding: "24px",
+            overflow: "hidden",
+            background: "rgba(12, 15, 20, 0.82)",
+            backdropFilter: "blur(12px)",
         })
-        .addInto(thumb);
-    canvas.addInto(thumb);
-    el.add([device, title, thumb]);
-    el.on("click", () => pullRemoteWindow(remote.key));
+        .add(card);
 
-    const initial = windowShare.getFrame(remote.key);
-    if (initial) {
-        drawRemoteFrame(canvas.el, initial, REMOTE_THUMBNAIL_MAX);
-        empty.style({ display: "none" });
-    }
-    const offFrame = windowShare.onFrame((frame) => {
-        if (frame.key !== remote.key) return;
-        drawRemoteFrame(canvas.el, frame, REMOTE_THUMBNAIL_MAX);
-        empty.style({ display: "none" });
+    const icon = view()
+        .style({ width: "18px", height: "18px", flexShrink: "0", display: "flex", alignItems: "center" })
+        .add(getIconXEl("connect", { size: 18, width: 20, height: 20 }));
+    const contentEl = createClientFrameContent({
+        title: `${remote.deviceName} · ${remote.window.title}`,
+        icon,
+        body: body.el,
+        layout: "overlay",
+        decorated: remote.window.decorated,
+        controls: false,
+        onToggleMaximize: () => {},
+        onClose: () => {},
     });
-    return { el, device, title, canvas: canvas.el, empty, offFrame };
+
+    const handle = openInternalWindow({
+        id,
+        title: `${remote.deviceName} · ${remote.window.title}`,
+        icon: getIconXEl("connect", { size: 18, width: 20, height: 20 }),
+        width: content.width,
+        height: content.height + windowManager.titlebarLogical(spec),
+        header: false,
+        closeButton: false,
+        pendingRemote: true,
+        screen,
+        content: contentEl,
+        center: false,
+        focus: false,
+    });
+    if (!handle) return undefined;
+
+    const mask: PendingRemoteMask = {
+        key: remote.key,
+        id,
+        handle,
+        remote,
+        el: handle.el as ElType<HTMLDivElement>,
+        contentEl: contentEl.el,
+        titlebar: contentEl.header,
+        titleEl,
+        deviceEl,
+        sizeEl,
+        normalBox,
+        mode: "normal",
+        sync: () => syncPendingMaskLayout(mask),
+    };
+    pendingRemoteMasks.set(remote.key, mask);
+    pendingRemoteMaskByWindowId.set(id, mask);
+    syncPendingMaskLayout(mask, initialBox ?? normalBox);
+    return mask;
 }
 
-function refreshRemoteStrip(): void {
-    const targets = new Map(windowShare.list().map((remote) => [remote.key, remote]));
-    for (const [key, card] of remoteStripCards) {
-        if (targets.has(key)) continue;
-        card.offFrame();
-        card.el.remove();
-        remoteStripCards.delete(key);
-        remoteMirrors.get(key)?.handle.close();
+function removePendingRemoteMask(key: string): void {
+    const mask = pendingRemoteMasks.get(key);
+    if (!mask) return;
+    pendingRemoteMasks.delete(key);
+    pendingRemoteMaskByWindowId.delete(mask.id);
+    mask.handle.close();
+}
+
+function syncPendingRemoteMasks(): void {
+    const remotes = new Map(windowShare.list().map((remote) => [remote.key, remote]));
+    // 源窗口关闭或设备断开：待拉取 mask 和镜像一起回收
+    for (const [key, remoteMirror] of remoteMirrors) {
+        if (remotes.has(key)) continue;
+        remoteMirror.handle.close();
     }
-    for (const remote of targets.values()) {
-        let card = remoteStripCards.get(remote.key);
-        if (!card) {
-            card = createRemoteStripCard(remote);
-            card.el.addInto(launcher.remoteBar);
-            remoteStripCards.set(remote.key, card);
+    for (const key of [...pendingRemoteMasks.keys()]) {
+        if (!remotes.has(key) || remoteMirrors.has(key)) removePendingRemoteMask(key);
+    }
+    for (const remote of remotes.values()) {
+        if (remoteMirrors.has(remote.key)) continue;
+        const mask = pendingRemoteMasks.get(remote.key);
+        if (mask) {
+            mask.remote = remote;
+            mask.sync();
+        } else {
+            createPendingRemoteMask(remote);
         }
-        card.device.sv(remote.deviceName);
-        card.title.sv(remote.window.title);
     }
 }
 
@@ -11932,6 +12149,8 @@ function pullRemoteWindow(key: string): void {
         jump2Win(id);
         return;
     }
+    const pendingMask = pendingRemoteMasks.get(key);
+    const pendingScreen = pendingMask ? viewData.screenOf(pendingMask.id) : undefined;
 
     // 源窗口按接收方的窗口管理重排：内容尺寸来自源窗口，可用区/最大化/全屏限制由 windowManager 统一给出。
     const layoutSpec = (content: WindowSize, nextScale = uiScale > 0 ? uiScale : 1): WindowLayoutSpec =>
@@ -11953,6 +12172,16 @@ function pullRemoteWindow(key: string): void {
           ? "maximized"
           : "normal";
     const initialContent = windowManager.content(initialMode, layoutSpec(startContent));
+    // 原地拉取：保留 mask 所在的屏和位置，只把尺寸换成源窗口当前尺寸
+    const initialNormalSize = windowManager.outerSize("normal", layoutSpec(startContent));
+    const initialNormalBox = pendingMask
+        ? windowManager.clampPosition({
+              left: pendingMask.normalBox.left,
+              top: pendingMask.normalBox.top,
+              width: initialNormalSize.width,
+              height: initialNormalSize.height,
+          })
+        : undefined;
 
     let offFrame = () => {};
     let canvas: HTMLCanvasElement | undefined;
@@ -12334,6 +12563,7 @@ function pullRemoteWindow(key: string): void {
         header: false,
         closeButton: false,
         clientTitlebar: remote.window.decorated,
+        screen: pendingScreen,
         onToggleMaximize: toggleMaximize,
         onRequestClose: requestClose,
         onOverviewClose: requestClose,
@@ -12352,7 +12582,8 @@ function pullRemoteWindow(key: string): void {
             }
             remoteMirrorByWindowId.delete(id);
             remoteMirrors.delete(key);
-            windowShare.release(key);
+            // 取消订阅/被其他设备接管会先显式 release/abandon；
+            // 关闭源窗口或源端断开时窗口会从列表消失，这里只做本地回收。
         },
     });
 
@@ -12372,7 +12603,7 @@ function pullRemoteWindow(key: string): void {
         layoutScale: layoutSpec(startContent).scale,
         maximized: initialMode === "maximized",
         fullscreen: initialMode === "fullscreen",
-        restore: {
+        restore: initialNormalBox ?? {
             left: rootEl.el.offsetLeft,
             top: rootEl.el.offsetTop,
             width: rootEl.el.offsetWidth,
@@ -12527,6 +12758,12 @@ function pullRemoteWindow(key: string): void {
         handle.close();
         return;
     }
+    // 原地把待拉取 mask 换成镜像：镜像已经在同一张屏上，mask 可以安全回收。
+    if (pendingMask && pendingScreen) {
+        removePendingRemoteMask(key);
+        viewData.promotePendingScreen(pendingScreen);
+        if (!viewData.isCurrentWin(id)) jump2Win(id);
+    }
     // 等源端按请求重排，期间忽略在途的旧尺寸。
     metadataSuppressUntil = performance.now() + 600;
     // 等居中完成后记住普通尺寸，最大化/全屏恢复时用；按源状态打开的窗口保留打开时的普通尺寸
@@ -12536,7 +12773,30 @@ function pullRemoteWindow(key: string): void {
         saveLayout();
     });
 
-    createOverviewWindowUnsubscribeButton(handle.close).addInto(handle.el);
+    // 取消订阅：源窗口恢复原来的尺寸/状态，本机退回待拉取 mask（仍在这张屏上）
+    createOverviewWindowUnsubscribeButton(() => {
+        windowShare.release(key);
+        revertRemoteMirrorToPending(key);
+    }).addInto(handle.el);
+}
+
+/**
+ * 镜像退出为待拉取 mask：源端已被别的设备接管（takeback）或本机取消订阅时使用。
+ * 不向源端发 leave/close，保持同一张虚拟屏，mask 回到待拉取排序。
+ */
+function revertRemoteMirrorToPending(key: string): void {
+    const mirror = remoteMirrors.get(key);
+    if (!mirror) return;
+    const remote = windowShare.get(key);
+    if (!remote) return;
+    const mirrorId = `remote-window:${key}`;
+    const screen = viewData.screenOf(mirrorId);
+    const keepBox = { ...mirror.restore };
+    // 先建 mask 再关镜像：镜像不是屏里唯一窗口，回收时不会把屏一起撤掉
+    const mask = createPendingRemoteMask(remote, screen, keepBox);
+    mirror.handle.close();
+    const targetScreen = screen ?? (mask ? viewData.screenOf(mask.id) : undefined);
+    if (targetScreen) viewData.demotePendingScreen(targetScreen);
 }
 
 /** mask 的普通内容尺寸和装饰信息；模式盒子和限制都交给窗口管理 */
@@ -12789,7 +13049,9 @@ windowShare.onMask((state) => {
     else hideSourceMask(state.windowId);
 });
 windowShare.onTakeback((key) => {
-    remoteMirrors.get(key)?.handle.close();
+    // 别的设备把窗口抢过去了：本机镜像退出，原位回到待拉取 mask
+    windowShare.abandon(key);
+    revertRemoteMirrorToPending(key);
 });
 windowShare.onRemoteMove((key) => {
     remoteMirrors.get(key)?.beginMove();
@@ -12803,13 +13065,11 @@ windowShare.onCursor((key, remoteCursor) => {
 });
 
 windowShare.onChange(() => {
-    refreshRemoteStrip();
-    updateOverviewRemoteInset();
+    syncPendingRemoteMasks();
     // 源窗口列表里的 width/height 是远端镜像的尺寸 commit：普通模式下直接落成外框。
     for (const mirror of remoteMirrors.values()) mirror.syncWindowInfo();
 });
-refreshRemoteStrip();
-updateOverviewRemoteInset();
+syncPendingRemoteMasks();
 
 /** connect 工具注册后填入，用于在没有打开设置窗口时提示临时消息 */
 let showConnectMessageToast: ((from: string, text: string) => void) | undefined;
@@ -13280,36 +13540,6 @@ function createLauncher(): LauncherController {
     shell.add([inputPanel, resultsPanel]);
     shell.on("click", () => field.el.focus());
 
-    // 全局预览里搜索栏下方的远程窗口条；卡片由 main 在 window share 数据到达后填入
-    const remoteBar = view("x")
-        .style({
-            position: "absolute",
-            left: "50%",
-            top: `${OVERVIEW_TOP_INSET}px`,
-            width: "min(900px, calc(86vw / var(--desktop-ui-scale, 1)))",
-            transform: "translateX(-50%)",
-            display: "flex",
-            gap: "12px",
-            overflowX: "auto",
-            overflowY: "hidden",
-            paddingBottom: "4px",
-            boxSizing: "border-box",
-            opacity: "0",
-            visibility: "hidden",
-            pointerEvents: "none",
-            zIndex: "1",
-        })
-        .addInto(layer);
-    let remoteProgress = 0;
-    const applyRemoteBar = () => {
-        remoteBar.style({
-            top: `${topTop() + LAUNCHER_SHELL_HEIGHT + 14}px`,
-            opacity: `${remoteProgress}`,
-            visibility: remoteProgress > 0.01 ? "visible" : "hidden",
-            pointerEvents: remoteProgress > 0.5 ? "auto" : "none",
-        });
-    };
-
     /** 由 ViewData 的纵轴驱动；这里只负责把 (level, route) 映射成搜索栏位置 */
     let level = 0;
     let route: LauncherRoute = "line";
@@ -13350,18 +13580,12 @@ function createLauncher(): LauncherController {
             viewData.restoreWaylandFocus();
         }
         wasFullyVisible = fullyVisible;
-        applyRemoteBar();
     };
 
     const setLevel = (value: number, nextRoute: LauncherRoute) => {
         route = nextRoute;
         level = nextRoute === "line" ? clampNumber(value, -1, 1) : clampNumber(value, 0, 1);
         apply();
-    };
-
-    const setRemoteProgress = (progress: number) => {
-        remoteProgress = clampNumber(progress, 0, 1);
-        applyRemoteBar();
     };
 
     // ── 搜索结果 ──────────────────────────────────────────────────────────────────────────────
@@ -13698,8 +13922,6 @@ function createLauncher(): LauncherController {
             scale = value;
             apply();
         },
-        remoteBar,
-        setRemoteProgress,
     };
 }
 
@@ -15593,6 +15815,7 @@ const lastFullscreenBox = new Map<WinHandle, string>();
 function currentScreenFullscreen() {
     const winid = viewData.currentWinId();
     if (winid !== undefined && windowStateAdapters.get(winid)?.state() === "fullscreen") return true;
+    if (winid !== undefined && pendingRemoteMaskByWindowId.get(winid)?.mode === "fullscreen") return true;
     return winid !== undefined && server.server.windows.get(winid)?.states.fullscreen === true;
 }
 
@@ -16148,6 +16371,8 @@ function applyUiScale(scale: number) {
     }
     // 远端镜像按源窗口的逻辑尺寸重算视觉外框，并同步新的显示缩放
     for (const mirror of remoteMirrorByWindowId.values()) mirror.syncScale();
+    // 待拉取 mask 同样按逻辑尺寸重算，且不进入下面的内部窗口自动居中
+    for (const mask of pendingRemoteMasks.values()) mask.sync();
     // 界面缩放会改变内部窗口的外层尺寸；只重排未被用户拖动的内部窗口，不动应用窗口
     for (const id of internalWindows.keys()) {
         if (!windowCenterManager.isPaused(id)) windowCenterManager.centerWindow(id);
@@ -17041,6 +17266,8 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
             for (const frame of [...clientWindowFrames.values()]) server.server.notify("window.close", frame.handle);
             for (const frame of [...clientWindowFrames.values()]) closeClientFrameWithFade(frame.handle, frame);
             for (const state of [...pendingLaunches]) forceQuitLaunch(state);
+            // 测试注入的远端窗口不会自己关闭，复位时一起清掉
+            windowShare.clearTestRemotes("test-device");
             viewData.resetView();
             closeRequests.length = 0;
         },
@@ -17070,19 +17297,22 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
         },
         /** 指定坐标上的一次滚轮：断言滚动转发（mask 期间应被丢弃） */
         testScroll: (x: number, y: number, deltaY = -120) => sendScrollEvent({ x, y, deltaX: 0, deltaY }),
-        addRemoteTestWindow: (window: {
-            id: string;
-            title: string;
-            appid: string;
-            decorated: boolean;
-            width: number;
-            height: number;
-            states?: { maximized?: boolean; fullscreen?: boolean };
-            minSize?: { width: number; height: number };
-            maxSize?: { width: number; height: number };
-        }) => {
+        addRemoteTestWindow: (
+            window: {
+                id: string;
+                title: string;
+                appid: string;
+                decorated: boolean;
+                width: number;
+                height: number;
+                states?: { maximized?: boolean; fullscreen?: boolean };
+                minSize?: { width: number; height: number };
+                maxSize?: { width: number; height: number };
+            },
+            pull = true,
+        ) => {
             windowShare.addTestRemoteWindow("test-device", window);
-            pullRemoteWindow(`test-device/${window.id}`);
+            if (pull) pullRemoteWindow(`test-device/${window.id}`);
         },
         setRemoteTestWindowSize: (
             key: string,

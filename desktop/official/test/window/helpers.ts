@@ -14,6 +14,7 @@ export type ScreenState = {
     empty: boolean;
     launchpad: boolean;
     pinned: boolean;
+    pendingRemote?: boolean;
     used: number;
     current: boolean;
 };

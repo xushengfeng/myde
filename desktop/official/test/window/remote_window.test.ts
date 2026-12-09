@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
-import { resetDesktop, state } from "./helpers";
+import { resetDesktop, state, waitState } from "./helpers";
 
 let desktop: DesktopRunner;
 
@@ -268,6 +268,122 @@ describe("远端窗口 content", () => {
         await desktop.evaluate(`__mydeTest.closeInternalWindow(${JSON.stringify(id)})`);
         await desktop.waitFor(`!document.querySelector("[data-internal-window='${id}']")`, 5000);
     });
+
+    it("未拉取的远端窗口占最旧的待拉取屏，尺寸/状态跟随源窗口，拉取后原地换成镜像", async () => {
+        await desktop.evaluate(`
+            __mydeTest.addRemoteTestWindow({
+                id: "w6",
+                title: "待拉取窗口",
+                appid: "remote-pending",
+                decorated: true,
+                width: 800,
+                height: 600,
+            }, false)
+        `);
+        const pendingId = "remote-pending:test-device/w6";
+        const mirrorId = "remote-window:test-device/w6";
+        await desktop.waitFor(`!!document.querySelector("[data-internal-window='${pendingId}']")`, 5000);
+
+        const before = await state(desktop);
+        const pendingScreen = before.screens.find((screen) => screen.windows.includes(pendingId));
+        expect(pendingScreen?.pendingRemote, "未拉取窗口应有独立的待拉取屏").toBe(true);
+        expect(before.current, "创建待拉取窗口不应切屏").not.toBe(pendingScreen?.id);
+        expect(
+            before.windows.some((win) => win.handle === mirrorId),
+            "未拉取时不应建立镜像",
+        ).toBe(false);
+        const emptyIndex = before.screens.findIndex((screen) => screen.empty);
+        const pendingIndex = before.screens.findIndex((screen) => screen.id === pendingScreen?.id);
+        expect(pendingIndex, "待拉取屏排在最旧一端").toBeLessThan(emptyIndex);
+
+        const uiScale = await desktop.evaluate<number>(
+            `Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--desktop-ui-scale")) || 1`,
+        );
+        const maskBox = () =>
+            desktop.evaluate<{ width: number; height: number; titlebar: number }>(`
+                (() => {
+                    const root = document.querySelector("[data-internal-window='${pendingId}']");
+                    const rect = root?.getBoundingClientRect();
+                    const bar = root?.querySelector("[data-client-titlebar]");
+                    return {
+                        width: rect?.width ?? 0,
+                        height: rect?.height ?? 0,
+                        titlebar: bar?.getBoundingClientRect().height ?? 0,
+                    };
+                })()
+            `);
+        const normal = await maskBox();
+        expect(normal.width, "待拉取 mask 尺寸直接取源窗口内容尺寸").toBeCloseTo(800 * uiScale, 0);
+        expect(normal.height).toBeCloseTo(600 * uiScale + normal.titlebar, 0);
+        expect(
+            await desktop.evaluate<boolean>(
+                `!!document.querySelector("[data-internal-window='${pendingId}'] [data-desktop-ui='pending-pull']")`,
+            ),
+            "常规模式下有待拉取按钮",
+        ).toBe(true);
+        const maskBody = await desktop.evaluate<{ background: string; backdrop: string }>(`
+            (() => {
+                const body = document.querySelector("[data-internal-window='${pendingId}'] [data-frame-body]");
+                const style = body ? getComputedStyle(body) : undefined;
+                return {
+                    background: style?.backgroundColor ?? "",
+                    backdrop: style?.backdropFilter ?? "",
+                };
+            })()
+        `);
+        expect(maskBody.backdrop, "待拉取 mask 背景和远端 mask 一样带模糊").toContain("blur");
+
+        // 全局预览里按钮也不隐藏，且可以直接点
+        await desktop.key("Tab", { modifiers: 4 });
+        await waitState(desktop, (value) => value.overview, 8000, "进入全局预览");
+        const overviewButton = await desktop.evaluate<{ display: string; pointerEvents: string }>(`
+            (() => {
+                const button = document.querySelector("[data-internal-window='${pendingId}'] [data-desktop-ui='pending-pull']");
+                const style = button ? getComputedStyle(button) : undefined;
+                return { display: style?.display ?? "", pointerEvents: style?.pointerEvents ?? "" };
+            })()
+        `);
+        expect(overviewButton.display, "全局预览里不隐藏拉取按钮").not.toBe("none");
+        expect(overviewButton.pointerEvents, "全局预览里按钮可以直接点").toBe("auto");
+        await desktop.key("Tab", { modifiers: 4 });
+        await waitState(desktop, (value) => !value.overview, 8000, "退出全局预览");
+
+        const available = (await state(desktop)).available;
+        await desktop.evaluate(`__mydeTest.setRemoteTestWindowSize("test-device/w6", 900, 600, { maximized: true })`);
+        await desktop.waitFor(
+            `(() => {
+                const rect = document.querySelector("[data-internal-window='${pendingId}']")?.getBoundingClientRect();
+                return Math.abs((rect?.width ?? 0) - ${available.width}) < 2 &&
+                    Math.abs((rect?.height ?? 0) - ${available.height}) < 2;
+            })()`,
+            5000,
+        );
+
+        await desktop.evaluate(
+            `__mydeTest.setRemoteTestWindowSize("test-device/w6", 900, 600, { maximized: false, fullscreen: false })`,
+        );
+        await desktop.waitFor(
+            `(() => {
+                const rect = document.querySelector("[data-internal-window='${pendingId}']")?.getBoundingClientRect();
+                return Math.abs((rect?.width ?? 0) - ${900 * uiScale}) < 2;
+            })()`,
+            5000,
+        );
+
+        await desktop.evaluate(
+            `document.querySelector("[data-internal-window='${pendingId}'] [data-desktop-ui='pending-pull']")?.click()`,
+        );
+        await desktop.waitFor(`!!document.querySelector("[data-internal-window='${mirrorId}']")`, 5000);
+        await desktop.waitFor(`!document.querySelector("[data-internal-window='${pendingId}']")`, 5000);
+        const after = await state(desktop);
+        const mirrorScreen = after.screens.find((screen) => screen.windows.includes(mirrorId));
+        expect(mirrorScreen?.id, "拉取后沿用待拉取窗口所在的屏").toBe(pendingScreen?.id);
+        expect(mirrorScreen?.pendingRemote, "拉取后转为普通屏").toBe(false);
+        expect(after.current, "拉取后切到镜像所在屏").toBe(mirrorScreen?.id);
+
+        await desktop.evaluate(`__mydeTest.closeInternalWindow(${JSON.stringify(mirrorId)})`);
+        await desktop.waitFor(`!document.querySelector("[data-internal-window='${mirrorId}']")`, 5000);
+    }, 20000);
 
     it("客户端自绘装饰的远端内容不额外显示服务端标题栏", async () => {
         await desktop.evaluate(`
