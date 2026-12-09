@@ -12,7 +12,9 @@ import type { IncomingStream, StreamRequest } from "./stream";
 export interface VideoOptions {
     windowId: string;
     codec: string;
+    /** 帧率上限 */
     maxFps: number;
+    /** 目标码率上限，不是质量指标；源端可用质量模型换算实际码率 */
     maxBitrate: number;
     scale?: number;
     maxWidth?: number;
@@ -109,7 +111,9 @@ export interface VideoSourceSink {
 }
 
 export interface VideoQuality {
+    /** 帧率上限 */
     maxFps?: number;
+    /** 码率上限，不是质量指标 */
     maxBitrate?: number;
     scale?: number;
     paused?: boolean;

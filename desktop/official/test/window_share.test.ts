@@ -4,7 +4,7 @@ import { createAppClient } from "../../../src/connect/app";
 import { Connect } from "../../../src/connect/connect";
 import { createConnectPair, sleep, waitFor } from "../../../src/connect/test_utils";
 import type { WaylandServer, WindowInfo } from "../../../src/wayland";
-import { createWindowShareHub, type SourceWindowMask } from "../src/window_share";
+import { createWindowShareHub, qualityBitrate, qualityBpp, type SourceWindowMask } from "../src/window_share";
 
 class FakeServer {
     readonly windowsInfo = new Map<string, WindowInfo>();
@@ -178,6 +178,40 @@ async function createTriple() {
 }
 
 describe("window share", () => {
+    it("质量是每像素每帧的比特数，码率按编码器目标帧率换算", () => {
+        const common = { codec: "vp09.00.10.08", width: 1920, height: 1080, quality: 1, maxBitrate: 100_000_000 };
+        const at30 = qualityBitrate({ ...common, fps: 30 });
+        const at5 = qualityBitrate({ ...common, fps: 5 });
+        const at60 = qualityBitrate({ ...common, fps: 60 });
+
+        // 同一个质量下，每帧拿到的比特数不随帧率变化；低帧率只是总码率更低。
+        expect(at30 / 30).toBeCloseTo(at5 / 5, 0);
+        expect(at30 / 30).toBeCloseTo(at60 / 60, 0);
+        // 20 Mbps 上限只限制总码率，不改变低帧率的每帧预算。
+        const capped = qualityBitrate({ ...common, width: 2560, height: 1440, fps: 60, maxBitrate: 20_000_000 });
+        expect(capped).toBe(20_000_000);
+        expect(qualityBitrate({ ...common, width: 2560, height: 1440, fps: 5, maxBitrate: 20_000_000 })).toBeLessThan(
+            20_000_000,
+        );
+    });
+
+    it("不同 codec 的质量要求不同，质量 0 是下限", () => {
+        expect(qualityBpp("vp09.00.10.08", 1)).toBeGreaterThan(qualityBpp("vp09.00.10.08", 0));
+        expect(qualityBpp("vp8", 0)).toBeGreaterThan(qualityBpp("vp09.00.10.08", 0));
+        expect(qualityBpp("vp09.00.10.08", 0)).toBeGreaterThan(qualityBpp("av01.0.08M.08", 0));
+        expect(qualityBpp("raw", 1)).toBe(0);
+        // 码率下限 1 Mbps：小窗口、低帧率也不会低于它。
+        expect(
+            qualityBitrate({
+                codec: "vp09.00.10.08",
+                width: 320,
+                height: 180,
+                fps: 1,
+                quality: 0,
+                maxBitrate: 20_000_000,
+            }),
+        ).toBe(1_000_000);
+    });
     it("同步远端窗口标题和装饰状态", async () => {
         const { serverA, hubA, hubB } = await createPair();
         serverA.windowsInfo.set("w1", windowInfo("w1", "远端窗口"));

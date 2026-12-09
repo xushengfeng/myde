@@ -181,7 +181,7 @@ sub.close();
 - `epoch` 变化表示分辨率/编码配置变了，接收方应重建解码器。
 - `VideoOptions.codecs` 是接收方按优先级排好的可解码列表，`createAppClient` 之外的两端实现应按本机 WebCodecs 能力生成；源端用 `encoderCodecsFor` 探测可编码列表，再用 `selectVideoCodec` 求交。硬件加速优先，其次按 codec 画质顺序。没有共同项时回退 raw。
 - H.264/HEVC 使用 AVC/HEVC 格式时，`EncodedFrame.description` 携带 decoder config 的 base64 description；接收方在首帧前用它配置 `VideoDecoder`。Annex B 不需要该字段。
-- 码率/fps 由源端按接收方 `decodeQueue`、`decodeMs` 和发送背压自适应，`VideoSource.setQuality` 只调整上限。
+- 码率/fps 由源端按接收方 `decodeQueue`、`decodeMs` 和发送背压自适应，`VideoSource.setQuality` 只调整上限。`maxBitrate` 是目标码率上限，不是质量指标；源端可以按自己的质量模型（例如 bit/pixel/frame × 像素数 × 编码器目标帧率）换算出实际码率，换算时的帧率必须和写进编码器的目标帧率一致。
 
 ## 流层
 

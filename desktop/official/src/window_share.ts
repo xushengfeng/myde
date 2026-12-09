@@ -237,21 +237,69 @@ const ENCODE_BUDGET_RATIO = 0.8;
 const UPSCALE_MARGIN = 0.7;
 /** 分辨率调整的最小间隔，避免频繁重建编码器。 */
 const SCALE_ADJUST_MS = 250;
-/** 稳定反馈累计几次（500ms 一次）后提高码率/帧率。 */
+/** 稳定反馈累计几次（500ms 一次）后提高质量/帧率。 */
 const STABLE_FEEDBACK_STEPS = 2;
+type VideoCodecFamily = "vp9" | "vp8" | "avc" | "hevc" | "av1";
+
 /**
- * 屏幕内容的人眼可接受下限（bit / pixel / frame）。
- * 目标码率低于它时不再继续压码率，而是降分辨率/帧率，避免出现 0.2 Mbps 的糊画面。
+ * 视频质量用“每像素每帧的比特数”（bit / pixel / frame，bpp）表示，
+ * 只和编码 codec、画面内容有关，与分辨率、帧率无关。
+ * - `min`：人眼可接受的下限，再低就降分辨率/帧率；
+ * - `high`：高质量目标，约为 `min` 的 2 倍。
+ *
+ * 码率 = bpp × 像素数 × 编码器目标帧率。低帧率内容按实际的编码器目标帧率换算，
+ * 这样码率上限不会被“按 60fps 分码率、实际只出 5fps”摊薄，画面不会发糊。
  */
-const MIN_BPP: Record<string, number> = {
-    vp9: 0.08,
-    vp8: 0.12,
-    avc: 0.1,
-    hevc: 0.07,
-    av1: 0.06,
+const QUALITY_BPP: Record<VideoCodecFamily, { min: number; high: number }> = {
+    vp9: { min: 0.08, high: 0.16 },
+    vp8: { min: 0.12, high: 0.24 },
+    avc: { min: 0.1, high: 0.2 },
+    hevc: { min: 0.07, high: 0.14 },
+    av1: { min: 0.06, high: 0.12 },
 };
 /** 绝对最低目标码率；再小的窗口也不低于这个值。 */
 const MIN_TARGET_BITRATE = 1_000_000;
+/** 第一次出帧时还不知道内容帧率，先按这个保守值分码率；连续出帧后立刻按实际间隔校正。 */
+const INITIAL_ENCODE_FPS = 10;
+/** 估算内容帧率时允许的最低帧率，避免长时间静止后算出 0.1fps 这类极端值。 */
+const MIN_ENCODE_FPS = 1;
+
+export function codecFamilyOf(codec: string): VideoCodecFamily | undefined {
+    if (codec.startsWith("vp09")) return "vp9";
+    if (codec === "vp8") return "vp8";
+    if (codec.startsWith("avc1") || codec.startsWith("avc3")) return "avc";
+    if (codec.startsWith("hvc1") || codec.startsWith("hev1")) return "hevc";
+    if (codec.startsWith("av01")) return "av1";
+    return undefined;
+}
+
+/** 质量 0..1 映射到 codec 的 bpp；未知 codec（raw）返回 0。 */
+export function qualityBpp(codec: string, quality: number): number {
+    const family = codecFamilyOf(codec);
+    if (!family) return 0;
+    const { min, high } = QUALITY_BPP[family];
+    return min + (high - min) * clamp(quality, 0, 1);
+}
+
+/**
+ * 按质量换算编码器目标码率。`fps` 必须是即将写进编码器配置的目标帧率，
+ * 不能拿协商上限或瞬时内容帧率顶替，否则每帧拿到的比特数会和预期不一致。
+ */
+export function qualityBitrate(options: {
+    codec: string;
+    width: number;
+    height: number;
+    fps: number;
+    quality: number;
+    maxBitrate: number;
+}): number {
+    const bpp = qualityBpp(options.codec, options.quality);
+    if (bpp <= 0) return 0;
+    const pixels = Math.max(1, options.width) * Math.max(1, options.height);
+    const fps = Math.max(MIN_ENCODE_FPS, options.fps);
+    const bitrate = Math.round(pixels * fps * bpp);
+    return Math.min(Math.max(MIN_TARGET_BITRATE, bitrate), Math.max(1, options.maxBitrate));
+}
 
 /**
  * WebCodecs 的 isConfigSupported 只说明平台登记了硬件编码器；Linux Chromium 上
@@ -1140,11 +1188,19 @@ export class WindowShareHub {
         let forceKeyframe = true;
         let codec = "raw";
         let hardware = false;
+        /** 协商的码率上限；实际目标码率由 quality 和编码器目标帧率换算，不直接等于它 */
         let bitrate = Math.max(200_000, options.maxBitrate || 4_000_000);
-        /** 当前自适应目标；不超过协商的 maxFps/bitrate */
+        /**
+         * 质量 0..1，含义见 QUALITY_BPP：1 是高质量目标，0 是人眼可接受下限。
+         * 码率、分辨率、帧率都是这个值的下游，不再把码率本身当质量指标。
+         */
+        let quality = 1;
+        /** 帧率上限，同时也是 loop 的取帧节奏；自适应压力下会降低 */
         let targetFps = maxFps;
-        let targetBitrate = bitrate;
-        let appliedFps = 0;
+        /** 编码器目标帧率：按实际内容出帧间隔估计，码率换算和 encoder framerate 都用它 */
+        let encodeFps = Math.min(maxFps, INITIAL_ENCODE_FPS);
+        let targetBitrate = 0;
+        let appliedEncodeFps = 0;
         let appliedBitrate = 0;
         let encoderLatencyMode: "realtime" | "quality" = "realtime";
         let encoderBitstream: "annexb" | "avc" | "hevc" | undefined;
@@ -1173,26 +1229,66 @@ export class WindowShareHub {
         let measuredFps = 0;
         /** 连续运动时最近帧间隔的 EMA；用它决定编码预算，避免低帧率内容按高帧率预算降分辨率 */
         let frameIntervalMs = 0;
+        /** 所有出帧间隔的 EMA；用来估计编码器目标帧率，静止后也会降到实际出帧节奏 */
+        let contentIntervalMs = 0;
         /** 连续出现接收端压力的反馈次数；单次抖动不降档 */
         let stressCount = 0;
         /** 复用缩放画布，避免降分辨率时每帧分配一块新画布 */
         let scaledCanvas: OffscreenCanvas | undefined;
         let scaledCtx: OffscreenCanvasRenderingContext2D | undefined;
 
-        const codecFamily = () => {
-            if (codec.startsWith("vp09")) return "vp9";
-            if (codec === "vp8") return "vp8";
-            if (codec.startsWith("avc1") || codec.startsWith("avc3")) return "avc";
-            if (codec.startsWith("hvc1") || codec.startsWith("hev1")) return "hevc";
-            if (codec.startsWith("av01")) return "av1";
-            return "raw";
+        /** 按当前质量/尺寸/编码器目标帧率换算目标码率；尺寸未知时先用协商尺寸 */
+        const recomputeBitrate = (width = videoInfo?.width ?? 1, height = videoInfo?.height ?? 1) => {
+            if (codec === "raw") {
+                targetBitrate = 0;
+                return targetBitrate;
+            }
+            targetBitrate = qualityBitrate({ codec, width, height, fps: encodeFps, quality, maxBitrate: bitrate });
+            return targetBitrate;
         };
 
-        /** 当前分辨率/帧率下，人眼可接受的最低目标码率 */
-        const comfortBitrate = (width: number, height: number, fps: number) => {
-            const bpp = MIN_BPP[codecFamily()];
-            if (!bpp) return MIN_TARGET_BITRATE;
-            return Math.max(MIN_TARGET_BITRATE, Math.round(width * height * Math.max(1, fps) * bpp));
+        /** 当前分辨率/帧率下，人眼可接受的最低目标码率（quality = 0） */
+        const comfortBitrate = (width: number, height: number, fps = encodeFps) => {
+            if (codec === "raw") return MIN_TARGET_BITRATE;
+            return qualityBitrate({ codec, width, height, fps, quality: 0, maxBitrate: bitrate });
+        };
+
+        /**
+         * 按比例调整质量对应的 bpp，保留原来“每次把目标码率乘 0.7 / 1.25”的幅度；
+         * 质量内部按 bpp 插值，所以这里换算回 0..1。
+         */
+        const scaleQuality = (factor: number) => {
+            const family = codecFamilyOf(codec);
+            if (!family) return;
+            const { min, high } = QUALITY_BPP[family];
+            const next = clamp(qualityBpp(codec, quality) * factor, min, high);
+            quality = high > min ? (next - min) / (high - min) : 0;
+            recomputeBitrate();
+        };
+
+        /**
+         * 用相邻出帧间隔更新编码器目标帧率。长时间静止后的第一帧会直接采信新间隔，
+         * 避免沿用运动时的 60fps，把静止画面按 60fps 分码率而发糊；
+         * 重新连续运动时第一帧也会立刻把估计抬回高帧率。
+         */
+        const updateEncodeFps = (intervalMs: number) => {
+            if (!(intervalMs > 0) || !Number.isFinite(intervalMs)) return;
+            if (
+                contentIntervalMs <= 0 ||
+                intervalMs < contentIntervalMs * 0.5 ||
+                intervalMs > contentIntervalMs * 2.5
+            ) {
+                contentIntervalMs = intervalMs;
+            } else {
+                contentIntervalMs = contentIntervalMs * 0.7 + intervalMs * 0.3;
+            }
+            const fps = Math.round(
+                clamp(1000 / Math.max(1, contentIntervalMs), MIN_ENCODE_FPS, Math.max(MIN_ENCODE_FPS, targetFps)),
+            );
+            if (Math.abs(fps - encodeFps) >= 1) {
+                encodeFps = fps;
+                recomputeBitrate();
+            }
         };
 
         /**
@@ -1315,23 +1411,29 @@ export class WindowShareHub {
                     `[window-share] probe ${size.width}x${size.height}@${maxFps} ${Math.round(bitrate / 1_000_000)}Mbps hardware=${hardwareEncodeBlocked ? "blocked" : hardware ? "usable" : "software"} selected=${selected?.codec ?? "none"} encoders=${encoders.map((entry) => `${entry.codec}${entry.hardware ? "*" : ""}`).join(",")} requested=${requested.map((entry) => entry.codec).join(",")}`,
                 );
                 targetFps = codec === "raw" ? Math.min(maxFps, 15) : maxFps;
-                targetBitrate = bitrate;
+                quality = 1;
+                encodeFps = Math.min(targetFps, INITIAL_ENCODE_FPS);
+                contentIntervalMs = 0;
+                appliedBitrate = 0;
+                appliedEncodeFps = 0;
                 videoInfo = {
                     codec,
                     width: size.width,
                     height: size.height,
-                    fps: targetFps,
-                    bitrate: codec === "raw" ? 0 : targetBitrate,
+                    fps: codec === "raw" ? targetFps : encodeFps,
+                    bitrate: 0,
                     hardware,
                     ...(hardwareUnavailable ? { hardwareUnavailable: true } : {}),
                 };
+                recomputeBitrate(size.width, size.height);
+                videoInfo.bitrate = targetBitrate;
                 this.updateSourceStats(options.windowId, { video: videoInfo });
                 return {
                     codec,
                     width: size.width,
                     height: size.height,
                     fps: targetFps,
-                    bitrate: codec === "raw" ? 0 : targetBitrate,
+                    bitrate: targetBitrate,
                     hardware,
                     epoch,
                 };
@@ -1359,7 +1461,7 @@ export class WindowShareHub {
                 let lastReconfigureAt = 0;
                 /** 下一次重配必须立即生效（运动结束补帧时用） */
                 let forceReconfigure = false;
-                /** 持续背压从什么时候开始；先降码率，持续一段时间再牺牲帧率 */
+                /** 持续背压从什么时候开始；先降质量，持续一段时间再牺牲分辨率和帧率 */
                 let backpressureSince = 0;
                 /** 编码器输出按顺序异步写流，编码线程不必等网络确认 */
                 let writeChain: Promise<void> = Promise.resolve();
@@ -1428,7 +1530,8 @@ export class WindowShareHub {
                         // 硬编可能只在 30fps 可用；失败后软件编码恢复接收方请求的帧率上限
                         maxFps = requestedFps;
                         targetFps = maxFps;
-                        targetBitrate = bitrate;
+                        encodeFps = Math.min(targetFps, Math.max(MIN_ENCODE_FPS, encodeFps));
+                        recomputeBitrate();
                         this.op.setWindowFrameRate?.(windowId, maxFps);
                         forceKeyframe = true;
                         if (videoInfo) {
@@ -1437,7 +1540,7 @@ export class WindowShareHub {
                                 codec,
                                 hardware: false,
                                 hardwareUnavailable: true,
-                                fps: targetFps,
+                                fps: codec === "raw" ? targetFps : encodeFps,
                                 bitrate: targetBitrate,
                             };
                             this.updateSourceStats(windowId, { video: videoInfo });
@@ -1494,7 +1597,7 @@ export class WindowShareHub {
                                 width,
                                 height,
                                 bitrate: targetBitrate,
-                                framerate: targetFps,
+                                framerate: encodeFps,
                                 ...(encoderLatencyMode === "realtime" ? { latencyMode: "realtime" as const } : {}),
                                 hardwareAcceleration: useHardware ? "prefer-hardware" : "no-preference",
                             });
@@ -1521,7 +1624,7 @@ export class WindowShareHub {
                     encodedWidth = width;
                     encodedHeight = height;
                     appliedBitrate = targetBitrate;
-                    appliedFps = targetFps;
+                    appliedEncodeFps = encodeFps;
                     forceKeyframe = true;
                 };
 
@@ -1564,6 +1667,12 @@ export class WindowShareHub {
                                 perf: { fps, bitrate: measuredBitrate },
                             });
                         }
+                        // 即将出帧时先按这次的间隔校正编码器目标帧率，再决定是否重配；
+                        // 这样静止后的第一帧就会按低帧率分到足够的每帧比特，不会沿用 60fps 的额度。
+                        const pendingFrame = forceKeyframe || this.dirtyWindows.has(windowId);
+                        if (codec !== "raw" && pendingFrame && lastCaptureAt > 0) {
+                            updateEncodeFps(now - lastCaptureAt);
+                        }
                         if (
                             codec !== "raw" &&
                             !forceKeyframe &&
@@ -1571,30 +1680,38 @@ export class WindowShareHub {
                             now - lastMotionAt >= QUALITY_REFRESH_DELAY_MS &&
                             now - lastQualityRefreshAt >= QUALITY_REFRESH_MIN_MS &&
                             now - lastStressAt > 1500 &&
-                            (resolutionScale < 1 ||
-                                (targetBitrate < bitrate &&
-                                    now - lastBackpressureAt > 2000 &&
-                                    now - lastReduceAt > 2000))
+                            now - lastBackpressureAt > 2000 &&
+                            now - lastReduceAt > 2000 &&
+                            (resolutionScale < 1 || quality < 1 || targetFps < maxFps)
                         ) {
                             // 运动结束后补一帧全分辨率：静止期间没有别的流量，这次编码不占交互延迟。
-                            // 分辨率变化由 capture 重建编码器；只改码率时让本次重配立即生效。
+                            // 同时把编码器目标帧率降到静止内容的实际节奏，避免补帧仍按 60fps 分码率。
                             const sizeChanged = resolutionScale !== 1;
                             resolutionScale = 1;
-                            targetBitrate = bitrate;
+                            quality = 1;
                             targetFps = maxFps;
+                            if (lastCaptureAt > 0) updateEncodeFps(now - lastCaptureAt);
+                            recomputeBitrate();
                             lastQualityRefreshAt = now;
                             forceKeyframe = true;
                             forceReconfigure = !sizeChanged;
                         }
-                        if (targetBitrate !== appliedBitrate || targetFps !== appliedFps) {
+                        if (targetBitrate !== appliedBitrate || encodeFps !== appliedEncodeFps) {
                             // WebCodecs 在 configure() 后会自己产生一个关键帧；把小的码率/帧率调整攒起来，
-                            // 至少 2 秒一次、变化达到 20%/2fps 才真正重配，避免自适应本身制造关键帧尖峰
+                            // 至少 2 秒一次、变化达到 20%/2fps 才真正重配。内容帧率明显变化
+                            // （静止后开始运动、运动后静止）时例外，尽早把每帧的码率预算校正过来。
+                            const rateJump = encodeFps > appliedEncodeFps * 1.5 || appliedEncodeFps > encodeFps * 1.5;
+                            const rateUp = encodeFps > appliedEncodeFps;
                             const meaningful =
                                 forceReconfigure ||
                                 !encoder ||
                                 Math.abs(targetBitrate - appliedBitrate) >= Math.max(100_000, appliedBitrate * 0.2) ||
-                                Math.abs(targetFps - appliedFps) >= 2;
-                            const due = forceReconfigure || !encoder || now - lastReconfigureAt >= 2000;
+                                Math.abs(encodeFps - appliedEncodeFps) >= 2;
+                            const due =
+                                forceReconfigure ||
+                                !encoder ||
+                                now - lastReconfigureAt >= 2000 ||
+                                (rateJump && now - lastReconfigureAt >= (rateUp ? 250 : 500));
                             let applied = false;
                             if (meaningful && due) {
                                 if (encoder && encodedWidth > 1 && encodedHeight > 1) {
@@ -1605,7 +1722,7 @@ export class WindowShareHub {
                                             width: encodedWidth,
                                             height: encodedHeight,
                                             bitrate: targetBitrate,
-                                            framerate: targetFps,
+                                            framerate: encodeFps,
                                             ...(encoderLatencyMode === "realtime"
                                                 ? { latencyMode: "realtime" as const }
                                                 : {}),
@@ -1617,7 +1734,7 @@ export class WindowShareHub {
                                     } catch (error) {
                                         console.warn("[window-share] reconfigure failed", error);
                                         targetBitrate = appliedBitrate;
-                                        targetFps = appliedFps;
+                                        encodeFps = appliedEncodeFps;
                                     }
                                 } else {
                                     applied = true;
@@ -1626,11 +1743,11 @@ export class WindowShareHub {
                             if (applied) {
                                 forceReconfigure = false;
                                 appliedBitrate = targetBitrate;
-                                appliedFps = targetFps;
+                                appliedEncodeFps = encodeFps;
                                 if (videoInfo) {
                                     videoInfo = {
                                         ...videoInfo,
-                                        fps: appliedFps,
+                                        fps: codec === "raw" ? targetFps : appliedEncodeFps,
                                         bitrate: codec === "raw" ? 0 : appliedBitrate,
                                     };
                                     this.updateSourceStats(windowId, { video: videoInfo });
@@ -1680,19 +1797,20 @@ export class WindowShareHub {
                                     nowBlocked - lastReduceAt > 1500
                                 ) {
                                     lastReduceAt = nowBlocked;
-                                    const fps = frameIntervalMs > 0 ? 1000 / frameIntervalMs : Math.max(1, targetFps);
-                                    const comfort = comfortBitrate(videoInfo?.width ?? 1, videoInfo?.height ?? 1, fps);
+                                    const comfort = comfortBitrate(videoInfo?.width ?? 1, videoInfo?.height ?? 1);
                                     if (targetBitrate > comfort + 50_000) {
-                                        // 还有码率空间：先降目标码率，但守住舒适线
-                                        targetBitrate = Math.max(comfort, Math.round(targetBitrate * 0.7));
+                                        // 还有质量空间：先降质量（bpp），但守住人眼可接受下限
+                                        scaleQuality(0.7);
                                     } else if (!hardware && codec !== "raw" && resolutionScale > MOTION_MIN_SCALE) {
-                                        // 已经到舒适线：降分辨率把像素需求降下来，而不是继续压码率
+                                        // 已经到质量下限：降分辨率把像素需求降下来，而不是继续压码率
                                         resolutionScale = Math.max(MOTION_MIN_SCALE, resolutionScale * 0.85);
                                         lastMotionScale = resolutionScale;
                                         lastScaleAt = nowBlocked;
                                         forceKeyframe = true;
                                     } else if (nowBlocked - backpressureSince > 2500) {
                                         targetFps = Math.max(10, targetFps - 2);
+                                        encodeFps = Math.min(encodeFps, targetFps);
+                                        recomputeBitrate();
                                     }
                                 }
                                 continue;
@@ -1723,6 +1841,8 @@ export class WindowShareHub {
                                 (videoInfo.width !== captured.width || videoInfo.height !== captured.height)
                             ) {
                                 videoInfo = { ...videoInfo, width: captured.width, height: captured.height };
+                                recomputeBitrate(captured.width, captured.height);
+                                videoInfo.bitrate = targetBitrate;
                                 this.updateSourceStats(windowId, { video: videoInfo });
                             }
                             if (codec !== "raw") {
@@ -1764,7 +1884,7 @@ export class WindowShareHub {
                                 const intervalBudget = contentInterval * ENCODE_BUDGET_RATIO;
                                 const adjustAt = performance.now();
                                 const scaleMs = encodeMsDelta > 0 ? encodeMsDelta : encodeMs;
-                                const comfort = comfortBitrate(captured.width, captured.height, 1000 / contentInterval);
+                                const comfort = comfortBitrate(captured.width, captured.height);
                                 if (!hardware && scaleMs > 0) {
                                     if (motion && comfort > bitrate * 1.02 && resolutionScale > MOTION_MIN_SCALE) {
                                         // 当前分辨率在码率上限下已经低于舒适线：降分辨率，不要继续糊
@@ -1853,10 +1973,12 @@ export class WindowShareHub {
                 if (op.maxFps !== undefined) {
                     maxFps = clamp(op.maxFps, 1, 60);
                     targetFps = Math.min(targetFps, maxFps);
+                    encodeFps = Math.min(encodeFps, maxFps);
+                    recomputeBitrate();
                 }
                 if (op.maxBitrate !== undefined) {
                     bitrate = Math.max(200_000, op.maxBitrate);
-                    targetBitrate = Math.min(targetBitrate, bitrate);
+                    recomputeBitrate();
                 }
                 if (op.scale !== undefined) {
                     const scale = clamp(op.scale, 0.1, 1);
@@ -1896,18 +2018,21 @@ export class WindowShareHub {
                     // 单次反馈不降档；连续两次（约 1 秒）才动
                     if (stressCount >= 2 && now - lastReduceAt > 1000) {
                         lastReduceAt = now;
-                        const fps = frameIntervalMs > 0 ? 1000 / frameIntervalMs : Math.max(1, targetFps);
-                        const comfort = comfortBitrate(videoInfo?.width ?? 1, videoInfo?.height ?? 1, fps);
+                        const comfort = comfortBitrate(videoInfo?.width ?? 1, videoInfo?.height ?? 1);
                         if (queue > 1 && !hardware && codec !== "raw" && resolutionScale > MOTION_MIN_SCALE) {
+                            // 解码队列高：先降分辨率，像素数下降得最快
                             resolutionScale = Math.max(MOTION_MIN_SCALE, resolutionScale * 0.9);
                             lastMotionScale = resolutionScale;
                             lastScaleAt = now;
                             forceKeyframe = true;
                         }
                         if (targetBitrate > comfort + 50_000) {
-                            targetBitrate = Math.max(comfort, Math.round(targetBitrate * 0.7));
+                            // 还有质量空间：降质量（bpp），守住人眼可接受下限
+                            scaleQuality(0.7);
                         } else {
                             targetFps = Math.max(10, Math.min(maxFps, targetFps - 2));
+                            encodeFps = Math.min(encodeFps, targetFps);
+                            recomputeBitrate();
                         }
                     }
                 } else {
@@ -1915,11 +2040,9 @@ export class WindowShareHub {
                     stableFeedback++;
                     if (stableFeedback >= STABLE_FEEDBACK_STEPS) {
                         stableFeedback = 0;
-                        // 稳定后快速加码率/帧率；刚降过档的 1.5 秒内不恢复，避免来回抖动
+                        // 稳定后快速加质量/帧率；刚降过档的 1.5 秒内不恢复，避免来回抖动
                         if (now - lastStressAt > 1500 && now - lastReduceAt > 1500) {
-                            const fps = frameIntervalMs > 0 ? 1000 / frameIntervalMs : Math.max(1, targetFps);
-                            const comfort = comfortBitrate(videoInfo?.width ?? 1, videoInfo?.height ?? 1, fps);
-                            targetBitrate = Math.min(bitrate, Math.max(comfort, Math.round(targetBitrate * 1.25)));
+                            scaleQuality(1.25);
                             const fpsStep = Math.max(2, Math.round(maxFps / 15));
                             targetFps = Math.min(maxFps, targetFps + fpsStep);
                         }
