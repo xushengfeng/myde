@@ -906,6 +906,8 @@ type RemoteImeTarget = {
     frame(): ImeWindowFrame | undefined;
     /** 镜像窗口获得焦点：让源客户端同步获得键盘/文本焦点 */
     focus(): void;
+    /** 镜像窗口失焦：源端释放该窗口的键盘焦点（焦点全局唯一） */
+    blur(): void;
 };
 let remoteImeTargetOf: (id: MWinId) => RemoteImeTarget | undefined = () => undefined;
 /** 虚拟键盘在输入法之后创建；锁屏/解锁回调可能更早 */
@@ -1979,6 +1981,9 @@ class ViewData {
         this.applyAxes();
         // 纵轴落定后再算一次工具栏：进入/退出全局预览后全屏状态可能变了
         this.chromeCallback?.();
+        // 落回常规时焦点跟当前屏：总览/搜索里切过屏的在这里补，快速进出没走到 restore 的也覆盖。
+        // 微任务延后到本轮结构变化（切屏/新窗口）都提交完，按最终的当前屏算
+        if (this.levelTarget === 0) queueMicrotask(() => this.commitScreenFocus());
     }
 
     private syncOverviewChrome() {
@@ -2134,7 +2139,6 @@ class ViewData {
         // 横轴：松手按最近位置吸附；常规里 current 到这时才提交
         const targetFocus = clampNumber(Math.round(this.focusValue), 0, this.screens.length - 1);
         const targetScreen = this.screens[targetFocus];
-        const changed = targetFocus !== this.currentIndex();
         this.focusTarget = targetFocus;
 
         // 纵轴：直线按 ±0.5 吸附到 n/h/t；直连只回 n/t
@@ -2150,11 +2154,7 @@ class ViewData {
                     : 0;
         const wasOverview = this.overview;
         // 只有落回常规才提交 Wayland 焦点；总览/搜索里由搜索栏接管键盘，松手只改选择
-        if (targetScreen && changed && targetLevel === 0) {
-            const target = this.screenFocus(targetScreen);
-            if (target !== undefined) this.focusWin(target);
-            else this.blurAll();
-        }
+        if (targetLevel === 0) this.commitScreenFocus();
         this.levelTarget = targetLevel;
         this.focusPanelGear.moveTo({ opacity: targetLevel >= 0.5 ? 1 : 0 }, FOCUS_PANEL_FADE);
         if (targetLevel >= 0.5) {
@@ -2569,7 +2569,15 @@ class ViewData {
         this.applyAxes(!animate);
     }
 
+    /** 确保目标窗口持有键盘焦点；已经是焦点就不重复下发（对齐当前屏这类补焦点路径用） */
+    ensureFocusWin(winid: MWinId) {
+        if (this.focusHandle === winid) return;
+        this.focusWin(winid);
+    }
+
     focusWin(winid: MWinId) {
+        // 锁屏期间客户端不得持有键盘焦点，也不改焦点记账：解锁后要把焦点还给锁屏前的窗口
+        if (state.getState() !== "normal") return;
         this.launcher?.blur();
         // 模态对话框存在时不能把焦点交给它下面的窗口：聚焦最内层的模态子窗口
         winid = this.modalTarget(winid);
@@ -2578,6 +2586,9 @@ class ViewData {
             console.warn("cant find window", winid);
             return;
         }
+        // 换焦点先放掉上一个远端镜像：焦点全局唯一，源端窗口跟着释放
+        const previous = this.focusHandle;
+        if (previous !== undefined && previous !== winid) remoteImeTargetOf(previous)?.blur();
         this.focusHandle = winid;
         // 每张屏记住自己最后聚焦的窗口；退出总览/搜索时按 focus 轴选屏后还给它
         const screen = this.win2Screen.get(rootWindow(winid)) ?? this.win2Screen.get(winid);
@@ -2819,20 +2830,51 @@ class ViewData {
     }
 
     blurAll() {
+        this.releaseLocalFocus();
+        for (const info of server.server.windows.list()) {
+            server.server.notify("window.blur", info.handle);
+        }
+    }
+
+    /** 清掉本地焦点记账（不下发 Wayland）：远端抢占、锁屏等场景共用 */
+    private releaseLocalFocus() {
+        const previous = this.focusHandle;
         this.focusHandle = undefined;
         for (const win of internalWindows.values()) {
             win.setActive(false);
         }
         for (const frame of clientWindowFrames.values()) frame.el.el.removeAttribute("data-active");
-        for (const info of server.server.windows.list()) {
-            server.server.notify("window.blur", info.handle);
-        }
         void ime?.blur();
+        // 镜像失焦回传：源端窗口跟着释放，允许空焦点
+        if (previous !== undefined) remoteImeTargetOf(previous)?.blur();
+    }
+
+    /**
+     * 远端设备开始驱动这个窗口（互联全局抢占）：本地整桌让出焦点（允许无焦点），
+     * wayland 键盘焦点给被驱动窗口——同一 client 的两个窗口不能各占一份焦点，seat 只有一个。
+     * 本地用户再点击任意窗口就抢回来；锁屏期间不接受。
+     */
+    remoteDriveWin(winid: MWinId): boolean {
+        if (state.getState() !== "normal") return false;
+        if (!server.server.windows.get(winid)) return false;
+        this.releaseLocalFocus();
+        for (const info of server.server.windows.list()) {
+            if (info.handle === winid) {
+                server.server.notify("window.focus", info.handle);
+                clipboard?.offer(info.handle);
+            } else server.server.notify("window.blur", info.handle);
+        }
+        return true;
+    }
+
+    /** 远端释放这个窗口（镜像失焦）：源端窗口失焦，本地保持空焦点 */
+    remoteReleaseWin(winid: MWinId) {
+        server.server.notify("window.blur", winid);
     }
 
     /** 桌面模式开始接管键盘：让客户端全部失焦（core 在 leave 前补 release） */
     beginOverlayKeyboard() {
-        if (this.overlayHeldKeys) return;
+        // 已经接管过也要重失焦：中途可能又被点击/启动流程选中过窗口
         this.overlayHeldKeys = true;
         this.blurAll();
     }
@@ -2845,10 +2887,24 @@ class ViewData {
     }
 
     /**
+     * 常规态下键盘焦点跟当前屏走：选中屏变了、离开桌面模式后，把焦点还给该屏记忆的窗口。
+     * 桌面（搜索/总览/锁屏）正持有键盘时不抢，交还由 restoreWaylandFocus 负责。
+     */
+    private commitScreenFocus() {
+        if (state.getState() !== "normal" || this.overlayHeldKeys) return;
+        const screen = this.screens[this.currentIndex()];
+        const target = screen === undefined ? undefined : this.screenFocus(screen);
+        if (target === undefined) this.blurAll();
+        else this.ensureFocusWin(target);
+    }
+
+    /**
      * 桌面模式（总览/搜索栏/锁屏）结束后，按 `focus` 轴选中的屏把焦点还给该屏记忆的窗口。
      * 已有焦点说明点击/启动流程已经选中了窗口，不再抢；仍在总览或搜索里时也不提前还。
      */
     restoreWaylandFocus() {
+        // 锁屏期间不还焦点：客户端必须保持失焦，等解锁时统一补
+        if (state.getState() !== "normal") return;
         // 没真正接管过键盘（例如启动器开到一半就退出）时不补：客户端从头到尾都有焦点
         if (!this.overlayHeldKeys) return;
         if (this.overview || this.levelTarget <= -0.5) return;
@@ -3153,14 +3209,15 @@ class stateMachine<T extends string, subT extends T> {
                     v();
                     this.leaveFuns.delete(k);
                 }
+            // 先落状态再跑回调：回调里的 getState() 守卫要读到新状态
+            if (this.x[s].next.length === 0) this.nowState = undefined;
+            else this.nowState = s;
             this.onCallbacks.get(s)?.({
                 nextTrigger: (x) => this.setState(x),
                 leave: (cb) => {
                     this.leaveFuns.set(s, cb);
                 },
             });
-            if (this.x[s].next.length === 0) this.nowState = undefined;
-            else this.nowState = s;
             console.log(`${s} ${old} -> ${this.nowState}`);
         } else {
             console.error(`Invalid state transition from ${this.nowState} to ${s}`);
@@ -10017,10 +10074,11 @@ lockScreenAnimate.setUpdateCallback((v) => {
 
 state.on("normal", () => {
     lockScreenAnimate.moveTo("normal(out)");
-    void ime?.resume();
     vkb?.setSuspended(false);
     // 解锁后把键盘焦点还给当前屏；仍在总览/搜索里时不抢
     viewData?.restoreWaylandFocus();
+    // 输入法上下文跟键盘焦点走，放在还焦点之后（resume 依赖焦点目标）
+    void ime?.resume();
 });
 state.on("lock", () => {
     stateLock.setState("lock");
@@ -11988,6 +12046,8 @@ const windowShare = createWindowShareHub({
         return name && name !== "unknown" ? name : deviceId.slice(0, 8);
     },
     setWindowFrameRate: (handle, fps) => viewData.setStreamingFrameRate(handle, fps),
+    driveWindow: (handle) => viewData.remoteDriveWin(handle),
+    releaseWindow: (handle) => viewData.remoteReleaseWin(handle),
 });
 
 const remoteStripCards = new Map<
@@ -12209,6 +12269,7 @@ remoteImeTargetOf = (id) => {
         key: mirror.key,
         frame: mirror.imeFrame,
         focus: () => windowShare.input(mirror.key, { type: "focus" }),
+        blur: () => windowShare.input(mirror.key, { type: "blur" }),
     };
 };
 
@@ -12912,6 +12973,8 @@ function showSourceMask(state: SourceWindowMask): void {
     }
     const frame = clientWindowFrames.get(state.windowId);
     if (!frame) return;
+    // 窗口被远端占用：本地默认失焦，焦点归远端（本地指针也由遮罩接管）
+    if (viewData.focusHandle === state.windowId) viewData.blurAll();
     const localContent = frame.content;
     const rawBox = {
         left: frame.el.el.offsetLeft,
@@ -13017,6 +13080,8 @@ function hideSourceMask(windowId: string): void {
     applyClientFrameChrome(frame);
     if (!entry.wasPaused && !moved) windowCenterManager.resumeCentering(windowId);
     syncFullscreenChrome(false);
+    // 取回的窗口回到本地：当作窗口回来，直接聚焦
+    viewData.focusWin(windowId);
 }
 
 windowShare.onMask((state) => {

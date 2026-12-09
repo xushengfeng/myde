@@ -73,21 +73,34 @@ async function createPair() {
     const appB = createAppClient(b);
     /** hubA 下发的源窗口渲染帧率；共享开始/结束时各一次 */
     const frameRates: Array<{ handle: string; fps: number | null }> = [];
+    /** 被远端驱动/释放的窗口；远端输入不允许绕过桌面的焦点管理 */
+    const driven: string[] = [];
+    const released: string[] = [];
+    /** 源端是否接受驱动（锁屏等场景拒绝） */
+    const drive = { accept: true };
+    const driveWindow = (handle: string) => {
+        driven.push(handle);
+        return drive.accept;
+    };
     const hubA = createWindowShareHub({
         app: appA,
         connect: a,
         server: serverA as unknown as WaylandServer,
         deviceName: (id) => a.getConnection(id)?.remoteDeviceName,
         setWindowFrameRate: (handle, fps) => frameRates.push({ handle, fps }),
+        driveWindow,
+        releaseWindow: (handle) => released.push(handle),
     });
     const hubB = createWindowShareHub({
         app: appB,
         connect: b,
         server: serverB as unknown as WaylandServer,
         deviceName: (id) => b.getConnection(id)?.remoteDeviceName,
+        driveWindow,
+        releaseWindow: (handle) => released.push(handle),
     });
     await sleep(100);
-    return { a, b, appA, appB, serverA, serverB, hubA, hubB, frameRates };
+    return { a, b, appA, appB, serverA, serverB, hubA, hubB, frameRates, driven, released, drive };
 }
 
 describe("window share", () => {
@@ -107,7 +120,7 @@ describe("window share", () => {
     });
 
     it("把输入转发到源窗口", async () => {
-        const { serverA, hubA, hubB } = await createPair();
+        const { serverA, hubA, hubB, driven } = await createPair();
         serverA.windowsInfo.set("w1", windowInfo("w1", "远端窗口"));
         serverA.emit("window.created", windowInfo("w1", "远端窗口"));
         await waitFor(() => hubB.list().length === 1);
@@ -117,6 +130,9 @@ describe("window share", () => {
         await waitFor(() => serverA.notifications.some((item) => item.key === "input.pointer"));
         const pointer = serverA.notifications.find((item) => item.key === "input.pointer");
         expect(pointer?.args[1]).toMatchObject({ type: "down", x: 12, y: 34, button: 0 });
+        // 点击抢驱动权（互联全局抢占），聚焦由桌面的驱动入口负责，不再自己下发 window.focus
+        await waitFor(() => driven.includes("w1"));
+        expect(serverA.notifications.some((item) => item.key === "window.focus")).toBe(false);
 
         hubB.input(remote.key, { type: "key", code: 30, state: "pressed" });
         await waitFor(() => serverA.notifications.some((item) => item.key === "input.key"));
@@ -125,6 +141,39 @@ describe("window share", () => {
         hubB.closeRemote(remote.key);
         await waitFor(() => serverA.notifications.some((item) => item.key === "window.close"));
         expect(serverA.notifications.find((item) => item.key === "window.close")?.args[0]).toBe("w1");
+
+        hubA.dispose();
+        hubB.dispose();
+    });
+
+    it("镜像聚焦/失焦回传源端抢占与释放", async () => {
+        const { serverA, hubA, hubB, driven, released } = await createPair();
+        serverA.windowsInfo.set("w1", windowInfo("w1", "远端窗口"));
+        serverA.emit("window.created", windowInfo("w1", "远端窗口"));
+        await waitFor(() => hubB.list().length === 1);
+        const remote = hubB.list()[0];
+
+        hubB.input(remote.key, { type: "focus" });
+        await waitFor(() => driven.includes("w1"));
+        hubB.input(remote.key, { type: "blur" });
+        await waitFor(() => released.includes("w1"));
+
+        hubA.dispose();
+        hubB.dispose();
+    });
+
+    it("源端拒绝驱动时丢弃这次输入", async () => {
+        const { serverA, hubA, hubB, driven, drive } = await createPair();
+        serverA.windowsInfo.set("w1", windowInfo("w1", "远端窗口"));
+        serverA.emit("window.created", windowInfo("w1", "远端窗口"));
+        await waitFor(() => hubB.list().length === 1);
+        const remote = hubB.list()[0];
+
+        drive.accept = false;
+        hubB.input(remote.key, { type: "key", code: 30, state: "pressed" });
+        await waitFor(() => driven.includes("w1"));
+        await sleep(100);
+        expect(serverA.notifications.some((item) => item.key === "input.key")).toBe(false);
 
         hubA.dispose();
         hubB.dispose();

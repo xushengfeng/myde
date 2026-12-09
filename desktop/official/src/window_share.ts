@@ -50,8 +50,10 @@ export type SharedWindowInput =
           stop?: boolean;
       }
     | { type: "key"; code: number; state: "pressed" | "released" }
-    /** 镜像窗口获得焦点：源客户端要跟着获得键盘/文本焦点 */
+    /** 镜像窗口获得焦点：源端把键盘焦点让给这个窗口（互联全局抢占） */
     | { type: "focus" }
+    /** 镜像窗口失焦：源端释放这个窗口的键盘焦点，允许空焦点 */
+    | { type: "blur" }
     /** 输入法上屏/预编辑；`preedit` 为 true 时替换源客户端当前的内联预编辑 */
     | { type: "text"; text: string; preedit: boolean }
     | { type: "close" };
@@ -422,6 +424,13 @@ export class WindowShareHub {
             deviceName?: (deviceId: string) => string;
             /** 源窗口共享期间限制客户端渲染帧率；null 交回桌面按屏幕状态决定 */
             setWindowFrameRate?: (handle: string, fps: number | null) => void;
+            /**
+             * 远端开始驱动目标窗口（点击/按键/上屏/镜像聚焦）：互联全局抢占——源端整桌让出本地焦点，
+             * wayland 键盘焦点给被驱动窗口。返回 false 表示不接受（例如源端锁屏），这次输入丢弃。
+             */
+            driveWindow: (handle: string) => boolean;
+            /** 远端释放目标窗口（镜像失焦）：源端窗口失焦，本地保持空焦点 */
+            releaseWindow: (handle: string) => void;
         },
     ) {
         const { app, connect, server } = op;
@@ -1851,11 +1860,23 @@ export class WindowShareHub {
         const event = message.event;
         if (!event) return;
 
+        if (event.type === "blur") {
+            this.op.releaseWindow(info.handle);
+            return;
+        }
+        if (event.type === "close") {
+            this.op.server.notify("window.close", info.handle);
+            return;
+        }
+        // 点击/按键/上屏/镜像聚焦都会抢驱动权（键盘焦点跟着正在用它的人走）；被拒绝就丢弃这次输入
+        const drives =
+            event.type === "key" ||
+            event.type === "text" ||
+            event.type === "focus" ||
+            (event.type === "pointer" && event.phase === "down");
+        if (drives && !this.op.driveWindow(info.handle)) return;
+
         if (event.type === "pointer") {
-            if (event.phase === "down") {
-                this.op.server.notify("window.focus", info.handle);
-                this.op.server.notify("clipboard.offer", info.handle);
-            }
             this.op.server.notify("input.pointer", info.handle, {
                 type: event.phase,
                 x: clamp(event.x, 0, info.rect.w),
@@ -1877,22 +1898,13 @@ export class WindowShareHub {
             return;
         }
         if (event.type === "key") {
-            this.op.server.notify("window.focus", info.handle);
             this.op.server.notify("input.key", info.handle, event.code, event.state);
-            return;
-        }
-        if (event.type === "focus") {
-            this.op.server.notify("window.focus", info.handle);
             return;
         }
         if (event.type === "text") {
             // 接收端的输入法把上屏/预编辑送过来；源客户端要处于焦点才能接收 text-input
-            this.op.server.notify("window.focus", info.handle);
             this.op.server.notify("input.text", info.handle, String(event.text ?? ""), event.preedit === true);
             return;
-        }
-        if (event.type === "close") {
-            this.op.server.notify("window.close", info.handle);
         }
     }
 
@@ -2309,6 +2321,13 @@ export function createWindowShareHub(op: {
     server: WaylandServer;
     deviceName?: (deviceId: string) => string;
     setWindowFrameRate?: (handle: string, fps: number | null) => void;
+    /**
+     * 远端开始驱动目标窗口（点击/按键/上屏/镜像聚焦）：互联全局抢占——源端整桌让出本地焦点，
+     * wayland 键盘焦点给被驱动窗口。返回 false 表示不接受（例如源端锁屏），这次输入丢弃。
+     */
+    driveWindow: (handle: string) => boolean;
+    /** 远端释放目标窗口（镜像失焦）：源端窗口失焦，本地保持空焦点 */
+    releaseWindow: (handle: string) => void;
 }): WindowShareHub {
     return new WindowShareHub(op);
 }
