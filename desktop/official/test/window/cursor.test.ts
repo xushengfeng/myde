@@ -147,7 +147,7 @@ describe("光标判断", () => {
         await waitCursor(`c.client === ${JSON.stringify(clientId)} && c.state.shape === 'text'`);
     });
 
-    run("重排压到静止时：按下期间不重排、归属不漂", { timeout: 60000 }, async () => {
+    run("重排不挑时机：按住期间照常发生，grab 归属不漂", { timeout: 60000 }, async () => {
         const first = await launchMock(desktop, { appid: "cursor-reorder-a", width: 400, height: 300 });
         const second = await launchMock(desktop, { appid: "cursor-reorder-b", width: 400, height: 300 });
         const clientId = second.clientId;
@@ -155,34 +155,27 @@ describe("光标判断", () => {
         expect(value.current).toBe(second.screen);
         const center = await centerPoint(second.handle);
         const away = await emptyPoint();
+        const usedOfFirst = (snapshot: { screens: { id: string; used: number }[] }) =>
+            snapshot.screens.find((screen) => screen.id === first.screen)?.used ?? -1;
 
         await desktop.evaluate("__mydeTest.setReorderDelay(200)");
-        // 按住窗口拖出窗口范围（grab），再切屏触发一次重排定时
+        // 按住窗口拖出窗口范围（隐式 grab）：归属锁定按下时的客户端
         await desktop.mouse({ type: "down", ...center });
         await desktop.mouse({ type: "move", ...away });
         await waitCursor(`c.client === ${JSON.stringify(clientId)}`);
+        const baseline = await state(desktop);
+
+        // 切屏重启重排定时；两轴停稳即可重排，不要求用户静止
         await desktop.key("ArrowRight", { modifiers: META });
         await waitState(desktop, (next) => next.current === first.screen, 8000, "切到左屏");
-
-        // 基线在按下之后取：重排定时器已经到期若干次，按住期间必须一直被压住
-        const baseline = await state(desktop);
-        const usedOfFirst = (value: { screens: { id: string; used: number }[] }) =>
-            value.screens.find((screen) => screen.id === first.screen)?.used ?? -1;
         await sleep(700);
         const during = await state(desktop);
-        expect(
-            during.screens.map((screen) => screen.id),
-            "按住期间屏序不该被重排",
-        ).toEqual(baseline.screens.map((screen) => screen.id));
-        expect(usedOfFirst(during), "按住期间重排定时器不该生效").toBe(usedOfFirst(baseline));
-        expect((await cursorState()).client, "布局同步不能改判 grab 归属").toBe(clientId);
+        expect(usedOfFirst(during), "按住期间重排应照常发生").toBeGreaterThan(usedOfFirst(baseline));
+        expect((await cursorState()).client, "重排/切屏不能改判 grab 归属").toBe(clientId);
 
-        // 松手后重排照常发生；指针下没有窗口则归属清空
+        // 抬起结束 grab：按坐标重判
         await desktop.mouse({ type: "up", ...away });
-        await sleep(500);
-        const after = await state(desktop);
-        expect(usedOfFirst(after), "松手后重排应恢复").toBeGreaterThan(usedOfFirst(baseline));
-        expect((await cursorState()).client, "松手后按坐标重判").toBeUndefined();
+        await waitCursor("c.client === undefined");
     });
 
     run("锁屏期间客户端光标不上锁屏，解锁恢复", { timeout: 60000 }, async () => {

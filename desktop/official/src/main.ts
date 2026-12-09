@@ -2028,6 +2028,8 @@ class ViewData {
     startGesture() {
         // 预览里也允许起手，用来识别三指下滑退出
         if (this.gesture || (!this.overview && this.screens.length < 2)) return;
+        // 起手清掉上一次导航的在途重排定时器：两轴交给手势后不能被瞬拉，松手/命令重新计时
+        this.cancelReorder();
         // 横轴以命令目标为基准：切屏动画没结束时起手，不把“当前屏”停在半路
         this.focusValue = this.focusTarget;
         this.focusGear.moveTo({ v: this.focusTarget }, 0);
@@ -2187,6 +2189,8 @@ class ViewData {
         this.focusPanelGear.moveTo({ opacity: this.overview ? 1 : 0 }, 0);
         this.launcher?.setLevel(this.levelValue, this.launcherRoute);
         this.applyAxes();
+        // 起手清过定时器：手势被命令打断也要重新计时，否则这次停留就不会重排了
+        this.scheduleReorder();
     }
 
     private scheduleReorder() {
@@ -2207,13 +2211,15 @@ class ViewData {
     /** 缓冲到点：当前屏记为一次使用，按最近使用重排，不需要动画 */
     private reorder() {
         if (this.overview) return;
-        if (this.gesture) {
-            this.scheduleReorder();
-            return;
-        }
-        // 重排只在静止时发生：按住指针/触摸或缩放拖拽期间先压着，
-        // 否则屏下标突变会让手底下的窗口/热区/光标归属跟着跳
-        if (pointerRoutes.size > 0 || touchRoutes.size > 0 || resizingWindowId !== undefined) {
+        // render(false) 会把两轴瞬拉到目标，两轴在飞时重排就是跳变：导航手势全程跟手
+        // （0 时长写值检测不到 running，单列），启动器滑动等是轴动画。手势起手已清定时器，
+        // 这里的手势分支是兜底（结构变化也可能在手势中途排上定时器）。其余时刻都能安全重排：
+        // 当前屏视觉不动，焦点/光标按 id 与 grab 口径重映射，按住/拖拽/缩放不必让位
+        if (
+            this.gesture ||
+            this.levelGear.getRunningAnimation().isRunning ||
+            this.focusGear.getRunningAnimation().isRunning
+        ) {
             this.scheduleReorder();
             return;
         }
