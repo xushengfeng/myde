@@ -662,8 +662,8 @@ export class WindowShareHub {
             }),
         );
         this.cleanups.push(
-            server.on("cursor.changed", (clientId: string, state: CursorState) => {
-                this.relayCursor(clientId, state);
+            server.on("cursor.changed", (clientId: string, state: CursorState, window?: string) => {
+                this.relayCursor(clientId, state, window);
             }),
         );
     }
@@ -1041,13 +1041,18 @@ export class WindowShareHub {
             .catch((error: unknown) => console.warn("[window-share] state relay failed", error));
     }
 
-    /** 源窗口在远端显示器上：把该 client 的光标状态转给接收方 */
-    private relayCursor(clientId: string, state: CursorState): void {
+    /**
+     * 源窗口在远端显示器上：把该 client 的光标状态转给接收方。
+     * 事件带窗口时只转给那个窗口（同一个客户端的其它窗口各有自己的光标）；没有窗口线索时
+     * 退回按 client 转发，保证接收方仍能拿到光标。
+     */
+    private relayCursor(clientId: string, state: CursorState, window?: string): void {
         const cursor: SharedWindowCursor =
             state.kind === "hidden"
                 ? { kind: "hidden" }
                 : { kind: "shape", shape: state.kind === "shape" ? state.shape : "default" };
         for (const [windowId, entry] of this.remoteDisplays) {
+            if (window !== undefined && windowId !== window) continue;
             const info = this.op.server.windows.get(windowId);
             if (!info || info.clientId !== clientId) continue;
             void this.op.app

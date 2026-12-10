@@ -19,7 +19,7 @@ function snapshotCanvas(canvas: OffscreenCanvas): OffscreenCanvas {
  *
  * 两个出口：
  * - `render.setCursor` —— `renderTools` 契约（场景层已搁置，见 PLAN §3.1）
- * - `onChanged` —— server fan-in 成 `cursor.changed(clientId, state)`
+ * - `onChanged` —— server fan-in 成 `cursor.changed(clientId, state, window)`（窗口由 client 按 pointer focus 补上）
  */
 export class CursorStore {
     #render: renderTools;

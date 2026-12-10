@@ -370,6 +370,11 @@ export interface XdgSurfaceApi {
     absoluteOffset(id: XdgSurfaceId): { x: number; y: number };
     /** 沿 parent 链找到顶层 xdg_surface */
     rootXdgSurface(id: XdgSurfaceId): XdgSurfaceId;
+    /**
+     * wl_surface 所属的顶层窗口：subsurface 沿父链回到根 surface，popup 沿 parent 链回到 toplevel。
+     * 光标这类不携带 surface 的隐式状态用它归到具体窗口。
+     */
+    toplevelOfSurface(surface: SurfaceId): WaylandWinId | undefined;
     /** 连接断开：撤掉该连接的全部 xdg 元素（不再走协议 destroy） */
     destroyAll(): void;
     popupDestroyed(popupId: XdgPopupId, ctx: ModuleCtx): void;

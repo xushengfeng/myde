@@ -13,7 +13,7 @@ const META = 4;
 let desktop: DesktopRunner;
 
 type CursorSnapshot = {
-    client?: string;
+    window?: string;
     state: { type: string; shape?: string };
     localShape?: string;
     remote?: unknown;
@@ -69,7 +69,7 @@ describe("光标判断", () => {
 
         // 悬停窗口：归属该客户端，客户端光标记忆生效
         await desktop.mouse({ type: "move", ...center });
-        await waitCursor(`c.client === ${JSON.stringify(clientId)}`);
+        await waitCursor(`c.window === ${JSON.stringify(win.handle)}`);
         await desktop.evaluate(
             `__mydeTest.setWindowCursor(${JSON.stringify(win.handle)}, { kind: "shape", shape: "text" })`,
         );
@@ -77,7 +77,7 @@ describe("光标判断", () => {
 
         // 移开：恢复默认光标
         await desktop.mouse({ type: "move", ...away });
-        await waitCursor("c.client === undefined && c.state.type === 'default'");
+        await waitCursor("c.window === undefined && c.state.type === 'default'");
 
         // 回来：恢复该客户端记忆的光标
         await desktop.mouse({ type: "move", ...center });
@@ -86,19 +86,18 @@ describe("光标判断", () => {
         // 按住拖出窗口（隐式 grab）：归属保持按下时的客户端
         await desktop.mouse({ type: "down", ...center });
         await desktop.mouse({ type: "move", ...away });
-        await waitCursor(`c.client === ${JSON.stringify(clientId)}`);
+        await waitCursor(`c.window === ${JSON.stringify(win.handle)}`);
         // 抬起结束 grab：指针已经不在窗口上，立刻重判
         await desktop.mouse({ type: "up", ...away });
-        await waitCursor("c.client === undefined");
+        await waitCursor("c.window === undefined");
     });
 
     run("远端 mask 后不再触发该窗口的光标事件", { timeout: 60000 }, async () => {
         const win = await launchMock(desktop, { appid: "cursor-mask", width: 400, height: 300 });
-        const clientId = win.clientId;
         const center = await centerPoint(win.handle);
 
         await desktop.mouse({ type: "move", ...center });
-        await waitCursor(`c.client === ${JSON.stringify(clientId)}`);
+        await waitCursor(`c.window === ${JSON.stringify(win.handle)}`);
         await desktop.evaluate(
             `__mydeTest.setWindowCursor(${JSON.stringify(win.handle)}, { kind: "shape", shape: "text" })`,
         );
@@ -114,7 +113,7 @@ describe("光标判断", () => {
             5000,
         );
         // 指针还停在窗口上：mask 接管后归属清空、客户端光标不上遮罩
-        await waitCursor("c.client === undefined && c.state.type === 'default'");
+        await waitCursor("c.window === undefined && c.state.type === 'default'");
 
         // mask 按本地新窗口走：点它激活，键盘焦点不给源客户端
         await desktop.mouse({ type: "click", ...center });
@@ -157,13 +156,12 @@ describe("光标判断", () => {
             `!document.querySelector("[data-client-window='${win.handle}'] [data-desktop-ui='remote-source-mask-card']")`,
             5000,
         );
-        await waitCursor(`c.client === ${JSON.stringify(clientId)} && c.state.shape === 'text'`);
+        await waitCursor(`c.window === ${JSON.stringify(win.handle)} && c.state.shape === 'text'`);
     });
 
     run("重排不挑时机：按住期间照常发生，grab 归属不漂", { timeout: 60000 }, async () => {
         const first = await launchMock(desktop, { appid: "cursor-reorder-a", width: 400, height: 300 });
         const second = await launchMock(desktop, { appid: "cursor-reorder-b", width: 400, height: 300 });
-        const clientId = second.clientId;
         const value = await state(desktop);
         expect(value.current).toBe(second.screen);
         const center = await centerPoint(second.handle);
@@ -175,7 +173,7 @@ describe("光标判断", () => {
         // 按住窗口拖出窗口范围（隐式 grab）：归属锁定按下时的客户端
         await desktop.mouse({ type: "down", ...center });
         await desktop.mouse({ type: "move", ...away });
-        await waitCursor(`c.client === ${JSON.stringify(clientId)}`);
+        await waitCursor(`c.window === ${JSON.stringify(second.handle)}`);
         const baseline = await state(desktop);
 
         // 切屏重启重排定时；两轴停稳即可重排，不要求用户静止
@@ -184,19 +182,18 @@ describe("光标判断", () => {
         await sleep(700);
         const during = await state(desktop);
         expect(usedOfFirst(during), "按住期间重排应照常发生").toBeGreaterThan(usedOfFirst(baseline));
-        expect((await cursorState()).client, "重排/切屏不能改判 grab 归属").toBe(clientId);
+        expect((await cursorState()).window, "重排/切屏不能改判 grab 归属").toBe(second.handle);
 
         // 抬起结束 grab：按坐标重判
         await desktop.mouse({ type: "up", ...away });
-        await waitCursor("c.client === undefined");
+        await waitCursor("c.window === undefined");
     });
 
     run("锁屏期间客户端光标不上锁屏，解锁恢复", { timeout: 60000 }, async () => {
         const win = await launchMock(desktop, { appid: "cursor-lock", width: 400, height: 300 });
-        const clientId = win.clientId;
         const center = await centerPoint(win.handle);
         await desktop.mouse({ type: "move", ...center });
-        await waitCursor(`c.client === ${JSON.stringify(clientId)}`);
+        await waitCursor(`c.window === ${JSON.stringify(win.handle)}`);
         await desktop.evaluate(
             `__mydeTest.setWindowCursor(${JSON.stringify(win.handle)}, { kind: "shape", shape: "text" })`,
         );
@@ -204,11 +201,11 @@ describe("光标判断", () => {
 
         await desktop.key("l", { modifiers: META });
         await desktop.waitFor("__mydeTest.lock().sub === 'lock'", 5000);
-        // 锁屏盖住后重判：客户端归属和形状都不能留在锁屏上
-        await waitCursor("c.client === undefined && c.state.type === 'default'", 8000);
+        // 锁屏盖住后重判：窗口归属和形状都不能留在锁屏上
+        await waitCursor("c.window === undefined && c.state.type === 'default'", 8000);
 
         await desktop.evaluate("__mydeTest.fingerprintMatch()");
         await desktop.waitFor("__mydeTest.lock().state === 'normal'", 5000);
-        await waitCursor(`c.client === ${JSON.stringify(clientId)} && c.state.shape === 'text'`, 8000);
+        await waitCursor(`c.window === ${JSON.stringify(win.handle)} && c.state.shape === 'text'`, 8000);
     });
 });

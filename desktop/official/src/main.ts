@@ -8253,25 +8253,25 @@ function pointerHits(p: { x: number; y: number; target?: EventTarget | null }): 
 }
 
 /**
- * 指针当前归属的客户端 id：光标记忆的唯一判断口径，与输入路由一致。
+ * 指针当前归属的窗口：光标记忆的唯一判断口径，与输入路由一致。
  * 按住期间沿用按下时的归属（隐式 grab），布局变化（切屏/重排/mask）不中途换判；
  * 没有按压才按坐标重判。被远端占用（mask）的窗口不算归属：内容已经不在本机。
  */
-function pointerCursorClientId(): string | undefined {
+function pointerCursorWindow(): string | undefined {
     if (activeDrag !== undefined) return undefined;
     for (const route of pointerRoutes.values()) {
         if (route.kind !== "client") return undefined;
-        return sourceMasks.has(route.hit.handle) ? undefined : route.hit.clientId;
+        return sourceMasks.has(route.hit.handle) ? undefined : route.hit.handle;
     }
     for (const hit of touchRoutes.values()) {
-        return sourceMasks.has(hit.handle) ? undefined : hit.clientId;
+        return sourceMasks.has(hit.handle) ? undefined : hit.handle;
     }
-    return pointerHits({ x: mousePos.x, y: mousePos.y })[0]?.clientId;
+    return pointerHits({ x: mousePos.x, y: mousePos.y })[0]?.handle;
 }
 
 /** 指针归属变化（移动/按下/抬起/布局变化）后按统一口径刷新光标内容 */
 function refreshPointerCursor() {
-    cursor.setSurfaceFocus(pointerCursorClientId());
+    cursor.setSurfaceFocus(pointerCursorWindow());
     syncRemoteCursor();
 }
 
@@ -9120,9 +9120,7 @@ server.server.respond("surfaceBounds.request", () => {
 server.server.on("client.opened", (clientId) => {
     server.server.clients.get(clientId)?.setLogConfig({ receive: [], send: [] });
 });
-server.server.on("client.closed", (clientId) => {
-    cursor.forgetClient(clientId);
-});
+// 光标记忆按窗口保存，window.closed 逐个回收（见下面的关闭处理）
 
 /**
  * 桌面已应用的窗口状态。`window.changed` 是合并事件（rect/states/title/appid 任一变化），
@@ -9327,8 +9325,9 @@ server.server.on("window.closed", (wid) => {
     windowParents.delete(wid);
     modalWindows.delete(wid);
     childWindowPinned.delete(wid);
-    // 指针还停在刚关闭的窗口上时，立刻回到默认光标；
+    // 窗口关闭后它的光标记忆没用了；指针还停在它上面时也立刻回到默认光标，
     // 否则客户端退出流程补发的 hidden 会把光标留成空白
+    cursor.forgetWindow(wid);
     if (pointerTarget?.handle === wid) {
         pointerTarget = undefined;
         cursor.setSurfaceFocus(undefined);
@@ -9342,6 +9341,8 @@ server.server.on("window.closed", (wid) => {
     for (const [id, hit] of touchRoutes) {
         if (hit.handle === wid) touchRoutes.delete(id);
     }
+    // 窗口消失后指针下换成了别的窗口（或桌面）：下一帧按新布局重判光标
+    scheduleCursorSync();
 });
 
 server.server.on("window.startMove", (wid) => {
@@ -16248,20 +16249,25 @@ function setWindowRadius(value: number) {
 uiScaleReady = true;
 applyUiScale(screenManager.getScale());
 
-/** 客户端光标变化：按客户端记忆，指针归属在它上面时才显示 */
-function applyClientCursorChanged(clientId: string, state: CursorState) {
+/**
+ * 客户端光标变化：按窗口记忆，指针归属在该窗口上时才显示。
+ * `window` 是 server 按变化时的 pointer focus 归到的窗口；同一个客户端有两个窗口
+ * （例如一个在本地、一个被远端驱动）时，光标不会从其中一个串到另一个。
+ * 没有窗口线索（pointer focus 为空）的状态不进入记忆：下一次进入窗口时客户端会重新设置。
+ */
+function applyClientCursorChanged(clientId: string, state: CursorState, window?: WinHandle) {
     // 客户端断开后 close 流程还会补发一次 hidden，忽略已经不在册的客户端
     if (!server.server.clients.get(clientId)) return;
+    if (window === undefined) return;
     // 窗口被远端占用（mask）期间内容已经在别的设备上，那里的光标变化只出现在远端
-    // （窗口共享照常转发给接收方）；本地不再响应这个客户端的光标事件
-    if (server.server.windows.list().some((info) => info.clientId === clientId && clientBackflowBlocked(info.handle)))
-        return;
-    if (state.kind === "hidden") cursor.hide(clientId);
-    else if (state.kind === "shape") cursor.setShape(clientId, state.shape);
+    // （窗口共享照常转发给接收方）；本地不再响应这个窗口的光标事件
+    if (clientBackflowBlocked(window)) return;
+    if (state.kind === "hidden") cursor.hide(window);
+    else if (state.kind === "shape") cursor.setShape(window, state.shape);
     else if (state.canvas) {
         // 光标 surface 的尺寸/热点是逻辑坐标；显示时乘输出缩放
         const scale = screenManager.getScale();
-        cursor.setImage(clientId, state.canvas, state.hotspot.x * scale, state.hotspot.y * scale, {
+        cursor.setImage(window, state.canvas, state.hotspot.x * scale, state.hotspot.y * scale, {
             width: state.size.width * scale,
             height: state.size.height * scale,
         });
@@ -17143,13 +17149,13 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
         showRemoteMask: (handle: WinHandle, deviceName = "设备 A", title = "远端窗口") =>
             showSourceMask({ windowId: handle, deviceName, title, active: true }),
         hideRemoteMask: (handle: WinHandle) => hideSourceMask(handle),
-        /** 光标归属/内容快照：断言 hover 归属、客户端光标记忆和覆盖层 */
+        /** 光标归属/内容快照：断言 hover 归属、窗口光标记忆和覆盖层 */
         cursorState: () => cursor.snapshot(),
         /** 模拟窗口所属客户端设置光标（set_cursor / wp_cursor_shape）；不传按 hidden */
         setWindowCursor: (handle: WinHandle, next?: CursorState) => {
             const clientId = server.server.windows.get(handle)?.clientId;
             if (!clientId) return;
-            applyClientCursorChanged(clientId, next ?? { kind: "hidden" });
+            applyClientCursorChanged(clientId, next ?? { kind: "hidden" }, handle);
         },
         /** 指定坐标上的一次滚轮：断言滚动转发（mask 期间应被丢弃） */
         testScroll: (x: number, y: number, deltaY = -120) => sendScrollEvent({ x, y, deltaX: 0, deltaY }),

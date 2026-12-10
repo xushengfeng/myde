@@ -838,6 +838,9 @@ export class xdgSurfaceData {
     getXdgSurfaceByToplevel(id: WaylandObjectId2<"xdg_toplevel">) {
         return this.xdg_toplevel.get(id);
     }
+    toplevelOfSurface(surface: SurfaceId): WaylandWinId | undefined {
+        return toplevelOfSurface(this.ctx, surface);
+    }
     getXdgSurfaceByPopup(id: WaylandObjectId2<"xdg_popup">) {
         return this.xdg_popup.get(id);
     }

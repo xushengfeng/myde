@@ -782,9 +782,10 @@ const DEFAULT_STATE: cursorState = { type: "default" };
  * 管理光标的位置与内容：默认圆点、语义shape（wp_cursor_shape_device_v1.shape枚举名）、
  * 客户端surface图片光标（含热点）、隐藏
  *
- * 客户端设置的光标按客户端记忆：指针离开surface（软件窗口）时显示默认光标，
- * 回到同一个客户端时恢复它的光标，进入另一个客户端时用另一个客户端自己的记忆，
- * 避免某个客户端（尤其是正在退出的客户端）的光标状态串到其他软件上。
+ * 客户端设置的光标按窗口记忆：指针离开窗口时显示默认光标，回到同一个窗口时恢复它的光标，
+ * 进入另一个窗口时用另一个窗口自己的记忆。光标协议不携带 surface，server 已把它归到
+ * 变化时 pointer focus 所在的窗口（`cursor.changed` 的 `window`），所以同一客户端的
+ * 两个窗口不会互相串光标（例如一个窗口在本地、另一个被远端驱动）。
  * `hidden` 只影响当前焦点，不参与记忆，防止退出流程里的隐藏把光标永久留空。
  *
  * 形状之间用 AnimationGear 补间基座几何；装饰层独立淡入淡出。
@@ -793,10 +794,10 @@ const DEFAULT_STATE: cursorState = { type: "default" };
 export class Cursor {
     private warpEl: ElType<HTMLElement>;
     private state: cursorState = DEFAULT_STATE;
-    /** 每个客户端最后设置的光标（记忆），指针离开后重新进入时恢复 */
-    private clientStates = new Map<string, cursorState>();
-    /** 指针当前所在客户端的 id，undefined 表示在桌面上 */
-    private clientId: string | undefined;
+    /** 每个窗口最后设置的光标（记忆），指针离开后重新进入时恢复 */
+    private windowStates = new Map<string, cursorState>();
+    /** 指针当前所在窗口，undefined 表示在桌面上 */
+    private focusedWindow: string | undefined;
     /** 桌面覆盖层（如窗口缩放热区）临时指定的光标形状，优先于客户端光标 */
     private localShape: string | undefined;
     /** 远端共享窗口覆盖的光标；桌面热区仍优先 */
@@ -848,75 +849,75 @@ export class Cursor {
         this.render();
     }
 
-    /** 指针进入/离开客户端surface（软件窗口）
+    /** 指针进入/离开窗口（软件窗口）
      *
-     * 离开时显示默认光标，重新进入时恢复该客户端记忆的光标
+     * 离开时显示默认光标，重新进入时恢复该窗口记忆的光标
      */
-    setSurfaceFocus(clientId: string | undefined) {
-        if (clientId === this.clientId) return;
-        this.clientId = clientId;
-        this.apply(this.contentOf(clientId));
+    setSurfaceFocus(window: string | undefined) {
+        if (window === this.focusedWindow) return;
+        this.focusedWindow = window;
+        this.apply(this.contentOf(window));
     }
 
-    /** 客户端surface图片光标，hotspot/尺寸都是桌面显示坐标（已乘输出缩放） */
+    /** 窗口图片光标，hotspot/尺寸都是桌面显示坐标（已乘输出缩放） */
     setImage(
-        clientId: string,
+        window: string,
         canvas: OffscreenCanvas,
         hotspotX: number,
         hotspotY: number,
         size?: { width: number; height: number },
     ) {
-        this.clientUpdate(clientId, { type: "image", canvas, hotspot: { x: hotspotX, y: hotspotY }, size });
+        this.windowUpdate(window, { type: "image", canvas, hotspot: { x: hotspotX, y: hotspotY }, size });
     }
 
     /** 语义shape，wp_cursor_shape_device_v1.shape的枚举名 */
-    setShape(clientId: string, shape: string) {
-        this.clientUpdate(clientId, { type: "shape", shape });
+    setShape(window: string, shape: string) {
+        this.windowUpdate(window, { type: "shape", shape });
     }
 
     /** 隐藏光标 */
-    hide(clientId: string) {
-        this.clientUpdate(clientId, { type: "hidden" });
+    hide(window: string) {
+        this.windowUpdate(window, { type: "hidden" });
     }
 
-    /** 客户端退出：丢弃它的记忆；指针还停在它的窗口上时立即恢复默认光标 */
-    forgetClient(clientId: string) {
-        this.clientStates.delete(clientId);
-        if (this.clientId === clientId) {
-            this.clientId = undefined;
+    /** 窗口关闭：丢弃它的记忆；指针还停在它上面时立即恢复默认光标 */
+    forgetWindow(window: string) {
+        this.windowStates.delete(window);
+        if (this.focusedWindow === window) {
+            this.focusedWindow = undefined;
             this.apply(DEFAULT_STATE);
         }
     }
 
     /** 清空全部记忆并恢复默认光标 */
     reset() {
-        this.clientStates.clear();
-        this.clientId = undefined;
+        this.windowStates.clear();
+        this.focusedWindow = undefined;
         this.apply(DEFAULT_STATE);
     }
 
     /** 测试/调试快照：当前归属、生效内容和两层覆盖 */
     snapshot() {
         return {
-            client: this.clientId,
+            window: this.focusedWindow,
             state: this.state,
             localShape: this.localShape,
             remote: this.remoteCursor,
         };
     }
 
-    private contentOf(clientId: string | undefined): cursorState {
-        if (clientId === undefined) return DEFAULT_STATE;
-        return this.clientStates.get(clientId) ?? DEFAULT_STATE;
+    private contentOf(window: string | undefined): cursorState {
+        if (window === undefined) return DEFAULT_STATE;
+        return this.windowStates.get(window) ?? DEFAULT_STATE;
     }
 
-    /** 记忆客户端设置的光标，指针焦点在该客户端上时才显示（协议规定焦点外不改变光标） */
-    private clientUpdate(clientId: string, state: cursorState) {
+    /** 记忆窗口设置的光标，指针焦点在该窗口上时才显示（协议规定焦点外不改变光标） */
+    private windowUpdate(window: string, state: cursorState) {
         // hidden 只在当前焦点下生效，不进入记忆：隐藏往往发生在软件退出/窗口销毁的收尾阶段，
-        // 若记下来，指针下次进入（或其他窗口复用同一客户端）就会得到一把看不见的光标
-        if (state.type === "hidden") this.clientStates.delete(clientId);
-        else this.clientStates.set(clientId, state);
-        if (this.clientId === clientId) this.apply(state);
+        // 若记下来，指针下次进入（与其它窗口无关）就会得到一把看不见的光标
+        if (state.type === "hidden") this.windowStates.delete(window);
+        else this.windowStates.set(window, state);
+        if (this.focusedWindow === window) this.apply(state);
     }
 
     private apply(state: cursorState) {

@@ -615,7 +615,13 @@ class WaylandServer {
         const host: ClientHost = {
             surfaceBounds: () => this.requestSync("surfaceBounds.request"),
             output: () => this.output,
-            cursorChanged: (state) => this.emitEvent("cursor.changed", clientId, state),
+            cursorChanged: (state, window) =>
+                this.emitEvent(
+                    "cursor.changed",
+                    clientId,
+                    state,
+                    window === undefined ? undefined : this.handleOf(clientId, window),
+                ),
             transfer,
             dnd: this.dnd,
         };

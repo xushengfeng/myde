@@ -363,6 +363,14 @@ describe("window share", () => {
         await waitFor(() => cursors.length === 2);
         expect(cursors[1]?.cursor).toEqual({ kind: "shape", shape: "default" });
 
+        // 同一客户端的另一个窗口换光标：不能串到这个远端窗口
+        serverA.emit("cursor.changed", "client-1", { kind: "shape", shape: "pointer", hotspot: { x: 0, y: 0 } }, "w2");
+        await sleep(80);
+        expect(cursors.length, "别的窗口的光标不该转发给远端窗口").toBe(2);
+        serverA.emit("cursor.changed", "client-1", { kind: "shape", shape: "pointer", hotspot: { x: 0, y: 0 } }, "w1");
+        await waitFor(() => cursors.length === 3);
+        expect(cursors[2]).toEqual({ key: remote.key, cursor: { kind: "shape", shape: "pointer" } });
+
         // 接收方最大化时，源窗口也进入最大化状态，应用自己的界面才能适配
         hubB.move(remote.key, { width: 1200, height: 800, scale: 1.5, maximized: true, fullscreen: false });
         await waitFor(() => serverA.notifications.some((item) => item.key === "window.maximize"));

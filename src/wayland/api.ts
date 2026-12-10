@@ -336,7 +336,13 @@ export type ServerEvents = {
     "window.closed": [handle: WinHandle];
     /** 客户端请求移动窗口（xdg_toplevel.move） */
     "window.startMove": [handle: WinHandle];
-    "cursor.changed": [clientId: string, state: CursorState];
+    /**
+     * 客户端光标变化。光标协议挂在 wl_pointer 上、不携带 surface，所以事件额外带上
+     * 变化时 pointer focus 所在的窗口（`window`）：同一个客户端的多个窗口各有自己的光标语义，
+     * 只有该窗口是本地指针所在窗口（或正在被远端驱动）时才应生效。
+     * pointer focus 不在任何窗口（客户端没有指针停留）时为 undefined。
+     */
+    "cursor.changed": [clientId: string, state: CursorState, window?: WinHandle];
     /**
      * 客户端复制（selection 变化）或清空。`null` 时用 `reason` 区分显式清空与源消失。
      * 桌面收到非空 change 后应立刻 `clipboard.read` 取走自己要存的历史 mime。

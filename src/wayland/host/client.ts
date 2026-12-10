@@ -112,8 +112,12 @@ export interface ClientHost {
     surfaceBounds(): { width: number; height: number } | undefined;
     /** 当前输出配置（桌面调用 `server.outputs.set` 写入） */
     output(): OutputInfo;
-    /** 光标状态变化，server 转成 `cursor.changed` 事件 */
-    cursorChanged(state: CursorState): void;
+    /**
+     * 光标状态变化，server 转成 `cursor.changed` 事件。
+     * `window` 是变化发生时该客户端 pointer focus 所在的窗口；光标协议不携带 surface，
+     * 只能在这里把它归到具体窗口，桌面/窗口共享才能按窗口处理。
+     */
+    cursorChanged(state: CursorState, window?: WaylandWinId): void;
     /** 数据中转：剪贴板 / 拖拽的 fd 与字节出口（实现在 server） */
     transfer: TransferApi;
     /** 跨客户端拖拽会话（实现在 host/dnd_hub） */
@@ -174,7 +178,7 @@ export class WaylandClient implements Client {
         this.objects = new Map();
         this.host = host;
         this.render = render;
-        this.cursor = new CursorStore(render, (state) => host.cursorChanged(state));
+        this.cursor = new CursorStore(render, (state) => host.cursorChanged(state, this.cursorWindow()));
         // 域状态（surface / subsurface / xdgSurface / seat / windows）由协议模块在装配时自己 new，host 不持有
         this.ctx = this.buildCtx();
         socket.on("data", (data, fds) => {
@@ -673,6 +677,20 @@ export class WaylandClient implements Client {
     /** 当前光标状态（server 的 `cursor.get(clientId)` 走这条） */
     cursorState(): CursorState {
         return this.cursor.state;
+    }
+
+    /**
+     * 光标变化归属的窗口：当前 pointer focus 所在 surface 的 toplevel。
+     * 光标协议只把状态挂在 wl_pointer 上，不携带 surface；pointer focus 是它唯一的窗口线索。
+     * focus 为空（没有指针停在客户端上）时返回 undefined。
+     */
+    private cursorWindow(): WaylandWinId | undefined {
+        for (const seat of this.ctx.domain.seat.all()) {
+            if (seat.pointerFocus === null) continue;
+            const winId = this.ctx.domain.xdgSurface.toplevelOfSurface(seat.pointerFocus);
+            if (winId !== undefined) return winId;
+        }
+        return undefined;
     }
 
     /**
