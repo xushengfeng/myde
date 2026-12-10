@@ -94,15 +94,30 @@ describe("设置窗口", () => {
         expect(hasMaximize).toBe(true);
     });
 
-    run("标题栏最大化并恢复", { timeout: 30000 }, async () => {
-        await desktop.evaluate("__mydeTest.setAnimationSpeed(6)");
+    run("最大化/恢复由 frame 播放动画并处理装饰状态", { timeout: 40000 }, async () => {
+        await desktop.evaluate("__mydeTest.setAnimationSpeed(1)");
         await desktop.evaluate(`__mydeTest.openSettings({ rect: { left: 600, top: 400, width: 64, height: 64 } })`);
         await desktop.waitFor("__mydeTest.state().launches.length === 0", 10000);
         const before = await state(desktop);
         const beforeWin = before.windows.find((item) => item.handle === SETTINGS);
         expect(beforeWin?.rect).toBeTruthy();
         const normal = beforeWin?.rect;
+        const startSampling = (key: string) =>
+            desktop.evaluate(`
+                (() => {
+                    window.${key} = [];
+                    const started = performance.now();
+                    const tick = () => {
+                        const el = document.querySelector("[data-internal-window='${SETTINGS}']");
+                        const rect = el?.getBoundingClientRect();
+                        if (rect) window.${key}.push({ t: performance.now() - started, w: rect.width });
+                        if (performance.now() - started < 2000) requestAnimationFrame(tick);
+                    };
+                    requestAnimationFrame(tick);
+                })()
+            `);
 
+        await startSampling("__maxSamples");
         await desktop.evaluate(`__mydeTest.toggleMaximize(${JSON.stringify(SETTINGS)})`);
         await desktop.waitFor(
             `(() => {
@@ -116,7 +131,23 @@ describe("设置窗口", () => {
             })()`,
             5000,
         );
+        const maxSamples = await desktop.evaluate<{ t: number; w: number }[]>("window.__maxSamples ?? []");
+        const growing = maxSamples.filter(
+            (sample) => sample.w > (normal?.w ?? 0) + 5 && sample.w < before.available.width - 5,
+        );
+        expect(growing.length, "最大化应该由 frame 动画到可用区，而不是瞬间跳").toBeGreaterThan(2);
+        const maxedState = await state(desktop);
+        expect(maxedState.windows.find((item) => item.handle === SETTINGS)?.maximized).toBe(true);
+        const maxChrome = await desktop.evaluate<{ radius: string; maximized: boolean }>(`
+            (() => {
+                const el = document.querySelector("[data-internal-window='${SETTINGS}']");
+                return { radius: el ? getComputedStyle(el).borderRadius : "missing", maximized: !!el?.hasAttribute("data-maximized") };
+            })()
+        `);
+        expect(maxChrome.maximized).toBe(true);
+        expect(maxChrome.radius, "最大化时由 frame 收掉圆角").toBe("0px");
 
+        await startSampling("__unmaxSamples");
         await desktop.evaluate(`__mydeTest.toggleMaximize(${JSON.stringify(SETTINGS)})`);
         await desktop.waitFor(
             `(() => {
@@ -126,5 +157,20 @@ describe("设置窗口", () => {
             })()`,
             5000,
         );
+        const unmaxSamples = await desktop.evaluate<{ t: number; w: number }[]>("window.__unmaxSamples ?? []");
+        const shrinking = unmaxSamples.filter(
+            (sample) => sample.w < before.available.width - 5 && sample.w > (normal?.w ?? 0) + 5,
+        );
+        expect(shrinking.length, "恢复也应该由 frame 动画回正常尺寸").toBeGreaterThan(2);
+        const restoredState = await state(desktop);
+        expect(restoredState.windows.find((item) => item.handle === SETTINGS)?.maximized).toBe(false);
+        const restoredChrome = await desktop.evaluate<{ radius: string; maximized: boolean }>(`
+            (() => {
+                const el = document.querySelector("[data-internal-window='${SETTINGS}']");
+                return { radius: el ? getComputedStyle(el).borderRadius : "missing", maximized: !!el?.hasAttribute("data-maximized") };
+            })()
+        `);
+        expect(restoredChrome.maximized).toBe(false);
+        expect(restoredChrome.radius, "恢复后由 frame 写回圆角").not.toBe("0px");
     });
 });

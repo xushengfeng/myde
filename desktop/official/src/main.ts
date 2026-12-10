@@ -218,6 +218,8 @@ async function launchRegisteredApp(id: string) {
 type InternalWindowEntry = {
     el: ElType<HTMLDivElement>;
     title: string;
+    /** 外框控制器：位置、尺寸、最大化动画和状态都由它管理 */
+    frame?: InternalWindowFrame;
     setActive(active: boolean): void;
     close(): void;
     setMaximized?(maximized: boolean): void;
@@ -2613,7 +2615,7 @@ class ViewData {
                         order++;
                         continue;
                     }
-                    const frame = launchFrameForWindow(stackId);
+                    const frame = windowFrameOf(stackId);
                     if (slot.el.dataset.windowScreen !== screen.id) slot.data({ "window-screen": screen.id });
                     slot.el.toggleAttribute("data-pinned-window", screen.pinned === true);
                     applyScreenTransform(slot, screen.pinned && pinnedTransform ? pinnedTransform : screen.visual);
@@ -2926,14 +2928,15 @@ class ViewData {
             windows: [...this.win2Screen].map(([handle, screen]) => {
                 const info = server.server.windows.get(handle);
                 const rect = windowLocalRect(handle);
-                const frame = clientWindowFrames.get(handle);
+                const frame = windowFrameOf(handle);
+                const clientFrame = frame && !frame.internal ? frame : undefined;
                 return {
                     handle,
                     screen: screen.id,
                     clientId: info?.clientId ?? "",
-                    appid: frame?.appid ?? info?.appid ?? "",
+                    appid: clientFrame?.appid ?? info?.appid ?? "",
                     rect: rect ? { ...rect } : undefined,
-                    maximized: info?.states.maximized ?? false,
+                    maximized: info?.states.maximized ?? (frame?.internal ? frame.maximized : false),
                     fullscreen: info?.states.fullscreen ?? false,
                     parent: windowParents.get(handle),
                     modal: modalWindows.has(handle),
@@ -2942,7 +2945,7 @@ class ViewData {
                     resizing:
                         (frame?.boxGear?.getRunningAnimation().isRunning ?? false) ||
                         (frame?.box.gear?.getRunningAnimation().isRunning ?? false) ||
-                        frame?.image !== undefined,
+                        clientFrame?.image !== undefined,
                     /** 已经拿到客户端首帧的真实 surface 尺寸（此前是占位尺寸） */
                     painted: frame?.painted ?? false,
                 };
@@ -3693,6 +3696,10 @@ addStyle({
     "[data-client-frame][data-maximized] [data-desktop-ui='resize-handle']": {
         display: "none",
     },
+    // 内部窗口最大化由 frame 统一处理缩放热区；圆角/阴影由内容读取 frame 状态自己处理
+    "[data-internal-window][data-maximized] [data-desktop-ui='resize-handle']": {
+        display: "none",
+    },
     // 舞台槽本身透明，只有窗口接收指针；overview 里连窗口也关掉，点击整张卡片只用于切换
     "[data-window-slot] > *": {
         pointerEvents: "auto",
@@ -3959,6 +3966,8 @@ function beginWindowResize(
 
     // 手动调整过尺寸后不再自动居中，和拖动窗口一致
     windowCenterManager.pauseCentering(windowId);
+    const internalFrame = internalWindowFrames.get(windowId);
+    if (internalFrame) internalFrame.userSized = true;
     // 子窗口被手动摆过位置后，不再自动回到父窗口正中
     if (windowParents.has(windowId)) childWindowPinned.add(windowId);
     const settleTimer = resizeSettleTimers.get(windowId);
@@ -4310,57 +4319,23 @@ type WindowBoxHost = {
     centeredPosition?(width: number, height: number): { left: number; top: number };
 };
 
-type ClientWindowFrame = {
+/** 客户端和内部窗口共用的外框字段；启动流程也只依赖这一部分 */
+type FrameCommon = {
     /** 全局窗口身份；父子关系/命中测试按它查 */
-    handle: WinHandle;
+    handle: MWinId;
     el: ElType<HTMLElement>;
-    header: ElType<HTMLElement>;
-    icon: ElType<HTMLElement>;
-    title: ElType<HTMLElement>;
-    /** 当前内容（装饰外壳 + 主体） */
-    content: ClientFrameContent;
-    /** 当前内容的 popup 层；没有 popup 时不存在 */
-    popupHost?: ElType<HTMLElement>;
-    /** 主体元素（render 的 xdg surface），尺寸和拉伸以它为准 */
+    /** 内容宿主：客户端是 xdg surface，内部窗口是 inner 容器 */
     body: HTMLElement;
-    /** 标题栏右上角的窗口控制按钮（最大化/恢复、关闭） */
-    controls: ElType<HTMLElement>[];
-    maximizeIcon: ElType<HTMLElement>;
-    restoreIcon: ElType<HTMLElement>;
     decorated: boolean;
     fullscreen: boolean;
     maximized: boolean;
-    appid: string;
-    /** xdg surface id（WindowInfo.renderId），渲染层尺寸回调按它反查 */
-    renderId: string;
     /** 最近一次实际提交的 surface 显示尺寸（CSS px） */
     surfaceWidth: number;
     surfaceHeight: number;
-    /**
-     * 最近一帧客户端真正画出来的显示尺寸。自动 resize 先改目标尺寸、客户端稍后才提交新 buffer，
-     * 拉伸必须以已经画出来的内容为准，否则旧 buffer 会按新目标缩放，先缩小再放大。
-     */
-    paintedWidth: number;
-    paintedHeight: number;
     /** 启动动画期间由 launch 驱动舞台槽，view 暂不写 transform */
     launching?: boolean;
     /** 接管换层过渡：先模糊再落到屏内层叠，这段时间保持飞入层 */
     layerHold?: boolean;
-    /**
-     * 桌面内部窗口：内容已经按最终尺寸布局，启动盒只做整体缩放，
-     * 不像客户端窗口那样逐帧重排/拉伸内容。
-     */
-    internal?: boolean;
-    /** 内部窗口的最终外框尺寸（视觉 px），启动盒按它换算 transform */
-    internalSize?: { width: number; height: number };
-    /** 内部窗口启动前的外框样式，收尾时还原 calc(scale) */
-    internalStyle?: { width: string; height: string; maxWidth: string; maxHeight: string };
-    /** 内部窗口启动盒最后一次的视觉矩形 */
-    launchBox?: WindowBox;
-    /** 启动遮罩里的图标盒：内部窗口整体缩放时反向补偿，保持图标的视觉大小 */
-    maskIcon?: ElType<HTMLElement>;
-    /** 图标盒在最终布局里的尺寸；启动飞行时用它换算反向缩放 */
-    maskIconSize?: { width: number; height: number };
     /** 启动收尾后由内部窗口补缩放热区等 */
     onLaunchFinish?: () => void;
     /** 已经收到首帧尺寸，启动过渡白底可以撤掉 */
@@ -4385,6 +4360,31 @@ type ClientWindowFrame = {
      * 和启动的 boxGear 分开；内容淡化由 image 独立驱动。
      */
     box: WindowBoxState;
+};
+
+type ClientWindowFrame = FrameCommon & {
+    /** 客户端窗口；内部窗口用 InternalWindowFrame */
+    internal?: false;
+    header: ElType<HTMLElement>;
+    icon: ElType<HTMLElement>;
+    title: ElType<HTMLElement>;
+    /** 当前内容（装饰外壳 + 主体） */
+    content: ClientFrameContent;
+    /** 当前内容的 popup 层；没有 popup 时不存在 */
+    popupHost?: ElType<HTMLElement>;
+    /** 标题栏右上角的窗口控制按钮（最大化/恢复、关闭） */
+    controls: ElType<HTMLElement>[];
+    maximizeIcon: ElType<HTMLElement>;
+    restoreIcon: ElType<HTMLElement>;
+    appid: string;
+    /** xdg surface id（WindowInfo.renderId），渲染层尺寸回调按它反查 */
+    renderId: string;
+    /**
+     * 最近一帧客户端真正画出来的显示尺寸。自动 resize 先改目标尺寸、客户端稍后才提交新 buffer，
+     * 拉伸必须以已经画出来的内容为准，否则旧 buffer 会按新目标缩放，先缩小再放大。
+     */
+    paintedWidth: number;
+    paintedHeight: number;
     /** 旧内容快照：和 content 一起拉伸，由 image 过渡控制透明度 */
     ghost?: { el: ElType<HTMLCanvasElement>; width: number; height: number; alpha: number };
     /** 图像淡化状态机；盒动画结束后可以继续等待/淡化 */
@@ -4395,7 +4395,24 @@ type ClientWindowFrame = {
     restoreSize?: { width: number; height: number };
 };
 
+/** 桌面内部窗口的 frame：只管外框和状态，内容按外框尺寸布局 */
+type InternalWindowFrame = FrameCommon & {
+    internal: true;
+    /** 正常状态下的逻辑尺寸；未手动 resize 时随界面缩放更新外框 */
+    logicalSize: { width: number; height: number };
+    /** 用户手动 resize 过：尺寸不再跟随界面缩放 */
+    userSized: boolean;
+    /** 最大化前的外框和居中状态 */
+    restoreBox?: WindowBox;
+    wasPaused: boolean;
+};
+
+/** 客户端窗口或桌面内部窗口的 frame */
+type WindowFrame = ClientWindowFrame | InternalWindowFrame;
+
 const clientWindowFrames = new Map<WinHandle, ClientWindowFrame>();
+/** 桌面内部窗口的 frame：外框/盒动画/最大化状态都在这里，内容不自己管理 */
+const internalWindowFrames = new Map<MWinId, InternalWindowFrame>();
 const clientFrameByRenderId = new Map<string, ClientWindowFrame>();
 /** 上一次标题栏点击（没有拖动）；用于在没有原生 dblclick 的合成输入下判断双击 */
 let lastTitlebarClick: { handle: WinHandle; time: number; x: number; y: number } | undefined;
@@ -4484,8 +4501,12 @@ function windowsTopFirst() {
 }
 
 /** 客户端窗口与内部窗口共用的 DOM 取得方式 */
+function windowFrameOf(winid: MWinId): WindowFrame | undefined {
+    return clientWindowFrames.get(winid) ?? internalWindowFrames.get(winid);
+}
+
 function windowElement(winid: MWinId): HTMLElement | undefined {
-    return clientWindowFrames.get(winid)?.el.el ?? internalWindows.get(winid)?.el.el;
+    return windowFrameOf(winid)?.el.el ?? internalWindows.get(winid)?.el.el;
 }
 
 /**
@@ -4858,7 +4879,8 @@ function decoratedTitlebarPx(frame: ClientWindowFrame) {
 }
 
 /** 标题栏占用的视觉高度；全屏和未协商服务端装饰时为 0 */
-function titlebarPx(frame: ClientWindowFrame) {
+function titlebarPx(frame: WindowFrame) {
+    if (frame.internal) return 0;
     return frame.fullscreen ? 0 : decoratedTitlebarPx(frame);
 }
 
@@ -5012,7 +5034,7 @@ function applyFrameSurfaceSize(frame: ClientWindowFrame, width?: number, height?
 }
 
 /** 正在进行的启动状态（按 frame 反查），用于尺寸回调重新瞄准 */
-function launchStateForFrame(frame: ClientWindowFrame): PendingLaunch | undefined {
+function launchStateForFrame(frame: WindowFrame): PendingLaunch | undefined {
     for (const state of pendingLaunches) {
         if (state.frame === frame) return state;
     }
@@ -5020,8 +5042,7 @@ function launchStateForFrame(frame: ClientWindowFrame): PendingLaunch | undefine
 }
 
 /** 盒动画当前写进外框的内联矩形；没有动画时也能读到最后一次布局 */
-function currentFrameBox(frame: ClientWindowFrame): WindowBox | undefined {
-    if (frame.internal) return frame.launchBox;
+function currentFrameBox(frame: WindowFrame): WindowBox | undefined {
     return currentWindowBox(frame.el.el);
 }
 
@@ -5031,36 +5052,14 @@ function currentFrameBox(frame: ClientWindowFrame): WindowBox | undefined {
  * 这里只写几何，不碰透明度；背景模糊层会跟着 transform 拉伸（允许），
  * 透明度由 applyImageOpacity 只作用于 canvas，模糊层始终不透明。
  */
-function writeFrameBox(frame: ClientWindowFrame, left: number, top: number, width: number, height: number) {
+function writeFrameBox(frame: WindowFrame, left: number, top: number, width: number, height: number) {
     // mask 替换后，正在跑的盒动画也不能继续写本地 frame
     if (clientBackflowBlocked(frame.handle)) return;
     const w = Math.max(1, width);
     const h = Math.max(1, height);
-    // 内部窗口内容按最终尺寸布局：只缩放外框，避免启动飞行时逐帧重排内容
-    if (frame.internal && frame.internalSize) {
-        const base = frame.internalSize;
-        const sx = w / base.width;
-        const sy = h / base.height;
-        frame.launchBox = { left, top, width: w, height: h };
-        frame.el.style({
-            left: "0px",
-            top: "0px",
-            width: `${base.width}px`,
-            height: `${base.height}px`,
-            transformOrigin: "0 0",
-            transform: `translate3d(${left}px, ${top}px, 0) scale(${sx}, ${sy})`,
-        });
-        // mask 跟着整窗缩放，图标按盒的视觉尺寸反向补偿，飞行中和客户端启动一样保持图标大小
-        const icon = frame.maskIcon;
-        const iconSize = frame.maskIconSize;
-        if (icon && iconSize) {
-            const desiredWidth = Math.min(0.7 * w, iconSize.width);
-            const desiredHeight = Math.min(0.7 * h, iconSize.height);
-            icon.style({
-                transformOrigin: "50% 50%",
-                transform: `scale(${desiredWidth / (iconSize.width * Math.max(sx, 0.0001))}, ${desiredHeight / (iconSize.height * Math.max(sy, 0.0001))})`,
-            });
-        }
+    // 内部窗口的外框就是内容布局容器：写真实尺寸，内容自己跟随布局，不在这里拉伸/缩放
+    if (frame.internal) {
+        frame.el.style({ left: `${left}px`, top: `${top}px`, width: `${w}px`, height: `${h}px` });
         return;
     }
     frame.el.style({ left: `${left}px`, top: `${top}px`, width: `${w}px`, height: `${h}px` });
@@ -5209,7 +5208,7 @@ function settleFrameContentStretch(frame: ClientWindowFrame) {
  * resize 和启动动画互相独立，它可以在支配之后、甚至预览阶段继续跑。
  * 首帧替换时要指定时长，让盒和 mask 淡出同时结束。
  */
-function retimeFrameBox(frame: ClientWindowFrame, duration?: number) {
+function retimeFrameBox(frame: WindowFrame, duration?: number) {
     const gear = frame.boxGear;
     const target = frame.boxTarget;
     if (!gear || !target) return;
@@ -5224,24 +5223,16 @@ function retimeFrameBox(frame: ClientWindowFrame, duration?: number) {
 }
 
 /** 结束盒动画：撤掉预览，回到真实尺寸并恢复自动居中 */
-function releaseFrameBox(frame: ClientWindowFrame) {
+function releaseFrameBox(frame: WindowFrame) {
     frame.boxGear = undefined;
     if (frame.internal) {
-        // 内部窗口布局一直是最终尺寸，收尾只把整体缩放换回普通定位
-        frame.launchBox = undefined;
-        if (frame.internalStyle) frame.el.style(frame.internalStyle);
-        frame.maskIcon?.style({ transform: "none" });
-        const size = frame.internalSize;
+        // 启动飞行只改外框；收尾把外框落回正常尺寸，再由 frame 恢复居中
+        const size = internalWindowNormalSize(frame);
         if (size) {
+            frame.surfaceWidth = size.width;
+            frame.surfaceHeight = size.height;
             const position = windowCenterManager.centeredPosition(size.width, size.height);
-            frame.el.style({
-                left: `${position.left}px`,
-                top: `${position.top}px`,
-                transform: "none",
-                transformOrigin: "",
-            });
-        } else {
-            frame.el.style({ transform: "none", transformOrigin: "" });
+            writeFrameBox(frame, position.left, position.top, size.width, size.height);
         }
         windowCenterManager.resumeCentering(frame.handle);
         return;
@@ -5577,9 +5568,9 @@ function retimeFrameLayout(frame: ClientWindowFrame, duration?: number) {
 }
 
 /** 取消自动 resize（关闭/回收时）：只清理状态，不写最终尺寸 */
-function cancelFrameLayoutTransition(frame: ClientWindowFrame) {
+function cancelFrameLayoutTransition(frame: WindowFrame) {
     cancelWindowBoxTransition(frame.box);
-    cancelImageTransition(frame);
+    if (!frame.internal) cancelImageTransition(frame);
 }
 
 /** 自动 resize 结束：盒停在这次的目标，图像淡化继续由 image 状态机负责 */
@@ -5603,7 +5594,7 @@ function finishFrameLayoutTransition(frame: ClientWindowFrame) {
  * 把启动中还在跑的 resize 交给 frame：之后它只按自己的时钟走，
  * 与启动收尾、支配、预览都无关。返回 false 表示当前没有在跑的 resize。
  */
-function adoptBoxGearIntoFrame(state: PendingLaunch, frame: ClientWindowFrame): boolean {
+function adoptBoxGearIntoFrame(state: PendingLaunch, frame: WindowFrame): boolean {
     const gear = state.sizeGear;
     if (!gear?.getRunningAnimation().isRunning) return false;
     frame.boxGear = gear;
@@ -6377,6 +6368,8 @@ type InternalWindowOptions = {
     clientTitlebar?: boolean;
     /** 客户端样式标题栏的最大化/恢复按钮 */
     onToggleMaximize?: () => void;
+    /** 内部窗口支持最大化/恢复：外框动画、圆角和缩放热区都由 frame 统一处理 */
+    maximizable?: boolean;
     /** 普通关闭按钮的行为；缺省直接关闭内部窗口 */
     onRequestClose?: () => void;
     /** 全局预览卡片上关闭按钮的行为；缺省和普通关闭一致 */
@@ -6431,14 +6424,21 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
         windowParents.set(op.id, parent);
         if (op.modal) modalWindows.add(op.id);
     }
+    const prebuilt = op.content;
+    // 普通内部窗口的外框由 frame 用显式 px 管理；预构建窗口（远端镜像）自己按内容尺寸排
+    const initialSize = prebuilt ? undefined : internalWindowSize({ width: op.width, height: op.height });
     const root = view("y")
         .data({ "internal-window": op.id })
         .style({
             position: "absolute",
-            width: `calc(${op.width}px * var(--desktop-ui-scale, 1))`,
-            height: `calc(${op.height}px * var(--desktop-ui-scale, 1))`,
-            maxWidth: `calc(var(--window-work-area-width, 100vw) - ${INTERNAL_WINDOW_MARGIN * 2}px)`,
-            maxHeight: `calc(var(--window-work-area-height, 100vh) - ${INTERNAL_WINDOW_MARGIN * 2}px)`,
+            ...(initialSize
+                ? { width: `${initialSize.width}px`, height: `${initialSize.height}px` }
+                : {
+                      width: `calc(${op.width}px * var(--desktop-ui-scale, 1))`,
+                      height: `calc(${op.height}px * var(--desktop-ui-scale, 1))`,
+                      maxWidth: `calc(var(--window-work-area-width, 100vw) - ${INTERNAL_WINDOW_MARGIN * 2}px)`,
+                      maxHeight: `calc(var(--window-work-area-height, 100vh) - ${INTERNAL_WINDOW_MARGIN * 2}px)`,
+                  }),
             borderRadius: "calc(var(--window-radius, 18px) * var(--desktop-ui-scale, 1))",
             background: "rgba(245, 245, 245, 0.97)",
             backdropFilter: "blur(18px)",
@@ -6467,6 +6467,8 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
     });
     clip.add(inner);
 
+    let frame: InternalWindowFrame | undefined;
+
     function closeWindow() {
         const entry = internalWindows.get(op.id);
         if (!entry) return;
@@ -6474,6 +6476,12 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
         if (pending) {
             pendingRemoteMasks.delete(pending.key);
             pendingRemoteMaskByWindowId.delete(op.id);
+        }
+        if (frame) {
+            cancelWindowBoxTransition(frame.box);
+            internalWindowFrames.delete(op.id);
+            windowStateAdapters.delete(op.id);
+            dropInternalLaunch(op.id);
         }
         internalWindows.delete(op.id);
         op.onClose?.();
@@ -6490,9 +6498,9 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
         op.onClosed?.();
     }
 
-    const prebuilt = op.content;
     const content: InternalWindowContent = prebuilt ?? op.build?.({ inner, close: closeWindow }) ?? { el: view() };
     const requestClose = op.onRequestClose ?? closeWindow;
+    const toggleMaximize = op.onToggleMaximize ?? (op.maximizable ? () => toggleMaximizeWindow(op.id) : undefined);
 
     const closeBtn = createWindowCloseButton({
         size: 24,
@@ -6521,7 +6529,7 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
             icon: op.icon,
             headerStyle: CLIENT_FRAME_TITLEBAR_STYLE,
             titleStyle: CLIENT_FRAME_TITLE_STYLE,
-            onToggleMaximize: () => op.onToggleMaximize?.(),
+            onToggleMaximize: () => toggleMaximize?.(),
             onClose: () => requestClose(),
         });
         header = bar.header;
@@ -6556,14 +6564,35 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
         clip.style({ borderRadius: "0", overflow: "visible" });
     }
 
-    const setActive = (active: boolean) => {
+    let maximized = false;
+    let active = false;
+    const setActive = (next: boolean) => {
+        active = next;
         if (prebuilt) {
-            prebuilt.el.el.toggleAttribute("data-active", active);
+            prebuilt.el.el.toggleAttribute("data-active", next);
             return;
         }
-        root.style({ boxShadow: active ? "0 16px 48px #00000044" : "0 12px 40px #0000002a" });
+        // 装饰由内容自己决定；frame 只把最大化/激活状态传过来
+        root.style({
+            boxShadow: maximized ? "none" : next ? "0 16px 48px #00000044" : "0 12px 40px #0000002a",
+        });
     };
     setActive(false);
+
+    if (!prebuilt) {
+        const setHeaderMaximized = setMaximized;
+        setMaximized = (next) => {
+            maximized = next;
+            setHeaderMaximized?.(next);
+            const radius = next ? "0px" : "calc(var(--window-radius, 18px) * var(--desktop-ui-scale, 1))";
+            root.el.toggleAttribute("data-maximized", next);
+            root.style({
+                borderRadius: radius,
+                boxShadow: next ? "none" : active ? "0 16px 48px #00000044" : "0 12px 40px #0000002a",
+            });
+            clip.style({ borderRadius: radius });
+        };
+    }
 
     if (prebuilt) {
         inner.add([prebuilt.el, ...(op.closeButton === false ? [] : [closeBtn])]);
@@ -6581,11 +6610,11 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
     if (!op.pendingRemote)
         header.on("pointerdown", (e) => {
             if ((e.target as HTMLElement).closest("button, input, select, textarea")) return;
-            if (op.clientTitlebar && op.onToggleMaximize && e.button === 0) {
+            if (op.clientTitlebar && toggleMaximize && e.button === 0) {
                 if (isTitlebarDoubleClick(op.id, e.clientX, e.clientY)) {
                     e.preventDefault();
                     lastTitlebarClick = undefined;
-                    op.onToggleMaximize();
+                    toggleMaximize();
                     return;
                 }
             }
@@ -6615,7 +6644,7 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
                 window.removeEventListener("pointermove", onPointerMove);
                 window.removeEventListener("pointerup", cleanup);
                 window.removeEventListener("pointercancel", cleanup);
-                if (!moved && op.clientTitlebar && op.onToggleMaximize) {
+                if (!moved && op.clientTitlebar && toggleMaximize) {
                     recordTitlebarClick(op.id, startX, startY);
                 }
             }
@@ -6633,6 +6662,15 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
         dispose: content.dispose,
     });
     addWindow(screen, root.el, op.id, parent === undefined && op.center !== false);
+    if (!prebuilt) {
+        frame = createInternalWindowFrame(op, root, inner);
+        internalWindowFrames.set(op.id, frame);
+        const entry = internalWindows.get(op.id);
+        if (entry) entry.frame = frame;
+        // 初始外框转成显式 px；未手动 resize 时 applyUiScale 会按逻辑尺寸重新写
+        writeFrameBox(frame, root.el.offsetLeft, root.el.offsetTop, root.el.offsetWidth, root.el.offsetHeight);
+        if (op.maximizable) installInternalWindowMaximize(frame);
+    }
     if (!op.pendingRemote) {
         addResizeHandles(root.el, op.id, false);
         // 子窗口不在总览里单独成卡，关闭按钮由父窗口那张卡负责
@@ -6645,57 +6683,138 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
     return { el: root, close: closeWindow, setMaximized };
 }
 
+function createInternalWindowFrame(
+    op: InternalWindowOptions,
+    root: ElType<HTMLDivElement>,
+    inner: ElType<HTMLDivElement>,
+): InternalWindowFrame {
+    const width = Math.max(1, root.el.offsetWidth);
+    const height = Math.max(1, root.el.offsetHeight);
+    return {
+        handle: op.id,
+        el: root,
+        body: inner.el,
+        decorated: false,
+        fullscreen: false,
+        maximized: false,
+        surfaceWidth: width,
+        surfaceHeight: height,
+        box: { centered: false, pausedCentering: false },
+        internal: true,
+        logicalSize: { width: op.width, height: op.height },
+        userSized: false,
+        wasPaused: false,
+        painted: true,
+        pending: false,
+    };
+}
+
+/** 普通内部窗口按逻辑尺寸算外框（视觉 px，已按可用区留白夹住） */
+function internalWindowSize(logical: { width: number; height: number }): { width: number; height: number } {
+    const area = windowManager.workArea();
+    return {
+        width: Math.min(
+            Math.max(1, area.width - INTERNAL_WINDOW_MARGIN * 2),
+            Math.max(1, Math.round(logical.width * uiScale)),
+        ),
+        height: Math.min(
+            Math.max(1, area.height - INTERNAL_WINDOW_MARGIN * 2),
+            Math.max(1, Math.round(logical.height * uiScale)),
+        ),
+    };
+}
+
+function internalWindowNormalSize(frame: InternalWindowFrame): { width: number; height: number } | undefined {
+    if (frame.userSized) return undefined;
+    return internalWindowSize(frame.logicalSize);
+}
+
+function internalFrameHost(frame: InternalWindowFrame): WindowBoxHost {
+    return {
+        handle: frame.handle,
+        current: () => currentWindowBox(frame.el.el),
+        write: (box) => writeFrameBox(frame, box.left, box.top, box.width, box.height),
+        centeredPosition: (width, height) => windowCenterManager.centeredPosition(width, height),
+    };
+}
+
+/** 最大化/恢复的外框动画由 frame 处理；装饰由内容按状态自己更新 */
+function setInternalFrameMaximized(frame: InternalWindowFrame, next: boolean) {
+    if (frame.maximized === next || frame.launching) return;
+    const host = internalFrameHost(frame);
+    frame.maximized = next;
+    // 只把状态交给内容；圆角、阴影等装饰由内容自己更新
+    internalWindows.get(frame.handle)?.setMaximized?.(next);
+    if (next) {
+        frame.restoreBox = currentWindowBox(frame.el.el) ?? {
+            left: frame.el.el.offsetLeft,
+            top: frame.el.el.offsetTop,
+            width: frame.el.el.offsetWidth,
+            height: frame.el.el.offsetHeight,
+        };
+        frame.wasPaused = windowCenterManager.isPaused(frame.handle);
+        windowCenterManager.pauseCentering(frame.handle);
+        const area = windowManager.workArea();
+        startWindowBoxTransition(
+            host,
+            frame.box,
+            { left: area.left, top: area.top, width: area.width, height: area.height },
+            {
+                onFinish: () => {
+                    if (!frame.wasPaused) windowCenterManager.resumeCentering(frame.handle);
+                },
+            },
+        );
+        return;
+    }
+    const restore = frame.restoreBox;
+    if (!restore) return;
+    windowCenterManager.pauseCentering(frame.handle);
+    const normalSize = frame.userSized ? undefined : internalWindowNormalSize(frame);
+    const width = normalSize?.width ?? restore.width;
+    const height = normalSize?.height ?? restore.height;
+    // 自动居中的窗口恢复后在当前可用区重新居中；用户摆过位置的窗口回原位置
+    const target = frame.wasPaused
+        ? { ...restore, width, height }
+        : { ...windowCenterManager.centeredPosition(width, height), width, height };
+    startWindowBoxTransition(host, frame.box, target, {
+        onFinish: () => {
+            if (!frame.wasPaused) windowCenterManager.resumeCentering(frame.handle);
+        },
+    });
+}
+
+function installInternalWindowMaximize(frame: InternalWindowFrame) {
+    const applyArea = () => {
+        const area = windowManager.workArea();
+        const wasPaused = windowCenterManager.isPaused(frame.handle);
+        windowCenterManager.pauseCentering(frame.handle);
+        startWindowBoxTransition(
+            internalFrameHost(frame),
+            frame.box,
+            { left: area.left, top: area.top, width: area.width, height: area.height },
+            {
+                onFinish: () => {
+                    if (!wasPaused) windowCenterManager.resumeCentering(frame.handle);
+                },
+            },
+        );
+    };
+    windowStateAdapters.set(frame.handle, {
+        state: () => (frame.maximized ? "maximized" : "normal"),
+        maximize: () => setInternalFrameMaximized(frame, true),
+        toggleMaximize: () => setInternalFrameMaximized(frame, !frame.maximized),
+        toggleFullscreen: () => {},
+        restore: () => setInternalFrameMaximized(frame, false),
+        relayout: () => {
+            if (frame.maximized) applyArea();
+        },
+    });
+}
+
 function openSettingsWindow(source?: { rect?: LaunchRect; iconSrc?: string }) {
     const existed = internalWindows.has(SETTINGS_WINDOW_ID);
-    let handle: InternalWindowHandle | undefined;
-    let restoreStyle: { width: string; height: string; maxWidth: string; maxHeight: string } | undefined;
-    let maximized = false;
-    let restorePosition: { left: number; top: number } | undefined;
-    let wasPaused = false;
-
-    const applyMaximizedBox = () => {
-        if (!handle) return;
-        const area = windowManager.workArea();
-        handle.el.style({
-            left: `${area.left}px`,
-            top: `${area.top}px`,
-            width: `${area.width}px`,
-            height: `${area.height}px`,
-            maxWidth: "none",
-            maxHeight: "none",
-        });
-    };
-
-    const setMaximized = (next: boolean) => {
-        if (!handle || next === maximized || isWindowLaunching(SETTINGS_WINDOW_ID)) return;
-        if (next) {
-            wasPaused = windowCenterManager.isPaused(SETTINGS_WINDOW_ID);
-            restorePosition = { left: handle.el.el.offsetLeft, top: handle.el.el.offsetTop };
-            restoreStyle = {
-                width: handle.el.el.style.width,
-                height: handle.el.el.style.height,
-                maxWidth: handle.el.el.style.maxWidth,
-                maxHeight: handle.el.el.style.maxHeight,
-            };
-            windowCenterManager.pauseCentering(SETTINGS_WINDOW_ID);
-            removeResizeHandles(SETTINGS_WINDOW_ID);
-            maximized = true;
-            applyMaximizedBox();
-        } else {
-            maximized = false;
-            if (restoreStyle) handle.el.style(restoreStyle);
-            if (wasPaused && restorePosition) {
-                handle.el.style({ left: `${restorePosition.left}px`, top: `${restorePosition.top}px` });
-                windowCenterManager.pauseCentering(SETTINGS_WINDOW_ID);
-            } else {
-                windowCenterManager.resumeCentering(SETTINGS_WINDOW_ID);
-            }
-            addResizeHandles(handle.el.el, SETTINGS_WINDOW_ID, false);
-        }
-        handle.setMaximized?.(maximized);
-    };
-
-    handle = openInternalWindow({
+    const handle = openInternalWindow({
         id: SETTINGS_WINDOW_ID,
         title: "设置",
         icon: getIconXEl("settings", { size: 18, width: 20, height: 20 }),
@@ -6704,11 +6823,7 @@ function openSettingsWindow(source?: { rect?: LaunchRect; iconSrc?: string }) {
         // 客户端样式标题栏：最大化/恢复 + 关闭，和 Wayland 窗口一致
         clientTitlebar: true,
         closeButton: false,
-        onToggleMaximize: () => toggleMaximizeWindow(SETTINGS_WINDOW_ID),
-        onClose: () => {
-            windowStateAdapters.delete(SETTINGS_WINDOW_ID);
-            dropInternalLaunch(SETTINGS_WINDOW_ID);
-        },
+        maximizable: true,
         build: ({ inner }) => {
             const settingsContent = createSettingsContent({
                 getIconTheme: () => setting.get("icon.theme") || "breeze",
@@ -6802,17 +6917,6 @@ function openSettingsWindow(source?: { rect?: LaunchRect; iconSrc?: string }) {
         },
     });
     if (!handle || existed) return;
-    // 最大化/恢复走通用窗口状态命令，快捷键和标题栏按钮共用
-    windowStateAdapters.set(SETTINGS_WINDOW_ID, {
-        state: () => (maximized ? "maximized" : "normal"),
-        maximize: () => setMaximized(true),
-        toggleMaximize: () => setMaximized(!maximized),
-        toggleFullscreen: () => {},
-        restore: () => setMaximized(false),
-        relayout: () => {
-            if (maximized) applyMaximizedBox();
-        },
-    });
     launchInternalWindow(handle, {
         id: SETTINGS_WINDOW_ID,
         name: "设置",
@@ -7387,7 +7491,7 @@ type PendingLaunch = {
     appid?: string;
     child?: ReturnType<typeof server.runApp>;
     /** 从启动第一帧就存在的 frame；窗口创建后只填 content/handle，元素不换 */
-    frame: ClientWindowFrame;
+    frame: WindowFrame;
     /** 启动阶段由 launch 驱动的舞台槽；支配后由 view 写 */
     slot: ElType<HTMLElement>;
     /** 支配后由 view 的屏 transform 接管 */
@@ -7448,19 +7552,9 @@ function inLaunchFlow(winid: MWinId): boolean {
     return false;
 }
 
-/** 窗口对应的启动 frame：客户端窗口在 clientWindowFrames，内部窗口只在启动状态里 */
-function launchFrameForWindow(winid: MWinId): ClientWindowFrame | undefined {
-    const frame = clientWindowFrames.get(winid);
-    if (frame) return frame;
-    for (const state of pendingLaunches) {
-        if (state.frame.handle === winid) return state.frame;
-    }
-    return undefined;
-}
-
-/** 窗口是否还在启动流程里（客户端等待首帧，或内部窗口飞入中） */
+/** 窗口对应的启动 frame：客户端窗口在 clientWindowFrames，内部窗口在 internalWindowFrames */
 function isWindowLaunching(winid: MWinId): boolean {
-    return launchFrameForWindow(winid)?.launching === true;
+    return windowFrameOf(winid)?.launching === true;
 }
 const LAUNCH_PRESS_IN = { duration: 130, map: timingFunction.easeIn };
 const LAUNCH_PRESS_OUT = { duration: 180, map: timingFunction.easeOut };
@@ -7694,7 +7788,7 @@ function createLaunchPanel(name: string, iconSrc: string | undefined, onKill: ()
     };
     setIcon(iconSrc);
 
-    return { panel, cover, iconBox, iconImg, iconLetter, killBtn, closeBtn, setIcon };
+    return { panel, cover, iconImg, iconLetter, killBtn, closeBtn, setIcon };
 }
 
 /**
@@ -7702,7 +7796,7 @@ function createLaunchPanel(name: string, iconSrc: string | undefined, onKill: ()
  * frame 已经建好，这里只负责放进槽、摆到来源矩形，然后进入按下回弹。
  */
 function playLaunchIntro(
-    frame: ClientWindowFrame,
+    frame: WindowFrame,
     name: string,
     initialIcon: string | undefined,
     rect: LaunchRect,
@@ -7815,16 +7909,11 @@ function launchInternalWindow(
     handle: InternalWindowHandle,
     op: { id: string; name: string; sourceRect?: LaunchRect; iconSrc?: string },
 ) {
+    const frame = internalWindowFrames.get(op.id);
+    if (!frame) return;
     const root = handle.el;
-    // 先按最终布局量出外框；同一帧内再缩到来源图标，不会先闪一下最终位置
     const width = Math.max(1, root.el.offsetWidth);
     const height = Math.max(1, root.el.offsetHeight);
-    const internalStyle = {
-        width: root.el.style.width,
-        height: root.el.style.height,
-        maxWidth: root.el.style.maxWidth,
-        maxHeight: root.el.style.maxHeight,
-    };
     root.style({ opacity: "0", transformOrigin: "50% 50%", transform: "scale(0.86)", pointerEvents: "none" });
     removeResizeHandles(op.id);
     windowCenterManager.pauseCentering(op.id);
@@ -7846,47 +7935,19 @@ function launchInternalWindow(
     mask.killBtn.style({ display: "none", pointerEvents: "none" });
     mask.closeBtn.style({ display: "none", pointerEvents: "none" });
     root.add(mask.panel);
-    const maskIconSize = {
-        width: Math.max(1, mask.iconBox.el.offsetWidth),
-        height: Math.max(1, mask.iconBox.el.offsetHeight),
-    };
 
-    const frame: ClientWindowFrame = {
-        handle: op.id,
-        el: root,
-        header: view(),
-        icon: view(),
-        title: txt(op.name),
-        content: { el: mask.panel, decor: mask.panel, body: mask.panel.el },
-        body: mask.panel.el,
-        controls: [],
-        maximizeIcon: view(),
-        restoreIcon: view(),
-        decorated: false,
-        fullscreen: false,
-        maximized: false,
-        appid: "",
-        renderId: "",
-        surfaceWidth: width,
-        surfaceHeight: height,
-        paintedWidth: width,
-        paintedHeight: height,
-        box: { centered: false, pausedCentering: false },
-        launching: true,
-        internal: true,
-        internalSize: { width, height },
-        internalStyle,
-        boxTarget: { width, height },
-        painted: true,
-        pending: false,
-        mask: mask.panel,
-        maskIcon: mask.iconBox,
-        maskIconSize,
-        maskSetIcon: mask.setIcon,
-        killBtn: mask.killBtn,
-        closeBtn: mask.closeBtn,
-        onLaunchFinish: () => addResizeHandles(root.el, op.id, false),
-    };
+    frame.launching = true;
+    frame.pending = false;
+    frame.painted = true;
+    frame.surfaceWidth = width;
+    frame.surfaceHeight = height;
+    frame.boxTarget = { width, height };
+    frame.mask = mask.panel;
+    frame.maskSetIcon = mask.setIcon;
+    frame.killBtn = mask.killBtn;
+    frame.closeBtn = mask.closeBtn;
+    frame.onLaunchFinish = () => addResizeHandles(root.el, op.id, false);
+
     const stage = fullStageSize();
     const rect = op.sourceRect ?? {
         left: stage.width / 2 - 32,
@@ -8447,6 +8508,7 @@ function claimPendingLaunch(info: WindowInfo) {
 /** 客户端窗口到达：填进从启动就存在的 frame，只换 content，元素和盒都不换 */
 function attachWindowToLaunch(state: PendingLaunch, info: WindowInfo, winEl: HTMLElement) {
     const frame = state.frame;
+    if (frame.internal) return;
     state.winHandle = info.handle;
     frame.handle = info.handle;
     frame.renderId = info.renderId;
@@ -9638,8 +9700,10 @@ server.server.on("window.created", (info) => {
     if (pending) pending.screen = screen;
     // biome-ignore lint/style/noNonNullAssertion: 刚刚创建的，一定有
     const winEl = render.getXdgSurfaceEle(info.renderId)!;
-    const frame = pending?.frame ?? createClientWindowFrame(info, winEl);
-    if (pending) {
+    const pendingFrame = pending?.frame;
+    const clientPendingFrame = pendingFrame && !pendingFrame.internal ? pendingFrame : undefined;
+    const frame = clientPendingFrame ?? createClientWindowFrame(info, winEl);
+    if (pending && clientPendingFrame) {
         // 启动 frame 从第一帧就存在：只把 content/handle 填进去，元素和盒都不换
         attachWindowToLaunch(pending, info, winEl);
         addResizeHandles(frame.el.el, wid, true, winEl);
@@ -16601,8 +16665,25 @@ function applyUiScale(scale: number) {
     for (const mirror of remoteMirrorByWindowId.values()) mirror.syncScale();
     // 待拉取 mask 同样按逻辑尺寸重算，且不进入下面的内部窗口自动居中
     for (const mask of pendingRemoteMasks.values()) mask.sync();
-    // 界面缩放会改变内部窗口的外层尺寸；只重排未被用户拖动的内部窗口，不动应用窗口
+    // 界面缩放会改变内部窗口的外框尺寸；未手动 resize 的窗口按逻辑尺寸重写，最大化窗口铺满可用区
+    const area = windowManager.workArea();
+    for (const [id, frame] of internalWindowFrames) {
+        if (frame.launching) continue;
+        if (frame.maximized) {
+            writeFrameBox(frame, area.left, area.top, area.width, area.height);
+            continue;
+        }
+        const size = frame.userSized ? undefined : internalWindowNormalSize(frame);
+        if (size) {
+            frame.surfaceWidth = size.width;
+            frame.surfaceHeight = size.height;
+            writeFrameBox(frame, frame.el.el.offsetLeft, frame.el.el.offsetTop, size.width, size.height);
+        }
+        if (!windowCenterManager.isPaused(id)) windowCenterManager.centerWindow(id);
+    }
+    // 预构建内部窗口（远端镜像/mask）仍按自己的内容尺寸重排，这里只处理居中
     for (const id of internalWindows.keys()) {
+        if (internalWindowFrames.has(id)) continue;
         if (!windowCenterManager.isPaused(id)) windowCenterManager.centerWindow(id);
     }
 }
