@@ -2188,13 +2188,13 @@ class ViewData {
         this.levelValue = level;
         this.focusValue = focus;
 
-        // 横轴在预览里实时改选中屏；常规/搜索里松手才提交。
-        // 总览完全展开（level=1）时搜索栏接管键盘，这里只改选择，不抢客户端焦点。
-        if (level > 0) {
+        // 横轴在常规和预览里实时改选中屏；搜索叠加里仍松手才提交。
+        // 桌面（搜索栏/总览/锁屏）已经接管键盘时只改选择，不抢客户端焦点。
+        if (level >= 0) {
             const nextIndex = clampNumber(Math.round(focus), 0, this.screens.length - 1);
             if (nextIndex !== this.currentIndex()) {
                 this.focusTarget = nextIndex;
-                if (level < 1) {
+                if (!this.overlayHeldKeys) {
                     const target = this.screenFocus(this.screens[nextIndex]);
                     if (target !== undefined) this.focusWin(target);
                     else this.blurAll();

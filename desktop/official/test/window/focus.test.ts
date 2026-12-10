@@ -80,6 +80,11 @@ describe("键盘焦点跟随", () => {
         const { first, second, firstIndex } = await twoScreens();
         const gesture = await startFingerGesture(desktop);
         await swipeToScreen(gesture, firstIndex);
+        // level=0 的常规横滑也要在过中点时切当前屏和焦点，而不是等松手
+        const mid = await gesture.state();
+        expect(mid.axis.level).toBe(0);
+        expect(mid.current, "常规手势过中点就切当前屏").toBe(first.screen);
+        expect(mid.focus, "常规手势过中点就切焦点").toBe(first.handle);
         await gesture.end();
         const value = await waitState(desktop, (next) => next.current === first.screen, 8000, "手势切到左屏");
         expect(value.focus).toBe(first.handle);
