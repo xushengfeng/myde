@@ -46,10 +46,8 @@ const DEFAULT_LEASE_TIMEOUT = 30_000;
 function hintFor(state: FingerprintVerifyState): string {
     if (state.state === "matched") return "指纹验证成功";
     if (state.retrying) return "触摸指纹传感器解锁";
-    if (state.state === "unavailable") {
-        if (state.error && state.error !== "testMode") return "指纹暂不可用，请用密码";
-        return "";
-    }
+    // 不可用时不在锁屏显示提示
+    if (state.state === "unavailable") return "";
     if (!state.active) return "";
     if (state.rawResult) return STATUS_TEXT[state.rawResult] ?? "";
     if (state.state === "verifying" || state.state === "idle") return "触摸指纹传感器解锁";
