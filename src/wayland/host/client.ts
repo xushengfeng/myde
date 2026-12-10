@@ -11,6 +11,7 @@ import type {
     ErrorCode,
     ModuleCtx,
     RequestMsg,
+    SurfaceId,
     TransferApi,
     WaylandClientEventMap,
     WaylandDomainRegistry,
@@ -752,11 +753,15 @@ export class WaylandClient implements Client {
     /**
      * 窗口最近一帧的缩略图。
      * `contentOnly` 去掉 shadow/装饰，只保留 `xdg_surface.set_window_geometry` 声明的窗口内容区。
+     * `popups` 把 xdg popup 树（菜单、提示等）一起合成；窗口共享用来传完整画面。
      *
      * 各 surface 的 buffer 可能按整数/分数倍率渲染，和 surface 逻辑坐标不是一回事；
      * 这里统一按逻辑坐标合成，预览像素密度取所有 surface 里最大的 buffer 倍率。
      */
-    windowPreview(winId: WaylandWinId, op: { contentOnly?: boolean } = {}): OffscreenCanvas | undefined {
+    windowPreview(
+        winId: WaylandWinId,
+        op: { contentOnly?: boolean; popups?: boolean } = {},
+    ): OffscreenCanvas | undefined {
         const xdgSurfaceId = this.windowXdgSurface(winId);
         if (xdgSurfaceId === undefined) return undefined;
         const rootSurface = this.ctx.domain.xdgSurface.getXdgSurface(xdgSurfaceId).surface;
@@ -782,19 +787,55 @@ export class WaylandClient implements Client {
                 },
             ];
         });
-        if (drawables.length === 0 && !op.contentOnly) return root;
+        // popup 同样是窗口内容的一部分（菜单可以盖在窗口上），
+        // 按父链偏移叠加；offset 是 popup 元素原点，窗口几何再平移它的内容。
+        const popupDrawables = !op.popups
+            ? []
+            : this.ctx.domain.xdgSurface.getChildenDeepOnlyPopup(xdgSurfaceId).flatMap((popup) => {
+                  const info = this.ctx.domain.xdgSurface.getXdgSurface(popup.id);
+                  if (info === undefined) return [];
+                  const geo = this.ctx.domain.xdgSurface.getXdgSurfaceRect(popup.id);
+                  const originX = popup.offset.x - geo.x;
+                  const originY = popup.offset.y - geo.y;
+                  const collect = (surface: SurfaceId, baseX: number, baseY: number) => {
+                      const data = this.ctx.core.surface.getWlSurface(surface);
+                      const size = {
+                          w: Math.max(1, data.size.w || data.frame?.width || 1),
+                          h: Math.max(1, data.size.h || data.frame?.height || 1),
+                      };
+                      const out =
+                          data.frame === undefined
+                              ? []
+                              : [{ frame: data.frame, x: baseX, y: baseY, w: size.w, h: size.h }];
+                      for (const child of this.ctx.core.subsurface.getChildrenDeep(surface)) {
+                          const childFrame = this.ctx.core.surface.getWlSurface(child.id).frame;
+                          if (childFrame === undefined) continue;
+                          out.push({
+                              frame: childFrame,
+                              x: baseX + child.offsetRect.x,
+                              y: baseY + child.offsetRect.y,
+                              w: Math.max(1, child.offsetRect.w || childFrame.width),
+                              h: Math.max(1, child.offsetRect.h || childFrame.height),
+                          });
+                      }
+                      return out;
+                  };
+                  return collect(info.surface, originX, originY);
+              });
+        if (drawables.length === 0 && popupDrawables.length === 0 && !op.contentOnly) return root;
         const hasRootPixels = rootFrame !== undefined && root.width > 1 && root.height > 1;
         // 还没有任何真实像素时保持 1×1 占位，调用方据此跳过快照
-        if (op.contentOnly && !hasRootPixels && drawables.length === 0) return root;
+        if (op.contentOnly && !hasRootPixels && drawables.length === 0 && popupDrawables.length === 0) return root;
 
+        const allDrawables = [...drawables, ...popupDrawables];
         let density = Math.max(1, root.width / rootSize.w, root.height / rootSize.h);
-        for (const d of drawables) density = Math.max(density, d.frame.width / d.w, d.frame.height / d.h);
+        for (const d of allDrawables) density = Math.max(density, d.frame.width / d.w, d.frame.height / d.h);
 
         let minX = 0;
         let minY = 0;
         let maxX = rootSize.w;
         let maxY = rootSize.h;
-        for (const d of drawables) {
+        for (const d of allDrawables) {
             minX = Math.min(minX, d.x);
             minY = Math.min(minY, d.y);
             maxX = Math.max(maxX, d.x + d.w);
@@ -814,7 +855,7 @@ export class WaylandClient implements Client {
             c2d.drawImage(frame, (x - crop.x) * density, (y - crop.y) * density, w * density, h * density);
         };
         if (hasRootPixels) draw(root, 0, 0, rootSize.w, rootSize.h);
-        for (const d of drawables) draw(d.frame, d.x, d.y, d.w, d.h);
+        for (const d of allDrawables) draw(d.frame, d.x, d.y, d.w, d.h);
         return canvas;
     }
 

@@ -1037,7 +1037,7 @@ server.on("window.changed", (info) => {
 ```typescript
 server.windows.list(); // WindowInfo[]
 server.windows.get(handle); // WindowInfo | undefined
-server.windows.preview(handle); // OffscreenCanvas | undefined（缩略图）
+server.windows.preview(handle, { contentOnly?: boolean; popups?: boolean }); // OffscreenCanvas | undefined（缩略图；popups 合成 xdg 菜单/提示）
 server.windows.hitTest(handle, { x, y }); // boolean：含 popup/subsurface/input region 的完整几何命中
 server.windows.lookupExport(handle); // xdg-foreign 导出句柄 → WinHandle | undefined
 server.cursor.get(clientId); // CursorState

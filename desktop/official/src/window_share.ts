@@ -1344,7 +1344,7 @@ export class WindowShareHub {
         const even2 = (value: number) => Math.max(2, value - (value % 2));
 
         const capture = () => {
-            const preview = this.op.server.windows.preview(options.windowId, { contentOnly: true });
+            const preview = this.op.server.windows.preview(options.windowId, { contentOnly: true, popups: true });
             if (!preview || preview.width <= 1 || preview.height <= 1) return undefined;
             const limit = streamLimit();
             const fitted = fitSize(
@@ -1372,7 +1372,7 @@ export class WindowShareHub {
 
         return {
             accept: async (op) => {
-                const preview = this.op.server.windows.preview(options.windowId, { contentOnly: true });
+                const preview = this.op.server.windows.preview(options.windowId, { contentOnly: true, popups: true });
                 const width = preview && preview.width > 1 ? preview.width : info.rect.w;
                 const height = preview && preview.height > 1 ? preview.height : info.rect.h;
                 maxWidth = op.maxWidth ?? 1280;

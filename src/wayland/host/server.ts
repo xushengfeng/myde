@@ -196,9 +196,10 @@ class WaylandServer {
         get: (handle: WinHandle): WindowInfo | undefined => this.windowInfo(handle),
         /**
          * 窗口最近一帧（缩略图、测试采样用）；还没画过时 undefined。
-         * `contentOnly` 去掉 shadow/装饰，只保留客户端声明的窗口内容区。
+         * `contentOnly` 去掉 shadow/装饰，只保留客户端声明的窗口内容区；
+         * `popups` 把 xdg popup 树（菜单、提示等）一起合成，窗口共享用。
          */
-        preview: (handle: WinHandle, op?: { contentOnly?: boolean }): OffscreenCanvas | undefined => {
+        preview: (handle: WinHandle, op?: { contentOnly?: boolean; popups?: boolean }): OffscreenCanvas | undefined => {
             const entry = this.windowTable.get(handle);
             if (entry === undefined) return undefined;
             return entry.client.windowPreview(entry.winId, op);

@@ -166,6 +166,7 @@ commit」的，被丢掉的提交不会有人再补画。所以像素链路分�
   覆盖层不计入；逻辑坐标，显示尺寸仍乘输出 `scale`）；`window.frame` 在该顶层窗口（含 popup/subsurface）
   真正合成新像素时触发，静态窗口不会持续产生该事件
 - **查询**：`server.windows.list() / get() / preview() / hitTest() / lookupExport()`、`server.cursor.get(clientId)`、`await server.request(…)`
+  （`preview(handle, { contentOnly, popups })`：`contentOnly` 只留窗口内容，`popups` 把 xdg 菜单/提示一起合成；窗口共享用）
   （`hitTest(handle, p)` 走 xdg 域的完整几何，含 popup/subsurface/input region，供桌面决定指针事件发给哪个窗口；
   `lookupExport(handle)` 把 xdg-foreign 导出的句柄解析成窗口身份，portal 的 `parent_window` 用它；
   `await server.request("window.inputSeats", handle)` 返回该连接实际 bind 了输入对象的 seat 名——
