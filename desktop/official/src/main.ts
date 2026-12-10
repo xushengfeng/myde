@@ -6277,10 +6277,8 @@ function createPendingWindowFrame(
         position: "absolute",
         boxSizing: "border-box",
         zIndex: "0",
-        // 回弹结束后才出现；此前只显示 intro 图标。按整帧缩放，mask 始终铺满，不会露出顶栏
+        // intro 播完后由启动动画显示；此前只显示 intro 图标
         opacity: "0",
-        transformOrigin: "50% 50%",
-        transform: "scale(0.86)",
     });
     const mask = createLaunchPanel(name, iconSrc, onCancel, onCancel);
     mask.panel.data({ "desktop-ui": "pending-frame" });
@@ -7498,7 +7496,7 @@ type PendingLaunch = {
     slotFollowsView: boolean;
     /** 还没有窗口时的取消按钮：结束进程树 */
     killBtn: ElType<HTMLElement>;
-    /** 按下时先缩小的图标；透明后移除，mask 这时才出现 */
+    /** intro 面板：图标在来源矩形下压回弹，播完移除，启动动画这时才出现 */
     intro?: ElType<HTMLElement>;
     introSetIcon?: (src: string | undefined) => void;
     startRect: LaunchRect;
@@ -7792,10 +7790,10 @@ function createLaunchPanel(name: string, iconSrc: string | undefined, onKill: ()
 }
 
 /**
- * 从按下图标开始：intro 面板和启动状态。
- * frame 已经建好，这里只负责放进槽、摆到来源矩形，然后进入按下回弹。
+ * 启动入口：创建启动状态，frame 先按来源矩形放进槽里但不可见。
+ * intro 播完后由启动动画显示并接管。
  */
-function playLaunchIntro(
+function beginLaunch(
     frame: WindowFrame,
     name: string,
     initialIcon: string | undefined,
@@ -7850,7 +7848,7 @@ function playLaunchIntro(
     pendingLaunches.add(state);
     ensureLaunchLayer().add(intro.panel);
     setPanelRect(intro.panel, rect);
-    startLaunchPress(state);
+    playLaunchIntro(state);
     return state;
 }
 
@@ -7869,7 +7867,7 @@ function launchApp(req: AppLaunchRequest) {
     let state!: PendingLaunch;
     // 渲染轴从第一帧就存在：frame 元素和遮罩先建好，窗口到达只换 content
     const frame = createPendingWindowFrame(req.name, req.appid, initialIcon, () => void cancelLaunch(state));
-    state = playLaunchIntro(
+    state = beginLaunch(
         frame,
         req.name,
         initialIcon,
@@ -7914,7 +7912,7 @@ function launchInternalWindow(
     const root = handle.el;
     const width = Math.max(1, root.el.offsetWidth);
     const height = Math.max(1, root.el.offsetHeight);
-    root.style({ opacity: "0", transformOrigin: "50% 50%", transform: "scale(0.86)", pointerEvents: "none" });
+    root.style({ opacity: "0", pointerEvents: "none" });
     removeResizeHandles(op.id);
     windowCenterManager.pauseCentering(op.id);
 
@@ -7955,7 +7953,7 @@ function launchInternalWindow(
         width: 64,
         height: 64,
     };
-    const state = playLaunchIntro(frame, op.name, op.iconSrc, rect, "", undefined, width, height);
+    const state = beginLaunch(frame, op.name, op.iconSrc, rect, "", undefined, width, height);
     state.screen = viewData.screenOf(op.id);
     state.winHandle = op.id;
 }
@@ -7974,32 +7972,32 @@ function dropInternalLaunch(winid: MWinId) {
     }
 }
 
-function startLaunchPress(state: PendingLaunch) {
+/**
+ * intro：图标在来源矩形下压回弹。播完移除 intro，启动动画这时才出现。
+ * 回弹只属于 intro，启动动画本身不做回弹。
+ */
+function playLaunchIntro(state: PendingLaunch) {
     const intro = state.intro;
-    const mask = state.frame.mask;
-    if (!intro || !mask) {
-        startLaunchFlight(state);
+    if (!intro) {
+        startLaunchAnimation(state);
         return;
     }
-    // 图标先缩小淡出；完全透明时再创建白色面板，让面板从同样的缩小状态淡回来
-    const gear = createAnimationGear({ p: 0 }, { transition: LAUNCH_PRESS_IN });
-    gear.setUpdateCallback(({ p }) => {
-        intro.style({ transform: `scale(${1 - 0.14 * p})`, opacity: `${1 - p}` });
+    const press = createAnimationGear({ p: 0 }, { transition: LAUNCH_PRESS_IN });
+    press.setUpdateCallback(({ p }) => {
+        intro.style({ transform: `scale(${1 - 0.14 * p})` });
     });
-    gear.moveTo({ p: 1 }, LAUNCH_PRESS_IN, () => {
-        intro.remove();
-        state.intro = undefined;
-        state.introSetIcon = undefined;
+    press.moveTo({ p: 1 }, LAUNCH_PRESS_IN, () => {
         if (!pendingLaunches.has(state) || state.closing) return;
-
         const back = createAnimationGear({ p: 0 }, { transition: LAUNCH_PRESS_OUT });
         back.setUpdateCallback(({ p }) => {
-            state.frame.el.style({ opacity: `${p}`, transform: `scale(${0.86 + 0.14 * p})` });
+            intro.style({ transform: `scale(${0.86 + 0.14 * p})` });
         });
         back.moveTo({ p: 1 }, LAUNCH_PRESS_OUT, () => {
-            if (!pendingLaunches.has(state) || state.phase !== "press") return;
-            state.frame.el.style({ opacity: "1", transform: "none", transformOrigin: "" });
-            startLaunchFlight(state);
+            if (!pendingLaunches.has(state) || state.closing) return;
+            intro.remove();
+            state.intro = undefined;
+            state.introSetIcon = undefined;
+            startLaunchAnimation(state);
         });
     });
 }
@@ -8038,13 +8036,17 @@ function launchScreenTakenOver(state: PendingLaunch) {
     );
 }
 
-function startLaunchFlight(state: PendingLaunch) {
+/**
+ * 启动动画：intro 结束后 frame 在来源矩形立即出现，随后飞向目标并放大。
+ * 按下与回弹由 playLaunchIntro 负责。
+ */
+function startLaunchAnimation(state: PendingLaunch) {
     if (!pendingLaunches.has(state)) return;
     state.phase = "flying";
     state.frame.el.style({ opacity: "1", transform: "none", transformOrigin: "" });
     // 首帧提前到达时 mask 可能已经在淡出，不要把它拉回不透明
     if (!state.replacing) state.frame.mask?.style({ opacity: "1" });
-    // 按下期间先不切屏。窗口已经创建就用它自己的屏，否则补一个占位应用屏。
+    // intro 播放期间先不切屏。窗口已经创建就用它自己的屏，否则补一个占位应用屏。
     if (!state.screen) state.screen = viewData.addPendingAppScreen();
     else if (!viewData.isCurrentScreen(state.screen)) viewData.setCurrentScreen(state.screen.id, true);
 
@@ -8415,7 +8417,7 @@ function retimeLaunchSize(state: PendingLaunch, duration?: number) {
  */
 function resizeLaunchBox(state: PendingLaunch, duration: number) {
     const frame = state.frame;
-    // 按下阶段还没起飞：飞入的尺寸齿轮马上会从图标直接长到真实目标
+    // intro 还没播完：飞入的尺寸齿轮马上会从图标直接长到真实目标
     if (state.phase === "press") return;
     const target = launchTargetLocalRect(state);
     if (state.phase === "flying" && !frame.boxGear) {
