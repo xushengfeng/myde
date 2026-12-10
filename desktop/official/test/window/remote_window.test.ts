@@ -460,4 +460,62 @@ describe("远端窗口 content", () => {
         await desktop.evaluate(`__mydeTest.closeInternalWindow(${JSON.stringify(id)})`);
         await desktop.waitFor(`!document.querySelector("[data-internal-window='${id}']")`, 5000);
     });
+
+    it("待拉取 mask 不跟随源窗口装饰，始终显示桌面标题栏", async () => {
+        await desktop.evaluate(`
+            __mydeTest.addRemoteTestWindow({
+                id: "w3",
+                title: "待拉取自绘窗口",
+                appid: "remote-pending-client-decorated",
+                decorated: false,
+                width: 640,
+                height: 480,
+            }, false)
+        `);
+        const id = "remote-pending:test-device/w3";
+        await desktop.waitFor(`!!document.querySelector("[data-internal-window='${id}']")`, 5000);
+
+        const content = await desktop.evaluate<{
+            bar: string;
+            barHeight: number;
+            decorated: boolean;
+            rootHeight: number;
+        }>(`
+            (() => {
+                const root = document.querySelector("[data-internal-window='${id}']");
+                const bar = root?.querySelector("[data-client-titlebar]");
+                const frame = root?.querySelector("[data-frame-content]");
+                return {
+                    bar: bar ? getComputedStyle(bar).display : "missing",
+                    barHeight: bar?.getBoundingClientRect().height ?? 0,
+                    decorated: frame?.hasAttribute("data-decorated") ?? false,
+                    rootHeight: root?.getBoundingClientRect().height ?? 0,
+                };
+            })()
+        `);
+        expect(content.bar, "源窗口自绘装饰也应有桌面标题栏").toBe("flex");
+        expect(content.decorated, "待拉取 mask 始终按服务端装饰布局").toBe(true);
+        expect(content.barHeight, "标题栏高度计入 mask 外框").toBeGreaterThan(0);
+        expect(content.rootHeight, "外框高度应包含标题栏").toBeGreaterThan(content.barHeight);
+
+        // mask 内容在内部窗口的 zoom 子树里：标题栏高度按视觉尺寸缩放一次，不能再被 transform 放大
+        const scaled = await desktop.evaluate<{ barHeight: number; scale: string }>(`
+            (() => {
+                __mydeTest.applyUiScale(1.5);
+                const root = document.querySelector("[data-internal-window='${id}']");
+                const bar = root?.querySelector("[data-client-titlebar]");
+                const result = {
+                    barHeight: bar?.getBoundingClientRect().height ?? 0,
+                    scale: getComputedStyle(document.documentElement).getPropertyValue("--desktop-ui-scale"),
+                };
+                __mydeTest.applyUiScale(1);
+                return result;
+            })()
+        `);
+        expect(scaled.scale).toBe("1.5");
+        expect(scaled.barHeight, "缩放后标题栏只放大一次").toBeCloseTo(38 * 1.5, 0);
+
+        await desktop.evaluate(`__mydeTest.closeInternalWindow(${JSON.stringify(id)})`);
+        await desktop.waitFor(`!document.querySelector("[data-internal-window='${id}']")`, 5000);
+    });
 });

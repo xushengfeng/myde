@@ -5881,6 +5881,11 @@ function createClientFrameContent(op: {
     decorated?: boolean;
     /** 创建时先用它决定 body 放装饰层还是 content 下；本地内容之后跟随 frame.decorated */
     initialDecorated?: boolean;
+    /**
+     * 内容是否在带 `zoom` 的子树里（内部窗口）。overlay 布局默认按未缩放的视觉 px
+     * 排版，再由标题栏自己 scale；已经在 zoom 里时改用逻辑 px，避免二次缩放。
+     */
+    zoomed?: boolean;
     /** 是否给客户端 popup 留一层（本地窗口用；popup 不能被装饰层裁剪） */
     popups?: boolean;
     /** 是否绘制最大化和关闭按钮，默认是 */
@@ -5894,18 +5899,27 @@ function createClientFrameContent(op: {
         icon: op.icon,
         headerStyle:
             op.layout === "overlay"
-                ? {
-                      ...CLIENT_FRAME_TITLEBAR_STYLE,
-                      position: "absolute",
-                      left: "0",
-                      top: "0",
-                      // 用 transform 而不是 zoom：zoom 下百分比宽度/命中区的视觉尺寸会缩水，
-                      // 高缩放时标题栏按钮会整体向左偏移。宽度先除回缩放倍率，再整体放大。
-                      width: "calc(100% / var(--desktop-ui-scale, 1))",
-                      transform: "scale(var(--desktop-ui-scale, 1))",
-                      transformOrigin: "top left",
-                      zIndex: "6",
-                  }
+                ? op.zoomed
+                    ? {
+                          ...CLIENT_FRAME_TITLEBAR_STYLE,
+                          position: "absolute",
+                          left: "0",
+                          top: "0",
+                          width: "100%",
+                          zIndex: "6",
+                      }
+                    : {
+                          ...CLIENT_FRAME_TITLEBAR_STYLE,
+                          position: "absolute",
+                          left: "0",
+                          top: "0",
+                          // 用 transform 而不是 zoom：zoom 下百分比宽度/命中区的视觉尺寸会缩水，
+                          // 高缩放时标题栏按钮会整体向左偏移。宽度先除回缩放倍率，再整体放大。
+                          width: "calc(100% / var(--desktop-ui-scale, 1))",
+                          transform: "scale(var(--desktop-ui-scale, 1))",
+                          transformOrigin: "top left",
+                          zIndex: "6",
+                      }
                 : CLIENT_FRAME_TITLEBAR_STYLE,
         titleStyle: CLIENT_FRAME_TITLE_STYLE,
         onToggleMaximize: op.onToggleMaximize,
@@ -5960,11 +5974,11 @@ function createClientFrameContent(op: {
         );
     if (op.decorated) root.el.toggleAttribute("data-decorated", true);
     const serverDecorated = op.decorated ?? op.initialDecorated ?? false;
-    // 服务端装饰的圆角按内容坐标系写：column（远端）在 inner 的 zoom 子树里用逻辑值，
-    // overlay（本地/mask）不在 zoom 里用视觉值。装饰层和阴影读同一个值。
+    // 服务端装饰的圆角按内容坐标系写：column（远端）和 zoomed overlay（待拉取 mask）
+    // 在 zoom 子树里用逻辑值，overlay（本地/mask）不在 zoom 里用视觉值。装饰层和阴影读同一个值。
     root.el.style.setProperty(
         "--frame-radius",
-        op.layout === "column"
+        op.layout === "column" || op.zoomed
             ? "var(--window-radius, 18px)"
             : "calc(var(--window-radius, 18px) * var(--desktop-ui-scale, 1))",
     );
@@ -11857,7 +11871,8 @@ function pendingRemoteLayoutSpec(remote: RemoteWindow): WindowLayoutSpec {
             height: Math.max(1, remote.window.height),
         },
         scale: uiScale > 0 ? uiScale : 1,
-        decorated: remote.window.decorated,
+        // 待拉取 mask 是桌面自己的占位窗口，标题栏装饰固定用桌面的，不跟随源窗口
+        decorated: true,
         minSize: remote.window.minSize,
         maxSize: remote.window.maxSize,
     });
@@ -11894,7 +11909,7 @@ function syncPendingMaskLayout(mask: PendingRemoteMask, initial?: WindowBox) {
         maxWidth: "none",
         maxHeight: "none",
     });
-    const decorated = mask.remote.window.decorated && mode !== "fullscreen";
+    const decorated = mode !== "fullscreen";
     mask.el.el.toggleAttribute("data-maximized", mode === "maximized");
     mask.el.el.toggleAttribute("data-fullscreen", mode === "fullscreen");
     mask.contentEl.el.toggleAttribute("data-decorated", decorated);
@@ -12010,7 +12025,8 @@ function createPendingRemoteMask(
         icon,
         body: body.el,
         layout: "overlay",
-        decorated: remote.window.decorated,
+        zoomed: true,
+        decorated: true,
         controls: false,
         onToggleMaximize: () => {},
         onClose: () => {},
