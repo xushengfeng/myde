@@ -380,4 +380,87 @@ describe("全局置顶", () => {
         expect(scale).toBeGreaterThan(0.1);
         await gesture.end();
     });
+
+    run("启动 mask 被桌面接管后仍在置顶窗口下面", { timeout: 40000 }, async () => {
+        const pinnedWin = await launchMock(desktop, { appid: "pin-mask", width: 640, height: 420 });
+        await enterOverview();
+        const box = await pinButtonBox(pinnedWin.handle);
+        expect(box).toBeTruthy();
+        if (!box) return;
+        await desktop.click(box.x + box.width / 2, box.y + box.height / 2);
+        await waitState(desktop, (value) => windowByAppid(value, "pin-mask")?.pinned === true, 8000, "窗口置顶");
+
+        await desktop.key("Tab", { modifiers: META });
+        await waitState(desktop, (value) => !value.overview);
+        await desktop.waitFor(
+            `(() => {
+                const el = document.querySelector("[data-client-window='${pinnedWin.handle}']");
+                const slot = el?.closest("[data-window-slot]");
+                return !!slot && getComputedStyle(slot).transform === "none";
+            })()`,
+            5000,
+        );
+
+        // 只出托盘、不建窗：启动 mask 会停在桌面接管后的占位状态
+        await desktop.evaluate("__mydeTest.setAnimationSpeed(1)");
+        await desktop.evaluate(`
+            (() => {
+                window.__launchMaskBlur = [];
+                const started = performance.now();
+                const tick = () => {
+                    const mask = document.querySelector("[data-desktop-ui='pending-frame']");
+                    const frame = mask?.closest("[data-client-frame]");
+                    const filter = frame ? getComputedStyle(frame).filter : "none";
+                    const match = /blur\\(([\\d.]+)px\\)/.exec(filter);
+                    window.__launchMaskBlur.push(match ? Number(match[1]) : 0);
+                    if (performance.now() - started < 3000) requestAnimationFrame(tick);
+                };
+                requestAnimationFrame(tick);
+            })()
+        `);
+        await desktop.evaluate(`
+            __mydeTest.launchApp({
+                exec: ${JSON.stringify(mockAppPath())},
+                name: "pin-mask-pending",
+                appid: "pin-mask-pending",
+                sourceRect: { left: 600, top: 400, width: 64, height: 64 },
+                env: { APP_ID: "pin-mask-pending", LIFETIME_MS: "60000", CREATE_AT: "never" },
+            })
+        `);
+        await waitState(
+            desktop,
+            (value) => value.launches.some((launch) => launch.phase === "embedded"),
+            8000,
+            "启动 mask 被桌面接管",
+        );
+        // 和置顶窗口重叠：先模糊，换层后再恢复清晰；等整个过渡结束
+        await desktop.waitFor(
+            `(() => {
+                const zOf = (el) => Number(el?.closest("[data-window-slot]")?.style.zIndex ?? NaN);
+                const mask = document.querySelector("[data-desktop-ui='pending-frame']");
+                const frame = mask?.closest("[data-client-frame]");
+                const zMask = zOf(mask);
+                const zPinned = zOf(document.querySelector("[data-client-window='${pinnedWin.handle}']"));
+                const filter = frame ? getComputedStyle(frame).filter : "none";
+                return Number.isFinite(zMask) && Number.isFinite(zPinned) && zPinned > zMask && filter === "none";
+            })()`,
+            5000,
+        );
+        const z = await desktop.evaluate<{ mask: number; pinned: number }>(`
+            (() => {
+                const zOf = (el) => Number(el?.closest("[data-window-slot]")?.style.zIndex ?? NaN);
+                return {
+                    mask: zOf(document.querySelector("[data-desktop-ui='pending-frame']")),
+                    pinned: zOf(document.querySelector("[data-client-window='${pinnedWin.handle}']")),
+                };
+            })()
+        `);
+        expect(Number.isFinite(z.mask)).toBe(true);
+        expect(Number.isFinite(z.pinned)).toBe(true);
+        expect(z.pinned).toBeGreaterThan(z.mask);
+        const blurs = await desktop.evaluate<number[]>("window.__launchMaskBlur ?? []");
+        expect(Math.max(...blurs), "换层前应该先模糊").toBeGreaterThan(2);
+        expect(blurs[blurs.length - 1], "换层后应该恢复清晰").toBeLessThan(0.1);
+        await desktop.evaluate("__mydeTest.closeLaunchPanels();");
+    });
 });

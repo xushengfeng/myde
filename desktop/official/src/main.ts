@@ -2594,36 +2594,50 @@ class ViewData {
         const activeId = this.currentId;
         const pinned = this.pinnedScreen;
         const pinnedTransform = pinned ? this.pinnedOverlayTransform(pinned) : undefined;
-        for (const screen of this.screens) {
+        // 置顶窗口在所有窗口之上；它自己的卡片只是预览里的落点
+        const slotBaseOf = (screen: ViewScreen) => {
             const base = overviewVisual ? (screen.id === activeId ? 2000 : 1000) : screen.id === activeId ? 1000 : 0;
-            // 置顶窗口在所有窗口之上；它自己的卡片只是预览里的落点
-            const slotBase = screen.pinned ? 3000 : base;
+            return screen.pinned ? 3000 : base;
+        };
+        const slotTops = new Map<string, number>();
+        for (const screen of this.screens) {
+            const slotBase = slotBaseOf(screen);
             let order = 0;
             for (const id of screen.winIds) {
                 for (const stackId of windowStackOrder(id)) {
                     const el = windowElement(stackId);
                     const slot = el ? windowSlots.get(el) : undefined;
                     if (!slot) continue;
+                    const frame = clientWindowFrames.get(stackId);
                     // 启动动画还没收尾：这段 transform 归 launch 所有
-                    if (clientWindowFrames.get(stackId)?.launching) {
+                    if (frame?.launching) {
                         order++;
                         continue;
                     }
                     if (slot.el.dataset.windowScreen !== screen.id) slot.data({ "window-screen": screen.id });
                     slot.el.toggleAttribute("data-pinned-window", screen.pinned === true);
                     applyScreenTransform(slot, screen.pinned && pinnedTransform ? pinnedTransform : screen.visual);
-                    slot.style({ zIndex: `${slotBase + 1 + order}` });
+                    // 换层过渡中仍停在飞入层，模糊到顶后才落回屏内层叠
+                    slot.style({ zIndex: `${frame?.layerHold ? LAUNCH_FLIGHT_SLOT_Z : slotBase + 1 + order}` });
                     order++;
                 }
             }
+            slotTops.set(screen.id, order);
         }
         // 还没有真实窗口的启动外壳：槽由屏的 visual 驱动，overview/切屏都能精确跟随
         for (const state of pendingLaunches) {
-            if (!state.screen || !this.screens.includes(state.screen)) continue;
+            const screen = state.screen;
+            if (!screen || !this.screens.includes(screen)) continue;
             // 已经嵌入/停稳后，外壳或正在淡出的 frame 都跟着屏走，总览缩放精确继承
             if (!state.slotFollowsView && state.phase !== "embedded") continue;
-            applyScreenTransform(state.slot, state.screen.visual);
-            state.slot.style({ zIndex: "5000" });
+            applyScreenTransform(state.slot, screen.visual);
+            // 飞入阶段固定在视口坐标，压过所有屏；桌面接管后回到所在屏的层叠里，
+            // 置顶窗口仍然在所有窗口之上。换层过渡期间仍停在飞入层，等模糊到顶
+            const z =
+                state.phase === "embedded" && !state.frame.layerHold
+                    ? slotBaseOf(screen) + 1 + (slotTops.get(screen.id) ?? 0)
+                    : LAUNCH_FLIGHT_SLOT_Z;
+            state.slot.style({ zIndex: `${z}` });
         }
         // 屏/窗口的层叠和位置都写完了：指针下的窗口和热区可能已经换了，排一次光标同步
         scheduleCursorSync();
@@ -4324,6 +4338,8 @@ type ClientWindowFrame = {
     paintedHeight: number;
     /** 启动动画期间由 launch 驱动舞台槽，view 暂不写 transform */
     launching?: boolean;
+    /** 接管换层过渡：先模糊再落到屏内层叠，这段时间保持飞入层 */
+    layerHold?: boolean;
     /** 已经收到首帧尺寸，启动过渡白底可以撤掉 */
     painted?: boolean;
     /** 还在等客户端窗口：元素已经是 frame，但 handle/content 还没填 */
@@ -7291,12 +7307,18 @@ const LAUNCH_FLIGHT = { duration: 240, map: timingFunction.cubicBezier(0.16, 1, 
 const LAUNCH_CATCH_UP = { duration: SCREEN_TRANSITION.duration, map: timingFunction.easeOut };
 /** 首帧替换：mask 淡出和盒 resize 共用时长，同时开始、同时结束 */
 const LAUNCH_REVEAL = { duration: 180, map: timingFunction.easeInOut };
+/** 接管时和置顶窗口重叠：先模糊盖住换层，换完层级再恢复清晰 */
+const LAUNCH_LAYER_BLUR = 8;
+const LAUNCH_LAYER_BLUR_IN = { duration: 100, map: timingFunction.easeOut };
+const LAUNCH_LAYER_BLUR_OUT = { duration: 180, map: timingFunction.easeInOut };
 /** 自动 resize（最大化/恢复/全屏/界面缩放/客户端改尺寸）的盒动画沿用首帧替换的时长和曲线 */
 const FRAME_LAYOUT_TRANSITION = { duration: LAUNCH_REVEAL.duration, map: LAUNCH_REVEAL.map };
 /** 等待客户端提交目标尺寸的 buffer 的上限；超时按当前画面开始淡化 */
 const IMAGE_FRAME_WAIT_MS = 120;
 /** 图像交叉淡化独立于盒动画，长度略短一些 */
 const IMAGE_FADE_TRANSITION = { duration: 160, map: timingFunction.easeInOut };
+/** 飞入阶段固定在视口坐标，压过所有虚拟屏；被桌面接管后改用所在屏的层叠 */
+const LAUNCH_FLIGHT_SLOT_Z = 5000;
 /** 空槽取消按钮：不要突然盖在图标上，落地后透明+模糊淡入 */
 const LAUNCH_CANCEL_FADE = { duration: 220, map: timingFunction.easeOut };
 const CLOSE_FADE = { duration: 220, map: timingFunction.easeOut };
@@ -7534,7 +7556,7 @@ function launchApp(req: AppLaunchRequest) {
         () => {},
     );
     const slot = ensureWindowSlot(frame.el.el);
-    slot.style({ zIndex: "5000" });
+    slot.style({ zIndex: `${LAUNCH_FLIGHT_SLOT_Z}` });
     slot.add(frame.el.el);
     frame.el.style({
         left: `${rect.left}px`,
@@ -7694,7 +7716,7 @@ function startLaunchFlight(state: PendingLaunch) {
     });
     state.slotFollowsView = false;
     applyScreenTransform(state.slot, { x: 0, y: 0, scale: 1, opacity: 1, blur: 0 });
-    state.slot.style({ zIndex: "5000" });
+    state.slot.style({ zIndex: `${LAUNCH_FLIGHT_SLOT_Z}` });
 
     const gear = createAnimationGear({ p: 0 }, { transition: LAUNCH_FLIGHT });
     state.flightGear = gear;
@@ -7831,6 +7853,43 @@ function startLaunchTick(state: PendingLaunch) {
     state.tickHandle = requestAnimationFrame(step);
 }
 
+/** 启动槽和置顶窗口在屏幕上是否有重叠：换层会看得见 */
+function launchOverlapsPinnedWindow(state: PendingLaunch): boolean {
+    const pinned = viewData.pinnedScreen;
+    if (!pinned || pinned.winIds.length === 0) return false;
+    const box = state.frame.el.el.getBoundingClientRect();
+    if (box.width < 1 || box.height < 1) return false;
+    for (const winid of pinned.winIds) {
+        const el = windowElement(winid);
+        const rect = el?.getBoundingClientRect();
+        if (!rect) continue;
+        if (box.left < rect.right && box.right > rect.left && box.top < rect.bottom && box.bottom > rect.top) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * 接管换层过渡：先模糊到顶，在模糊中把槽落到屏内层叠，再恢复清晰。
+ * 和置顶窗口重叠时，直接换层会被看见。
+ */
+function blurLaunchLayer(state: PendingLaunch) {
+    const frame = state.frame;
+    frame.layerHold = true;
+    const el = frame.el;
+    const applyBlur = (blur: number) => el.style({ filter: blur > 0.01 ? `blur(${blur}px)` : "none" });
+    const rise = createAnimationGear({ blur: 0 }, { transition: LAUNCH_LAYER_BLUR_IN });
+    rise.setUpdateCallback(({ blur }) => applyBlur(blur));
+    rise.moveTo({ blur: LAUNCH_LAYER_BLUR }, LAUNCH_LAYER_BLUR_IN, () => {
+        frame.layerHold = false;
+        viewData.renderWindowSlots();
+        const fall = createAnimationGear({ blur: LAUNCH_LAYER_BLUR }, { transition: LAUNCH_LAYER_BLUR_OUT });
+        fall.setUpdateCallback(({ blur }) => applyBlur(blur));
+        fall.moveTo({ blur: 0 }, LAUNCH_LAYER_BLUR_OUT);
+    });
+}
+
 /** 支配：槽交给屏幕，盒保持当前值；resize 若没结束就继续挂在 frame 上跑 */
 function dominateLaunch(state: PendingLaunch) {
     const frame = state.frame;
@@ -7877,6 +7936,10 @@ function dominateLaunch(state: PendingLaunch) {
         state.slotFollowsView = true;
         adoptBoxGearIntoFrame(state, frame);
     }
+    // 接管后立刻落回屏的层叠，不等下一次布局：置顶窗口始终在所有窗口之上。
+    // 和置顶窗口有重叠时直接换层会被看见，先用模糊盖住
+    if (launchOverlapsPinnedWindow(state)) blurLaunchLayer(state);
+    viewData.renderWindowSlots();
     finishLaunchIfReady(state);
 }
 
