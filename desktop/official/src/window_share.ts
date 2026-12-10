@@ -223,8 +223,11 @@ const HIGH_QUALITY: VideoOptions = {
     window: 500_000,
 };
 
-/** 运动时软件编码允许降到的分辨率下限；再低就宁可牺牲帧率。 */
-const MOTION_MIN_SCALE = 0.5;
+/**
+ * 软件编码允许降到的分辨率下限（相对接收方显示像素）。
+ * 清晰度优先：再低就宁可牺牲质量/帧率，避免 1080p 被砍到 0.5 后看起来发糊。
+ */
+const MIN_STREAM_SCALE = 0.75;
 /** 两帧间隔小于它视为连续运动，此时帧率优先。 */
 const MOTION_FRAME_MS = 250;
 /** 运动停止多久后补一帧全分辨率画面。 */
@@ -239,6 +242,11 @@ const UPSCALE_MARGIN = 0.7;
 const SCALE_ADJUST_MS = 250;
 /** 稳定反馈累计几次（500ms 一次）后提高质量/帧率。 */
 const STABLE_FEEDBACK_STEPS = 2;
+/** 压力下调时的帧率下限；再低就只靠降分辨率。 */
+const MIN_ADAPTIVE_FPS = 10;
+/** 压力下调/恢复时质量 bpp 的调整比例；两个方向大致互逆，避免来回抖。 */
+const PRESSURE_QUALITY_DOWN = 0.85;
+const PRESSURE_QUALITY_UP = 1.15;
 type VideoCodecFamily = "vp9" | "vp8" | "avc" | "hevc" | "av1";
 
 /**
@@ -1267,6 +1275,34 @@ export class WindowShareHub {
         };
 
         /**
+         * 压力下调：质量和帧率同时小步下降，不设先后优先级。
+         * 这样每档总码率约降到 0.85 × 0.9 ≈ 0.77，但不会单独把画面降糊或卡成幻灯片；
+         * 两者都到下限后，再降分辨率把像素需求降下来。
+         */
+        const relievePressure = () => {
+            const qualityAtFloor = quality <= 0.01;
+            const fpsAtFloor = targetFps <= MIN_ADAPTIVE_FPS;
+            if (!qualityAtFloor || !fpsAtFloor) {
+                if (!qualityAtFloor) scaleQuality(PRESSURE_QUALITY_DOWN);
+                if (!fpsAtFloor) {
+                    const step = Math.max(2, Math.round(targetFps * 0.1));
+                    targetFps = Math.max(MIN_ADAPTIVE_FPS, targetFps - step);
+                    encodeFps = Math.min(encodeFps, targetFps);
+                }
+                recomputeBitrate();
+                return true;
+            }
+            if (!hardware && codec !== "raw" && resolutionScale > MIN_STREAM_SCALE) {
+                resolutionScale = Math.max(MIN_STREAM_SCALE, resolutionScale * 0.9);
+                lastMotionScale = resolutionScale;
+                lastScaleAt = performance.now();
+                forceKeyframe = true;
+                return true;
+            }
+            return false;
+        };
+
+        /**
          * 用相邻出帧间隔更新编码器目标帧率。长时间静止后的第一帧会直接采信新间隔，
          * 避免沿用运动时的 60fps，把静止画面按 60fps 分码率而发糊；
          * 重新连续运动时第一帧也会立刻把估计抬回高帧率。
@@ -1797,21 +1833,7 @@ export class WindowShareHub {
                                     nowBlocked - lastReduceAt > 1500
                                 ) {
                                     lastReduceAt = nowBlocked;
-                                    const comfort = comfortBitrate(videoInfo?.width ?? 1, videoInfo?.height ?? 1);
-                                    if (targetBitrate > comfort + 50_000) {
-                                        // 还有质量空间：先降质量（bpp），但守住人眼可接受下限
-                                        scaleQuality(0.7);
-                                    } else if (!hardware && codec !== "raw" && resolutionScale > MOTION_MIN_SCALE) {
-                                        // 已经到质量下限：降分辨率把像素需求降下来，而不是继续压码率
-                                        resolutionScale = Math.max(MOTION_MIN_SCALE, resolutionScale * 0.85);
-                                        lastMotionScale = resolutionScale;
-                                        lastScaleAt = nowBlocked;
-                                        forceKeyframe = true;
-                                    } else if (nowBlocked - backpressureSince > 2500) {
-                                        targetFps = Math.max(10, targetFps - 2);
-                                        encodeFps = Math.min(encodeFps, targetFps);
-                                        recomputeBitrate();
-                                    }
+                                    relievePressure();
                                 }
                                 continue;
                             }
@@ -1877,7 +1899,8 @@ export class WindowShareHub {
                                 } finally {
                                     videoFrame.close();
                                 }
-                                // 帧率优先：运动时按编码耗时直接缩放分辨率，让每帧落在 80% 的帧间隔内；
+                                // 清晰度优先：软件编码跟不上时最多把分辨率降到 MIN_STREAM_SCALE，
+                                // 之后保持这个分辨率，让帧率自然下降，而不是继续砍分辨率。
                                 // 静止帧不降档，避免把运动结束后补的全分辨率画面又压回去。
                                 const maxInterval = 1000 / Math.max(1, targetFps);
                                 const contentInterval = frameIntervalMs > 0 ? frameIntervalMs : maxInterval;
@@ -1886,11 +1909,11 @@ export class WindowShareHub {
                                 const scaleMs = encodeMsDelta > 0 ? encodeMsDelta : encodeMs;
                                 const comfort = comfortBitrate(captured.width, captured.height);
                                 if (!hardware && scaleMs > 0) {
-                                    if (motion && comfort > bitrate * 1.02 && resolutionScale > MOTION_MIN_SCALE) {
+                                    if (motion && comfort > bitrate * 1.02 && resolutionScale > MIN_STREAM_SCALE) {
                                         // 当前分辨率在码率上限下已经低于舒适线：降分辨率，不要继续糊
                                         const next = clamp(
                                             resolutionScale * Math.sqrt((bitrate * 0.95) / comfort),
-                                            MOTION_MIN_SCALE,
+                                            MIN_STREAM_SCALE,
                                             1,
                                         );
                                         if (next < resolutionScale - 0.02) {
@@ -1906,7 +1929,7 @@ export class WindowShareHub {
                                     ) {
                                         const next = clamp(
                                             resolutionScale * Math.sqrt(intervalBudget / scaleMs),
-                                            MOTION_MIN_SCALE,
+                                            MIN_STREAM_SCALE,
                                             1,
                                         );
                                         if (Math.abs(next - resolutionScale) > 0.02) {
@@ -2018,22 +2041,7 @@ export class WindowShareHub {
                     // 单次反馈不降档；连续两次（约 1 秒）才动
                     if (stressCount >= 2 && now - lastReduceAt > 1000) {
                         lastReduceAt = now;
-                        const comfort = comfortBitrate(videoInfo?.width ?? 1, videoInfo?.height ?? 1);
-                        if (queue > 1 && !hardware && codec !== "raw" && resolutionScale > MOTION_MIN_SCALE) {
-                            // 解码队列高：先降分辨率，像素数下降得最快
-                            resolutionScale = Math.max(MOTION_MIN_SCALE, resolutionScale * 0.9);
-                            lastMotionScale = resolutionScale;
-                            lastScaleAt = now;
-                            forceKeyframe = true;
-                        }
-                        if (targetBitrate > comfort + 50_000) {
-                            // 还有质量空间：降质量（bpp），守住人眼可接受下限
-                            scaleQuality(0.7);
-                        } else {
-                            targetFps = Math.max(10, Math.min(maxFps, targetFps - 2));
-                            encodeFps = Math.min(encodeFps, targetFps);
-                            recomputeBitrate();
-                        }
+                        relievePressure();
                     }
                 } else {
                     stressCount = 0;
@@ -2042,7 +2050,7 @@ export class WindowShareHub {
                         stableFeedback = 0;
                         // 稳定后快速加质量/帧率；刚降过档的 1.5 秒内不恢复，避免来回抖动
                         if (now - lastStressAt > 1500 && now - lastReduceAt > 1500) {
-                            scaleQuality(1.25);
+                            scaleQuality(PRESSURE_QUALITY_UP);
                             const fpsStep = Math.max(2, Math.round(maxFps / 15));
                             targetFps = Math.min(maxFps, targetFps + fpsStep);
                         }
