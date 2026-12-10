@@ -2608,17 +2608,18 @@ class ViewData {
                     const el = windowElement(stackId);
                     const slot = el ? windowSlots.get(el) : undefined;
                     if (!slot) continue;
-                    const frame = clientWindowFrames.get(stackId);
                     // 启动动画还没收尾：这段 transform 归 launch 所有
-                    if (frame?.launching) {
+                    if (isWindowLaunching(stackId)) {
                         order++;
                         continue;
                     }
+                    const frame = launchFrameForWindow(stackId);
                     if (slot.el.dataset.windowScreen !== screen.id) slot.data({ "window-screen": screen.id });
                     slot.el.toggleAttribute("data-pinned-window", screen.pinned === true);
                     applyScreenTransform(slot, screen.pinned && pinnedTransform ? pinnedTransform : screen.visual);
                     // 换层过渡中仍停在飞入层，模糊到顶后才落回屏内层叠
-                    slot.style({ zIndex: `${frame?.layerHold ? LAUNCH_FLIGHT_SLOT_Z : slotBase + 1 + order}` });
+                    const held = frame?.layerHold === true || layerHeldWindows.has(stackId);
+                    slot.style({ zIndex: `${held ? LAUNCH_FLIGHT_SLOT_Z : slotBase + 1 + order}` });
                     order++;
                 }
             }
@@ -2634,7 +2635,7 @@ class ViewData {
             // 飞入阶段固定在视口坐标，压过所有屏；桌面接管后回到所在屏的层叠里，
             // 置顶窗口仍然在所有窗口之上。换层过渡期间仍停在飞入层，等模糊到顶
             const z =
-                state.phase === "embedded" && !state.frame.layerHold
+                state.phase === "embedded" && !state.frame.layerHold && !layerHeldWindows.has(state.frame.handle)
                     ? slotBaseOf(screen) + 1 + (slotTops.get(screen.id) ?? 0)
                     : LAUNCH_FLIGHT_SLOT_Z;
             state.slot.style({ zIndex: `${z}` });
@@ -2666,6 +2667,11 @@ class ViewData {
     committedScreenTransform(screen: ViewScreen) {
         if (this.overview) return this.overviewLayout().targets.get(screen.id);
         return this.normalTargets(this.focusTarget).get(screen.id);
+    }
+
+    /** 目标屏是否就是当前屏 */
+    isCurrentScreen(screen: ViewScreen) {
+        return screen.id === this.currentId;
     }
 
     /** 屏和两轴都停稳了吗；启动动画用它决定什么时候嵌入虚拟屏 */
@@ -4340,6 +4346,23 @@ type ClientWindowFrame = {
     launching?: boolean;
     /** 接管换层过渡：先模糊再落到屏内层叠，这段时间保持飞入层 */
     layerHold?: boolean;
+    /**
+     * 桌面内部窗口：内容已经按最终尺寸布局，启动盒只做整体缩放，
+     * 不像客户端窗口那样逐帧重排/拉伸内容。
+     */
+    internal?: boolean;
+    /** 内部窗口的最终外框尺寸（视觉 px），启动盒按它换算 transform */
+    internalSize?: { width: number; height: number };
+    /** 内部窗口启动前的外框样式，收尾时还原 calc(scale) */
+    internalStyle?: { width: string; height: string; maxWidth: string; maxHeight: string };
+    /** 内部窗口启动盒最后一次的视觉矩形 */
+    launchBox?: WindowBox;
+    /** 启动遮罩里的图标盒：内部窗口整体缩放时反向补偿，保持图标的视觉大小 */
+    maskIcon?: ElType<HTMLElement>;
+    /** 图标盒在最终布局里的尺寸；启动飞行时用它换算反向缩放 */
+    maskIconSize?: { width: number; height: number };
+    /** 启动收尾后由内部窗口补缩放热区等 */
+    onLaunchFinish?: () => void;
     /** 已经收到首帧尺寸，启动过渡白底可以撤掉 */
     painted?: boolean;
     /** 还在等客户端窗口：元素已经是 frame，但 handle/content 还没填 */
@@ -4998,6 +5021,7 @@ function launchStateForFrame(frame: ClientWindowFrame): PendingLaunch | undefine
 
 /** 盒动画当前写进外框的内联矩形；没有动画时也能读到最后一次布局 */
 function currentFrameBox(frame: ClientWindowFrame): WindowBox | undefined {
+    if (frame.internal) return frame.launchBox;
     return currentWindowBox(frame.el.el);
 }
 
@@ -5012,6 +5036,33 @@ function writeFrameBox(frame: ClientWindowFrame, left: number, top: number, widt
     if (clientBackflowBlocked(frame.handle)) return;
     const w = Math.max(1, width);
     const h = Math.max(1, height);
+    // 内部窗口内容按最终尺寸布局：只缩放外框，避免启动飞行时逐帧重排内容
+    if (frame.internal && frame.internalSize) {
+        const base = frame.internalSize;
+        const sx = w / base.width;
+        const sy = h / base.height;
+        frame.launchBox = { left, top, width: w, height: h };
+        frame.el.style({
+            left: "0px",
+            top: "0px",
+            width: `${base.width}px`,
+            height: `${base.height}px`,
+            transformOrigin: "0 0",
+            transform: `translate3d(${left}px, ${top}px, 0) scale(${sx}, ${sy})`,
+        });
+        // mask 跟着整窗缩放，图标按盒的视觉尺寸反向补偿，飞行中和客户端启动一样保持图标大小
+        const icon = frame.maskIcon;
+        const iconSize = frame.maskIconSize;
+        if (icon && iconSize) {
+            const desiredWidth = Math.min(0.7 * w, iconSize.width);
+            const desiredHeight = Math.min(0.7 * h, iconSize.height);
+            icon.style({
+                transformOrigin: "50% 50%",
+                transform: `scale(${desiredWidth / (iconSize.width * Math.max(sx, 0.0001))}, ${desiredHeight / (iconSize.height * Math.max(sy, 0.0001))})`,
+            });
+        }
+        return;
+    }
     frame.el.style({ left: `${left}px`, top: `${top}px`, width: `${w}px`, height: `${h}px` });
     // 还没有客户端内容时遮罩铺满 frame，本身就是盒的尺寸，不需要拉伸
     if (frame.pending) return;
@@ -5175,6 +5226,26 @@ function retimeFrameBox(frame: ClientWindowFrame, duration?: number) {
 /** 结束盒动画：撤掉预览，回到真实尺寸并恢复自动居中 */
 function releaseFrameBox(frame: ClientWindowFrame) {
     frame.boxGear = undefined;
+    if (frame.internal) {
+        // 内部窗口布局一直是最终尺寸，收尾只把整体缩放换回普通定位
+        frame.launchBox = undefined;
+        if (frame.internalStyle) frame.el.style(frame.internalStyle);
+        frame.maskIcon?.style({ transform: "none" });
+        const size = frame.internalSize;
+        if (size) {
+            const position = windowCenterManager.centeredPosition(size.width, size.height);
+            frame.el.style({
+                left: `${position.left}px`,
+                top: `${position.top}px`,
+                transform: "none",
+                transformOrigin: "",
+            });
+        } else {
+            frame.el.style({ transform: "none", transformOrigin: "" });
+        }
+        windowCenterManager.resumeCentering(frame.handle);
+        return;
+    }
     frame.body.removeAttribute("data-resize-preview");
     frame.body.style.removeProperty("--resize-preview-width");
     frame.body.style.removeProperty("--resize-preview-height");
@@ -5537,7 +5608,7 @@ function adoptBoxGearIntoFrame(state: PendingLaunch, frame: ClientWindowFrame): 
     if (!gear?.getRunningAnimation().isRunning) return false;
     frame.boxGear = gear;
     gear.setUpdateCallback((value) => {
-        if (frame.boxGear !== gear || !clientWindowFrames.has(frame.handle)) return;
+        if (frame.boxGear !== gear || (!frame.internal && !clientWindowFrames.has(frame.handle))) return;
         // 中心每帧按当前可用区重取：视口 resize 后动画仍落在居中位置
         const center = launchCenterLocal(state);
         writeFrameBox(frame, center.x - value.width / 2, center.y - value.height / 2, value.width, value.height);
@@ -6574,13 +6645,70 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
     return { el: root, close: closeWindow, setMaximized };
 }
 
-function openSettingsWindow() {
-    openInternalWindow({
+function openSettingsWindow(source?: { rect?: LaunchRect; iconSrc?: string }) {
+    const existed = internalWindows.has(SETTINGS_WINDOW_ID);
+    let handle: InternalWindowHandle | undefined;
+    let restoreStyle: { width: string; height: string; maxWidth: string; maxHeight: string } | undefined;
+    let maximized = false;
+    let restorePosition: { left: number; top: number } | undefined;
+    let wasPaused = false;
+
+    const applyMaximizedBox = () => {
+        if (!handle) return;
+        const area = windowManager.workArea();
+        handle.el.style({
+            left: `${area.left}px`,
+            top: `${area.top}px`,
+            width: `${area.width}px`,
+            height: `${area.height}px`,
+            maxWidth: "none",
+            maxHeight: "none",
+        });
+    };
+
+    const setMaximized = (next: boolean) => {
+        if (!handle || next === maximized || isWindowLaunching(SETTINGS_WINDOW_ID)) return;
+        if (next) {
+            wasPaused = windowCenterManager.isPaused(SETTINGS_WINDOW_ID);
+            restorePosition = { left: handle.el.el.offsetLeft, top: handle.el.el.offsetTop };
+            restoreStyle = {
+                width: handle.el.el.style.width,
+                height: handle.el.el.style.height,
+                maxWidth: handle.el.el.style.maxWidth,
+                maxHeight: handle.el.el.style.maxHeight,
+            };
+            windowCenterManager.pauseCentering(SETTINGS_WINDOW_ID);
+            removeResizeHandles(SETTINGS_WINDOW_ID);
+            maximized = true;
+            applyMaximizedBox();
+        } else {
+            maximized = false;
+            if (restoreStyle) handle.el.style(restoreStyle);
+            if (wasPaused && restorePosition) {
+                handle.el.style({ left: `${restorePosition.left}px`, top: `${restorePosition.top}px` });
+                windowCenterManager.pauseCentering(SETTINGS_WINDOW_ID);
+            } else {
+                windowCenterManager.resumeCentering(SETTINGS_WINDOW_ID);
+            }
+            addResizeHandles(handle.el.el, SETTINGS_WINDOW_ID, false);
+        }
+        handle.setMaximized?.(maximized);
+    };
+
+    handle = openInternalWindow({
         id: SETTINGS_WINDOW_ID,
         title: "设置",
         icon: getIconXEl("settings", { size: 18, width: 20, height: 20 }),
         width: 760,
         height: 540,
+        // 客户端样式标题栏：最大化/恢复 + 关闭，和 Wayland 窗口一致
+        clientTitlebar: true,
+        closeButton: false,
+        onToggleMaximize: () => toggleMaximizeWindow(SETTINGS_WINDOW_ID),
+        onClose: () => {
+            windowStateAdapters.delete(SETTINGS_WINDOW_ID);
+            dropInternalLaunch(SETTINGS_WINDOW_ID);
+        },
         build: ({ inner }) => {
             const settingsContent = createSettingsContent({
                 getIconTheme: () => setting.get("icon.theme") || "breeze",
@@ -6672,6 +6800,24 @@ function openSettingsWindow() {
             });
             return { el: settingsContent.el, dispose: settingsContent.dispose };
         },
+    });
+    if (!handle || existed) return;
+    // 最大化/恢复走通用窗口状态命令，快捷键和标题栏按钮共用
+    windowStateAdapters.set(SETTINGS_WINDOW_ID, {
+        state: () => (maximized ? "maximized" : "normal"),
+        maximize: () => setMaximized(true),
+        toggleMaximize: () => setMaximized(!maximized),
+        toggleFullscreen: () => {},
+        restore: () => setMaximized(false),
+        relayout: () => {
+            if (maximized) applyMaximizedBox();
+        },
+    });
+    launchInternalWindow(handle, {
+        id: SETTINGS_WINDOW_ID,
+        name: "设置",
+        iconSrc: source?.iconSrc ?? searchSettingsIcon,
+        sourceRect: source?.rect,
     });
 }
 
@@ -7288,6 +7434,8 @@ type PendingLaunch = {
 };
 
 const pendingLaunches = new Set<PendingLaunch>();
+/** 换层过渡期间保持在飞入层的窗口；内部窗口启动收尾后也要能识别 */
+const layerHeldWindows = new Set<MWinId>();
 
 /**
  * 窗口还在启动流程里（面板占位或替换中）。
@@ -7298,6 +7446,21 @@ function inLaunchFlow(winid: MWinId): boolean {
         if (state.winHandle === winid) return true;
     }
     return false;
+}
+
+/** 窗口对应的启动 frame：客户端窗口在 clientWindowFrames，内部窗口只在启动状态里 */
+function launchFrameForWindow(winid: MWinId): ClientWindowFrame | undefined {
+    const frame = clientWindowFrames.get(winid);
+    if (frame) return frame;
+    for (const state of pendingLaunches) {
+        if (state.frame.handle === winid) return state.frame;
+    }
+    return undefined;
+}
+
+/** 窗口是否还在启动流程里（客户端等待首帧，或内部窗口飞入中） */
+function isWindowLaunching(winid: MWinId): boolean {
+    return launchFrameForWindow(winid)?.launching === true;
 }
 const LAUNCH_PRESS_IN = { duration: 130, map: timingFunction.easeIn };
 const LAUNCH_PRESS_OUT = { duration: 180, map: timingFunction.easeOut };
@@ -7531,7 +7694,70 @@ function createLaunchPanel(name: string, iconSrc: string | undefined, onKill: ()
     };
     setIcon(iconSrc);
 
-    return { panel, cover, iconImg, iconLetter, killBtn, closeBtn, setIcon };
+    return { panel, cover, iconBox, iconImg, iconLetter, killBtn, closeBtn, setIcon };
+}
+
+/**
+ * 从按下图标开始：intro 面板和启动状态。
+ * frame 已经建好，这里只负责放进槽、摆到来源矩形，然后进入按下回弹。
+ */
+function playLaunchIntro(
+    frame: ClientWindowFrame,
+    name: string,
+    initialIcon: string | undefined,
+    rect: LaunchRect,
+    exec: string,
+    appid: string | undefined,
+    targetWidth: number,
+    targetHeight: number,
+): PendingLaunch {
+    const intro = createLaunchPanel(
+        name,
+        initialIcon,
+        () => {},
+        () => {},
+    );
+    const slot = ensureWindowSlot(frame.el.el);
+    slot.style({ zIndex: `${LAUNCH_FLIGHT_SLOT_Z}` });
+    // 启动从视口坐标开始；内部窗口已经挂在虚拟屏上，先把屏的滑动 transform 摘掉
+    applyScreenTransform(slot, { x: 0, y: 0, scale: 1, opacity: 1, blur: 0 });
+    slot.add(frame.el.el);
+    frame.el.style({
+        left: `${rect.left}px`,
+        top: `${rect.top}px`,
+        width: `${rect.width}px`,
+        height: `${rect.height}px`,
+    });
+    const state: PendingLaunch = {
+        exec,
+        appid,
+        frame,
+        slot,
+        slotFollowsView: false,
+        killBtn: frame.killBtn ?? view(),
+        intro: intro.panel,
+        introSetIcon: intro.setIcon,
+        startRect: rect,
+        phase: "press",
+        trackScreen: false,
+        flightProgress: 0,
+        catchProgress: 0,
+        flightSize: { width: rect.width, height: rect.height },
+        currentRect: rect,
+        targetWidth,
+        targetHeight,
+        replacing: false,
+        revealed: false,
+        claimed: false,
+        closing: false,
+        arrivedAt: Date.now(),
+        cancelShown: false,
+    };
+    pendingLaunches.add(state);
+    ensureLaunchLayer().add(intro.panel);
+    setPanelRect(intro.panel, rect);
+    startLaunchPress(state);
+    return state;
 }
 
 /** 启动入口：所有应用启动都经过这里。source 用于让动画从点击的图标开始 */
@@ -7549,57 +7775,22 @@ function launchApp(req: AppLaunchRequest) {
     let state!: PendingLaunch;
     // 渲染轴从第一帧就存在：frame 元素和遮罩先建好，窗口到达只换 content
     const frame = createPendingWindowFrame(req.name, req.appid, initialIcon, () => void cancelLaunch(state));
-    const intro = createLaunchPanel(
+    state = playLaunchIntro(
+        frame,
         req.name,
         initialIcon,
-        () => {},
-        () => {},
+        rect,
+        req.exec,
+        req.appid,
+        DEFAULT_WINDOW_WIDTH * scale,
+        DEFAULT_WINDOW_HEIGHT * scale,
     );
-    const slot = ensureWindowSlot(frame.el.el);
-    slot.style({ zIndex: `${LAUNCH_FLIGHT_SLOT_Z}` });
-    slot.add(frame.el.el);
-    frame.el.style({
-        left: `${rect.left}px`,
-        top: `${rect.top}px`,
-        width: `${rect.width}px`,
-        height: `${rect.height}px`,
-    });
-    state = {
-        exec: req.exec,
-        appid: req.appid,
-        frame,
-        slot,
-        slotFollowsView: false,
-        killBtn: frame.killBtn,
-        intro: intro.panel,
-        introSetIcon: intro.setIcon,
-        startRect: rect,
-        phase: "press",
-        trackScreen: false,
-        flightProgress: 0,
-        catchProgress: 0,
-        flightSize: { width: rect.width, height: rect.height },
-        currentRect: rect,
-        targetWidth: DEFAULT_WINDOW_WIDTH * scale,
-        targetHeight: DEFAULT_WINDOW_HEIGHT * scale,
-        replacing: false,
-        revealed: false,
-        claimed: false,
-        closing: false,
-        arrivedAt: Date.now(),
-        cancelShown: false,
-    };
-    pendingLaunches.add(state);
-    ensureLaunchLayer().add(intro.panel);
-    setPanelRect(intro.panel, rect);
     if (!initialIcon && req.icon) {
         void req
             .icon()
             .then((src) => setLaunchIcon(state, src))
             .catch(() => {});
     }
-
-    startLaunchPress(state);
 
     void (async () => {
         try {
@@ -7614,6 +7805,112 @@ function launchApp(req: AppLaunchRequest) {
             showLaunchCancel(state);
         }
     })();
+}
+
+/**
+ * 桌面内部窗口的启动动画：内容已经建好，白色 mask 盖着从图标飞到目标，
+ * 接管后 mask 淡出露出窗口。内部窗口不做首帧等待，接管时直接开始替换。
+ */
+function launchInternalWindow(
+    handle: InternalWindowHandle,
+    op: { id: string; name: string; sourceRect?: LaunchRect; iconSrc?: string },
+) {
+    const root = handle.el;
+    // 先按最终布局量出外框；同一帧内再缩到来源图标，不会先闪一下最终位置
+    const width = Math.max(1, root.el.offsetWidth);
+    const height = Math.max(1, root.el.offsetHeight);
+    const internalStyle = {
+        width: root.el.style.width,
+        height: root.el.style.height,
+        maxWidth: root.el.style.maxWidth,
+        maxHeight: root.el.style.maxHeight,
+    };
+    root.style({ opacity: "0", transformOrigin: "50% 50%", transform: "scale(0.86)", pointerEvents: "none" });
+    removeResizeHandles(op.id);
+    windowCenterManager.pauseCentering(op.id);
+
+    const mask = createLaunchPanel(
+        op.name,
+        op.iconSrc,
+        () => {},
+        () => {},
+    );
+    mask.panel.data({ "desktop-ui": "pending-frame" });
+    mask.panel.style({
+        position: "absolute",
+        inset: "0",
+        zIndex: "7",
+        opacity: "1",
+        borderRadius: "inherit",
+    });
+    mask.killBtn.style({ display: "none", pointerEvents: "none" });
+    mask.closeBtn.style({ display: "none", pointerEvents: "none" });
+    root.add(mask.panel);
+    const maskIconSize = {
+        width: Math.max(1, mask.iconBox.el.offsetWidth),
+        height: Math.max(1, mask.iconBox.el.offsetHeight),
+    };
+
+    const frame: ClientWindowFrame = {
+        handle: op.id,
+        el: root,
+        header: view(),
+        icon: view(),
+        title: txt(op.name),
+        content: { el: mask.panel, decor: mask.panel, body: mask.panel.el },
+        body: mask.panel.el,
+        controls: [],
+        maximizeIcon: view(),
+        restoreIcon: view(),
+        decorated: false,
+        fullscreen: false,
+        maximized: false,
+        appid: "",
+        renderId: "",
+        surfaceWidth: width,
+        surfaceHeight: height,
+        paintedWidth: width,
+        paintedHeight: height,
+        box: { centered: false, pausedCentering: false },
+        launching: true,
+        internal: true,
+        internalSize: { width, height },
+        internalStyle,
+        boxTarget: { width, height },
+        painted: true,
+        pending: false,
+        mask: mask.panel,
+        maskIcon: mask.iconBox,
+        maskIconSize,
+        maskSetIcon: mask.setIcon,
+        killBtn: mask.killBtn,
+        closeBtn: mask.closeBtn,
+        onLaunchFinish: () => addResizeHandles(root.el, op.id, false),
+    };
+    const stage = fullStageSize();
+    const rect = op.sourceRect ?? {
+        left: stage.width / 2 - 32,
+        top: stage.height / 2 - 32,
+        width: 64,
+        height: 64,
+    };
+    const state = playLaunchIntro(frame, op.name, op.iconSrc, rect, "", undefined, width, height);
+    state.screen = viewData.screenOf(op.id);
+    state.winHandle = op.id;
+}
+
+/** 内部窗口在启动途中被关闭：只撤启动状态，DOM/屏由内部窗口自己的关闭流程回收 */
+function dropInternalLaunch(winid: MWinId) {
+    for (const state of [...pendingLaunches]) {
+        if (state.frame.handle !== winid || !state.frame.internal) continue;
+        state.intro?.remove();
+        state.intro = undefined;
+        if (state.tickHandle !== undefined) cancelAnimationFrame(state.tickHandle);
+        state.tickHandle = undefined;
+        layerHeldWindows.delete(winid);
+        state.frame.el.style({ filter: "none" });
+        pendingLaunches.delete(state);
+    }
 }
 
 function startLaunchPress(state: PendingLaunch) {
@@ -7688,7 +7985,7 @@ function startLaunchFlight(state: PendingLaunch) {
     if (!state.replacing) state.frame.mask?.style({ opacity: "1" });
     // 按下期间先不切屏。窗口已经创建就用它自己的屏，否则补一个占位应用屏。
     if (!state.screen) state.screen = viewData.addPendingAppScreen();
-    else viewData.setCurrentScreen(state.screen.id, true);
+    else if (!viewData.isCurrentScreen(state.screen)) viewData.setCurrentScreen(state.screen.id, true);
 
     state.trackScreen = false;
     state.trackFrom = undefined;
@@ -7877,12 +8174,14 @@ function launchOverlapsPinnedWindow(state: PendingLaunch): boolean {
 function blurLaunchLayer(state: PendingLaunch) {
     const frame = state.frame;
     frame.layerHold = true;
+    layerHeldWindows.add(frame.handle);
     const el = frame.el;
     const applyBlur = (blur: number) => el.style({ filter: blur > 0.01 ? `blur(${blur}px)` : "none" });
     const rise = createAnimationGear({ blur: 0 }, { transition: LAUNCH_LAYER_BLUR_IN });
     rise.setUpdateCallback(({ blur }) => applyBlur(blur));
     rise.moveTo({ blur: LAUNCH_LAYER_BLUR }, LAUNCH_LAYER_BLUR_IN, () => {
         frame.layerHold = false;
+        layerHeldWindows.delete(frame.handle);
         viewData.renderWindowSlots();
         const fall = createAnimationGear({ blur: LAUNCH_LAYER_BLUR }, { transition: LAUNCH_LAYER_BLUR_OUT });
         fall.setUpdateCallback(({ blur }) => applyBlur(blur));
@@ -7936,6 +8235,8 @@ function dominateLaunch(state: PendingLaunch) {
         state.slotFollowsView = true;
         adoptBoxGearIntoFrame(state, frame);
     }
+    // 内部窗口内容一开始就完整：接管后立刻开始 mask 替换，不等客户端首帧
+    if (frame.internal && !state.revealed && !state.replacing) revealLaunch(state);
     // 接管后立刻落回屏的层叠，不等下一次布局：置顶窗口始终在所有窗口之上。
     // 和置顶窗口有重叠时直接换层会被看见，先用模糊盖住
     if (launchOverlapsPinnedWindow(state)) blurLaunchLayer(state);
@@ -8023,6 +8324,10 @@ function finishLaunchIfReady(state: PendingLaunch) {
     frame.el.el.style.removeProperty("pointer-events");
     frame.el.style({ opacity: "1", transform: "none", transformOrigin: "" });
     frame.closeBtn?.style({ display: "none", pointerEvents: "none" });
+    // 内部窗口在收尾后补缩放热区等；只执行一次
+    const finishHook = frame.onLaunchFinish;
+    frame.onLaunchFinish = undefined;
+    finishHook?.();
     // 窗口这时才真正接管屏幕；到这里再激活，客户端已经完成初始化，不会丢掉焦点事件
     viewData.focusWin(frame.handle);
     if (state.tickHandle !== undefined) cancelAnimationFrame(state.tickHandle);
@@ -8072,7 +8377,7 @@ function resizeLaunchBox(state: PendingLaunch, duration: number) {
     const gear = createAnimationGear({ width: current.width, height: current.height }, { transition });
     frame.boxGear = gear;
     gear.setUpdateCallback((value) => {
-        if (frame.boxGear !== gear || !clientWindowFrames.has(frame.handle)) return;
+        if (frame.boxGear !== gear || (!frame.internal && !clientWindowFrames.has(frame.handle))) return;
         // 中心每帧按当前可用区重取：视口 resize 后动画仍落在居中位置
         const center = launchCenterLocal(state);
         writeFrameBox(frame, center.x - value.width / 2, center.y - value.height / 2, value.width, value.height);
@@ -8092,7 +8397,9 @@ function resizeLaunchBox(state: PendingLaunch, duration: number) {
 
 function claimPendingLaunch(info: WindowInfo) {
     const appid = info.appid.toLowerCase().replace(/\.desktop$/, "");
-    const pending = [...pendingLaunches].filter((state) => !state.claimed && state.phase !== "replaced");
+    const pending = [...pendingLaunches].filter(
+        (state) => !state.claimed && !state.frame.internal && state.phase !== "replaced",
+    );
     // 更早的启动项当作占位（例如只出托盘的应用）：没有明确 appid/exec 匹配时让新启动优先，
     // 避免旧占位把新窗口抢到自己的虚拟屏上；旧占位自己后来弹出的窗口仍可用明确匹配认领
     const newest = pending.reduce<PendingLaunch | undefined>(
@@ -13138,7 +13445,7 @@ function createAppSearchProvider(): SearchProvider {
                         title: "设置",
                         badge: "应用",
                         icon: async () => searchSettingsIcon,
-                        run: () => openSettingsWindow(),
+                        run: () => openSettingsWindow(pendingSearchLaunchSource),
                     },
                 });
             }
@@ -13222,7 +13529,8 @@ type AppTileFactoryOptions = {
     labelStyle?: Parameters<ReturnType<typeof view>["style"]>[0];
     /** 设置格子的白底容器尺寸，图标按容器减内边距 */
     settingsIconBox: number;
-    onSettingsClick: () => void;
+    /** 设置入口：带上点击的图标矩形，打开时从它飞入 */
+    onSettingsClick: (source?: { rect?: LaunchRect; iconSrc?: string }) => void;
     /** 应用启动后收起所在弹窗（开始菜单） */
     onAppLaunch?: () => void;
 };
@@ -13345,7 +13653,7 @@ function createAppTileFactory(op: AppTileFactoryOptions) {
                 ...op.labelStyle,
             }),
         );
-        appEl.on("click", () => op.onSettingsClick());
+        appEl.on("click", () => op.onSettingsClick({ rect: elementRect(iconEl.el), iconSrc: searchSettingsIcon }));
         return appEl;
     }
 
@@ -13886,7 +14194,7 @@ function createLaunchpadContent() {
         labelSize: 13,
         labelStyle,
         settingsIconBox: 64,
-        onSettingsClick: () => openSettingsWindow(),
+        onSettingsClick: (source) => openSettingsWindow(source),
     });
 
     void desktopApps()
@@ -13942,9 +14250,9 @@ function createStartMenu(
         iconSize: 40,
         labelSize: 12,
         settingsIconBox: 48,
-        onSettingsClick: () => {
+        onSettingsClick: (source) => {
             showTip({ state: "hide" });
-            openSettingsWindow();
+            openSettingsWindow(source);
         },
         onAppLaunch: () => showTip({ state: "hide" }),
     });
@@ -17147,6 +17455,7 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
         rawRegistry,
         userRegistry,
         launchApp: (req: AppLaunchRequest) => launchApp(req),
+        openSettings: (source?: { rect?: LaunchRect; iconSrc?: string }) => openSettingsWindow(source),
         closeWindows: () => {
             for (const frame of [...clientWindowFrames.values()]) {
                 server.server.notify("window.close", frame.handle);
