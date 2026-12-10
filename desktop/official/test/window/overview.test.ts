@@ -123,6 +123,83 @@ describe("全局预览", () => {
         expect(screenById(selected, second.screen)?.windows, "另一张屏不受影响").toEqual([second.handle]);
     });
 
+    run("完全展开时点击远处卡片：focus 直接跳到目标屏，level 照常退出", { timeout: 30000 }, async () => {
+        const first = await launchMock(desktop, { appid: "overview-jump-a" });
+        await launchMock(desktop, { appid: "overview-jump-b" });
+        await desktop.key("Tab", { modifiers: META });
+        await waitState(
+            desktop,
+            (value) => value.overview && value.launcher?.binding.kind === "line" && value.launcher.binding.level === 1,
+            8000,
+            "进入全局预览",
+        );
+        await sleep(400);
+        // 用 1x 时间轴观察 level 的退出动画
+        await desktop.evaluate("__mydeTest.setAnimationSpeed(1)");
+        await desktop.evaluate(`(() => {
+            const samples = [];
+            window.__focusSamples = samples;
+            const tick = () => {
+                const value = __mydeTest.state();
+                samples.push({ focus: value.axis.focus, target: value.axis.focusTarget, level: value.axis.level });
+                if (samples.length < 600 && (value.axis.level > 0.001 || value.overview)) requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+            return true;
+        })()`);
+
+        const point = await cardPoint(desktop, first.screen);
+        await desktop.click(point.x, point.y);
+        await waitState(
+            desktop,
+            (value) => !value.overview && value.current === first.screen && value.axis.level === 0,
+            8000,
+            "退出预览并切到点击的屏",
+        );
+
+        const samples =
+            await desktop.evaluate<Array<{ focus: number; target: number; level: number }>>(
+                "window.__focusSamples ?? []",
+            );
+        expect(samples.length).toBeGreaterThan(2);
+        expect(
+            samples.some((sample) => sample.level > 0.05 && sample.level < 0.95),
+            "采样期间应看到 level 的退出动画",
+        ).toBe(true);
+        expect(
+            Math.max(...samples.map((sample) => Math.abs(sample.focus - sample.target))),
+            "focus 应直接停在目标屏，不播放横向滑动",
+        ).toBeLessThan(1e-6);
+    });
+
+    run("进入预览动画途中点击卡片：focus 也直接定位", { timeout: 30000 }, async () => {
+        const first = await launchMock(desktop, { appid: "overview-enter-jump-a" });
+        await launchMock(desktop, { appid: "overview-enter-jump-b" });
+        await desktop.evaluate("__mydeTest.setAnimationSpeed(6)");
+        // 同一帧里先打开预览、再点第一张应用卡片：此时 level 还在起点，仍在进入动画途中
+        const instant = await desktop.evaluate<{ focus: number; target: number; level: number; current: string }>(`
+            (() => {
+                document.querySelector("[data-tool='overview']")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+                document.querySelector("[data-view-id='${first.screen}']")?.dispatchEvent(
+                    new MouseEvent("click", { bubbles: true }),
+                );
+                const value = __mydeTest.state();
+                return {
+                    focus: value.axis.focus,
+                    target: value.axis.focusTarget,
+                    level: value.axis.level,
+                    current: value.current,
+                };
+            })()
+        `);
+        expect(instant.current).toBe(first.screen);
+        expect(instant.level, "点击应发生在进入动画途中").toBeLessThan(1);
+        expect(Math.abs(instant.focus - instant.target), "进入动画途中选屏也不应播放 focus 横向滑动").toBeLessThan(
+            1e-6,
+        );
+        await waitState(desktop, (value) => !value.overview && value.current === first.screen);
+    });
+
     run("点击空桌面和启动台卡片可以切换过去", { timeout: 30000 }, async () => {
         const before = await state(desktop);
         const launchpad = before.screens.find((screen) => screen.launchpad);

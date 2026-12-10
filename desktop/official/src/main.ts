@@ -1082,6 +1082,11 @@ class ViewData {
         return this.overview || this.overviewLive;
     }
 
+    /** 从全局模式选屏时 focus 直接定位：屏已按 grid 铺开，不该再播放线性布局的横向滑动 */
+    private get overviewGridMode() {
+        return this.overviewLive;
+    }
+
     /** 0 = 常规，1 = 全局预览；手势途中取实时值 */
     get overviewProgress() {
         return clampNumber(this.levelValue, 0, 1);
@@ -1804,11 +1809,15 @@ class ViewData {
      * 到点后把当前屏记为一次使用，再按最近使用顺序重排。
      * 途经的屏不算使用，否则连续切几屏会把中间屏也算成更新的。
      */
-    setCurrentScreen(id: string, animate = true) {
+    setCurrentScreen(id: string, animate = true, instantFocus = false) {
         const screen = this.screens.find((s) => s.id === id);
         if (!screen) return;
         this.cancelGesture();
-        this.setFocusById(screen.id, animate);
+        // 从全局模式选屏：focus 直接定位，不播放横向滑动；level 的出预览动画照常
+        const instant = animate && (instantFocus || this.overviewGridMode);
+        this.setFocusById(screen.id, animate && !instant);
+        // setFocusById 的 0 时长轴回调会让聚焦面板按补差滑向新卡，这里再把它直接贴到目标卡片
+        if (instant) this.applyPanel(true);
         const target = this.screenFocus(screen);
         if (target !== undefined) this.focusWin(target);
         else this.blurAll();
@@ -1829,8 +1838,9 @@ class ViewData {
         if (!screen) return;
         // 搜索选中具体窗口：让它成为该屏记忆的焦点，setCurrentScreen 会按记忆聚焦
         screen.focusWindow = winid;
+        const fromOverview = this.overviewActive;
         this.setOverview(false);
-        this.setCurrentScreen(screen.id, true);
+        this.setCurrentScreen(screen.id, true, fromOverview);
     }
 
     /** 搜索栏用：当前全部虚拟屏（含空桌面、启动台），按空间顺序 */
@@ -1887,8 +1897,9 @@ class ViewData {
     }
 
     switchScreen(id: string) {
+        const fromOverview = this.overviewActive;
         this.setOverview(false);
-        this.setCurrentScreen(id, true);
+        this.setCurrentScreen(id, true, fromOverview);
     }
 
     /** Super+D：切到空桌面；已经在空桌面时回到最近使用的应用屏 */
@@ -2075,9 +2086,9 @@ class ViewData {
     private commitOverviewSelection(id: string) {
         const screen = this.screens.find((s) => s.id === id);
         if (!screen) return;
-        // 选中的卡片就是退出时要跟随的焦点屏；面板位置直接由 focus 连续过去
+        // 选中的卡片就是退出时要跟随的焦点屏；从全局模式选屏时 focus 直接定位，滑动交给出预览动画
         this.setOverview(false);
-        this.setCurrentScreen(screen.id, true);
+        this.setCurrentScreen(screen.id, true, true);
     }
 
     /**
