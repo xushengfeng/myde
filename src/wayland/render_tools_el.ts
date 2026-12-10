@@ -2,7 +2,11 @@ import { type ElType, ele, view } from "dkh-ui";
 import type { renderTools, renderToolsOn } from "./render_tools";
 import { type RegionRect, rectsToClipPath, resolveRegion } from "./utils/region";
 
-/** 逻辑模糊半径（surface px）；实际 CSS px = 半径 × 输出缩放，和窗口尺寸一起缩放。 */
+/**
+ * 逻辑模糊半径（surface px）；实际 CSS px = 半径 × 输出缩放。
+ * 再乘宿主视图的 `--view-inv-scale`（无该变量时为 1）：视图整体被 transform 缩放时
+ * （例如全局预览把虚拟屏缩小），模糊半径反向放大，屏幕上看到的模糊程度保持不变。
+ */
 const SURFACE_BLUR_RADIUS = 16;
 
 type CanvasEntry = {
@@ -137,7 +141,7 @@ export class renderToolsHtmlEl implements renderTools {
             top: "0px",
             width: `${logical.width * this.scale}px`,
             height: `${logical.height * this.scale}px`,
-            backdropFilter: `blur(${SURFACE_BLUR_RADIUS * this.scale}px)`,
+            backdropFilter: `blur(calc(${SURFACE_BLUR_RADIUS * this.scale}px * var(--view-inv-scale, 1)))`,
             clipPath: `path("${rectsToClipPath(rects, this.scale)}")`,
         });
     }

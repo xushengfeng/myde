@@ -90,7 +90,8 @@
       同步子 surface 事务生效；NULL region 与 destroy 都在下一次 commit 移除。
     - 渲染层（`renderTools.setBlurRegion`）把区域解析成互不重叠的裁剪路径，用 `backdrop-filter`
       垫在 surface 画布下面；没有 buffer（未 attach / `attach(nil)`）时不显示。
-      模糊强度由合成器决定，当前为 16 surface px（渲染时乘输出 scale，`render_tools_el.ts`）。
+      模糊强度由合成器决定，当前为 16 surface px（渲染时乘输出 scale，再乘宿主视图的
+      `--view-inv-scale`，让全局预览等缩放视图时屏幕上的模糊程度不变，`render_tools_el.ts`）。
 
 - xdg-output-unstable-v1
     - zxdg_output_manager_v1
