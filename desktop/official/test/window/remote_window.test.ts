@@ -331,7 +331,8 @@ describe("远端窗口 content", () => {
                 };
             })()
         `);
-        expect(maskBody.backdrop, "待拉取 mask 背景和远端 mask 一样带模糊").toContain("blur");
+        expect(maskBody.background, "待拉取 mask 背景为纯白").toBe("rgb(255, 255, 255)");
+        expect(maskBody.backdrop, "待拉取 mask 不再叠背景模糊").toBe("none");
 
         // 全局预览里按钮也不隐藏，且可以直接点
         await desktop.key("Tab", { modifiers: 4 });

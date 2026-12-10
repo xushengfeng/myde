@@ -57,6 +57,7 @@ import { createLidPowerPolicy, UI_MIRROR_SCOPE } from "./policies";
 import { createPolkitDialog } from "./polkit_dialog";
 import { type BindingSource, Registry } from "./registry";
 import type { id, RegistrySchema } from "./registry_schema";
+import { createPendingMaskPanel, createRemoteMaskPanel, formatMaskPerf, formatMaskVideo } from "./remote_mask";
 import { ScreenManager } from "./screen";
 import { automaticScreenCastSources, chooseShareSources, type SharePickerHost } from "./screencast_picker";
 import { type SearchAiHandler, SearchEngine, type SearchProvider, type SearchResult, scoreLatin } from "./search";
@@ -116,8 +117,6 @@ import {
     type RemoteWindowFrame,
     type SharedWindowCursor,
     type SourceWindowMask,
-    type SourceWindowMaskPerformance,
-    type SourceWindowMaskVideo,
 } from "./window_share";
 
 /** Chromium / Electron 的 Scheduler API；当前 TS lib 没有声明 */
@@ -6099,37 +6098,6 @@ function setFrameContent(frame: ClientWindowFrame, content: ClientFrameContent, 
  * 远端 mask 的内容：自己的标题栏 + 居中卡片。它替换本地 content，
  * 移动/最大化/恢复只改本地 frame，不回写源客户端。
  */
-function maskCodecName(codec: string): string {
-    if (codec === "raw") return "raw";
-    if (codec.startsWith("av01")) return "AV1";
-    if (codec.startsWith("hvc1") || codec.startsWith("hev1")) return "HEVC";
-    if (codec.startsWith("avc1") || codec.startsWith("avc3")) return "H.264";
-    if (codec.startsWith("vp09")) return "VP9";
-    if (codec === "vp8") return "VP8";
-    return codec;
-}
-
-function formatMaskVideo(video?: SourceWindowMaskVideo): string {
-    if (!video) return "视频参数准备中…";
-    const bitrate = video.bitrate > 0 ? `${(video.bitrate / 1_000_000).toFixed(1)} Mbps` : "无损";
-    const backend = video.hardware ? "硬件编码" : video.hardwareUnavailable ? "软件编码（硬件不可用）" : "软件编码";
-    return `${maskCodecName(video.codec)} · ${video.width}×${video.height} · ${video.fps} fps · ${bitrate} · ${backend}`;
-}
-
-function formatMaskPerf(perf?: SourceWindowMaskPerformance): string {
-    if (!perf) return "等待性能数据…";
-    const parts: string[] = [];
-    if (perf.mode) parts.push(perf.mode === "p2p" ? "P2P" : perf.mode === "relay" ? "TURN" : "未知链路");
-    if (perf.rtt !== undefined) parts.push(`RTT ${perf.rtt.toFixed(1)} ms`);
-    if (perf.fps !== undefined) parts.push(`实际 ${perf.fps.toFixed(1)} fps`);
-    if (perf.bitrate !== undefined) parts.push(`${(perf.bitrate / 1_000_000).toFixed(2)} Mbps`);
-    if (perf.encodeMs !== undefined) parts.push(`编码 ${perf.encodeMs.toFixed(1)} ms`);
-    if (perf.decodeMs !== undefined) parts.push(`解码 ${perf.decodeMs.toFixed(1)} ms`);
-    if (perf.decodeQueue !== undefined) parts.push(`队列 ${perf.decodeQueue}`);
-    if (perf.decoded !== undefined) parts.push(`已解码 ${perf.decoded} 帧`);
-    return parts.join(" · ") || "等待性能数据…";
-}
-
 function createRemoteMaskContent(
     frame: ClientWindowFrame,
     state: SourceWindowMask,
@@ -6144,92 +6112,11 @@ function createRemoteMaskContent(
     const icon = view()
         .style({ width: "18px", height: "18px", flexShrink: "0", display: "flex", alignItems: "center" })
         .add(getIconXEl("connect", { size: 18, width: 20, height: 20 }));
-    const heading = txt("窗口已移到新显示器").style({
-        color: "#ffffff",
-        fontSize: "17px",
-        lineHeight: "24px",
-        fontWeight: "600",
-    });
-    const detail = txt("").style({
-        color: "#c9d1dd",
-        fontSize: "12px",
-        lineHeight: "18px",
-        maxWidth: "100%",
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-        whiteSpace: "nowrap",
-    });
-    const video = txt(formatMaskVideo(state.video)).style({
-        color: "#c9d1dd",
-        fontSize: "11px",
-        lineHeight: "16px",
-        fontFamily: "monospace",
-        maxWidth: "100%",
-        overflowWrap: "anywhere",
-    });
-    const perf = txt(formatMaskPerf(state.perf)).style({
-        color: "#9aa6b6",
-        fontSize: "11px",
-        lineHeight: "16px",
-        fontFamily: "monospace",
-        maxWidth: "100%",
-        overflowWrap: "anywhere",
-    });
-    const note = txt("源窗口已按远端显示器的尺寸和缩放重绘，本地画面暂时替换；断开后窗口会回到这里。").style({
-        color: "#9aa6b6",
-        fontSize: "12px",
-        lineHeight: "18px",
-    });
-    const takeBack = button("断开并取回窗口").style({
-        marginTop: "8px",
-        padding: "10px 18px",
-        border: "none",
-        borderRadius: "10px",
-        background: "#ffffff",
-        color: "#111111",
-        fontSize: "13px",
-        cursor: "pointer",
-    });
-    takeBack.on("click", (e) => {
-        e.stopPropagation();
-        onTakeBack();
-    });
-    const card = view("y")
-        .data({ "desktop-ui": "remote-source-mask-card" })
-        .style({
-            width: "min(420px, calc((100% - 48px) / var(--desktop-ui-scale, 1)))",
-            zoom: "var(--desktop-ui-scale, 1)",
-            padding: "26px",
-            borderRadius: "20px",
-            background: "rgba(24, 28, 36, 0.94)",
-            boxShadow: "0 24px 80px #00000066",
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            gap: "10px",
-            textAlign: "center",
-            boxSizing: "border-box",
-        })
-        .add([heading, detail, video, perf, note, takeBack]);
-
-    const body = view()
-        .style({
-            position: "absolute",
-            left: "0",
-            top: "0",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            boxSizing: "border-box",
-            padding: "24px",
-            background: "rgba(12, 15, 20, 0.82)",
-            backdropFilter: "blur(12px)",
-        })
-        .add(card);
+    const panel = createRemoteMaskPanel(state, onTakeBack);
     const content = createClientFrameContent({
         title: "",
         icon,
-        body: body.el,
+        body: panel.body.el,
         layout: "overlay",
         decorated: true,
         onToggleMaximize: () => toggleMaskMode(state.windowId),
@@ -6253,7 +6140,7 @@ function createRemoteMaskContent(
             );
         },
     });
-    return { content, title: content.title, detail, video, perf };
+    return { content, title: content.title, detail: panel.detail, video: panel.video, perf: panel.perf };
 }
 
 function createClientWindowFrame(info: WindowInfo, content: HTMLElement): ClientWindowFrame {
@@ -11958,75 +11845,7 @@ function createPendingRemoteMask(
         height: normalSize.height,
     });
 
-    const deviceEl = txt(remote.deviceName).style({
-        fontSize: "11px",
-        lineHeight: "15px",
-        color: "#9aa6b6",
-        maxWidth: "100%",
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-        whiteSpace: "nowrap",
-    });
-    const titleEl = txt(remote.window.title).style({
-        fontSize: "17px",
-        lineHeight: "24px",
-        fontWeight: "600",
-        color: "#ffffff",
-        maxWidth: "100%",
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-        whiteSpace: "nowrap",
-    });
-    const sizeEl = txt("").style({
-        fontSize: "11px",
-        lineHeight: "16px",
-        fontFamily: "monospace",
-        color: "#9aa6b6",
-    });
-    const pull = button("拉取窗口").data({ "desktop-ui": "pending-pull" }).style({
-        marginTop: "6px",
-        padding: "9px 18px",
-        border: "none",
-        borderRadius: "10px",
-        background: "#ffffff",
-        color: "#111111",
-        fontSize: "13px",
-        cursor: "pointer",
-    });
-    pull.on("click", (e) => {
-        e.stopPropagation();
-        pullRemoteWindow(remote.key);
-    });
-    const card = view("y")
-        .style({
-            width: "min(360px, 100%)",
-            padding: "22px",
-            borderRadius: "18px",
-            background: "rgba(24, 28, 36, 0.94)",
-            boxShadow: "0 20px 60px #00000055",
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            gap: "6px",
-            textAlign: "center",
-            boxSizing: "border-box",
-        })
-        .add([deviceEl, titleEl, sizeEl, pull]);
-    // 和源窗口远端 mask 一样：整块窗口内容是深色半透明 + 背景模糊，卡片居中
-    const body = view()
-        .style({
-            position: "absolute",
-            inset: "0",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            boxSizing: "border-box",
-            padding: "24px",
-            overflow: "hidden",
-            background: "rgba(12, 15, 20, 0.82)",
-            backdropFilter: "blur(12px)",
-        })
-        .add(card);
+    const panel = createPendingMaskPanel(remote, () => pullRemoteWindow(remote.key));
 
     const icon = view()
         .style({ width: "18px", height: "18px", flexShrink: "0", display: "flex", alignItems: "center" })
@@ -12034,7 +11853,7 @@ function createPendingRemoteMask(
     const contentEl = createClientFrameContent({
         title: `${remote.deviceName} · ${remote.window.title}`,
         icon,
-        body: body.el,
+        body: panel.body.el,
         layout: "overlay",
         zoomed: true,
         decorated: true,
@@ -12067,9 +11886,9 @@ function createPendingRemoteMask(
         el: handle.el as ElType<HTMLDivElement>,
         contentEl: contentEl.el,
         titlebar: contentEl.header,
-        titleEl,
-        deviceEl,
-        sizeEl,
+        titleEl: panel.title,
+        deviceEl: panel.device,
+        sizeEl: panel.size,
         normalBox,
         mode: "normal",
         sync: () => syncPendingMaskLayout(mask),

@@ -36,7 +36,8 @@
         "desktop:example": "cd desktop/example && npm run build && cd ../.. && export desktop='desktop/example' && electron-vite --ignoreConfigWarning preview",
         "test:frametime": "vite desktop/official/test/frametime",
         "test:file-chooser": "vite desktop/official/test/file_chooser",
-        "test:polkit-dialog": "vite desktop/official/test/polkit_dialog"
+        "test:polkit-dialog": "vite desktop/official/test/polkit_dialog",
+        "test:mask-preview": "vite desktop/official/test/mask_preview"
     },
     "author": {
         "name": "xsf",

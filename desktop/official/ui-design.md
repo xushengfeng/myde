@@ -200,6 +200,7 @@
 - 标题栏 38px，标题 13px / 500，右侧控制按钮 22px 圆形。
 - 窗口圆角跟随 `--window-radius`；最大化时直角、无外阴影。
 - 标题栏和主体放在同一个装饰层里，由它统一处理阴影、圆角和裁剪；popup 挂在装饰层外，菜单仍可超出窗口。客户端自绘装饰或无服务端装饰时主体直接放在 content 下。
+- 远端 mask（源窗口被远端占用）和待拉取 mask 是纯白实心表面（`gSurfaceStyle.solid`），只放居中信息：标题/说明/视频参数用文字 token，主按钮用蓝色强调；不再包深色卡片或叠毛玻璃。
 
 ### 10.6 设置 / 文件选择器
 
@@ -272,6 +273,7 @@
   - `ui.bar` / `ui.barItem`：L1 / L2
   - `AnimationGear`：优先使用的动效引擎
 - `test/ui_example/ui_demo.ts`：token、三层材质、选择标记和工具弹窗的可视化；弹窗结构和 registry 订阅来自 `src/tool_panel.ts`，用假 `Registry` 驱动，按钮模拟系统写回。
+- `test/mask_preview/main.ts`：源端远端 mask（普通/最大化）和待拉取 mask 的独立预览，直接复用 `src/remote_mask.ts`。
 - `src/main.ts`：工具栏、启动器、开始菜单、窗口框架。
 - `src/tool_panel.ts`：工具弹窗的 L1 宽度、L2 列表 / 信息行，以及网络、蓝牙、互联、电源弹窗的组装和 registry 绑定。
 - `src/tool_pool.ts`：由 registry 驱动的开关、列表行控件（`createToggle` / `createToolPool`）。
@@ -281,7 +283,7 @@
 - `test/virtual_keyboard/demo.ts`：完整键盘的独立预览（可拖动、缩放、切换页面）。
 - `test/polkit_dialog/main.ts`：polkit 认证对话框的独立预览，假事件驱动普通请求、长内容、PAM 信息、密码错误重试、成功和等待状态。
 
-可视化页面：`npx vite desktop/official/test/ui_example`；虚拟键盘预览：`npx vite desktop/official/test/virtual_keyboard`；polkit 对话框预览：`npx vite desktop/official/test/polkit_dialog`（或 `pnpm test:polkit-dialog`）。
+可视化页面：`npx vite desktop/official/test/ui_example`；虚拟键盘预览：`npx vite desktop/official/test/virtual_keyboard`；polkit 对话框预览：`npx vite desktop/official/test/polkit_dialog`（或 `pnpm test:polkit-dialog`）；远端 mask 预览：`pnpm test:mask-preview`。
 
 ## 12. 新界面检查清单
 
