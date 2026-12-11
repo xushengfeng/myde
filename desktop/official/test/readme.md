@@ -1,0 +1,110 @@
+# frame 测试方案：确定性核心 + 可控事件源 + 保真渲染
+
+目标：frame（启动、内容替换、过渡动画）的**逻辑正确性**脱离整桌面、确定性验证——不启动 weston/整桌面/真实应用，事件时刻可控、时间可步进（如 120Hz 逐帧断言）；**视觉正确性**保留截图级验证。
+
+## 原则
+
+- mock 只切在「窗口事件/内容源」：假 toplevel 产**真 buffer 格式数据**，buffer→canvas 渲染管线（`render_tools_el`）、拉伸、ghost 合成全部保真——看渲染视觉变化是目的，mock 掉渲染就没了。
+- 一切时间走统一时钟（`src/clock.ts`），司机可换：生产真实司机，测试虚拟司机。
+- 真实应用只留 2~3 个冒烟用例互证 mock 语义不漂移，其余断言全部下沉。
+
+## 注入点（接口草案）
+
+抽取启动/替换编排（`main.ts` 的 PendingLaunch 状态机、mask↔内容替换、fade/ghost 时序）时依赖注入四个点：
+
+### Clock（时间源）— 已落地
+
+见「时间源」一节。`src/clock.ts`：`now` / `delay` / `nextFrame` / `createAnimationGear` 同一司机，`installVirtualClock` 换虚拟司机。
+
+### WindowEventSource（假 toplevel）
+
+窗口事件与内容的可控源，替代真实应用：
+
+```ts
+type WindowEventSource = {
+    /** 排程事件：相对虚拟时刻触发（也可手动 trigger） */
+    schedule(atMs: number, event: WindowEvent): void;
+    /** buffer 内容：图案（棋盘/纯色/渐变）、尺寸、提交时刻都由测试给 */
+    commitBuffer(toplevel: FakeToplevel, buffer: FakeBuffer): void;
+};
+type WindowEvent =
+    | { type: "created"; toplevel: FakeToplevel }        // window.created
+    | { type: "configure"; width: number; height: number }
+    | { type: "firstBuffer" }                            // 首帧（mask 替换触发点）
+    | { type: "closed" };
+```
+
+覆盖现在靠真实应用 env 时间戳（`CREATE_AT`/`BUFFER_AT`）模拟的场景：永不建窗、永不首帧、晚建、尺寸追赶（buffer 落后盒子几帧）、fade 期间关窗、替换中途来新 buffer。
+
+### ScreenPort（虚拟屏语义）
+
+启动编排里最纠缠的一块，接口要把语义显式化，不能只是把全局换个名字：
+
+```ts
+type ScreenPort = {
+    committedScreenTransform(screenId: string): { x: number; y: number; scale: number } | undefined;
+    addPendingAppScreen(): AppScreen;
+    setCurrentScreen(screenId: string, animate: boolean): void;
+    isScreenSettled(screenId: string): boolean;          // 停稳=动画 gear 状态，不是视觉缓存比较
+};
+```
+
+### FrameHost（层容器 + 快照）
+
+```ts
+type FrameHost = {
+    launchLayer(): HTMLElement;                          // intro/mask 面板宿主
+    windowSlot(frameEl: HTMLElement): HTMLElement;       // 槽（屏 transform 跟随）
+    captureContent(handle: string): GhostSnapshot | undefined;  // ghost 快照（替代 windows.preview）
+};
+```
+
+## 时间源（已实现）
+
+`src/clock.ts` 一个司机管三样：`now()`（世界时间）、`delay(ms)`（超时/延迟）、`nextFrame()`（帧回调）；齿轮（`createAnimationGear`）吃同一个司机。
+
+两种时间语义，**故意分开**：
+
+| 语义 | 例 | 真实司机 | 虚拟司机 |
+|---|---|---|---|
+| 动画时间轴（齿轮） | 盒动画、飞行、淡化 | `setAnimationSpeed` 可加速（e2e 测试用） | = 虚拟时间，步进即确定 |
+| 世界时间（delay/now） | 等客户端提交（`IMAGE_FRAME_WAIT_MS`）、resize 收尾、认领时效 | **不吃加速**：外部世界不加速，超时分支不能比真实应用更早走到 | = 虚拟时间，完全确定 |
+
+虚拟司机 API：
+
+```ts
+const clock = installVirtualClock(0);
+clock.advance(ms);          // 推进时间，按时刻顺序触发到期 delay
+clock.stepFrame(1000 / 120); // 过一虚拟帧：先 advance(dt) 再执行帧回调（120Hz）
+clock.uninstall();
+```
+
+断言从「wall-clock 采样撞运气」变成「第 N 帧盒是多少/opacity 是多少」，回弹曲线、飞行轨迹可逐采样点断言。
+
+## 断言分层
+
+1. **DOM 几何/transform/opacity**（最便宜、逐虚拟帧断言）：盒、拉伸比例、ghost/内容 alpha、mask 存废。
+2. **截图形状 diff**（阈值/感知比较，不逐像素——字体抗锯齿是噪声源）：拉伸不变形、圆角裁剪、ghost 与新内容合成正确。
+3. **真应用冒烟**（2~3 个）：window_open 精简版，防 mock 语义漂移。
+
+## 路线
+
+1. **时间源**：`src/clock.ts` 统一司机 + 虚拟司机 + frame 路径定时器迁移。✅
+2. **纯单测补面**：`frame_box.ts`（订阅广播/phase）、`content_transition.ts`（等待→淡化→取消状态机，假时钟逐帧）——1 秒级、无抖动。
+3. **编排抽取**：PendingLaunch 状态机 + mask↔内容替换从 `main.ts` 抽出，注入 ScreenPort/FrameHost/Clock。度：状态机 + 事件响应可纯测即可，不追求拆完 main.ts。
+4. **事件 mock harness**：测试页 = 抽出的编排 + 真渲染层 + WindowEventSource + 虚拟司机泵帧，用 CDP 截图断言；不需要 weston/Xwayland（mock 不走 wayland）。
+5. **断言下沉与 e2e 收敛**：window_open 等时序断言下沉为确定性断言，e2e 收敛到像素冒烟。
+
+后续：其余 UI 定时器（toast/媒体/网络/输入路径）与 `performance.now()` 启发式逐步迁入时钟，让交互类断言也能确定化。
+
+## 现有断言去向（window_open 为例）
+
+| 断言 | 去向 |
+|---|---|
+| 启动动画帧数/跨度/飞行段无停顿 | 下沉：虚拟司机逐帧精确断言（帧序列、每帧位移增量） |
+| intro 按压有可见运动帧 | 下沉：假时钟下按压段帧序列非零 |
+| 首帧出现时刻、mask 替换时机 | 下沉：WindowEventSource 排程 + 虚拟时刻断言 |
+| 永不建窗/永不首帧/晚建/尺寸追赶 | 下沉：事件排程一行一个场景 |
+| 首帧亮度（棋盘格替换白底） | 留 e2e 冒烟：像素正确性 |
+| 虚拟屏只增一个、应用屏创建时刻 | 下沉：ScreenPort 桩 + 半下沉（真实 ScreenPort 留少量集成断言） |
+| 响应延迟 ≤500ms（输入→画面变化） | 留 e2e：真实链路延迟，mock 无意义 |

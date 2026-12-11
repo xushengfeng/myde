@@ -24,9 +24,9 @@ import { createRemoteInputRouter } from "../../../src/sys_api/remote";
 import { normalizePointerSpeed } from "../../../src/utils/pointer_accel";
 import { TouchpadInput } from "../../../src/utils/touchpad";
 import type { CursorState, DragStartInfo, GestureCommand, TextInputState, WindowInfo } from "../../../src/wayland";
-import { createAnimationGear, setAnimationSpeed } from "./animation_time";
 import { type ClipboardItem, type ClipboardStation, initClipboard } from "./clipboard";
 import { clipboardPreview, clipboardTime, createClipboardStationTool } from "./clipboard_tool";
+import { type Cancel, createAnimationGear, delay, nextFrame, now, setAnimationSpeed } from "./clock";
 import { ContentFadeTransition, type GhostFadeLayer } from "./content_transition";
 import { Cursor } from "./cursor";
 import { DragIcon } from "./drag_icon";
@@ -3777,7 +3777,7 @@ const resizeCursors: Record<ResizeEdge, string> = {
 /** 每个窗口的缩放热区；总览时隐藏，避免缩小后挡住窗口缩略图 */
 const windowResizeHandles = new Map<string, ElType<HTMLElement>[]>();
 /** 刚结束缩放、等客户端按新尺寸提交的窗口；期间 window.changed 不覆盖拖拽预览 */
-const resizeSettleTimers = new Map<string, number>();
+const resizeSettleTimers = new Map<string, Cancel>();
 
 /** 指针目标对应的缩放光标；总览、最大化/全屏窗口不出缩放光标 */
 function resizeCursorForTarget(target: EventTarget | null): string | undefined {
@@ -3839,7 +3839,7 @@ function removeResizeHandles(windowId: string) {
     windowResizeHandles.delete(windowId);
     const timer = resizeSettleTimers.get(windowId);
     if (timer !== undefined) {
-        clearTimeout(timer);
+        timer();
         resizeSettleTimers.delete(windowId);
     }
     if (resizingWindowId === windowId) {
@@ -3974,7 +3974,7 @@ function beginWindowResize(
     if (windowParents.has(windowId)) childWindowPinned.add(windowId);
     const settleTimer = resizeSettleTimers.get(windowId);
     if (settleTimer !== undefined) {
-        clearTimeout(settleTimer);
+        settleTimer();
         resizeSettleTimers.delete(windowId);
         // 上一次缩放的预览还压着客户端几何：先摘掉，新的拖拽从客户端实际尺寸开始
         el.removeAttribute("data-resize-preview");
@@ -4154,7 +4154,7 @@ function beginWindowResize(
             flushSize();
             if (resized) {
                 // 客户端按新尺寸 commit 之前，忽略中间 configure 的 window.changed 覆盖预览尺寸
-                const timer = window.setTimeout(() => {
+                const settle = delay(250, () => {
                     resizeSettleTimers.delete(windowId);
                     const current = server.server.windows.get(windowId);
                     const surfaceEl = current ? render.getXdgSurfaceEle(current.renderId) : undefined;
@@ -4180,8 +4180,8 @@ function beginWindowResize(
                                 height: `${current.rect.h * current.scale}px`,
                             });
                     }
-                }, 250);
-                resizeSettleTimers.set(windowId, timer);
+                });
+                resizeSettleTimers.set(windowId, settle);
             }
         }
         // 缩放被同屏窗口挡住，又确实想变大：挪到新虚拟屏后再按目标尺寸下发
@@ -4842,10 +4842,10 @@ function flashWindow(winid: MWinId): void {
     if (!el) return;
     el.style.outline = "2px solid #00aaff88";
     el.style.outlineOffset = "-2px";
-    window.setTimeout(() => {
+    delay(160, () => {
         el.style.outline = "";
         el.style.outlineOffset = "";
-    }, 160);
+    });
 }
 
 /**
@@ -7845,7 +7845,7 @@ function beginLaunch(
         revealed: false,
         claimed: false,
         closing: false,
-        arrivedAt: Date.now(),
+        arrivedAt: now(),
         cancelShown: false,
     };
     pendingLaunches.add(state);
@@ -8485,7 +8485,7 @@ function claimPendingLaunch(info: WindowInfo) {
     );
     const scored: { state: PendingLaunch; score: number; placeholder: boolean }[] = [];
     for (const state of pending) {
-        const age = Date.now() - state.arrivedAt;
+        const age = now() - state.arrivedAt;
         let score = appid ? 5 : 10;
         const target = state.appid?.toLowerCase().replace(/\.desktop$/, "");
         if (target && appid) {
@@ -9284,7 +9284,7 @@ render.on({
         const el = render.getXdgSurfaceEle(wid);
         if (!el) return;
         // 窗口关闭要淡出，最后提交的内容先留着；外框移除时一起清掉
-        if (el.closest("[data-client-frame]")) setTimeout(() => el.remove(), 400);
+        if (el.closest("[data-client-frame]")) delay(400, () => el.remove());
         else el.remove();
     },
     // 渲染层把 surface 尺寸写进画布的同一任务里同步外框；不用异步的 ResizeObserver
@@ -10310,7 +10310,7 @@ let screenOffQueue: Promise<void> = Promise.resolve();
 
 function nextPaint(): Promise<void> {
     return new Promise((resolve) => {
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+        nextFrame(() => nextFrame(() => resolve()));
     });
 }
 

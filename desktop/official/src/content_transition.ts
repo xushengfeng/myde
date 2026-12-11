@@ -9,7 +9,7 @@
 
 import type { AnimationGear } from "myde-ui";
 import { timingFunction } from "myde-ui";
-import { createAnimationGear } from "./animation_time";
+import { type Cancel, createAnimationGear, delay } from "./clock";
 import { contentOpacityForGhost } from "./image_fade";
 import type { WindowSize } from "./window_management";
 
@@ -32,7 +32,7 @@ type ImageTransition = {
     alphaTo: number;
     targetWidth: number;
     targetHeight: number;
-    waitTimer?: ReturnType<typeof setTimeout>;
+    waitCancel?: Cancel;
     gear?: AnimationGear<{ a: number }>;
 };
 
@@ -104,7 +104,7 @@ export class ContentFadeTransition {
         const image = this.image;
         if (image) {
             this.image = undefined;
-            if (image.waitTimer !== undefined) clearTimeout(image.waitTimer);
+            image.waitCancel?.();
         }
         this.ghost?.remove();
         this.ghost = undefined;
@@ -114,18 +114,16 @@ export class ContentFadeTransition {
     private retimeWait(): void {
         const image = this.image;
         if (image?.phase !== "waiting") return;
-        if (image.waitTimer !== undefined) {
-            clearTimeout(image.waitTimer);
-            image.waitTimer = undefined;
-        }
+        image.waitCancel?.();
+        image.waitCancel = undefined;
         if (this.deps.paintedAtTarget({ width: image.targetWidth, height: image.targetHeight })) {
             this.beginFade();
             return;
         }
-        image.waitTimer = setTimeout(() => {
-            image.waitTimer = undefined;
+        image.waitCancel = delay(IMAGE_FRAME_WAIT_MS, () => {
+            image.waitCancel = undefined;
             this.beginFade();
-        }, IMAGE_FRAME_WAIT_MS);
+        });
     }
 
     private beginFade(): void {
@@ -133,10 +131,8 @@ export class ContentFadeTransition {
         const ghost = this.ghost;
         if (image?.phase !== "waiting" || !ghost) return;
         image.phase = "fading";
-        if (image.waitTimer !== undefined) {
-            clearTimeout(image.waitTimer);
-            image.waitTimer = undefined;
-        }
+        image.waitCancel?.();
+        image.waitCancel = undefined;
         // 新 buffer 到了：重新看一下当前内容的 alpha，处理前后透明度不一致的情况
         const alpha = this.deps.previewAlpha();
         if (alpha !== undefined) image.alphaTo = alpha;
