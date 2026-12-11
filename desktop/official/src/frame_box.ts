@@ -91,13 +91,19 @@ export function retargetWindowBoxTransition(host: BoxHost, state: WindowBoxState
         {
             duration: BOX_ANIM.duration,
             map: BOX_ANIM.map,
-            onComplete: () => finishWindowBoxTransition(host, state),
+            // 收尾只认自己这台齿轮：换轨/取消后旧时间线的 onComplete 不得打到新齿轮的状态上
+            onComplete: () => {
+                if (state.gear === gear) finishWindowBoxTransition(host, state);
+            },
         },
     );
 }
 
-/** 取消盒动画（关闭/回收/坐标系重起时）：只清理状态，不写最终尺寸。positionOf 的生命周期归调用方 */
+/** 取消盒动画（关闭/回收/坐标系重起时）：停掉在跑的时间线并清理状态，不写最终尺寸。positionOf 的生命周期归调用方 */
 export function cancelWindowBoxTransition(state: WindowBoxState): void {
+    // 停掉在跑的时间线：只丢引用它还会继续跑，旧 onComplete 反过来把新齿轮的收尾状态清掉，
+    // 新动画的写全被挡、盒冻结在半路。moveTo 空目标 0 时长是齿轮公开接口里唯一能停线的方式
+    state.gear?.moveTo({}, 0);
     state.gear = undefined;
     state.target = undefined;
     state.values = undefined;

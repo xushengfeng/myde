@@ -231,13 +231,18 @@ export class LaunchController {
         targetWidth: number,
         targetHeight: number,
         position?: LaunchPositioning,
+        opts?: { intro?: boolean; screen?: string },
     ): PendingLaunch {
-        const intro = this.host.createLaunchPanel(
-            name,
-            initialIcon,
-            () => {},
-            () => {},
-        );
+        // 无来源直建没有图标可按：intro=false 跳过按下回弹直接起飞（intro 单独保留给图标启动）
+        const intro =
+            opts?.intro === false
+                ? undefined
+                : this.host.createLaunchPanel(
+                      name,
+                      initialIcon,
+                      () => {},
+                      () => {},
+                  );
         const slot = this.host.windowSlot(frame.el.el);
         slot.style({ zIndex: `${LAUNCH_FLIGHT_SLOT_Z}` });
         // 启动从视口坐标开始；内部窗口已经挂在虚拟屏上，先把屏的滑动 transform 摘掉
@@ -256,8 +261,8 @@ export class LaunchController {
             slot,
             slotFollowsView: false,
             killBtn: frame.killBtn ?? view(),
-            intro: intro.panel,
-            introSetIcon: intro.setIcon,
+            intro: intro?.panel,
+            introSetIcon: intro?.setIcon,
             startRect: rect,
             position,
             phase: "press",
@@ -277,8 +282,12 @@ export class LaunchController {
             tickPending: false,
         };
         this.pending.add(state);
-        this.host.launchLayer().add(intro.panel);
-        this.setPanelRect(intro.panel, rect);
+        // 启动前屏已知（直建/内部窗口）：必须在 playLaunchIntro（无 intro 时同步起飞）之前挂上
+        if (opts?.screen !== undefined) state.screen = opts.screen;
+        if (intro) {
+            this.host.launchLayer().add(intro.panel);
+            this.setPanelRect(intro.panel, rect);
+        }
         this.playLaunchIntro(state);
         return state;
     }
@@ -401,6 +410,59 @@ export class LaunchController {
             state.frame.el.style({ filter: "none" });
             this.pending.delete(state);
         }
+    }
+
+    /**
+     * 无来源直建在启动途中才认出是子窗口（parent 晚于 window.created 到达）：
+     * 飞行作废、空 mask 撤掉、盒落回真实尺寸，窗口按普通子窗口由 placeChildWindow 摆。
+     * 调用方随后可换轨到「从父窗中心起飞」（beginChildLaunch）。
+     */
+    dropAsChild(winid: WinHandle): void {
+        for (const state of [...this.pending]) {
+            if (state.frame.handle !== winid || state.frame.internal) continue;
+            state.intro?.remove();
+            state.intro = undefined;
+            state.tickPending = false;
+            this.layerHeld.delete(winid);
+            const frame = state.frame;
+            frame.el.el.style.removeProperty("pointer-events");
+            frame.el.el.style.background = "";
+            frame.el.el.style.borderRadius = "";
+            frame.el.style({ opacity: "1", transform: "none", transformOrigin: "", filter: "none" });
+            frame.mask?.remove();
+            frame.mask = undefined;
+            frame.launching = false;
+            this.pending.delete(state);
+            // 飞行/生长的盒动画取消后落回真实尺寸；位置交给随后的 placeChildWindow（父心）
+            this.host.cancelFrameLayoutTransition(frame);
+            this.host.releaseFrameBox(frame);
+            return;
+        }
+    }
+
+    /**
+     * 落点变了（子窗口尺寸晚到 / 父窗移动）：飞行中轨迹终点 live 读落点，
+     * 改 `position.to` 即重瞄；落定后位置冻结在轨道终点，挪冻结点即可。
+     * 不碰尺寸动画——尺寸线归 applyFrameSurfaceSize 的打断重开，仍按「最后一次 resize + 恒定时长」结束。
+     */
+    retargetLanding(state: PendingLaunch, left: number, top: number): void {
+        if (!this.pending.has(state)) return;
+        state.position = { ...state.position, to: { left, top } };
+        if (state.phase === "flying") return;
+        // 冻结点挪到新落点；盒动画在跑时它的下一帧写会按新的冻结点出位置，不跳
+        const size = state.frame.box.values ?? {
+            width: Math.max(1, state.startRect.width),
+            height: Math.max(1, state.startRect.height),
+        };
+        state.visualCenter = { x: left + size.width / 2, y: top + size.height / 2 };
+        this.setLaunchVisual(state, boxAroundCenter(state.visualCenter, size));
+    }
+
+    /** 父窗移动：落点整体平移（保持子窗相对父窗的偏移） */
+    shiftLanding(state: PendingLaunch, dx: number, dy: number): void {
+        const to = state.position?.to;
+        if (!to) return;
+        this.retargetLanding(state, to.left + dx, to.top + dy);
     }
 
     /** 取消启动：窗口还没出现就结束进程树，已经出现就发 close，不杀进程 */
@@ -729,8 +791,10 @@ export class LaunchController {
             // 槽由 pending 循环带着跟随屏，等替换完成后再交给窗口。
             state.slotFollowsView = true;
         }
-        // 内部窗口内容一开始就完整：接管后立刻开始 mask 替换，不等客户端首帧
-        if (frame.internal && !state.revealed && !state.replacing) this.beginLaunchReplacement(state);
+        // 内部窗口内容一开始就完整：接管后立刻开始 mask 替换，不等客户端首帧。
+        // 换轨/重开启动时首帧可能早已画过（晚到 parent 的子窗口），同样不再等
+        if ((frame.internal || frame.painted) && !state.revealed && !state.replacing)
+            this.beginLaunchReplacement(state);
         // 接管后立刻落回屏的层叠，不等下一次布局：置顶窗口始终在所有窗口之上。
         // 和置顶窗口有重叠时直接换层会被看见，先用模糊盖住
         if (this.launchOverlapsPinnedWindow(state)) this.blurLaunchLayer(state);

@@ -4764,22 +4764,21 @@ function placeChildWindow(winid: MWinId, force = false): void {
     const parent = windowParents.get(winid);
     if (parent === undefined) return;
     if (!force && childWindowPinned.has(winid)) return;
+    const frame = clientWindowFrames.get(winid);
+    const state = frame ? launchCtl.stateForFrame(frame) : undefined;
+    // 飞行中：落点归启动轨道（offset 是动画值不能读），按目标尺寸算落点重瞄
+    const target = state ? frame?.boxTarget : undefined;
     const self = windowElement(winid);
-    const parentEl = windowElement(parent);
-    if (!self || !parentEl) return;
-    const width = self.offsetWidth;
-    const height = self.offsetHeight;
-    if (width <= 0 || height <= 0) return;
-    const stageWidth = windowEl.el.offsetWidth;
-    const stageHeight = windowEl.el.offsetHeight;
-    if (stageWidth <= 0 || stageHeight <= 0) return;
-    const left = parentEl.offsetLeft + (parentEl.offsetWidth - width) / 2;
-    const top = parentEl.offsetTop + (parentEl.offsetHeight - height) / 2;
-    setWindowPosition(
-        winid,
-        Math.min(Math.max(0, left), Math.max(0, stageWidth - width)),
-        Math.min(Math.max(0, top), Math.max(0, stageHeight - height)),
-    );
+    const width = target ? target.width : (self?.offsetWidth ?? 0);
+    const height = target ? target.height : (self?.offsetHeight ?? 0);
+    const landing = childLandingRect(parent, width, height);
+    if (!landing) return;
+    if (state) {
+        launchCtl.retargetLanding(state, landing.left, landing.top);
+        return;
+    }
+    if (!self) return;
+    setWindowPosition(winid, landing.left, landing.top);
 }
 
 /** 父窗口拖动时子窗口跟着走（对话框一般贴着父窗口动） */
@@ -4787,9 +4786,16 @@ function moveChildWindows(parent: MWinId, dx: number, dy: number): void {
     if (dx === 0 && dy === 0) return;
     for (const [child, p] of windowParents) {
         if (p !== parent) continue;
-        const el = windowElement(child);
-        if (!el) continue;
-        setWindowPosition(child, el.offsetLeft + dx, el.offsetTop + dy);
+        const frame = windowFrameOf(child);
+        const state = frame ? launchCtl.stateForFrame(frame) : undefined;
+        if (state) {
+            // 飞行中：落点整体平移保持相对父窗的偏移，轨迹终点 live 跟随
+            launchCtl.shiftLanding(state, dx, dy);
+        } else {
+            const el = windowElement(child);
+            if (!el) continue;
+            setWindowPosition(child, el.offsetLeft + dx, el.offsetTop + dy);
+        }
         moveChildWindows(child, dx, dy);
     }
 }
@@ -4837,6 +4843,7 @@ function applyWindowParent(winid: MWinId, parent: MWinId | undefined): void {
         const screen = viewData.reparentWindow(winid, undefined);
         const frame = clientWindowFrames.get(winid);
         if (frame && screen) {
+            launchCtl.dropAsChild(winid);
             addWindow(screen, frame.el.el, winid, true);
             setClientFramePosition(frame, wino.l, wino.t);
         }
@@ -4846,6 +4853,10 @@ function applyWindowParent(winid: MWinId, parent: MWinId | undefined): void {
     const screen = viewData.reparentWindow(winid, parent);
     const frame = clientWindowFrames.get(winid);
     if (!frame || !screen) return;
+    // parent 可能晚于 window.created 才到：还在启动飞行就换轨到「从父窗中心起飞」；
+    // 已经落定的窗口只重摆不重飞
+    const launching = launchCtl.stateForFrame(frame) !== undefined;
+    if (launching) launchCtl.dropAsChild(winid);
     // 子窗口不参与视口居中，元素搬到父窗口所在的屏（同屏时是空操作）
     windowCenterManager.removeWindow(winid);
     const slot = ensureWindowSlot(frame.el.el);
@@ -4860,6 +4871,17 @@ function applyWindowParent(winid: MWinId, parent: MWinId | undefined): void {
         winid,
         { width: 0, height: 0 },
     );
+    if (launching) {
+        const info = server.server.windows.get(winid);
+        if (info) {
+            beginChildLaunch(frame, parent, {
+                name: info.title || info.appid || "窗口",
+                appid: info.appid,
+                content: launchTargetContentSize(info),
+                screen,
+            });
+        }
+    }
     placeChildWindow(winid, true);
     viewData.focusWin(winid);
 }
@@ -5037,13 +5059,16 @@ function releaseFrameBox(frame: WindowFrame) {
     // 启动期的位置轨道到此为止（通常已冻结在目标中心）；之后的位置动画按目标走
     frame.box.positionOf = undefined;
     if (frame.internal) {
-        // 启动飞行只改外框；收尾把外框落回正常尺寸，再由 frame 恢复居中
-        const size = internalWindowNormalSize(frame);
-        if (size) {
-            frame.surfaceWidth = size.width;
-            frame.surfaceHeight = size.height;
-            const position = windowCenterManager.centeredPosition(size.width, size.height);
-            writeFrameBox(frame, position.left, position.top, size.width, size.height);
+        // 子窗口的盒已经落在 placeChildWindow 落点上，不动；
+        // 顶层内部窗口收尾落回正常尺寸并恢复居中
+        if (!windowParents.has(frame.handle)) {
+            const size = internalWindowNormalSize(frame);
+            if (size) {
+                frame.surfaceWidth = size.width;
+                frame.surfaceHeight = size.height;
+                const position = windowCenterManager.centeredPosition(size.width, size.height);
+                writeFrameBox(frame, position.left, position.top, size.width, size.height);
+            }
         }
         windowCenterManager.resumeCentering(frame.handle);
         return;
@@ -5417,7 +5442,10 @@ function createClientWindowFrame(info: WindowInfo, content: HTMLElement, birth: 
     applyClientFrameChrome(frame);
     syncClientFrameMaximized(frame, info.states.maximized);
     clientFrameByRenderId.set(info.renderId, frame);
-    applyFrameSurfaceSize(frame);
+    // 出生契约：内容还没有几何时保持出生盒（真实尺寸由启动/占位线随后接管），
+    // 这时对齐内容只会把小盒截胡成 1×1；内容已有几何（客户端先提交）才直接对齐
+    const measured = frameContentDisplaySize(frame);
+    if (measured.width > 1 && measured.height > 1) applyFrameSurfaceSize(frame);
     semantic.paintedSize = { width: frame.surfaceWidth, height: frame.surfaceHeight };
     return frame;
 }
@@ -5532,6 +5560,10 @@ type InternalWindowOptions = {
     onOverviewClose?: () => void;
     /** 已有内容（远端窗口镜像）：标题栏和主体都已经拼好，内部窗口只提供外壳 */
     content?: ClientFrameContent;
+    /** 自带出场动画（远程镜像等）：不走统一 frame 启动 */
+    launch?: false;
+    /** 启动起飞点（视口矩形，如点击的图标位）；缺省可用中心 64×64 */
+    launchFrom?: LaunchRect;
     build?(host: { inner: ElType<HTMLDivElement>; close: () => void }): InternalWindowContent;
     /** 关闭前调用，例如取消尚未结束的文件选择请求 */
     onClose?(): void;
@@ -5835,6 +5867,20 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
         // 初始外框转成显式 px；未手动 resize 时 applyUiScale 会按逻辑尺寸重新写
         writeFrameBox(frame, root.el.offsetLeft, root.el.offsetTop, root.el.offsetWidth, root.el.offsetHeight);
         if (op.maximizable) installInternalWindowMaximize(frame);
+        // 内部窗口走统一 frame 启动（与普通窗口同一入口）：顶层从来源/可用中心、
+        // 带 parent 的（文件选择器等）从父窗中心起飞。自绘 DOM 一开始就完整（painted），
+        // 空 mask 在支配交接时直接开替换
+        if (!op.pendingRemote && op.launch !== false) {
+            const launch = {
+                name: op.title,
+                appid: undefined,
+                content: { width: frame.surfaceWidth, height: frame.surfaceHeight },
+                screen,
+                from: op.launchFrom,
+            };
+            if (parent !== undefined) beginChildLaunch(frame, parent, launch);
+            else beginTopLevelLaunch(frame, launch);
+        }
     }
     if (!op.pendingRemote) {
         addResizeHandles(root.el, op.id, false);
@@ -5988,13 +6034,14 @@ function installInternalWindowMaximize(frame: InternalWindowFrame) {
 }
 
 function openSettingsWindow(source?: { rect?: LaunchRect; iconSrc?: string }) {
-    const existed = internalWindows.has(SETTINGS_WINDOW_ID);
-    const handle = openInternalWindow({
+    openInternalWindow({
         id: SETTINGS_WINDOW_ID,
         title: "设置",
         icon: getIconXEl("settings", { size: 18, width: 20, height: 20 }),
         width: 760,
         height: 540,
+        // 从面板/搜索打开时从图标位起飞；缺省可用中心（与普通窗口同一入口）
+        launchFrom: source?.rect,
         // 客户端样式标题栏：最大化/恢复 + 关闭，和 Wayland 窗口一致
         clientTitlebar: true,
         closeButton: false,
@@ -6090,13 +6137,6 @@ function openSettingsWindow(source?: { rect?: LaunchRect; iconSrc?: string }) {
             });
             return { el: settingsContent.el, dispose: settingsContent.dispose };
         },
-    });
-    if (!handle || existed) return;
-    launchInternalWindow(handle, {
-        id: SETTINGS_WINDOW_ID,
-        name: "设置",
-        iconSrc: source?.iconSrc ?? searchSettingsIcon,
-        sourceRect: source?.rect,
     });
 }
 
@@ -6727,12 +6767,148 @@ function ensureLaunchLayer() {
     return launchLayer;
 }
 
-/** 没有客户端几何的普通窗口先用和启动动画一样的默认尺寸占位 */
-function prepareWindowSizeFallback(frame: ClientWindowFrame, info: WindowInfo) {
+/** 启动目标内容尺寸（视觉 px）：客户端几何或默认占位，乘输出缩放 */
+function launchTargetContentSize(info: WindowInfo) {
     const scale = info.scale || screenManager.getScale() || 1;
-    frame.surfaceWidth = Math.max(1, Math.round((info.rect.w || DEFAULT_WINDOW_WIDTH) * scale));
-    frame.surfaceHeight = Math.max(1, Math.round((info.rect.h || DEFAULT_WINDOW_HEIGHT) * scale));
-    applyFrameSurfaceSize(frame);
+    return {
+        width: Math.max(1, Math.round((info.rect.w || DEFAULT_WINDOW_WIDTH) * scale)),
+        height: Math.max(1, Math.round((info.rect.h || DEFAULT_WINDOW_HEIGHT) * scale)),
+    };
+}
+
+/** 启动期空 mask 白面板：飞行/生长期间盖住内容（防抢帧），首帧/接管后由替换线渐隐撤除 */
+function attachLaunchMask(frame: WindowFrame) {
+    const mask = view()
+        .data({ "desktop-ui": "pending-frame" })
+        .style({
+            position: "absolute",
+            inset: "0",
+            zIndex: "7",
+            opacity: "1",
+            background: "#fff",
+            borderRadius: "inherit",
+        });
+    frame.el.add(mask);
+    frame.mask = mask;
+    frame.launching = true;
+    frame.pending = false;
+}
+
+/** 子窗口落点：父窗中心对齐、舞台内 clamp（placeChildWindow 的同一条规则） */
+function childLandingRect(parent: MWinId, width: number, height: number) {
+    const parentEl = windowElement(parent);
+    if (!parentEl || width <= 0 || height <= 0) return undefined;
+    const stageWidth = windowEl.el.offsetWidth;
+    const stageHeight = windowEl.el.offsetHeight;
+    if (stageWidth <= 0 || stageHeight <= 0) return undefined;
+    const left = parentEl.offsetLeft + (parentEl.offsetWidth - width) / 2;
+    const top = parentEl.offsetTop + (parentEl.offsetHeight - height) / 2;
+    return {
+        left: Math.min(Math.max(0, left), Math.max(0, stageWidth - width)),
+        top: Math.min(Math.max(0, top), Math.max(0, stageHeight - height)),
+    };
+}
+
+/** 子窗口出生盒（屏内坐标）：父窗中心 64×64 */
+function childBirthBox(parent: MWinId): WindowBox | undefined {
+    const parentEl = windowElement(parent);
+    if (!parentEl) return undefined;
+    return {
+        left: parentEl.offsetLeft + (parentEl.offsetWidth - 64) / 2,
+        top: parentEl.offsetTop + (parentEl.offsetHeight - 64) / 2,
+        width: 64,
+        height: 64,
+    };
+}
+
+/** 子窗口飞行起点（视口矩形）：父窗中心 64×64 */
+function childStartRect(parent: MWinId): LaunchRect | undefined {
+    const parentEl = windowElement(parent);
+    if (!parentEl) return undefined;
+    const rect = elementRect(parentEl);
+    return {
+        left: rect.left + rect.width / 2 - 32,
+        top: rect.top + rect.height / 2 - 32,
+        width: 64,
+        height: 64,
+    };
+}
+
+/** 启动目标记账：内容尺寸 → surface + boxTarget（统一目标源），首帧前白底过渡；返回外框 */
+function setLaunchTarget(frame: WindowFrame, content: WindowSize): WindowSize {
+    frame.surfaceWidth = Math.max(1, content.width);
+    frame.surfaceHeight = Math.max(1, content.height);
+    const outer = frame.semantic.toOuterSize({ width: frame.surfaceWidth, height: frame.surfaceHeight });
+    frame.boxTarget = outer;
+    if (!frame.painted) {
+        frame.el.el.style.background = "#fff";
+        frame.el.el.style.borderRadius = "calc(var(--window-radius, 18px) * var(--desktop-ui-scale, 1))";
+    }
+    return outer;
+}
+
+/** frame 启动的公共入参：客户端给 WindowInfo 换算的尺寸，内部窗口给自绘内容的尺寸 */
+type FrameLaunchOptions = {
+    name: string;
+    appid: string | undefined;
+    /** 目标内容尺寸（视觉 px）；外框由窗口语义换算 */
+    content: WindowSize;
+    screen: ViewScreen;
+    /** 起飞点（视口矩形，如点击的图标位）；缺省可用中心 64×64 */
+    from?: LaunchRect;
+};
+
+/**
+ * 顶层窗口的 frame 启动（客户端直建 / 设置这类自绘内部窗口共用）：
+ * 从来源矩形或可用中心 64×64 小盒起飞，空 mask 白面板盖住内容（防抢帧），
+ * 落点=自动居中，首帧/接管后 mask 自管渐隐。切屏/摆屏照旧——启动轨道每帧跟踪屏，屏在后面滑。
+ */
+function beginTopLevelLaunch(frame: WindowFrame, opts: FrameLaunchOptions) {
+    attachLaunchMask(frame);
+    const outer = setLaunchTarget(frame, opts.content);
+    const center = windowCenterManager.centeredPosition(64, 64);
+    const start = opts.from ?? { left: center.left, top: center.top, width: 64, height: 64 };
+    const state = launchCtl.begin(
+        frame,
+        opts.name,
+        undefined,
+        start,
+        "",
+        opts.appid,
+        outer.width,
+        outer.height,
+        undefined,
+        { intro: false, screen: opts.screen.id },
+    );
+    state.winHandle = frame.handle;
+    // 启动期间外框由盒动画写，别让自动居中按动画尺寸不停改位置
+    windowCenterManager.pauseCentering(frame.handle);
+}
+
+/**
+ * 子窗口（对话框）的 frame 启动（客户端对话框 / 文件选择器这类内部对话框共用）：
+ * 从父窗中心 64×64 小盒起飞，落点 = placeChildWindow（父心对齐 + 舞台 clamp），
+ * 尺寸晚到时按新尺寸重算落点（retargetLanding）。mask 同顶层：空 mask 白面板。
+ */
+function beginChildLaunch(frame: WindowFrame, parent: MWinId, opts: FrameLaunchOptions) {
+    attachLaunchMask(frame);
+    const outer = setLaunchTarget(frame, opts.content);
+    const start = childStartRect(parent);
+    const landing = childLandingRect(parent, outer.width, outer.height);
+    if (!start || !landing) return;
+    const state = launchCtl.begin(
+        frame,
+        opts.name,
+        undefined,
+        start,
+        "",
+        opts.appid,
+        outer.width,
+        outer.height,
+        { to: landing },
+        { intro: false, screen: opts.screen.id },
+    );
+    state.winHandle = frame.handle;
 }
 
 /**
@@ -6740,9 +6916,9 @@ function prepareWindowSizeFallback(frame: ClientWindowFrame, info: WindowInfo) {
  * 内容逻辑尺寸乘输出缩放，服务端装饰再加标题栏高度。
  */
 function prepareLaunchWindowSize(frame: ClientWindowFrame, info: WindowInfo) {
-    const scale = info.scale || screenManager.getScale() || 1;
-    frame.surfaceWidth = Math.max(1, Math.round((info.rect.w || DEFAULT_WINDOW_WIDTH) * scale));
-    frame.surfaceHeight = Math.max(1, Math.round((info.rect.h || DEFAULT_WINDOW_HEIGHT) * scale));
+    const content = launchTargetContentSize(info);
+    frame.surfaceWidth = content.width;
+    frame.surfaceHeight = content.height;
     // 统一目标源：applyFrameSurfaceSize 把真实外框写进 frame.boxTarget，启动/盒动画都读它
     applyFrameSurfaceSize(frame);
     if (!frame.painted) {
@@ -6855,65 +7031,6 @@ function launchApp(req: AppLaunchRequest) {
 
     // 启动失败/提前退出：没有窗口就保留占位面板，并立即露出取消按钮
     void launchCtl.spawn(state, req.exec, req.env);
-}
-
-/**
- * 桌面内部窗口的启动动画：内容已经建好，白色 mask 盖着从图标飞到目标，
- * 接管后 mask 淡出露出窗口。内部窗口不做首帧等待，接管时直接开始替换。
- */
-function launchInternalWindow(
-    handle: InternalWindowHandle,
-    op: { id: string; name: string; sourceRect?: LaunchRect; iconSrc?: string },
-) {
-    const frame = internalWindowFrames.get(op.id);
-    if (!frame) return;
-    const root = handle.el;
-    const width = Math.max(1, root.el.offsetWidth);
-    const height = Math.max(1, root.el.offsetHeight);
-    root.style({ opacity: "0", pointerEvents: "none" });
-    removeResizeHandles(op.id);
-    windowCenterManager.pauseCentering(op.id);
-
-    const mask = createLaunchPanel(
-        op.name,
-        op.iconSrc,
-        () => {},
-        () => {},
-    );
-    mask.panel.data({ "desktop-ui": "pending-frame" });
-    mask.panel.style({
-        position: "absolute",
-        inset: "0",
-        zIndex: "7",
-        opacity: "1",
-        borderRadius: "inherit",
-    });
-    mask.killBtn.style({ display: "none", pointerEvents: "none" });
-    mask.closeBtn.style({ display: "none", pointerEvents: "none" });
-    root.add(mask.panel);
-
-    frame.launching = true;
-    frame.pending = false;
-    frame.painted = true;
-    frame.surfaceWidth = width;
-    frame.surfaceHeight = height;
-    frame.boxTarget = { width, height };
-    frame.mask = mask.panel;
-    frame.maskSetIcon = mask.setIcon;
-    frame.killBtn = mask.killBtn;
-    frame.closeBtn = mask.closeBtn;
-    frame.onLaunchFinish = () => addResizeHandles(root.el, op.id, false);
-
-    const stage = fullStageSize();
-    const rect = op.sourceRect ?? {
-        left: stage.width / 2 - 32,
-        top: stage.height / 2 - 32,
-        width: 64,
-        height: 64,
-    };
-    const state = launchCtl.begin(frame, op.name, op.iconSrc, rect, "", undefined, width, height);
-    state.screen = screenPort.screenIdOf(op.id);
-    state.winHandle = op.id;
 }
 
 /** 客户端窗口到达：填进从启动就存在的 frame，只换 content，元素和盒都不换 */
@@ -8029,23 +8146,32 @@ server.server.on("window.created", (info) => {
     const winEl = render.getXdgSurfaceEle(info.renderId)!;
     const pendingFrame = pending?.frame;
     const clientPendingFrame = pendingFrame && !pendingFrame.internal ? pendingFrame : undefined;
-    // 出生契约：frame 必带位置+大小。直建窗口没有启动盒来源，先给屏幕居中 64×64，
-    // 真实尺寸/定位随后接管；launchApp 的启动路径由 beginLaunch 给出生盒
-    const frame =
-        clientPendingFrame ??
-        createClientWindowFrame(info, winEl, resolveLaunchStart(undefined, undefined, fullStageSize()));
+    // 出生契约：frame 必带位置+大小。子窗口出生在父窗中心 64×64（从父窗中心起飞），
+    // 直建出生在可用中心 64×64（从可用中心起飞）；launchApp 的启动路径由 begin 给出生盒
+    const centeredBirth: WindowBox = { ...windowCenterManager.centeredPosition(64, 64), width: 64, height: 64 };
+    const birth = (parent !== undefined ? childBirthBox(parent) : undefined) ?? centeredBirth;
+    const frame = clientPendingFrame ?? createClientWindowFrame(info, winEl, birth);
     if (pending && clientPendingFrame) {
         // 启动 frame 从第一帧就存在：只把 content/handle 填进去，元素和盒都不换
         attachWindowToLaunch(pending, info, winEl);
         addResizeHandles(frame.el.el, wid, true, winEl);
     } else {
         clientWindowFrames.set(wid, frame);
-        if (info.rect.w > 0 && info.rect.h > 0) applyFrameSurfaceSize(frame);
-        // 还没有客户端几何时先用默认尺寸占位，否则首帧之前会缩成 1×1，多个窗口全叠在正中
-        else prepareWindowSizeFallback(frame, info);
-        setClientFramePosition(frame, wino.l, wino.t);
         addWindow(screen, frame.el.el, wid, parent === undefined);
         addResizeHandles(frame.el.el, wid, true, winEl);
+        const launch = {
+            name: info.title || info.appid || "窗口",
+            appid: info.appid,
+            content: launchTargetContentSize(info),
+            screen,
+        };
+        if (parent === undefined) {
+            // 无来源直建：统一 frame 启动（可用中心 64×64 起飞 + 空 mask，首帧后渐隐）
+            beginTopLevelLaunch(frame, launch);
+        } else {
+            // 子窗口（对话框）：父窗中心 64×64 起飞，落点=placeChildWindow，尺寸晚到再 retarget
+            beginChildLaunch(frame, parent, launch);
+        }
     }
     // 子窗口不在总览里单独成卡，关闭按钮由父窗口那张卡负责
     if (parent === undefined) {
@@ -8059,8 +8185,8 @@ server.server.on("window.created", (info) => {
         wid,
         parent === undefined ? { width: DEFAULT_WINDOW_WIDTH, height: DEFAULT_WINDOW_HEIGHT } : { width: 0, height: 0 },
     );
-    // 启动认领的窗口等启动收尾时再聚焦：创建时客户端还没初始化完，激活会被丢掉
-    if (screen && !pending) viewData.focusWin(wid);
+    // 启动中的窗口等启动收尾时再聚焦：创建时客户端还没初始化完，激活会被丢掉
+    if (screen && !pending && !inLaunchFlow(wid)) viewData.focusWin(wid);
     if (parent !== undefined) {
         placeChildWindow(wid, true);
         // 客户端提交首帧后尺寸才确定，下一帧再摆一次（用户拖过之后 placeChildWindow 自己会跳过）
@@ -11258,6 +11384,8 @@ function pullRemoteWindow(key: string): void {
         height: startContent.height + windowManager.titlebarLogical(layoutSpec(startContent)),
         header: false,
         closeButton: false,
+        // 远程镜像自带出场（待拉取 mask 原地替换），不走统一 frame 启动
+        launch: false,
         clientTitlebar: remote.window.decorated,
         screen: pendingScreen,
         onToggleMaximize: toggleMaximize,
