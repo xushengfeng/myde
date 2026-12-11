@@ -293,3 +293,96 @@ export class WindowLayoutManager {
         };
     }
 }
+
+/**
+ * 应用窗口侧的语义包装器：装饰归属、窗口状态、已画内容尺寸都归它，
+ * 「内容 ↔ 外框」的换算（服务器标题栏）只在这里做。
+ *
+ * 和客户端自绘装饰地位等同：自绘的应用自己管标题栏的渲染和大小（外框=内容），
+ * 服务端装饰由桌面帮应用画，栏高也由这里记账；frame 的几何轴只看外框盒。
+ */
+export class WindowSemantic {
+    /** 应用声明的装饰归属（xdg-decoration 协商结果）：桌面帮应用画标题栏 */
+    appDecorated = false;
+    /** 内容自己的装饰标记（远端窗口等）；缺省跟随 appDecorated */
+    contentDecorated?: boolean;
+    fullscreen = false;
+    maximized = false;
+    /** 最近一帧已画的内容尺寸（视觉 px）：内容适配器的拉伸基准 */
+    paintedSize: WindowSize = { width: 1, height: 1 };
+
+    /** 视觉标题栏高度的提供者（跟随界面缩放变化） */
+    constructor(private readonly titlebarVisual: () => number) {}
+
+    /** 服务端装饰：标题栏由桌面绘制的应用 */
+    get serverDecorated(): boolean {
+        return this.contentDecorated ?? this.appDecorated;
+    }
+
+    /** 当前标题栏占用（视觉 px）：应用自绘或全屏时为 0 */
+    get bar(): number {
+        return this.serverDecorated && !this.fullscreen ? this.titlebarVisual() : 0;
+    }
+
+    /** 按「恢复后」的标题栏占用：退出全屏的尺寸计算不能参考当前的全屏 */
+    get restoredBar(): number {
+        return this.serverDecorated ? this.titlebarVisual() : 0;
+    }
+
+    get mode(): WindowState {
+        return this.fullscreen ? "fullscreen" : this.maximized ? "maximized" : "normal";
+    }
+
+    /** 内容区尺寸（视觉 px）→ 外框尺寸 */
+    toOuterSize(content: WindowSize): WindowSize {
+        return { width: Math.max(1, content.width), height: Math.max(1, content.height + this.bar) };
+    }
+
+    /**
+     * 外框盒里的像素内容区（frame 内绝对定位坐标，视觉 px）：
+     * 服务器标题栏之下整块区域。本地 body/popup、ghost 快照都住在这一块，
+     * 顶边和拉伸尺寸都从这里出，任何层不再自己减栏。
+     */
+    contentArea(box: WindowRect): WindowRect {
+        return {
+            left: 0,
+            top: this.bar,
+            width: Math.max(1, box.width),
+            height: Math.max(1, box.height - this.bar),
+        };
+    }
+
+    /**
+     * zoom 子树里的内容区（逻辑 px）：远端 deco canvas 这类内部窗口内容的坐标系带
+     * `zoom: --desktop-ui-scale`，栏高要换算回逻辑单位（逻辑 38px = 视觉 bar）。
+     */
+    contentAreaLogical(boxLogical: WindowRect, scale: number): WindowRect {
+        const s = positive(scale, 1);
+        const bar = this.bar / s;
+        return {
+            left: 0,
+            top: bar,
+            width: Math.max(1, boxLogical.width),
+            height: Math.max(1, boxLogical.height - bar),
+        };
+    }
+
+    /** 外框尺寸 → 内容区尺寸（视觉 px） */
+    toContentSize(outer: WindowSize): WindowSize {
+        return { width: Math.max(1, outer.width), height: Math.max(1, outer.height - this.bar) };
+    }
+
+    /** 内容区盒（视觉 px）→ 外框盒 */
+    toOuterBox(box: WindowRect): WindowRect {
+        return { ...box, height: Math.max(1, box.height + this.bar) };
+    }
+
+    /** 内容视觉尺寸 → 客户端逻辑尺寸（window.setSize / configure 的协议出口） */
+    toClientLogical(contentVisual: WindowSize, scale: number): WindowSize {
+        const s = positive(scale, 1);
+        return {
+            width: Math.max(1, Math.round(contentVisual.width / s)),
+            height: Math.max(1, Math.round(contentVisual.height / s)),
+        };
+    }
+}

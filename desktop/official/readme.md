@@ -35,7 +35,9 @@
 
 frame负责窗口尺寸resize、位置、缩放（这里缩放指的不是resize，而是缩小在虚拟桌面的控制）
 
-frame的内容层包括：启动mask、本地内容、远程内容、远程mask、待拉取mask、自绘窗口，同一时间取其一，都在frame内部拉伸填充。待拉取mask 和远程mask 一样由 `createClientFrameContent` 生成，作为窗口 content 换进 frame，不是额外覆盖层；待拉取窗口没有客户端 frame，这个 content 挂在内部窗口的内容槽里。本地内容的内部结构：
+frame 的几何轴只管外框盒：所有尺寸生产者（盒动画 gear、手动 resize 收尾、客户端尺寸回流）把外框盒写进统一的写入口，写 frame DOM 并广播给订阅的内容。内容层自己决定跟盒方式，与客户端自绘装饰地位等同：自绘的应用自己管标题栏的渲染和大小（外框=内容），服务端装饰由桌面帮应用画，栏高和窗口状态归应用窗口侧的语义包装器（`window_management.ts` 的 `WindowSemantic`：装饰归属、normal/maximized/fullscreen、栏高含全屏归零），「内容 ↔ 外框」换算和像素内容区几何（顶边=栏下、拉伸尺寸=外框减栏）只在包装器做，frame 不知道栏的存在。像素内容（本地 xdg body/popup、ghost 快照、远端 deco canvas）订阅内容区跟随：本地和 ghost 按已画内容尺寸非等比拉伸（transform scale，等真实 buffer 追上再撤），远端 canvas 在 zoom 子树里按逻辑坐标贴内容区、自身靠 object-fit 铺满；mask 用重排回调（按内容尺寸写 body，文字/卡片不变形），内部窗口按布局重排。订阅即贴合（新订阅立即按当前盒跟一次），订阅者之间并存（过渡期 ghost 和新内容各是一个订阅层）。启动 mask 没有内容可拉伸：白底自己铺满盒子
+
+frame的内容层包括：启动mask、本地内容、远程内容、远程mask、待拉取mask、自绘窗口，同一时间取其一（过渡期新旧内容并存：ghost 快照和新内容各是一个订阅层，由 content_transition 的协调器管等待与交叉淡化）。待拉取mask 和远程mask 一样由 `createClientFrameContent` 生成，作为窗口 content 换进 frame，不是额外覆盖层；待拉取窗口没有客户端 frame，这个 content 挂在内部窗口的内容槽里。本地内容的内部结构：
 
 ```
 内容层 content
@@ -48,7 +50,7 @@ deco（frame-decor）有阴影和圆角并 overflow hidden，标题栏和主体�
 
 frame不裁切，允许内容阴影溢出。frame的resize通过交互传给应用，它们才触发frame的大小改变。
 
-窗口常规、最大化、全屏等resize有动画，这些与通过手动resize不同，手动resize即时，这个有动画，内容依旧保持拉伸（mask特殊），内部内容替换，与resize动画不刻意同轴。自动 resize（最大化/恢复、全屏进出、界面缩放、客户端自己改尺寸）走整框过渡：frame 的位置和尺寸用同一段 180ms 动画，内容按 frame 非等比拉伸。内容替换用渐变，和启动的 mask 替换同一套：开始前用窗口最近一帧截一张旧内容快照，快照随 frame 拉伸并淡出，新内容同时淡入；还没画过首帧的窗口没有快照，只做位置/尺寸过渡。内容淡化只作用于 surface 画布，背景模糊是渲染器额外的 `backdrop-filter` DOM 层、不在快照里，带模糊的窗口跳过快照和 surface 淡化，整段只拉伸实时内容，模糊层保持不透明、半径随外框非等比拉伸
+窗口常规、最大化、全屏等resize有动画，这些与通过手动resize不同，手动resize即时，这个有动画，内容依旧保持拉伸（mask 是重排不拉伸），内部内容替换，与resize动画不刻意同轴。自动 resize（最大化/恢复、全屏进出、界面缩放、客户端自己改尺寸）走整框过渡：frame 的位置和尺寸用同一段 180ms 动画，内容按 frame 非等比拉伸。内容替换用渐变，和启动的 mask 替换同一套：开始前用窗口最近一帧截一张旧内容快照，快照随 frame 拉伸并淡出，新内容同时淡入；还没画过首帧的窗口没有快照，只做位置/尺寸过渡。内容淡化只作用于 surface 画布，背景模糊是渲染器额外的 `backdrop-filter` DOM 层、不在快照里，带模糊的窗口跳过快照和 surface 淡化，整段只拉伸实时内容，模糊层保持不透明、半径随外框非等比拉伸
 
 手动 resize 通过窗口四周的透明热区触发：四条边各 6px、四个角 14px，热区跨在窗口边界上、内外各占一半；按住拖动即可 resize，拖动上边/左边时窗口位置同步移动，最小尺寸 200×150（逻辑 px）。resize 中指针事件不转发给客户端；全局预览里隐藏热区，最大化窗口不能 resize；悬停热区时光标变为对应方向的 resize 形状（自定义光标已支持 `ew-resize` / `ns-resize` / 两个对角）
 
