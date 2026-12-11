@@ -22,6 +22,8 @@ const run = hasBuild ? it : it.skip;
 const APP_ID = "window-open-test";
 /** 输入到第一帧变化的容忍上限；包含 CDP、进程启动和合成器出帧 */
 const RESPONSE_LIMIT_MS = 500;
+/** intro 点击反馈（按下+回弹）的总时长，对应桌面 LAUNCH_PRESS_IN/OUT（130+180） */
+const INTRO_TOTAL_MS = 310;
 /** 测试窗口内容的棋盘格比白底暗，用它确认首帧真的画上来了 */
 const WHITE_LUMA = 235;
 
@@ -408,18 +410,34 @@ describe("official desktop window open animation", () => {
 
             // ── 启动动画整体 ──
             const openingEnd = markAt + Math.min(openCase.wait, 750);
+            // intro（按下+回弹）是点击反馈、不是启动动画：按下只有小图标在动，运动量低于
+            // 录制阈值，混进停顿统计会记成假停顿。停顿只从飞行段（intro 播完、frame 显示）开始算
+            const flightStart = markAt + INTRO_TOTAL_MS;
             const opening = motionStats(report, {
                 fromMs: markAt - 50,
                 // 覆盖按下、飞行、切屏和 mask 替换；首帧是客户端自己整块画的，只用于确认画上来了
                 toMs: openingEnd,
                 activeChangedRatio: 0.001,
             });
+            const flight = motionStats(report, {
+                fromMs: flightStart,
+                toMs: openingEnd,
+                activeChangedRatio: 0.001,
+            });
+            const intro = motionStats(report, {
+                fromMs: markAt - 50,
+                toMs: flightStart,
+                activeChangedRatio: 0.001,
+            });
             const latency = latenciesOf(report);
             expect(latency.launch, "启动后画面应很快变化").toBeTypeOf("number");
             expect(latency.launch, "启动后画面应很快变化").toBeLessThanOrEqual(RESPONSE_LIMIT_MS);
+            // ── intro 点击反馈（按下+回弹）── 不是启动动画，但必须真的在动，不能只弹出面板就冻结
+            expect(intro.activeFrames, "intro 按压应产生可见运动帧").toBeGreaterThanOrEqual(2);
+            expect(intro.spanMs, "intro 的可见运动应持续一段时间（不能只有面板弹出）").toBeGreaterThanOrEqual(40);
             expect(opening.activeFrames, "启动动画几乎没有中间帧").toBeGreaterThanOrEqual(6);
             expect(opening.spanMs, "启动动画持续时间太短").toBeGreaterThanOrEqual(250);
-            expectNoStall(report, opening, "启动动画中间停顿过长");
+            expectNoStall(report, flight, "启动动画飞行段中间停顿过长");
             // 首帧到达时 mask 淡出、盒 resize，之后画面交给客户端自己的首帧；
             // 这里只要求桌面动画有足够中间帧、没有长时间停顿（单帧跳变由交互流畅度测试覆盖）
 
