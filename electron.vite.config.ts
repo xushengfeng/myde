@@ -19,6 +19,7 @@ export default defineConfig({
                 input: {
                     frame: path.resolve(__dirname, "src/renderer/main.html"),
                     test: path.resolve(__dirname, "src/renderer/test.html"),
+                    frameHarness: path.resolve(__dirname, "src/renderer/frame_harness.html"),
                 },
             },
         },

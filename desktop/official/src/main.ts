@@ -26,8 +26,8 @@ import { TouchpadInput } from "../../../src/utils/touchpad";
 import type { CursorState, DragStartInfo, GestureCommand, TextInputState, WindowInfo } from "../../../src/wayland";
 import { type ClipboardItem, type ClipboardStation, initClipboard } from "./clipboard";
 import { clipboardPreview, clipboardTime, createClipboardStationTool } from "./clipboard_tool";
-import { type Cancel, createAnimationGear, delay, nextFrame, now, setAnimationSpeed } from "./clock";
-import { ContentFadeTransition, type GhostFadeLayer } from "./content_transition";
+import { type Cancel, createAnimationGear, delay, nextFrame, setAnimationSpeed } from "./clock";
+import type { GhostFadeLayer } from "./content_transition";
 import { Cursor } from "./cursor";
 import { DragIcon } from "./drag_icon";
 import { createFileChooserContent, fileChooserHeaderIcon, fileChooserTitle } from "./file_chooser";
@@ -38,25 +38,21 @@ import {
     CLIENT_FRAME_TITLE_STYLE,
     CLIENT_FRAME_TITLEBAR_STYLE,
     CLIENT_TITLEBAR_HEIGHT,
-    type ContentFollow,
     captureFrameGhost,
     createFrameGeometry,
     currentFrameBox,
     currentWindowBox,
     frameContentDisplaySize,
     frameHasBackgroundBlur,
-    framePaintedContentSize,
     initFrame,
     setFrameContent,
     settleFrameContentStretch,
     syncClientFrameMaximized,
     updateClientFrameControls,
-    useMaskContent,
-    useStretchContent,
     writeFrameBox,
     writeFrameBoxSize,
 } from "./frame";
-import { type FrameBoxPhase, FrameBoxSource, StretchLayer } from "./frame_box";
+import { type FrameBoxPhase, FrameBoxSource } from "./frame_box";
 import { createHub } from "./hub";
 import { getIconX, getIconXEl } from "./icon";
 import { ImeController, type ImeWindowFrame } from "./ime/ime";
@@ -77,19 +73,7 @@ import {
 } from "./input_evdev";
 import { createInterconnectBridge } from "./interconnect";
 import { latinVariants } from "./latin";
-import {
-    boxAroundCenter,
-    canDominate,
-    isFlightTakenOver,
-    type LaunchPositioning,
-    type LaunchRect,
-    lerpCenter,
-    localRectOf,
-    rectCenter,
-    resolveLaunchStart,
-    resolveLaunchTarget,
-    screenRectOf,
-} from "./launch_animation";
+import { type LaunchPositioning, type LaunchRect, resolveLaunchStart } from "./launch_animation";
 import {
     CLOSE_FADE,
     LAUNCH_FLIGHT,

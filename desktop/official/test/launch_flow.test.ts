@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { installVirtualClock, type VirtualClock } from "../src/clock";
 import { LaunchController, type PendingLaunch } from "../src/launch_controller";
-import type { ClientWindowFrame } from "../src/window_frame";
+import type { ClientWindowFrame, WindowBox } from "../src/window_frame";
 import { createDomLaunchHost, createFakeScreens, makeFakeFrame } from "./launch_harness";
 import { MockWindowSource } from "./mock_window";
 
@@ -86,6 +86,53 @@ describe("启动链（mock 窗口 + 虚拟司机）", () => {
         expect(new Set(samples).size, "按压段有多帧不同值（不是冻结）").toBeGreaterThan(3);
         expect(Math.min(...samples), "压下去过").toBeLessThan(0.9);
         expect(samples.at(-1), "回弹回来到接近原大").toBeGreaterThan(0.98);
+    });
+
+    it("飞行逐帧连续：无冻结、单调逼近落点，落地后静止", () => {
+        const { launch, host, records } = setup();
+        const { state, frame } = beginDefault(launch);
+        stepUntil(() => state.phase === "flying");
+
+        // 逐帧采样飞行盒（起飞盒已写入）；e2e 采样版的「有中间帧/无停顿」在此确定化
+        const samples: WindowBox[] = [{ ...(host.currentFrameBox(frame) as WindowBox) }];
+        while (state.phase === "flying") {
+            clock.stepFrame(DT);
+            samples.push({ ...(host.currentFrameBox(frame) as WindowBox) });
+        }
+        expect(samples.length, "飞行段应有多帧（120Hz × 240ms）").toBeGreaterThanOrEqual(10);
+
+        const distOf = (b: WindowBox) =>
+            Math.hypot(
+                b.left - TARGET_BOX.left,
+                b.top - TARGET_BOX.top,
+                b.width - TARGET_BOX.width,
+                b.height - TARGET_BOX.height,
+            );
+        const startDist = distOf(samples[0]);
+        for (let i = 1; i < samples.length; i++) {
+            const prev = samples[i - 1];
+            const cur = samples[i];
+            expect(distOf(cur), "飞行逐帧单调逼近落点（无来回抖动）").toBeLessThanOrEqual(distOf(prev));
+            const stepPx = Math.max(
+                Math.abs(cur.left - prev.left),
+                Math.abs(cur.top - prev.top),
+                Math.abs(cur.width - prev.width),
+                Math.abs(cur.height - prev.height),
+            );
+            expect(stepPx, "单帧位移有界（无跳变）").toBeLessThan(startDist / 2);
+            if (i < samples.length - 2) {
+                expect(stepPx, "飞行中间帧不冻结（无停顿）").toBeGreaterThan(0);
+            }
+        }
+        expect(distOf(samples.at(-1)!), "飞行落在目标盒").toBeLessThan(1);
+
+        // 落地后静止：动画结束不再写盒、盒值不变（e2e「静止期」的启动半）
+        step(20);
+        const settled = { ...(host.currentFrameBox(frame) as WindowBox) };
+        const writes = records.boxes.length;
+        step(300);
+        expect(host.currentFrameBox(frame), "落地后盒保持不变").toEqual(settled);
+        expect(records.boxes.length, "落地后不再有盒写入").toBe(writes);
     });
 
     it("窗口晚到：mock 事件驱动认领，首帧 buffer 触发 mask 替换与收尾", () => {

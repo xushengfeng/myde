@@ -9,6 +9,9 @@ const buildOnce = process.env.MYDE_TEST_BUILD_ONCE === "1";
 export default defineConfig({
     test: {
         fileParallelism: false,
+        // 起 Electron runner 的 beforeAll 在并行/高负载下启动可能远超 10s 默认值；
+        // hook 超时给足，真正卡死由各用例自己的 timeout 兜
+        hookTimeout: 120000,
         globalSetup: buildOnce ? ["./src/test_runner/global_setup.ts"] : [],
     },
 });

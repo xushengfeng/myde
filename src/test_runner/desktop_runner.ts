@@ -233,7 +233,8 @@ export type DesktopRunnerOptions = {
 };
 
 function resolveDesktop(desktop: string, root: string): string {
-    if (desktop === ":test") return desktop;
+    // `:xxx` 是内置测试页面（`:test` 测试桌面、`:frame-harness` frame 视觉 harness），不走桌面包
+    if (desktop.startsWith(":")) return desktop;
     const dir = path.isAbsolute(desktop) ? desktop : path.join(root, desktop);
     const packagePath = path.join(dir, "package.json");
     if (!fs.existsSync(packagePath)) {

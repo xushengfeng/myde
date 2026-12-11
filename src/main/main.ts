@@ -251,6 +251,14 @@ async function createWin() {
                 ...(wrapControl.token ? { wrapToken: wrapControl.token } : {}),
             },
         });
+    } else if (process.env.desktop === ":frame-harness") {
+        // frame 视觉 harness：裸页面，不经过 desktop-loader（不注入 myde/dbus/系统 api）
+        rendererPath(main_window.webContents, "frame_harness.html", {
+            query: {
+                userData: app.getPath("userData"),
+                env: JSON.stringify(process.env),
+            },
+        });
     } else {
         let desktop_path = process.env.desktop ?? "desktop/official";
         if (!path.isAbsolute(desktop_path)) {
