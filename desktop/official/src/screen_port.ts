@@ -35,4 +35,18 @@ export interface ScreenPort {
     isScreenSettled(screenId: ScreenId): boolean;
     /** 手势或总览接管了虚拟屏：目标不再由创屏滑动决定，启动盒改为跟屏 */
     viewTakeoverActive(): boolean;
+    /** 启动动画先占一个应用屏，窗口创建后 attachWindowToScreen 绑定 */
+    addPendingAppScreen(): ScreenId;
+    /** 真实窗口绑到预先创建的应用屏 */
+    attachWindowToScreen(
+        winid: WinHandle,
+        screenId: ScreenId,
+        options?: { focus?: boolean; used?: boolean; keepOverview?: boolean },
+    ): void;
+    /** 切屏 */
+    setCurrentScreen(screenId: ScreenId, animate?: boolean): void;
+    /** 目标屏是否就是当前屏 */
+    isCurrentScreen(screenId: ScreenId): boolean;
+    /** 回收没有窗口的待定屏（托盘面板关闭等） */
+    discardPendingScreen(screenId: ScreenId): void;
 }

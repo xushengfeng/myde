@@ -100,7 +100,7 @@ clock.uninstall();
 
 1. **时间源**：`src/clock.ts` 统一司机 + 虚拟司机 + frame 路径定时器迁移。✅
 2. **纯单测补面**：`frame_box.ts`（订阅广播/phase）、`content_transition.ts`（等待→淡化→取消状态机，假时钟逐帧）——1 秒级、无抖动。
-3. **编排抽取**：PendingLaunch 状态机 + mask↔内容替换从 `main.ts` 抽出，注入 ScreenPort/FrameHost/Clock。度：状态机 + 事件响应可纯测即可，不追求拆完 main.ts。
+3. **编排抽取**：✅ 启动状态机已迁出——`src/launch_controller.ts`（`LaunchController` + `PendingLaunch` + `LaunchHost`），依赖注入 Clock/ScreenPort/LaunchHost，虚拟时钟 + 假 host 可脱离桌面驱动整条启动链；`ViewData` 经「启动槽投影」（`setLaunchProjection`）拿启动槽视图，解开与控制器的双向引用。WindowFrame 类型簇已外提 `src/window_frame.ts`。mask↔内容替换（ContentFadeTransition 已独立）与 attachWindowToLaunch 的 frame 内容胶水仍在 main.ts。
 4. **事件 mock harness**：测试页 = 抽出的编排 + 真渲染层 + WindowEventSource + 虚拟司机泵帧，用 CDP 截图断言；不需要 weston/Xwayland（mock 不走 wayland）。
 5. **断言下沉与 e2e 收敛**：window_open 等时序断言下沉为确定性断言，e2e 收敛到像素冒烟。
 
