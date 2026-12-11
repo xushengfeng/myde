@@ -128,6 +128,7 @@ import {
     tTrayMenu,
     uBrightnessList,
     uBrightnessSlider,
+    uChoiceRow,
     ui,
     uLevelRow,
     uScrollList,
@@ -12259,6 +12260,18 @@ function appSearchVariants(app: DesktopApp) {
     return variants;
 }
 
+type DesktopAction = NonNullable<DesktopApp["actions"]>[number];
+/** 动作名/本地名的拉丁候选，按动作缓存；动作随应用列表一起换 */
+const searchActionVariants = new WeakMap<DesktopAction, string[]>();
+function actionSearchVariants(action: DesktopAction) {
+    let variants = searchActionVariants.get(action);
+    if (!variants) {
+        variants = latinVariants(action.name, action.nameLocal);
+        searchActionVariants.set(action, variants);
+    }
+    return variants;
+}
+
 function searchIcon(icon: string) {
     return async () => {
         if (!icon) return undefined;
@@ -12306,30 +12319,59 @@ function createAppSearchProvider(): SearchProvider {
             const scored: ScoredSearchResult[] = [];
             for (const app of apps) {
                 const score = scoreLatin(query, appSearchVariants(app));
-                if (score === -Infinity) continue;
-                scored.push({
-                    score,
-                    result: {
-                        id: `app:${app.desktopFile}`,
+                if (score !== -Infinity) {
+                    scored.push({
                         score,
-                        title: app.nameLocal || app.name,
-                        subtitle: app.nameLocal && app.nameLocal !== app.name ? app.name : undefined,
-                        badge: "应用",
-                        icon: searchIcon(app.icon),
-                        run: () => {
-                            const source = pendingSearchLaunchSource;
-                            launchApp({
-                                exec: app.exec,
-                                env: app.env,
-                                name: app.nameLocal || app.name,
-                                appid: app.desktopFile,
-                                icon: searchIcon(app.icon),
-                                sourceRect: source?.rect,
-                                iconSrc: source?.iconSrc,
-                            });
+                        result: {
+                            id: `app:${app.desktopFile}`,
+                            score,
+                            title: app.nameLocal || app.name,
+                            subtitle: app.nameLocal && app.nameLocal !== app.name ? app.name : undefined,
+                            badge: "应用",
+                            icon: searchIcon(app.icon),
+                            run: () => {
+                                const source = pendingSearchLaunchSource;
+                                launchApp({
+                                    exec: app.exec,
+                                    env: app.env,
+                                    name: app.nameLocal || app.name,
+                                    appid: app.desktopFile,
+                                    icon: searchIcon(app.icon),
+                                    sourceRect: source?.rect,
+                                    iconSrc: source?.iconSrc,
+                                });
+                            },
                         },
-                    },
-                });
+                    });
+                }
+                // 快捷动作各自成为搜索项，按动作名匹配；同名应用用副标题区分
+                for (const action of app.actions ?? []) {
+                    const actionScore = scoreLatin(query, actionSearchVariants(action));
+                    if (actionScore === -Infinity) continue;
+                    scored.push({
+                        score: actionScore,
+                        result: {
+                            id: `action:${app.desktopFile}:${action.id}`,
+                            score: actionScore,
+                            title: action.nameLocal || action.name || action.id,
+                            subtitle: app.nameLocal || app.name,
+                            badge: "动作",
+                            icon: searchIcon(action.icon || app.icon),
+                            run: () => {
+                                const source = pendingSearchLaunchSource;
+                                launchApp({
+                                    exec: action.exec,
+                                    env: action.env,
+                                    name: action.nameLocal || action.name || app.nameLocal || app.name,
+                                    appid: app.desktopFile,
+                                    icon: searchIcon(action.icon || app.icon),
+                                    sourceRect: source?.rect,
+                                    iconSrc: source?.iconSrc,
+                                });
+                            },
+                        },
+                    });
+                }
             }
             const settingsScore = scoreLatin(query, searchSettingsVariants);
             if (settingsScore !== -Infinity) {
@@ -12412,6 +12454,169 @@ function createScreenSearchProvider(): SearchProvider {
     };
 }
 
+/** 长按多久算触发快捷动作菜单 */
+const APP_MENU_LONG_PRESS_MS = 500;
+/** 按下后移动超过这个距离就当成拖拽/滚动，不再算长按 */
+const APP_MENU_LONG_PRESS_SLOP = 8;
+
+let appActionMenu: { close: () => void } | undefined;
+
+/** 快捷动作菜单需要的应用信息：应用格子、注入的测试应用都能提供 */
+type AppActionTarget = Pick<DesktopApp, "desktopFile" | "name" | "nameLocal" | "icon" | "actions">;
+
+function closeAppActionMenu() {
+    appActionMenu?.close();
+    appActionMenu = undefined;
+}
+
+/**
+ * 长按打开菜单后，同一手势松开时 inputSim 仍会合成一次 click；
+ * 落点可能已经是菜单行，必须吞掉，避免松手就执行第一项。
+ */
+let suppressAppMenuClick = false;
+window.addEventListener(
+    "pointerdown",
+    () => {
+        suppressAppMenuClick = false;
+    },
+    true,
+);
+window.addEventListener(
+    "click",
+    (e) => {
+        if (!suppressAppMenuClick) return;
+        suppressAppMenuClick = false;
+        e.stopImmediatePropagation();
+        e.preventDefault();
+    },
+    true,
+);
+
+/** 应用图标的快捷动作菜单；锚在按压点，右键和长按共用 */
+function openAppActionMenu(
+    app: AppActionTarget,
+    x: number,
+    y: number,
+    op?: { sourceEl?: HTMLElement; onLaunch?: () => void },
+) {
+    const actions = app.actions ?? [];
+    if (actions.length === 0) return;
+    closeAppActionMenu();
+
+    const panel = view("y")
+        .data({ "desktop-ui": "app-menu" })
+        .style({
+            position: "fixed",
+            left: "0px",
+            top: "0px",
+            minWidth: px(160),
+            maxWidth: px(320),
+            maxHeight: px(420),
+            overflowY: "auto",
+            padding: px(sSize2.padding),
+            boxSizing: "border-box",
+            gap: px(2),
+            ...gGlassStyle.bg,
+            borderRadius: px(gRadius.container),
+            zIndex: "60",
+            pointerEvents: "auto",
+        });
+
+    for (const action of actions) {
+        const row = uChoiceRow({
+            label: action.nameLocal || action.name || action.id,
+            size: 1,
+            // 菜单里没有已选项，强调色只留给悬停
+            emphasize: false,
+            onClick: () => {
+                // 关闭前先量起点：开始菜单/搜索栏会同步移除 DOM
+                const sourceRect = op?.sourceEl ? elementRect(op.sourceEl) : undefined;
+                closeAppActionMenu();
+                op?.onLaunch?.();
+                launchApp({
+                    exec: action.exec,
+                    env: action.env,
+                    name: action.nameLocal || action.name || app.nameLocal || app.name,
+                    appid: app.desktopFile,
+                    icon: searchIcon(action.icon || app.icon),
+                    sourceEl: op?.sourceEl,
+                    sourceRect,
+                });
+            },
+        });
+        row.el
+            .on("pointerenter", () => row.el.style({ background: "#0000000d" }))
+            .on("pointerleave", () => row.el.style({ background: "transparent" }));
+        panel.add(row.el);
+    }
+
+    panel.addInto(toolsEl);
+    // toolsEl 带 zoom，left/top 要用局部坐标
+    const scale = uiScale > 0 ? uiScale : 1;
+    panel.style({ left: `${x / scale}px`, top: `${y / scale}px` });
+    // 先落位再量尺寸，把菜单夹在视口内
+    const rect = panel.el.getBoundingClientRect();
+    const left = Math.min(Math.max(8, x), Math.max(8, window.innerWidth - rect.width - 8));
+    const top = Math.min(Math.max(8, y), Math.max(8, window.innerHeight - rect.height - 8));
+    panel.style({ left: `${left / scale}px`, top: `${top / scale}px` });
+
+    const onPointerDown = (e: PointerEvent) => {
+        if (e.target instanceof Node && panel.el.contains(e.target)) return;
+        close();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key !== "Escape") return;
+        e.stopPropagation();
+        close();
+    };
+    function close() {
+        window.removeEventListener("pointerdown", onPointerDown, true);
+        window.removeEventListener("keydown", onKeyDown, true);
+        panel.remove();
+        if (appActionMenu?.close === close) appActionMenu = undefined;
+    }
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    appActionMenu = { close };
+}
+
+/** 右键或长按应用图标打开快捷动作；没有 Actions 的条目保持普通点击 */
+function attachAppActionMenu(
+    el: ElType<HTMLElement>,
+    app: AppActionTarget,
+    op?: { sourceEl?: HTMLElement; onLaunch?: () => void },
+) {
+    if (!app.actions?.length) return;
+    let timer: number | undefined;
+    let start = { x: 0, y: 0 };
+    const cancel = () => {
+        if (timer === undefined) return;
+        clearTimeout(timer);
+        timer = undefined;
+    };
+    el.on("pointerdown", (e) => {
+        cancel();
+        if (e.button === 2) {
+            e.preventDefault();
+            openAppActionMenu(app, e.clientX, e.clientY, op);
+            return;
+        }
+        if (e.button !== 0) return;
+        start = { x: e.clientX, y: e.clientY };
+        timer = window.setTimeout(() => {
+            timer = undefined;
+            suppressAppMenuClick = true;
+            openAppActionMenu(app, start.x, start.y, op);
+        }, APP_MENU_LONG_PRESS_MS);
+    });
+    el.on("pointermove", (e) => {
+        if (timer === undefined) return;
+        if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > APP_MENU_LONG_PRESS_SLOP) cancel();
+    });
+    el.on("pointerup", cancel);
+    el.on("pointercancel", cancel);
+}
+
 /** 开始菜单和启动台共用：应用格子、设置格子、图标懒加载 */
 type AppTileFactoryOptions = {
     iconConfig: DesktopIconConfig;
@@ -12473,16 +12678,18 @@ function createAppTileFactory(op: AppTileFactoryOptions) {
     }
 
     function createAppTile(app: DesktopApp) {
-        const appEl = view("y").style({
-            width: `${op.tileWidth}px`,
-            height: `${op.tileHeight}px`,
-            alignItems: "center",
-            justifyContent: "flex-start",
-            flexShrink: 0,
-            // 屏幕外的格子跳过布局和绘制，长列表滚动更轻
-            contentVisibility: "auto",
-            containIntrinsicSize: `${op.tileWidth}px ${op.tileHeight}px`,
-        });
+        const appEl = view("y")
+            .data({ "app-tile": app.desktopFile })
+            .style({
+                width: `${op.tileWidth}px`,
+                height: `${op.tileHeight}px`,
+                alignItems: "center",
+                justifyContent: "flex-start",
+                flexShrink: 0,
+                // 屏幕外的格子跳过布局和绘制，长列表滚动更轻
+                contentVisibility: "auto",
+                containIntrinsicSize: `${op.tileWidth}px ${op.tileHeight}px`,
+            });
         const iconPath = async () => (await MSysApi.getDesktopIcon(app.icon, op.iconConfig)) || "";
         const iconView = view().addInto(appEl);
         const iconEl = appIconEl(app.exec, app.env, {
@@ -12504,6 +12711,7 @@ function createAppTileFactory(op: AppTileFactoryOptions) {
                 ...op.labelStyle,
             }),
         );
+        attachAppActionMenu(appEl, app, { sourceEl: iconEl.el, onLaunch: op.onAppLaunch });
 
         const load = () => loadAppIcon(iconEl, iconPath, app.name, { rasterSize: op.iconSize });
         if (observer) {
@@ -12773,17 +12981,19 @@ function createLauncher(): LauncherController {
 
     function createResultEl(result: SearchResult, key: string) {
         const selectedKey = keyByIndex[selectedIndex];
-        const row = view("x").style({
-            height: px(SEARCH_RESULT_ITEM_HEIGHT),
-            padding: "0 12px",
-            borderRadius: px(gRadius.item),
-            boxSizing: "border-box",
-            alignItems: "center",
-            gap: "10px",
-            cursor: "pointer",
-            flexShrink: "0",
-            background: key === selectedKey ? gSurfaceStyle.solid.backgroundColor : "transparent",
-        });
+        const row = view("x")
+            .data({ "search-result": result.id })
+            .style({
+                height: px(SEARCH_RESULT_ITEM_HEIGHT),
+                padding: "0 12px",
+                borderRadius: px(gRadius.item),
+                boxSizing: "border-box",
+                alignItems: "center",
+                gap: "10px",
+                cursor: "pointer",
+                flexShrink: "0",
+                background: key === selectedKey ? gSurfaceStyle.solid.backgroundColor : "transparent",
+            });
         row.on("pointerenter", () => {
             const entry = resultByKey.get(key);
             if (entry) setSelected(entry.index);
@@ -16349,6 +16559,7 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
     /** 替换桌面看到的应用列表；启动台立即重建，开始菜单在首次展开时读取 */
     const setApps = (apps: DesktopApp[] | undefined) => {
         testApps = apps;
+        closeAppActionMenu();
         void refreshAppList();
         const launchpad = viewData.launchpadScreen;
         if (launchpad && launchpadContentEl) {
