@@ -320,8 +320,13 @@ export class LaunchController {
     /** 窗口创建时匹配到这次启动 */
     claim(info: WindowInfo): PendingLaunch | undefined {
         const appid = info.appid.toLowerCase().replace(/\.desktop$/, "");
+        // 只认领「还没有窗口」的启动项。直建/子窗口的 frame 启动（beginTopLevelLaunch /
+        // beginChildLaunch）生来就带着真实窗口（winHandle 已填），它们的 state.frame 是那个
+        // 窗口的 frame：再被别的窗口认领会把两个窗口塞进同一个 frame（内容/标题栏/按钮叠放、
+        // 共用一张屏）。同应用近同时开的第二个窗口正是这样撞上第一个窗口的启动状态。
         const pending = [...this.pending].filter(
-            (state) => !state.claimed && !state.frame.internal && state.phase !== "replaced",
+            (state) =>
+                !state.claimed && state.winHandle === undefined && !state.frame.internal && state.phase !== "replaced",
         );
         // 更早的启动项当作占位（例如只出托盘的应用）：没有明确 appid/exec 匹配时让新启动优先，
         // 避免旧占位把新窗口抢到自己的虚拟屏上；旧占位自己后来弹出的窗口仍可用明确匹配认领

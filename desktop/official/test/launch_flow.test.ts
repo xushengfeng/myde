@@ -312,6 +312,39 @@ describe("启动链（mock 窗口 + 虚拟司机）", () => {
         expect(launch.states()).toHaveLength(0);
     });
 
+    it("直建启动状态不参与认领：同应用近同时开的第二个窗口不得共用第一个窗口的 frame", () => {
+        const { launch } = setup();
+        // 直建 frame 启动（beginTopLevelLaunch 的语义）：状态生来就带着真实窗口
+        const frame = makeFakeFrame("w1");
+        const state = launch.begin(frame, "App", undefined, { ...START_RECT }, "", "mock.app", 800, 600, undefined, {
+            intro: false,
+            screen: "view-0",
+        });
+        state.winHandle = frame.handle;
+        // 同应用第二个窗口在启动收尾前到达：不得认领到第一个窗口的启动状态（state.frame
+        // 就是 w1 的 frame——认领走 attachWindowToLaunch 会把两个窗口塞进同一个 frame）
+        const source = new MockWindowSource({});
+        const second = source.create({ appid: "mock.app", title: "App 2", width: 800, height: 600 });
+        expect(launch.claim(second.info), "直建状态不参与认领").toBeUndefined();
+        // 启动动画照常：状态仍在收尾队列里
+        expect(launch.states()).toContain(state);
+
+        // 对照：还没有窗口的占位启动（launchApp 的语义）仍可被认领
+        const placeholder = makeFakeFrame("pending-1");
+        const pendingState = launch.begin(
+            placeholder,
+            "App3",
+            undefined,
+            { ...START_RECT },
+            "mock-app3",
+            "mock.app",
+            800,
+            600,
+        );
+        const third = source.create({ appid: "mock.app", title: "App 3", width: 800, height: 600 });
+        expect(launch.claim(third.info), "占位状态照常可认领").toBe(pendingState);
+    });
+
     it("永不首帧：取消按钮淡入；取消杀进程树并回收占位屏", async () => {
         const { launch, records, screens } = setup();
         const { state, frame } = beginDefault(launch);
