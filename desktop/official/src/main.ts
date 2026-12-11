@@ -1,6 +1,7 @@
 import { addClass, addStyle, button, type ElType, ele, image, input, pack, txt, view } from "dkh-ui";
 import { type AnimationGear, timingFunction } from "myde-ui";
 import type {
+    ColorDisplay,
     ConnectConnection,
     DesktopIconConfig,
     DeviceInfo,
@@ -27,6 +28,7 @@ import type { CursorState, DragStartInfo, GestureCommand, TextInputState, Window
 import { type ClipboardItem, type ClipboardStation, initClipboard } from "./clipboard";
 import { clipboardPreview, clipboardTime, createClipboardStationTool } from "./clipboard_tool";
 import { type Cancel, createAnimationGear, delay, nextFrame, setAnimationSpeed } from "./clock";
+import { DEFAULT_COLOR_TEMPERATURE, parseCubeLut } from "./color";
 import type { GhostFadeLayer } from "./content_transition";
 import { Cursor } from "./cursor";
 import { DragIcon } from "./drag_icon";
@@ -6090,6 +6092,16 @@ function openSettingsWindow(source?: { rect?: LaunchRect; iconSrc?: string }) {
                 getRefreshRates: () => screenManager.getRefreshRates(),
                 setRefreshRate: (refreshRate) => screenManager.setRefreshRate(refreshRate),
                 screenModeAvailable: () => MSysApi.display.supports("screen-mode"),
+                getColorDisplays: () => getColorDisplays(),
+                getColorDisplaysReady: () => isColorsReady(),
+                initColorDisplays: () => initColors(),
+                subscribeColorDisplays: (callback) => subscribeColors(callback),
+                setColorTemperature: (id, value) => setColorTemperature(id, value),
+                setRgbGain: (id, gain) => setRgbGain(id, gain),
+                getColorLutPath: (id) => getColorLutPath(id),
+                getColorLutError: (id) => getColorLutError(id),
+                chooseColorLut: (id) => openColorLutChooser(id),
+                clearColorLut: (id) => clearColorLut(id),
                 getBatteryReport: () => perfLog?.batteryReport() ?? null,
                 subscribeBatteryLog: (callback) => perfLog?.subscribe(callback) ?? (() => {}),
                 getTouchpadSpeed: () => touchpadSpeed,
@@ -6560,6 +6572,55 @@ function openWallpaperChooser(slot: WallpaperSlot) {
     };
     openInternalWindow({
         id: `internal:wallpaper-chooser:${slot}`,
+        title: fileChooserTitle(request),
+        icon: fileChooserHeaderIcon(request),
+        width: 860,
+        height: 580,
+        parent: SETTINGS_WINDOW_ID,
+        modal: true,
+        onClose: () => {
+            void request.cancel();
+        },
+        build: ({ close }) => {
+            const content = createFileChooserContent({ request, close });
+            return { el: content.el, dispose: content.dispose };
+        },
+    });
+}
+
+/** 设置窗口里的 3D LUT 选择：复用桌面的文件选择器，只列 .cube */
+function openColorLutChooser(displayId: string) {
+    const name = getColorDisplay(displayId)?.name;
+    const request: FileChooserRequest = {
+        id: `color-lut:${displayId}`,
+        appId: "myde.desktop",
+        parentWindow: "",
+        modal: true,
+        title: name ? `选择 ${name} 的 3D LUT（.cube）` : "选择 3D LUT（.cube）",
+        mode: "open",
+        acceptLabel: "加载",
+        multiple: false,
+        directory: false,
+        filters: [{ name: "3D LUT", rules: [{ kind: "glob", pattern: "*.cube" }] }],
+        choices: [],
+        currentName: "",
+        files: [],
+        cancel: async () => {},
+        fail: async () => {},
+        onCancel: () => () => {},
+        accept: async (selection) => {
+            const path = selection.paths[0];
+            if (!path) return { ok: false, error: "没有选择文件" };
+            try {
+                await applyColorLutPath(displayId, path);
+                return { ok: true };
+            } catch (error) {
+                return { ok: false, error: error instanceof Error ? error.message : String(error) };
+            }
+        },
+    };
+    openInternalWindow({
+        id: `internal:color-lut-chooser:${displayId}`,
         title: fileChooserTitle(request),
         icon: fileChooserHeaderIcon(request),
         width: 860,
@@ -7550,6 +7611,18 @@ const desktopSetting = MSetting.init({
         windowRadius: 18,
         /** 录屏时是否弹出源选择器；关闭时直接给整屏 */
         screencastPicker: false,
+        /** 每台显示器的颜色设置；按 display 颜色 API 的 id 保存 */
+        screenColor: {} as Record<
+            string,
+            {
+                temperature?: number;
+                rgbGain?: { red: number; green: number; blue: number };
+                lut?: string;
+            }
+        >,
+        /** 旧版单一色温/3D LUT 设置，仅用于迁移到 screenColor */
+        screenColorTemperature: 6500,
+        screenColorLut: "",
     },
 });
 
@@ -7605,6 +7678,30 @@ function normalizeWindowRadius(value: unknown) {
 }
 let windowRadius = normalizeWindowRadius(desktopSetting.nget("windowRadius"));
 document.documentElement.style.setProperty("--window-radius", `${windowRadius}px`);
+
+type SavedDisplayColor = {
+    temperature?: number;
+    rgbGain?: { red: number; green: number; blue: number };
+    lut?: string;
+};
+let savedDisplayColors = { ...(desktopSetting.nget("screenColor") ?? {}) };
+const colorLutErrors = new Map<string, string>();
+/** 设置界面订阅颜色状态变化（显示器增删、当前值） */
+const colorListeners = new Set<() => void>();
+function notifyColors(): void {
+    for (const listener of colorListeners) listener();
+}
+function saveDisplayColor(id: string, patch: Partial<SavedDisplayColor>): void {
+    const entry = { ...(savedDisplayColors[id] ?? {}), ...patch };
+    for (const key of Object.keys(entry) as (keyof SavedDisplayColor)[]) {
+        if (entry[key] === undefined) delete entry[key];
+    }
+    const next = { ...savedDisplayColors };
+    if (Object.keys(entry).length > 0) next[id] = entry;
+    else delete next[id];
+    savedDisplayColors = next;
+    desktopSetting.nset("screenColor", next);
+}
 
 // 输入回调里都会读到，缓存设置避免每次同步读配置文件
 let touchpadScrollGain = desktopSetting.nget("touchpadScrollGain") ?? 1;
@@ -7920,8 +8017,167 @@ void screenManager
         applyUiScale(screenManager.getScale());
         perfLog?.refreshScreen();
         void syncDisplayScreens();
+        // 恢复上次的每屏色温/3D LUT；DDC + wrap 由统一颜色 API 处理
+        initColors();
     })
     .catch((e) => console.error("[screen] 初始化失败", e));
+
+/* ------------------------------- 屏幕颜色 ------------------------------- */
+
+let colorsStarted = false;
+/** 统一颜色 API 的首次扫描是否结束 */
+let colorsReady = false;
+
+function initColors(): void {
+    if (colorsStarted) return;
+    colorsStarted = true;
+    // 测试环境不去读宿主的 i2c/DDC
+    if (perfLogEnv?.testMode === "on") {
+        colorsReady = true;
+        notifyColors();
+        return;
+    }
+    void MSysApi.display
+        .initColor()
+        .then(async () => {
+            await restoreSavedColors();
+            colorsReady = true;
+            notifyColors();
+        })
+        .catch((error) => {
+            colorsReady = true;
+            notifyColors();
+            console.warn("[color] 初始化失败", error);
+        });
+}
+
+function getColorDisplays(): ColorDisplay[] {
+    return MSysApi.display.getColorDisplays();
+}
+
+function getColorDisplay(id: string): ColorDisplay | undefined {
+    return MSysApi.display.getColorDisplay(id);
+}
+
+function isColorsReady(): boolean {
+    return colorsReady;
+}
+
+function subscribeColors(callback: () => void): () => void {
+    colorListeners.add(callback);
+    const target = MSysApi.display;
+    const handler = () => callback();
+    target.on("added", handler);
+    target.on("removed", handler);
+    target.on("changed", handler);
+    return () => {
+        colorListeners.delete(callback);
+        target.off("added", handler);
+        target.off("removed", handler);
+        target.off("changed", handler);
+    };
+}
+
+function setColorTemperature(id: string, value: number): void {
+    void MSysApi.display
+        ?.setColorTemperature(id, value)
+        .then((applied) => saveDisplayColor(id, { temperature: applied }))
+        .catch((error) => console.warn("[color] 设置色温失败", error));
+}
+
+function setRgbGain(id: string, gain: { red: number; green: number; blue: number }): void {
+    void MSysApi.display
+        ?.setRgbGain(id, gain)
+        .then((applied) => saveDisplayColor(id, { rgbGain: applied }))
+        .catch((error) => console.warn("[color] 设置 RGB 增益失败", error));
+}
+
+function getColorLutPath(id: string): string | undefined {
+    return savedDisplayColors[id]?.lut;
+}
+
+function getColorLutError(id: string): string | undefined {
+    return colorLutErrors.get(id);
+}
+
+async function applyColorLutPath(id: string, path: string): Promise<void> {
+    const text = await MSysApi.fs.readTextFile(path);
+    const lut = parseCubeLut(text);
+    await MSysApi.display.setColorPipeline(id, { lut3d: lut });
+    colorLutErrors.delete(id);
+    saveDisplayColor(id, { lut: path });
+    notifyColors();
+}
+
+function clearColorLut(id: string): void {
+    void MSysApi.display
+        .setColorPipeline(id, {})
+        .then(() => {
+            colorLutErrors.delete(id);
+            saveDisplayColor(id, { lut: undefined });
+            notifyColors();
+        })
+        .catch((error) => console.warn("[color] 清除 3D LUT 失败", error));
+}
+
+async function restoreSavedColors(): Promise<void> {
+    // 兼容旧版全局色温：第一次启动时迁移到主屏
+    const legacy = Number(desktopSetting.nget("screenColorTemperature"));
+    if (
+        Object.keys(savedDisplayColors).length === 0 &&
+        Number.isFinite(legacy) &&
+        legacy !== DEFAULT_COLOR_TEMPERATURE
+    ) {
+        const target = getColorDisplays().find((display) => display.capabilities.colorTemperature);
+        if (target) {
+            try {
+                await MSysApi.display.setColorTemperature(target.id, legacy);
+                saveDisplayColor(target.id, { temperature: legacy });
+            } catch (error) {
+                console.warn("[color] 迁移旧色温失败", error);
+            }
+        }
+    }
+
+    for (const [id, saved] of Object.entries(savedDisplayColors)) {
+        const display = getColorDisplay(id);
+        if (!display) continue;
+        try {
+            if (saved.temperature !== undefined && display.capabilities.colorTemperature) {
+                await MSysApi.display.setColorTemperature(id, saved.temperature);
+            }
+            if (saved.rgbGain && display.capabilities.rgbGain) {
+                await MSysApi.display.setRgbGain(id, saved.rgbGain);
+            }
+            if (saved.lut && display.capabilities.lut3d) {
+                const text = await MSysApi.fs.readTextFile(saved.lut);
+                const lut = parseCubeLut(text);
+                await MSysApi.display.setColorPipeline(id, { lut3d: lut });
+                colorLutErrors.delete(id);
+            }
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            colorLutErrors.set(id, message);
+            console.warn(`[color] 恢复 ${display.name} 的颜色设置失败:`, message);
+        }
+    }
+
+    // 旧版全局 3D LUT：迁移到第一块支持 LUT 的屏幕
+    const legacyLut = (desktopSetting.nget("screenColorLut") ?? "").trim();
+    if (legacyLut) {
+        const target = getColorDisplays().find((display) => display.capabilities.lut3d);
+        if (target) {
+            try {
+                await applyColorLutPath(target.id, legacyLut);
+                desktopSetting.nset("screenColorLut", "");
+            } catch (error) {
+                console.warn("[color] 迁移旧 3D LUT 失败", error);
+            }
+        }
+    }
+
+    notifyColors();
+}
 
 function installDisplayCallbacks(itemId: string) {
     userRegistry.setSetCallback(userRegistry.buildVarId("display.screens[].setMode", [itemId]), async (value) => {

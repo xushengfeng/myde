@@ -13,7 +13,7 @@ import type {
 } from "../../src/sys_api/app_control";
 import type { TrayEvents, TrayItemEvents, tray } from "../../src/sys_api/appIndicator";
 import type { BlueDeviceEvents, BlueEvents, blue } from "../../src/sys_api/blue";
-import type { display, Rect, Transform } from "../../src/sys_api/display";
+import type { display, Rect, ScreenColor, Transform } from "../../src/sys_api/display";
 import { inputSim } from "../../src/sys_api/input_sim";
 import type { LidEvents, lid } from "../../src/sys_api/lid";
 import type { MenuItem } from "../../src/sys_api/menu";
@@ -1647,6 +1647,37 @@ function createMockDisplay(log: (...args: any[]) => void): MockType<display> {
         async setScreenPower(on: boolean, screenIndex?: number) {
             log("display.setScreenPower", on, screenIndex);
             return { on, screens: [screenIndex ?? 0] };
+        },
+        async setScreenColor(screenIndex: number, color: ScreenColor) {
+            log("display.setScreenColor", screenIndex, color);
+        },
+        async initColor() {
+            log("display.initColor");
+        },
+        getColorDisplays() {
+            return [];
+        },
+        getColorDisplay(id: string) {
+            log("display.getColorDisplay", id);
+            return undefined;
+        },
+        async refreshColorDisplays() {
+            log("display.refreshColorDisplays");
+            return [];
+        },
+        async setColorTemperature(id: string, value: number) {
+            log("display.setColorTemperature", id, value);
+            return value;
+        },
+        async setRgbGain(id: string, gain: { red: number; green: number; blue: number }) {
+            log("display.setRgbGain", id, gain);
+            return gain;
+        },
+        async setColorPipeline(id: string, pipeline: unknown) {
+            log("display.setColorPipeline", id, pipeline);
+        },
+        destroyColor() {
+            log("display.destroyColor");
         },
         markReady() {
             log("display.markReady");

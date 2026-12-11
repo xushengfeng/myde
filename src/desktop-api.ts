@@ -150,6 +150,18 @@ export type {
     TransferInfo,
 } from "./sys_api/compute/types";
 export type {
+    ColorDisplay,
+    ColorDisplayCapabilities,
+    ColorDisplayEvents,
+    ColorPipeline,
+    DdcFeatureValue,
+    GammaLut,
+    Lut3d,
+    RgbGain,
+    ScreenColor,
+    ScreenColorCapabilities,
+} from "./sys_api/display";
+export type {
     FingerprintDeviceEvents,
     FingerprintEnrollStatus,
     FingerprintEvents,

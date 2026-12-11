@@ -84,6 +84,7 @@ async function loadDesktop(p: string) {
                 features: [
                     ...(env.MYDE_WRAP_SCREEN_POWER === "1" ? ["screen-power"] : []),
                     ...(env.MYDE_WRAP_SCREEN_MODE === "1" ? ["screen-mode"] : []),
+                    ...(env.MYDE_WRAP_SCREEN_COLOR === "1" ? ["screen-color"] : []),
                 ],
             });
         } else {

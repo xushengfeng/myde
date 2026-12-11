@@ -49,6 +49,54 @@ pub struct ModeInfo {
     pub refresh_rate: u32,
 }
 
+/// 每通道 gamma LUT（VCGT 等价物）。三个数组长度相同，取值 0..1。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColorGamma {
+    pub red: Vec<f32>,
+    pub green: Vec<f32>,
+    pub blue: Vec<f32>,
+}
+
+/// 3D LUT：`size` × `size` × `size` 个 RGB 采样点，`data` 长度为 size³×3，
+/// 通道顺序 RGB，r 下标变化最快，取值 0..1。
+///
+/// DRM 没有标准的 CRTC/平面 3D LUT 属性，wrap 在渲染器里做
+/// （内容合成后、硬件 CTM/gamma 之前），需要走离屏渲染路径。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColorLut3d {
+    pub size: u32,
+    pub data: Vec<f32>,
+}
+
+/// 单个屏幕的颜色处理链：3D LUT → 3×3 CTM → gamma LUT。
+/// 字段为 `None` 表示复位该阶段。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScreenColor {
+    /// 每通道 1D LUT，硬件 `GAMMA_LUT`
+    #[serde(default)]
+    pub gamma: Option<ColorGamma>,
+    /// 3×3 颜色矩阵，行主序，硬件 `CTM`（s31.32）
+    #[serde(default)]
+    pub ctm: Option<[f64; 9]>,
+    /// 3D LUT，由渲染器实现
+    #[serde(default)]
+    pub lut3d: Option<ColorLut3d>,
+}
+
+/// 屏幕颜色能力。旧版 wrap 没有该字段。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScreenColorCaps {
+    /// 硬件 gamma LUT 条目数；0 表示不支持
+    #[serde(default)]
+    pub gamma_lut_size: u32,
+    /// 是否支持硬件 3×3 CTM
+    #[serde(default)]
+    pub ctm: bool,
+    /// 是否支持 3D LUT（渲染器实现，启用后强制离屏合成）
+    #[serde(default)]
+    pub lut3d: bool,
+}
+
 /// 屏幕信息
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScreenInfo {
@@ -63,6 +111,17 @@ pub struct ScreenInfo {
     /// 该屏幕支持的全部模式；后端不提供时为当前模式
     #[serde(default)]
     pub modes: Vec<ModeInfo>,
+    /// 颜色处理能力
+    #[serde(default)]
+    pub color: ScreenColorCaps,
+    /// DRM connector id（和 ddcutil 的 `drm_connector_id` 对应），用于把
+    /// 物理屏和 DDC 显示器合并成同一个颜色设备；旧版 wrap 为 0。
+    #[serde(default)]
+    pub connector_id: u32,
+    /// sysfs connector 名（如 `card0-eDP-1`），和 ddcutil 的 DRM connector
+    /// 对应，比 id 更适合做持久化标识；旧版 wrap 没有。
+    #[serde(default)]
+    pub connector_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +176,15 @@ pub enum ClientMessage {
         #[serde(default)]
         screen_index: Option<usize>,
     },
+    /// 设置单个屏幕的颜色处理链（3D LUT → CTM → gamma LUT）。
+    ///
+    /// `color` 中未提供的阶段（null / 缺省）会被复位。DRM 后端要求对应硬件
+    /// 属性存在（见 `GetScreens` 返回的 `color`）；winit 后端返回 `Error`。
+    SetScreenColor {
+        screen_index: usize,
+        #[serde(default)]
+        color: ScreenColor,
+    },
     /// 回应 wrap 的 Ping：证明页面事件循环仍在运行
     Pong,
 }
@@ -152,6 +220,10 @@ pub enum ServerResponse {
     ScreenPower {
         on: bool,
         screens: Vec<usize>,
+    },
+    /// 颜色处理链已下发（硬件属性立即生效，3D LUT 在下一帧渲染时生效）
+    ScreenColorSet {
+        screen_index: usize,
     },
     /// 页面存活检测：客户端收到后应立即回 Pong
     Ping,

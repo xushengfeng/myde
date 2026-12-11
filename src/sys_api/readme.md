@@ -8,6 +8,10 @@
 
 `brightness.ts` 控制屏幕亮度：内置屏读 `/sys/class/backlight/*`，写入优先直接写 sysfs、没有权限时走 logind 的 `org.freedesktop.login1.Session.SetBrightness`（目标取席位的当前前台会话 `Seat.ActiveSession`，切 VT 后自动跟随；logind 只放行前台会话，其他会话会返回 `NotYourDevice`）；外接屏调用 `ddcutil`（DDC/CI，VCP 0x10），需要 i2c 权限（udev `uaccess` 规则或 i2c 组），`ddcutil` 不可用时只影响外接屏。内置屏用 `fs.watch` 监听 sysfs，Fn 键或其他程序修改亮度也会发出 `changed`；外接屏不轮询，热插拔后调用 `refresh()`。
 
+`display.ts` 同时是 wrap 的底层协议客户端和统一的屏幕颜色 API。屏幕操作包括分辨率/刷新率、DPMS，以及 `setScreenColor(screenIndex, { gamma, ctm, lut3d })`：按 **3D LUT → CTM → gamma LUT** 的顺序上屏，gamma/CTM 写 DRM 的 `GAMMA_LUT`/`CTM` 属性，3D LUT 由 wrap 渲染器实现；先看 `supports("screen-color")`（`MYDE_WRAP_SCREEN_COLOR=1` 才为真），旧版 wrap 不认识 `SetScreenColor`。
+
+颜色接口直接挂在 `MSysApi.display` 上（`initColor()`、`getColorDisplays()`、`refreshColorDisplays()`、`setColorTemperature()`、`setRgbGain()`、`setColorPipeline()`）：每台物理显示器一条记录，底层把 DDC/CI 和 wrap 两条后端按 DRM connector 合并。`capabilities` 里 `colorTemperature`/`rgbGain` 优先走 DDC（VCP 0x0C、0x16/0x18/0x1A），没有 DDC 时由 wrap 生成 gamma LUT；`gamma`/`ctm`/`lut3d` 只走 wrap。窗口模式仍可用 DDC，wrap 相关能力只在 DRM 下出现。`initColor()` 会首次扫描 DDC，可能耗时几秒。
+
 `fingerprint.ts` 封装 fprintd（`net.reactivated.Fprint`）：枚举设备、读取已录入手指、claim/release、验证（verify）和录入（enroll）。设备同一时间只能被一个客户端 claim，验证结束要 `verifyStop()` 并 `release()`；没有录入手指时 `listEnrolledFingers()` 返回空数组。`isAvailable()` 判断是否已初始化和有设备，`hasEnrolledFingers()` 查默认设备上当前用户是否录入。
 
 需要把验证会话共享给多个消费者时用 `verifySession()`：`acquire(owner, { ttlMs })` 以命名空间申请并返回租约，同一 owner 重复申请只续租；`state` 事件带归一化的 `result`、原始 `rawResult`、`owners`/`active` 和 `reason`；最后一个 owner `release()` 或租约超时才 `VerifyStop`/`Release`。验证失败后仍有 owner 时自动快速重试，匹配成功后结束本次会话并清空所有 owner。

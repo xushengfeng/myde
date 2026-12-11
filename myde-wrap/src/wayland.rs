@@ -382,13 +382,15 @@ impl App {
             }
         }
         // 取配置快照后立刻释放锁，不让锁跨越整轮 GL 渲染
-        let (configs, canvas_size, config_generation, screen_power) = {
+        let (configs, canvas_size, config_generation, screen_power, colors, color_generation) = {
             let guard = renderer_cfg.blocking_lock();
             (
                 guard.get_screen_configs().to_vec(),
                 guard.get_canvas_size(),
                 guard.config_generation(),
                 guard.screen_power().to_vec(),
+                guard.screen_colors().to_vec(),
+                guard.color_generation(),
             )
         };
         self.redraw.store(false, Ordering::Release);
@@ -398,6 +400,8 @@ impl App {
             canvas_size,
             config_generation,
             &screen_power,
+            &colors,
+            color_generation,
         );
     }
 

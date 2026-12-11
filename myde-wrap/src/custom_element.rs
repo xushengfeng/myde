@@ -1,7 +1,7 @@
 use smithay::backend::renderer::{
     element::{Element, Id, Kind, RenderElement},
     gles::{
-        GlesError, GlesFrame, GlesRenderer, GlesTexProgram, GlesTexture, Uniform, UniformValue,
+        ffi, GlesError, GlesFrame, GlesRenderer, GlesTexProgram, GlesTexture, Uniform, UniformValue,
     },
     utils::{CommitCounter, DamageSet, OpaqueRegions},
 };
@@ -34,6 +34,8 @@ pub struct CropStretchElement {
     /// 目标区域（物理坐标）
     pub dst: Rectangle<i32, Physical>,
     pub shader: GlesTexProgram,
+    /// 3D LUT：`(GL 纹理 id, 尺寸)`，纹理布局为 size × size²（每行一个切片）
+    pub lut: Option<(u32, u32)>,
 }
 
 impl Element for CropStretchElement {
@@ -80,6 +82,20 @@ impl RenderElement<GlesRenderer> for CropStretchElement {
         opaque_regions: &[Rectangle<i32, Physical>],
     ) -> Result<(), GlesError> {
         let rad = (self.rotation * std::f64::consts::PI / 180.0) as f32;
+        // LUT 绑定到纹理单元 1；smithay 自己只用单元 0，因此不会互相覆盖。
+        // uniform u_lut 固定传 1，未启用时着色器不会采样。
+        if let Some((tex, _)) = self.lut {
+            let _ = frame.with_context(|gl| unsafe {
+                gl.ActiveTexture(ffi::TEXTURE1);
+                gl.BindTexture(ffi::TEXTURE_2D, tex);
+                gl.ActiveTexture(ffi::TEXTURE0);
+            });
+        }
+
+        let (lut_on, lut_size) = match self.lut {
+            Some((_, size)) => (1.0f32, size as f32),
+            None => (0.0f32, 2.0f32),
+        };
         let uniforms = [
             Uniform::new(
                 "u_region",
@@ -100,9 +116,12 @@ impl RenderElement<GlesRenderer> for CropStretchElement {
                     self.offscreen.height as f32,
                 ),
             ),
+            Uniform::new("u_lut", UniformValue::_1i(1)),
+            Uniform::new("u_lut_size", UniformValue::_1f(lut_size)),
+            Uniform::new("u_lut_on", UniformValue::_1f(lut_on)),
         ];
 
-        frame.render_texture_from_to(
+        let result = frame.render_texture_from_to(
             &self.texture,
             src,
             dst,
@@ -112,6 +131,16 @@ impl RenderElement<GlesRenderer> for CropStretchElement {
             1.0,
             Some(&self.shader),
             &uniforms,
-        )
+        );
+
+        if self.lut.is_some() {
+            let _ = frame.with_context(|gl| unsafe {
+                gl.ActiveTexture(ffi::TEXTURE1);
+                gl.BindTexture(ffi::TEXTURE_2D, 0);
+                gl.ActiveTexture(ffi::TEXTURE0);
+            });
+        }
+
+        result
     }
 }

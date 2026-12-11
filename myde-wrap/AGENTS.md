@@ -82,6 +82,8 @@ cargo clippy
 
 屏幕模式切换能力通过`MYDE_WRAP_SCREEN_MODE=1`广告；只有 DRM 后端会设置，winit 的窗口尺寸由宿主决定，不支持切换。
 
+屏幕颜色能力通过`MYDE_WRAP_SCREEN_COLOR=1`广告；只有 DRM 后端会设置。旧版 wrap 不设置该变量，桌面据此跳过`SetScreenColor`，避免旧 wrap 解析不到新消息而断开控制连接（断线后不会再回 Pong，wrap 会在 30 秒启动超时后退出）。
+
 调试参数由环境变量交给子进程（Electron 只认命令行开关，环境变量本身不生效）：`MYDE_REMOTE_DEBUGGING_PORT` → `--remote-debugging-port=<port>`、`MYDE_INSPECT_PORT` → `--inspect=<port>`、`MYDE_REMOTE_ALLOW_ORIGINS` → `--remote-allow-origins=<value>`（逗号分隔的 origin 列表或 `*`，在浏览器里打开 devtools 前端时用）。端口为空或非数字、origin 含空白字符时忽略；命令行里已经显式给过同名开关时不重复添加。例如 `MYDE_REMOTE_DEBUGGING_PORT=9222 MYDE_INSPECT_PORT=9229 MYDE_REMOTE_ALLOW_ORIGINS=* ./myde-wrap`，之后用 CDP 客户端连 `http://127.0.0.1:9222`，主进程用 `9229`。
 
 DRM 启动模式取 EDID 首选分辨率下刷新率最高的模式，而不是`modes()[0]`，避免 120Hz 屏幕默认跑 60Hz。
@@ -181,6 +183,32 @@ DRM 启动模式取 EDID 首选分辨率下刷新率最高的模式，而不是`
 }
 ```
 
+#### 设置屏幕颜色
+
+设置单个屏幕的颜色处理链。上屏顺序为 **3D LUT → 3×3 CTM → gamma LUT**，字段缺省或 `null` 表示复位该阶段。
+
+- `gamma`：每通道 1D LUT，三个数组长度相同、取值 0..1，wrap 会线性重采样到 CRTC 的 `GAMMA_LUT_SIZE` 条再写硬件
+- `ctm`：9 个数，行主序 3×3 矩阵，换算成 s31.32 写 CRTC 的 `CTM`
+- `lut3d`：`size`（2..48）+ `data`（size³×3，r 变化最快，取值 0..1）。DRM 没有标准的 3D LUT 属性，wrap 在合成着色器里做，启用后强制走离屏路径
+
+能力以 `GetScreens` 返回的 `color` 为准；请求不支持的阶段返回 `Error`，状态不变。DRM 后端支持 `gamma`/`ctm`/`lut3d`，winit 后端都不支持。
+
+```json
+{
+    "type": "SetScreenColor",
+    "screen_index": 0,
+    "color": {
+        "gamma": {
+            "red": [0.0, 0.5, 1.0],
+            "green": [0.0, 0.5, 1.0],
+            "blue": [0.0, 0.45, 1.0]
+        },
+        "ctm": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        "lut3d": { "size": 2, "data": [0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0, 0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1] }
+    }
+}
+```
+
 #### 心跳响应
 
 桌面入口脚本执行到末尾（`display.markReady()`）之后才回应 wrap 的 `Ping`，证明页面逻辑已完整执行且事件循环仍在运行。
@@ -226,11 +254,21 @@ DRM 启动模式取 EDID 首选分辨率下刷新率最高的模式，而不是`
             "modes": [
                 { "width": 1920, "height": 1080, "refresh_rate": 60 },
                 { "width": 1920, "height": 1080, "refresh_rate": 120 }
-            ]
+            ],
+            "color": { "gamma_lut_size": 4096, "ctm": true, "lut3d": true },
+            "connector_id": 516,
+            "connector_name": "card0-eDP-1"
         }
     ]
 }
 ```
+
+`color` 是颜色能力：`gamma_lut_size` 为 0 表示没有硬件 gamma LUT，`ctm` 表示有硬件
+3×3 矩阵，`lut3d` 表示支持渲染器 3D LUT。旧版 wrap 没有该字段。
+
+`connector_id` 是 DRM connector id，和 ddcutil 的 `drm_connector_id` 对应；`connector_name`
+是 sysfs 名（如 `card0-eDP-1`），和 ddcutil 的 DRM connector 对应，适合做持久化标识。
+桌面优先用 `connector_name` 合并 wrap 物理屏和 DDC 显示器，旧版 wrap 两个字段都没有。
 
 #### 屏幕模式已切换
 
@@ -264,6 +302,15 @@ DRM 启动模式取 EDID 首选分辨率下刷新率最高的模式，而不是`
     "type": "ScreenPower",
     "on": false,
     "screens": [0, 1]
+}
+```
+
+#### 屏幕颜色已下发
+
+```json
+{
+    "type": "ScreenColorSet",
+    "screen_index": 0
 }
 ```
 

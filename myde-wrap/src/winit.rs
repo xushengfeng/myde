@@ -192,6 +192,10 @@ impl RenderBackend for WinitBackend {
                 height,
                 refresh_rate,
             }],
+            // 物理屏幕属于宿主桌面，wrap 没有颜色控制权
+            color: Default::default(),
+            connector_id: 0,
+            connector_name: None,
         }]
     }
 
@@ -210,6 +214,8 @@ impl RenderBackend for WinitBackend {
         _canvas_size: Option<(u32, u32)>,
         _config_generation: u64,
         _screen_power: &[bool],
+        _colors: &[std::sync::Arc<crate::protocol::ScreenColor>],
+        _color_generation: u64,
     ) {
         // Winit backend handles rendering through its own event loop (WinitEvent::Redraw)
         // so this is a no-op here. 屏幕电源也不支持：物理屏幕属于宿主桌面。

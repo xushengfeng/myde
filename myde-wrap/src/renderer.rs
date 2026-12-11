@@ -1,4 +1,4 @@
-use crate::protocol::{ModeInfo, Rect, ScreenInfo, Transform};
+use crate::protocol::{ModeInfo, Rect, ScreenColor, ScreenInfo, Transform};
 use tracing::info;
 
 pub struct Renderer {
@@ -18,6 +18,11 @@ pub struct Renderer {
     config_generation: u64,
     /// 等待渲染线程应用到后端的屏幕模式（每屏一个）
     pending_modes: Vec<Option<ModeInfo>>,
+    /// 每个屏幕的颜色处理链（3D LUT → CTM → gamma LUT）。
+    /// 用 `Arc` 保存：3D LUT 数据可能几 MB，渲染线程每帧只应复制指针。
+    screen_colors: Vec<std::sync::Arc<ScreenColor>>,
+    /// 颜色配置代数：桌面下发新颜色后递增，渲染线程据此重下发硬件属性
+    color_generation: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -38,6 +43,8 @@ impl Renderer {
             info!("no output detected, using auto canvas");
         }
         let screen_count = screens.len();
+        // 所有屏幕共享同一个空配置；设置颜色时再替换成各自的 Arc
+        let empty_color = std::sync::Arc::new(ScreenColor::default());
 
         Self {
             canvas_size: None,
@@ -50,6 +57,8 @@ impl Renderer {
             screen_configs: Vec::new(),
             config_generation: 0,
             pending_modes: vec![None; screen_count],
+            screen_colors: vec![empty_color; screen_count],
+            color_generation: 0,
         }
     }
 
@@ -181,6 +190,31 @@ impl Renderer {
         if screen_index < self.screens.len() {
             self.screens[screen_index] = screen;
         }
+    }
+
+    /// 设置单个屏幕的颜色处理链。能力不匹配或数据非法时返回错误，状态不变。
+    pub fn set_screen_color(
+        &mut self,
+        screen_index: usize,
+        color: ScreenColor,
+    ) -> anyhow::Result<()> {
+        let screen = self
+            .screens
+            .get(screen_index)
+            .ok_or_else(|| anyhow::anyhow!("Invalid screen index: {}", screen_index))?;
+        crate::color::validate_color(&color, &screen.color)?;
+        self.screen_colors[screen_index] = std::sync::Arc::new(color);
+        self.color_generation = self.color_generation.wrapping_add(1);
+        self.config_generation = self.config_generation.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn screen_colors(&self) -> &[std::sync::Arc<ScreenColor>] {
+        &self.screen_colors
+    }
+
+    pub fn color_generation(&self) -> u64 {
+        self.color_generation
     }
 
     pub fn set_input_enabled(&mut self, enabled: bool) {

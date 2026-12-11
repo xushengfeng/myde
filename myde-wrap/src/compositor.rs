@@ -86,6 +86,18 @@ impl Compositor {
                 renderer.set_input_enabled(enabled);
                 ServerResponse::InputState { enabled }
             }
+            ClientMessage::SetScreenColor {
+                screen_index,
+                color,
+            } => match renderer.set_screen_color(screen_index, color) {
+                Ok(()) => {
+                    self.invalidate();
+                    ServerResponse::ScreenColorSet { screen_index }
+                }
+                Err(e) => ServerResponse::Error {
+                    message: e.to_string(),
+                },
+            },
             ClientMessage::SetScreenPower { on, screen_index } => {
                 match renderer.set_screen_power(screen_index, on) {
                     Ok(screens) => {

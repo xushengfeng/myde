@@ -1,5 +1,5 @@
 import type { OutputInfo } from "../../../src/desktop-api";
-import type { ScreenMode as DisplayScreenMode, display } from "../../../src/sys_api/display";
+import type { ScreenMode as DisplayScreenMode, display, ScreenColorCapabilities } from "../../../src/sys_api/display";
 
 type ScreenMode = {
     name: string;
@@ -9,6 +9,8 @@ type ScreenMode = {
     refreshRate: number;
     /** wrap 报告的可切换模式 */
     modes: DisplayScreenMode[];
+    /** wrap 的颜色处理能力；窗口模式或旧版 wrap 没有 */
+    color?: ScreenColorCapabilities;
 };
 
 export type ScreenManagerOptions = {
@@ -114,6 +116,7 @@ export class ScreenManager {
                     height: first.height,
                     refreshRate: first.refresh_rate || 60,
                     modes: first.modes ?? [],
+                    color: first.color,
                 };
             }
             // myde-wrap 的 DRM 后端报告 "DRM-*"；winit 后端报告 "winit"。
@@ -173,6 +176,11 @@ export class ScreenManager {
             list.push({ width: mode.width, height: mode.height });
         }
         return list.sort((a, b) => b.width * b.height - a.width * a.height);
+    }
+
+    /** wrap 的颜色处理能力；窗口模式或旧版 wrap 返回 undefined */
+    getColorCapabilities(): ScreenColorCapabilities | undefined {
+        return this.screen?.color;
     }
 
     /** 当前刷新率（Hz） */

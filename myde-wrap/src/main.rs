@@ -1,4 +1,5 @@
 mod backend;
+mod color;
 mod compositor;
 mod custom_element;
 mod drm;
@@ -374,6 +375,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     envs.push((
         "MYDE_WRAP_SCREEN_MODE".to_string(),
         if screen_mode_supported { "1" } else { "0" }.to_string(),
+    ));
+    // 屏幕颜色（GAMMA_LUT / CTM / 3D LUT）只在 DRM 后端可用。
+    // 旧版 wrap 不设置该变量，桌面据此跳过 SetScreenColor，避免旧 wrap
+    // 解析不到消息而断开控制连接。
+    envs.retain(|(key, _)| key != "MYDE_WRAP_SCREEN_COLOR");
+    envs.push((
+        "MYDE_WRAP_SCREEN_COLOR".to_string(),
+        if is_drm { "1" } else { "0" }.to_string(),
     ));
 
     let child_stdio = || {

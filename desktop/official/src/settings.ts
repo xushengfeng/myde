@@ -1,5 +1,6 @@
 import { button, dynamicSelect, type ElType, image, input, select, spacer, txt, view } from "dkh-ui";
 import type {
+    ColorDisplay,
     ConnectConnection,
     ConnectDetails,
     ConnectEnvironment,
@@ -11,7 +12,7 @@ import type {
 import { createBatteryChart } from "./battery_chart";
 import { createFrameChart } from "./frame_chart";
 import type { BatteryReport } from "./perf_log";
-import { aLineText, gGlassStyle, gTextStyle, px, sSize2 } from "./ui";
+import { aLineText, gGlassStyle, gRadius, gTextStyle, px, rRange, sSize, sSize2 } from "./ui";
 import type { WallpaperSlot } from "./wallpaper";
 
 export type ImePanelPreeditMode = "auto" | "always" | "never";
@@ -67,6 +68,23 @@ export type SettingsContentOptions = {
     setRefreshRate(refreshRate: number): Promise<boolean>;
     /** wrap 是否支持切换屏幕模式（DRM） */
     screenModeAvailable(): boolean;
+    /** 统一颜色设备列表（DDC 与 wrap 已按物理屏合并） */
+    getColorDisplays(): ColorDisplay[];
+    /** 首次颜色扫描是否已经结束 */
+    getColorDisplaysReady(): boolean;
+    /** 开始扫描（幂等，可能耗时几秒） */
+    initColorDisplays(): void;
+    /** 设备增删或当前值变化 */
+    subscribeColorDisplays(callback: () => void): () => void;
+    setColorTemperature(id: string, value: number): void;
+    setRgbGain(id: string, gain: { red: number; green: number; blue: number }): void;
+    /** 已加载的 3D LUT 路径；未启用时为 undefined */
+    getColorLutPath(id: string): string | undefined;
+    /** 读取/解析 3D LUT 失败的原因 */
+    getColorLutError(id: string): string | undefined;
+    /** 打开文件选择器选择该显示器的 .cube */
+    chooseColorLut(id: string): void;
+    clearColorLut(id: string): void;
     /** 最近 72h 的电池记录；日志还没准备好时返回 null */
     getBatteryReport(): BatteryReport | null;
     /** 电池日志变化；返回取消订阅 */
@@ -281,6 +299,69 @@ function createSegmented<T extends string | number>(
     }
     render();
     return group;
+}
+
+/**
+ * 拖动条 + 数值标签。用桌面自己的 rRange（trackPoint），
+ * 原生 input[type=range] 依赖 mouse 事件，在 Wayland 输入管线下拖不动。
+ * 拖动中只更新标签，松手才提交（DDC 写入较慢）。
+ */
+function createSlider(op: {
+    min: number;
+    max: number;
+    step: number;
+    value: number;
+    format(value: number): string;
+    onChange(value: number): void;
+}) {
+    const span = Math.max(op.step, op.max - op.min);
+    const quantize = (normalized: number) => {
+        const raw = op.min + Math.min(1, Math.max(0, normalized)) * (op.max - op.min);
+        const stepped = Math.round((raw - op.min) / op.step) * op.step + op.min;
+        return Math.min(op.max, Math.max(op.min, stepped));
+    };
+    let value = Math.min(op.max, Math.max(op.min, op.value));
+    const label = txt(op.format(value)).style({
+        minWidth: "64px",
+        textAlign: "right",
+        fontSize: "12px",
+        opacity: "0.75",
+        flexShrink: "0",
+    });
+    let dirty = false;
+    const fill = view().style({ background: "#111", borderRadius: px(gRadius.item) }).el;
+    const range = rRange({
+        mel: fill,
+        onEnd: () => {
+            if (!dirty) return;
+            dirty = false;
+            op.onChange(value);
+        },
+    });
+    range.el.style({
+        width: "190px",
+        height: px(sSize(1)),
+        borderRadius: px(gRadius.item),
+        overflow: "hidden",
+        ...gGlassStyle.itemInBg,
+        flexShrink: "0",
+    });
+    range.onChange((normalized) => {
+        value = quantize(normalized);
+        dirty = true;
+        label.sv(op.format(value));
+    });
+    range.sv((value - op.min) / span);
+    const el = view("x").style({ alignItems: "center", gap: "8px", flexShrink: "0" }).add([range.el, label]);
+    return { el };
+}
+
+function describeColorDisplay(display: ColorDisplay): string | undefined {
+    const parts: string[] = [];
+    if (display.capabilities.colorTemperature) parts.push("色温");
+    if (display.capabilities.rgbGain) parts.push("RGB 增益");
+    if (display.capabilities.lut3d) parts.push("3D LUT");
+    return parts.length > 0 ? `支持：${parts.join(" / ")}` : undefined;
 }
 
 function dialogField(control: ElType<HTMLInputElement>) {
@@ -1000,6 +1081,117 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                             })
                             .add(frameChart.el),
                     ]);
+            },
+        },
+        {
+            id: "color",
+            name: "色彩",
+            build: () => {
+                const list = view("y").style({ gap: px(sSize2.padding + 8) });
+                let unsubscribe = () => {};
+
+                const render = () => {
+                    list.clear();
+                    const displays = op.getColorDisplays();
+                    if (displays.length === 0) {
+                        list.add([
+                            sectionTitle("色彩", "色温、RGB 增益和 3D LUT。"),
+                            txt(op.getColorDisplaysReady() ? "没有找到可调颜色的显示器。" : "正在读取显示器…").style({
+                                fontSize: "12px",
+                                opacity: "0.6",
+                                lineHeight: "1.5",
+                            }),
+                        ]);
+                        return;
+                    }
+
+                    list.add(
+                        sectionTitle("色彩", "色温和 RGB 增益优先写显示器 DDC；gamma、CTM、3D LUT 由 wrap 处理。"),
+                    );
+
+                    for (const display of displays) {
+                        list.add(sectionTitle(display.name, describeColorDisplay(display)));
+
+                        const temperature = display.capabilities.colorTemperature;
+                        if (temperature) {
+                            const unit = temperature.max > 2000 ? " K" : "";
+                            list.add(
+                                settingRow(
+                                    "色温",
+                                    `范围 ${temperature.min}-${temperature.max}${unit}。`,
+                                    createSlider({
+                                        min: temperature.min,
+                                        max: temperature.max,
+                                        step: temperature.max > 2000 ? 100 : 1,
+                                        value:
+                                            display.colorTemperature ??
+                                            Math.round((temperature.min + temperature.max) / 2),
+                                        format: (value) => `${Math.round(value)}${unit}`,
+                                        onChange: (value) => op.setColorTemperature(display.id, value),
+                                    }).el,
+                                ),
+                            );
+                        }
+
+                        if (display.capabilities.rgbGain) {
+                            const current = { ...(display.rgbGain ?? { red: 100, green: 100, blue: 100 }) };
+                            for (const [key, label] of [
+                                ["red", "红"],
+                                ["green", "绿"],
+                                ["blue", "蓝"],
+                            ] as const) {
+                                list.add(
+                                    settingRow(
+                                        `${label}增益`,
+                                        key === "red" ? "0-100%。" : undefined,
+                                        createSlider({
+                                            min: 0,
+                                            max: 100,
+                                            step: 1,
+                                            value: current[key],
+                                            format: (value) => `${Math.round(value)}%`,
+                                            onChange: (value) => {
+                                                current[key] = value;
+                                                op.setRgbGain(display.id, { ...current });
+                                            },
+                                        }).el,
+                                    ),
+                                );
+                            }
+                        }
+
+                        if (display.capabilities.lut3d) {
+                            const path = op.getColorLutPath(display.id);
+                            const error = op.getColorLutError(display.id);
+                            const status = txt(error ? `读取失败：${error}` : (path ?? "未启用")).style({
+                                maxWidth: "240px",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                                fontSize: "12px",
+                                opacity: "0.75",
+                            });
+                            const choose = button("选择 .cube…").on("click", () => op.chooseColorLut(display.id));
+                            const clear = button("清除")
+                                .on("click", () => op.clearColorLut(display.id))
+                                .style({ display: path ? "" : "none" });
+                            list.add(
+                                settingRow(
+                                    "3D LUT",
+                                    "加载 Adobe .cube（3D，尺寸 2..48）。启用后 wrap 强制离屏合成，只作用于应用画面。",
+                                    view("x").style({ gap: "6px", alignItems: "center" }).add([status, choose, clear]),
+                                ),
+                            );
+                        }
+                    }
+                };
+
+                op.initColorDisplays();
+                unsubscribe = op.subscribeColorDisplays(render);
+                render();
+                sectionCleanup = () => unsubscribe();
+
+                return list;
             },
         },
         {

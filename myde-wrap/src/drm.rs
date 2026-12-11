@@ -13,7 +13,7 @@ use smithay::{
         egl::{context::EGLContext, display::EGLDisplay},
         renderer::{
             element::surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
-            gles::GlesRenderer,
+            gles::{ffi, GlesRenderer},
             ImportDma,
         },
     },
@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 use crate::backend::RenderBackend;
-use crate::protocol::{ModeInfo, Rect, ScreenInfo};
+use crate::protocol::{ModeInfo, Rect, ScreenColor, ScreenInfo};
 use crate::wayland::App;
 
 /// 计算画布相关矩形（内容坐标系：原点为窗口内容（xdg window geometry）左上角，
@@ -87,15 +87,39 @@ fn canvas_rects(state: &App, canvas_size: Option<(u32, u32)>) -> (Rect, Rect) {
     (offscreen_rect, app_rect)
 }
 
+/// 按 DRM connector id 找 sysfs 名（如 `card0-eDP-1`），找不到返回 None。
+fn connector_name(connector_id: u32) -> Option<String> {
+    let dir = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in dir.flatten() {
+        let path = entry.path();
+        let Ok(text) = std::fs::read_to_string(path.join("connector_id")) else {
+            continue;
+        };
+        let Ok(id) = text.trim().parse::<u32>() else {
+            continue;
+        };
+        if id == connector_id {
+            return path.file_name()?.to_str().map(str::to_string);
+        }
+    }
+    None
+}
+
 struct DrmOutputData {
     crtc: crtc::Handle,
     connector: connector::Handle,
+    /// DRM connector id，用于和 ddcutil 的显示器对上
+    connector_id: u32,
+    /// sysfs connector 名（如 `card0-eDP-1`），用于稳定标识
+    connector_name: Option<String>,
     mode: smithay::reexports::drm::control::Mode,
     /// connector 支持的全部模式（EDID 顺序）
     all_modes: Vec<smithay::reexports::drm::control::Mode>,
     width: u32,
     height: u32,
     smithay_output: Output,
+    /// CRTC 上的颜色属性（GAMMA_LUT / CTM）
+    color: crate::color::CrtcColorProps,
 }
 
 fn mode_info(mode: &smithay::reexports::drm::control::Mode) -> ModeInfo {
@@ -328,6 +352,26 @@ type GbmDrmCompositor = DrmCompositor<
     Arc<OwnedFd>,
 >;
 
+/// 3D LUT 的 GL 纹理（按屏幕）。
+struct Lut3dTexture {
+    tex: u32,
+    size: u32,
+}
+
+/// 每个输出的颜色下发状态。
+#[derive(Default)]
+struct OutputColorState {
+    /// 已经下发到硬件的颜色配置代数
+    applied_generation: u64,
+    /// 强制重下发（模式切换、DPMS 唤醒后属性可能被重置）
+    force: bool,
+    gamma_blob: Option<u32>,
+    ctm_blob: Option<u32>,
+    /// 3D LUT 纹理；代数一致时不重复上传
+    lut_texture: Option<Lut3dTexture>,
+    lut_generation: u64,
+}
+
 /// 每个输出的渲染运行时（与 `DrmBackend::outputs` 按下标一一对应）
 struct DrmOutputRuntime {
     compositor: GbmDrmCompositor,
@@ -335,6 +379,7 @@ struct DrmOutputRuntime {
     /// 上屏元素的持久 ID。每帧新建 `Id::new()` 会让 DrmCompositor 的
     /// damage 状态无法跨帧匹配，从而每帧都按全新元素全量重绘
     element_id: smithay::backend::renderer::element::Id,
+    color: OutputColorState,
 }
 
 struct WrapStats {
@@ -481,6 +526,10 @@ impl DrmBackend {
                     self.last_screen_power[index] = on;
                     if on {
                         woke = true;
+                        // DPMS 唤醒后颜色属性可能被驱动重置，下一帧重下发
+                        if let Some(runtime) = self.compositors.get_mut(index) {
+                            runtime.color.force = true;
+                        }
                     }
                 }
                 Err(e) => warn!(
@@ -504,6 +553,174 @@ impl DrmBackend {
                 warn!("退出时打开屏幕 {:?} 失败: {}", output.connector, e);
             }
         }
+    }
+
+    /// 把每个屏幕的颜色配置下发到 CRTC 硬件属性。代数没变且不强制时跳过。
+    fn apply_screen_colors(&mut self, colors: &[std::sync::Arc<ScreenColor>], generation: u64) {
+        let Some(fd) = self.device_fd.clone() else {
+            return;
+        };
+        for (index, output) in self.outputs.iter().enumerate() {
+            let Some(runtime) = self.compositors.get_mut(index) else {
+                continue;
+            };
+            if output.color.gamma.is_none() && output.color.ctm.is_none() {
+                runtime.color.applied_generation = generation;
+                continue;
+            }
+            if runtime.color.applied_generation == generation && !runtime.color.force {
+                continue;
+            }
+            let wanted = colors
+                .get(index)
+                .map(|color| (**color).clone())
+                .unwrap_or_default();
+            match crate::color::apply_color_props(&fd, output.crtc, &output.color, &wanted) {
+                Ok((gamma, ctm)) => {
+                    crate::color::destroy_blobs(
+                        &fd,
+                        [runtime.color.gamma_blob, runtime.color.ctm_blob],
+                    );
+                    runtime.color.gamma_blob = gamma;
+                    runtime.color.ctm_blob = ctm;
+                    runtime.color.applied_generation = generation;
+                    runtime.color.force = false;
+                }
+                Err(e) => {
+                    // 每代只警告一次；驱动不支持时不要每帧刷屏
+                    warn!("屏幕 {} 下发颜色属性失败: {}", index, e);
+                    runtime.color.force = false;
+                }
+            }
+        }
+    }
+
+    /// 按颜色配置更新 3D LUT 纹理。没有 3D LUT 的屏幕删除纹理。
+    fn upload_lut3d(&mut self, colors: &[std::sync::Arc<ScreenColor>], generation: u64) {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        for (index, runtime) in self.compositors.iter_mut().enumerate() {
+            if runtime.color.lut_generation == generation {
+                continue;
+            }
+            let lut = colors.get(index).and_then(|c| c.lut3d.as_ref());
+            match lut {
+                Some(lut) => {
+                    let bytes = crate::color::lut3d_rgba8(&lut.data);
+                    let reusable = runtime
+                        .color
+                        .lut_texture
+                        .as_ref()
+                        .filter(|t| t.size == lut.size)
+                        .map(|t| t.tex);
+                    let tex = match reusable {
+                        Some(tex) => {
+                            upload_lut_texture(renderer, tex, lut.size, &bytes);
+                            tex
+                        }
+                        None => {
+                            if let Some(old) = runtime.color.lut_texture.take() {
+                                delete_lut_texture(renderer, old.tex);
+                            }
+                            match create_lut_texture(renderer, lut.size, &bytes) {
+                                Some(tex) => tex,
+                                None => {
+                                    runtime.color.lut_generation = generation;
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    runtime.color.lut_texture = Some(Lut3dTexture {
+                        tex,
+                        size: lut.size,
+                    });
+                }
+                None => {
+                    if let Some(old) = runtime.color.lut_texture.take() {
+                        delete_lut_texture(renderer, old.tex);
+                    }
+                }
+            }
+            runtime.color.lut_generation = generation;
+        }
+    }
+}
+
+fn create_lut_texture(
+    renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+    size: u32,
+    bytes: &[u8],
+) -> Option<u32> {
+    let mut tex = 0u32;
+    renderer
+        .with_context(|gl| unsafe {
+            gl.GenTextures(1, &mut tex);
+            gl.BindTexture(ffi::TEXTURE_2D, tex);
+            configure_lut_texture(gl);
+            gl.PixelStorei(ffi::UNPACK_ALIGNMENT, 1);
+            gl.TexImage2D(
+                ffi::TEXTURE_2D,
+                0,
+                ffi::RGBA as i32,
+                size as i32,
+                (size * size) as i32,
+                0,
+                ffi::RGBA,
+                ffi::UNSIGNED_BYTE,
+                bytes.as_ptr() as *const _,
+            );
+            gl.BindTexture(ffi::TEXTURE_2D, 0);
+        })
+        .ok()?;
+    Some(tex)
+}
+
+fn upload_lut_texture(
+    renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+    tex: u32,
+    size: u32,
+    bytes: &[u8],
+) {
+    let _ = renderer.with_context(|gl| unsafe {
+        gl.BindTexture(ffi::TEXTURE_2D, tex);
+        gl.PixelStorei(ffi::UNPACK_ALIGNMENT, 1);
+        gl.TexSubImage2D(
+            ffi::TEXTURE_2D,
+            0,
+            0,
+            0,
+            size as i32,
+            (size * size) as i32,
+            ffi::RGBA,
+            ffi::UNSIGNED_BYTE,
+            bytes.as_ptr() as *const _,
+        );
+        gl.BindTexture(ffi::TEXTURE_2D, 0);
+    });
+}
+
+fn delete_lut_texture(renderer: &mut smithay::backend::renderer::gles::GlesRenderer, tex: u32) {
+    let _ = renderer.with_context(|gl| unsafe {
+        gl.DeleteTextures(1, &tex);
+    });
+}
+
+fn configure_lut_texture(gl: &ffi::Gles2) {
+    unsafe {
+        gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MIN_FILTER, ffi::LINEAR as i32);
+        gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MAG_FILTER, ffi::LINEAR as i32);
+        gl.TexParameteri(
+            ffi::TEXTURE_2D,
+            ffi::TEXTURE_WRAP_S,
+            ffi::CLAMP_TO_EDGE as i32,
+        );
+        gl.TexParameteri(
+            ffi::TEXTURE_2D,
+            ffi::TEXTURE_WRAP_T,
+            ffi::CLAMP_TO_EDGE as i32,
+        );
     }
 }
 
@@ -602,12 +819,22 @@ impl RenderBackend for DrmBackend {
                                     let output_data = DrmOutputData {
                                         crtc: c,
                                         connector: conn,
+                                        connector_id: u32::from(conn),
+                                        connector_name: connector_name(u32::from(conn)),
                                         mode,
                                         all_modes: info.modes().to_vec(),
                                         width: mode.size().0 as u32,
                                         height: mode.size().1 as u32,
                                         smithay_output,
+                                        // CRTC 此时还没激活也能读属性表
+                                        color: crate::color::CrtcColorProps::detect(&fd, c),
                                     };
+                                    info!(
+                                        "CRTC {:?} color: gamma_lut_size={} ctm={}",
+                                        c,
+                                        output_data.color.gamma_size,
+                                        output_data.color.ctm.is_some()
+                                    );
                                     self.outputs.push(output_data);
                                     info!("Added output: CRTC {:?}, connector {:?}", c, conn);
                                 }
@@ -682,7 +909,8 @@ impl RenderBackend for DrmBackend {
 #extension GL_OES_EGL_image_external : require
 #endif
 
-precision mediump float;
+// 3D LUT 的纹理坐标最大到 size² 行（size<=64 → 4096），mediump 精度不够
+precision highp float;
 #if defined(EXTERNAL)
 uniform samplerExternalOES tex;
 #else
@@ -699,9 +927,31 @@ uniform float u_rotation;
 // 画布离屏纹理矩形（内容坐标）：原点 (x, y)、尺寸 (w, h)
 uniform vec4 u_offscreen;
 
+// 3D LUT：纹理为 size × size²，每行一个 b 切片；u_lut_on=0 时跳过
+uniform sampler2D u_lut;
+uniform float u_lut_size;
+uniform float u_lut_on;
+
 #if defined(DEBUG_FLAGS)
 uniform float tint;
 #endif
+
+vec3 lut_sample(vec3 c) {
+    float n = u_lut_size;
+    // b 轴：floor/ceil 两个切片
+    float b = clamp(c.b, 0.0, 1.0) * (n - 1.0);
+    float s0 = floor(b);
+    float s1 = min(s0 + 1.0, n - 1.0);
+    float f = b - s0;
+    // r/g 轴交给双线性采样
+    vec2 rg = clamp(c.rg, 0.0, 1.0) * (n - 1.0);
+    float x = (rg.x + 0.5) / n;
+    float y0 = (s0 * n + rg.y + 0.5) / (n * n);
+    float y1 = (s1 * n + rg.y + 0.5) / (n * n);
+    vec3 a = texture2D(u_lut, vec2(x, y0)).rgb;
+    vec3 d = texture2D(u_lut, vec2(x, y1)).rgb;
+    return mix(a, d, f);
+}
 
 void main() {
     // v_coords 为满屏四边形的归一化坐标 [0,1]^2：
@@ -724,6 +974,8 @@ void main() {
     } else {
         color = texture2D(tex, uv);
     }
+
+    if (u_lut_on > 0.5) color.rgb = lut_sample(color.rgb);
 
 #if defined(NO_ALPHA)
     color = vec4(color.rgb, 1.0) * alpha;
@@ -751,6 +1003,18 @@ void main() {
                 smithay::backend::renderer::gles::UniformName::new(
                     "u_offscreen",
                     smithay::backend::renderer::gles::UniformType::_4f,
+                ),
+                smithay::backend::renderer::gles::UniformName::new(
+                    "u_lut",
+                    smithay::backend::renderer::gles::UniformType::_1i,
+                ),
+                smithay::backend::renderer::gles::UniformName::new(
+                    "u_lut_size",
+                    smithay::backend::renderer::gles::UniformType::_1f,
+                ),
+                smithay::backend::renderer::gles::UniformName::new(
+                    "u_lut_on",
+                    smithay::backend::renderer::gles::UniformType::_1f,
                 ),
             ],
         )?;
@@ -794,6 +1058,7 @@ void main() {
                 compositor,
                 needs_vblank: false,
                 element_id: smithay::backend::renderer::element::Id::new(),
+                color: OutputColorState::default(),
             });
         }
 
@@ -833,6 +1098,19 @@ void main() {
         info!("退出：正在恢复启动前的显示状态");
         // 如果之前关过屏，先把 DPMS 打开，否则恢复 fbcon 后仍然是黑的
         self.wake_all_displays();
+        // 释放颜色资源：GL 纹理必须在 renderer 还活着时删，blob 交给内核回收
+        if let Some(renderer) = self.renderer.as_mut() {
+            for runtime in &mut self.compositors {
+                if let Some(tex) = runtime.color.lut_texture.take() {
+                    delete_lut_texture(renderer, tex.tex);
+                }
+            }
+        }
+        if let Some(fd) = self.device_fd.as_ref() {
+            for runtime in &self.compositors {
+                crate::color::destroy_blobs(fd, [runtime.color.gamma_blob, runtime.color.ctm_blob]);
+            }
+        }
         // 顺序很重要：先丢 compositor/surface，其 Drop 会 clear_state 关掉我们
         // 设置的 CRTC；再恢复 fbcon。反过来的话恢复会被随后的 clear_state 覆盖
         self.compositors.clear();
@@ -966,6 +1244,9 @@ void main() {
                 height: output.height,
                 refresh_rate: output.mode.vrefresh(),
                 modes: mode_list(&output.all_modes),
+                color: output.color.caps(true),
+                connector_id: output.connector_id,
+                connector_name: output.connector_name.clone(),
             })
             .collect()
     }
@@ -1023,6 +1304,11 @@ void main() {
             self.height = mode.height;
         }
 
+        // 模式切换后驱动可能重置 CRTC 属性，下一帧强制重下发
+        if let Some(runtime) = self.compositors.get_mut(screen_index) {
+            runtime.color.force = true;
+        }
+
         info!(
             "屏幕 {} 已切换到 {}x{}@{}Hz",
             screen_index, mode.width, mode.height, mode.refresh_rate
@@ -1033,6 +1319,9 @@ void main() {
             height: output.height,
             refresh_rate: output.mode.vrefresh(),
             modes: mode_list(&output.all_modes),
+            color: output.color.caps(true),
+            connector_id: output.connector_id,
+            connector_name: output.connector_name.clone(),
         })
     }
 
@@ -1047,6 +1336,8 @@ void main() {
         canvas_size: Option<(u32, u32)>,
         config_generation: u64,
         screen_power: &[bool],
+        colors: &[std::sync::Arc<ScreenColor>],
+        color_generation: u64,
     ) {
         self.frame_count += 1;
 
@@ -1059,6 +1350,11 @@ void main() {
             return;
         }
 
+        // 颜色属性直接写 CRTC；3D LUT 纹理只在配置变化时重建。
+        // 放在电源之后：DPMS 唤醒会置 force，同一帧就能重新下发。
+        self.apply_screen_colors(colors, color_generation);
+        self.upload_lut3d(colors, color_generation);
+
         // 内容坐标系原点 = 窗口内容（xdg window geometry）左上角（协议 rect 坐标系）。
         // offscreen_rect 为离屏画布矩形，app_rect 为应用内容范围（默认显示区域）
         let (offscreen_rect, app_rect) = canvas_rects(state, canvas_size);
@@ -1067,7 +1363,10 @@ void main() {
 
         // 截取区域正好是整屏、且不旋转时，离屏纹理 + CropStretch 只是多一遍全屏
         // 渲染。直接按 1:1 渲到 DRM 输出，省掉这遍 GPU pass（全屏 120Hz 下很关键）。
-        let use_offscreen = std::env::var_os("MYDE_WRAP_FORCE_OFFSCREEN").is_some()
+        // 3D LUT 在 CropStretch 着色器里做，必须走离屏路径
+        let lut3d_active = colors.iter().any(|c| c.lut3d.is_some());
+        let use_offscreen = lut3d_active
+            || std::env::var_os("MYDE_WRAP_FORCE_OFFSCREEN").is_some()
             || self.outputs.iter().enumerate().any(|(index, output)| {
                 let config = configs.iter().find(|c| c.screen_index == index);
                 let rect = config
@@ -1260,6 +1559,7 @@ void main() {
                         rotation,
                         dst: smithay::utils::Rectangle::from_size(screen_size),
                         shader: shader.clone(),
+                        lut: runtime.color.lut_texture.as_ref().map(|t| (t.tex, t.size)),
                     },
                 ));
             } else {

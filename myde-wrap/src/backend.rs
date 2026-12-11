@@ -73,6 +73,7 @@ pub trait RenderBackend: Send {
     /// 用于区分"内容变了"与"仅配置变了"，从而跳过无谓的离屏重绘。
     ///
     /// `screen_power` 为每个输出是否开机（true = 开）；长度不足时按开处理。
+    #[allow(clippy::too_many_arguments)]
     fn render_space(
         &mut self,
         _state: &mut App,
@@ -80,6 +81,8 @@ pub trait RenderBackend: Send {
         _canvas_size: Option<(u32, u32)>,
         _config_generation: u64,
         _screen_power: &[bool],
+        _colors: &[std::sync::Arc<crate::protocol::ScreenColor>],
+        _color_generation: u64,
     ) {
         // Default implementation does nothing
     }

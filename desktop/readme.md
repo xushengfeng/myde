@@ -548,7 +548,42 @@ await MSysApi.brightness.refresh();
 
 官方桌面的顶栏亮度工具（太阳图标）为每个可控屏幕显示一个滑块，拖动在桌面层用 `MUtils.throttle` 节流；外接屏的亮度外部变化不会自动刷新，重新打开工具或调用 `refresh()` 后更新。
 
-键盘亮度键（evdev 的 `KEY_BRIGHTNESSUP` / `KEY_BRIGHTNESSDOWN`，DOM 的 `BrightnessUp` / `BrightnessDown`）在输入聚合层处理，锁屏时也能用，事件不再转发给应用。每次调整 5%：有内置屏时只调内置屏，没有内置屏时调所有可写外接屏。
+### 色彩
+
+`MSysApi.display` 上的颜色接口是统一的屏幕颜色 API：每台物理显示器一条记录，底层把 DDC/CI（显示器固件）和 wrap（DRM 输出）合并，桌面不需要关心走哪条路。
+
+- 色温、RGB 增益：有 DDC 就写显示器固件，没有就由 wrap 生成 gamma LUT；
+- gamma、CTM、3D LUT：只走 wrap；
+- wrap 屏幕和 DDC 显示器按 DRM connector 名合并（没有时回退 connector id），同一块外接屏不会出现两次；
+- 窗口模式仍可用 DDC；wrap 相关能力只在 `runAsDesktop` + DRM 下出现。
+
+```typescript
+await MSysApi.display.initColor();
+// [{ id, name, connectorId?, capabilities, colorTemperature?, rgbGain? }]
+const displays = MSysApi.display.getColorDisplays();
+
+for (const display of displays) {
+    if (display.capabilities.colorTemperature) {
+        await MSysApi.display.setColorTemperature(display.id, 6500);
+    }
+    if (display.capabilities.rgbGain) {
+        await MSysApi.display.setRgbGain(display.id, { red: 100, green: 96, blue: 90 });
+    }
+    if (display.capabilities.lut3d) {
+        // 只走 wrap；gamma/ctm/lut3d 未提供即复位
+        await MSysApi.display.setColorPipeline(display.id, { lut3d: { size: 2, data: [] } });
+    }
+}
+
+// 热插拔后重新扫描
+await MSysApi.display.refreshColorDisplays();
+```
+
+`capabilities` 是能力集合：`colorTemperature`（含 min/max）、`rgbGain`、`gamma`、`ctm`、`lut3d`。`id` 是稳定标识（优先 `display:<sysfs connector 名>`，如 `display:card0-eDP-1`；旧 wrap 回退到 connector id），设置按 id 持久化。`initColor()` 会首次扫描 DDC（可能耗时几秒），不要阻塞桌面入口。
+
+底层仍保留 `display.setScreenColor(screenIndex, { gamma, ctm, lut3d })`：它直接写 wrap 的 DRM 属性，上面的颜色接口内部就是用它作为 wrap 后端；桌面一般只调用 `initColor`/`getColorDisplays` 等接口。`display` 同时提供 `getScreens` 等 wrap 屏幕操作，两者共用同一个实例。`gamma`/`ctm` 立即生效，屏幕电源和模式切换后 wrap 会自动重下发；`lut3d` 由 wrap 的合成着色器实现，启用后强制离屏合成，只作用于应用画面。
+
+官方桌面的 **设置 → 色彩** 按显示器列出控件：色温/RGB 滑块和可选的 `.cube` 3D LUT；色温与 LUT 路径按显示器 id 存在桌面设置里，启动时自动恢复。
 
 ### temperature
 
