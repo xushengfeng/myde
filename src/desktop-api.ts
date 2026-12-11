@@ -132,7 +132,7 @@ export type {
     SystemSnapshot,
     WatchSystemOptions,
 } from "./sys_api/app_control";
-export type { DesktopIconConfig } from "./sys_api/application";
+export type { DesktopAction, DesktopEntry, DesktopIconConfig } from "./sys_api/application";
 export type { BrightnessDisplay, BrightnessEvents, BrightnessKind } from "./sys_api/brightness";
 export type {
     ComputeBackend,

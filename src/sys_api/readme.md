@@ -26,7 +26,7 @@ fprintd 没有设备热插拔信号，用 `refreshDevices()` 重新枚举。`fin
 
 `run.ts` 负责启动应用。桌面模式下 `runApp()` 优先让 session helper 代启动（应用留在登录会话里，polkit 会话级 agent 才能接住它派生的 systemctl 等），helper 不可用时本地 spawn。应用输出必须被读取（否则写满 64 KiB 后应用阻塞），写到 `$XDG_STATE_HOME/myde/logs/apps/`；helper 代启动时由 helper 写。`runApp(exec, { env })` 可以把应用自带的环境变量合并进子进程环境（最后合并，优先级最高）。子进程会拿到 `USER`/`LOGNAME`/`HOME`；启动身份取桌面进程自身，不依赖启动环境里的 `USER`（应用内再启动的桌面可能没有这个变量，按 `USER` 兜底会变成 root 并 `spawn EPERM`）。
 
-`application.ts` 解析 .desktop：除 Name/Comment/Icon/Exec 外，还会从 `Exec=env A=1 cmd` 的前缀取出环境变量放进 `DesktopEntry.env`（`Exec` 同时还原成 `cmd`），交给 `runApp()`。
+`application.ts` 解析 .desktop：除 Name/Comment/Icon/Exec 外，还会从 `Exec=env A=1 cmd` 的前缀取出环境变量放进 `DesktopEntry.env`（`Exec` 同时还原成 `cmd`），交给 `runApp()`。`Actions=NewWindow;Private;` 声明的快捷动作解析成 `DesktopEntry.actions`（每项含 `id`/`name`/`nameLocal`/`icon`/`exec`，`Exec` 同样去掉字段码并拆出 `env`）；没有对应 `[Desktop Action <id>]` 分组或没有 `Exec` 的动作会被跳过。.desktop 由自带的行解析器读取，不经过 ini，避免 `;` 被当成注释。
 
 `app_control.ts` 提供进程树、进程控制和系统快照：`getPidTree()` 直接读 `/proc`；`getSystemSnapshot()` 读取整机 CPU/内存和所有进程（第一次采样 CPU 百分比为 null，第二次才有值），`watchSystem()` 周期性采样，`getProcessDetail()` 按需读取 cmdline/cgroup/affinity/PSS/IO；`getAffinity()` / `setAffinity()` 读写 CPU 亲和度，设置走 `taskset -apc`；`getCpuTopology()` 读取 CPU 型号和 P/E/LPE 核分类（优先 `cpu_core`/`cpu_atom`/`cpu_lowpower`，回退 `acpi_cppc`、`cpu_capacity`、最大频率）。进程 CPU 百分比是多线程累计值，可能超过 100；`nice` 等控制只对同 uid 进程有效。
 

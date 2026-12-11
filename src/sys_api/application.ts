@@ -14,6 +14,18 @@ const appPaths = [
     path.join(os.homedir() || "", ".local/share/applications/"),
 ];
 
+/** `[Desktop Action <id>]` 里的快捷动作 */
+type DesktopAction = {
+    /** `Actions=` 里的标识 */
+    id: string;
+    name: string;
+    nameLocal: string;
+    icon: string;
+    exec: string;
+    /** 动作自带的环境变量：来自 Exec 的 `env A=1` 前缀 */
+    env?: Record<string, string>;
+};
+
 type DesktopEntry = {
     name: string;
     nameLocal: string;
@@ -23,8 +35,94 @@ type DesktopEntry = {
     exec: string;
     /** 应用自带的环境变量：来自 Exec 的 `env A=1` 前缀 */
     env?: Record<string, string>;
+    /** `Actions=` 声明的快捷动作，按声明顺序；缺省或都没有 Exec 时不设置 */
+    actions?: DesktopAction[];
     desktopFile: string;
 };
+
+type DesktopGroup = Record<string, string>;
+
+/** 按规范反转义值里的 `\s`/`\n`/`\t`/`\r`/`\\`/`\;` */
+function unescapeDesktopValue(value: string) {
+    return value.replace(/\\(.)/g, (_, escaped: string) => {
+        switch (escaped) {
+            case "s":
+                return " ";
+            case "n":
+                return "\n";
+            case "t":
+                return "\t";
+            case "r":
+                return "\r";
+            case "\\":
+                return "\\";
+            case ";":
+                return ";";
+            default:
+                return `\\${escaped}`;
+        }
+    });
+}
+
+/**
+ * 解析 .desktop 为「分组 → 键值」，值保留字符串。
+ * 不用 ini：它把未转义的 `;` 当注释，`Actions=A;B;` 会被截断。
+ */
+function parseDesktopFile(content: string) {
+    const groups: Record<string, DesktopGroup> = {};
+    let group: DesktopGroup | undefined;
+    for (const rawLine of content.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#")) continue;
+        const header = /^\[(.*)\]$/.exec(line);
+        if (header) {
+            const name = unescapeDesktopValue(header[1].trim());
+            group = groups[name] ??= {};
+            continue;
+        }
+        if (!group) continue;
+        const eq = line.indexOf("=");
+        if (eq < 0) continue;
+        const key = line.slice(0, eq).trim();
+        group[key] = unescapeDesktopValue(line.slice(eq + 1).trim());
+    }
+    return groups;
+}
+
+/** 取本地化字段，如 `Name[zh_CN]`，没有本地化时回退到 `Name` */
+function localValue(group: DesktopGroup, key: string, lans: string[]) {
+    const local = lans.map((i) => `${key}[${i}]`).find((l) => l in group);
+    return group[local || key] ?? "";
+}
+
+/** 解析 `Actions=` 声明的动作；声明了但没有分组或 Exec 的跳过 */
+function parseActions(groups: Record<string, DesktopGroup>, lans: string[]) {
+    const ids = Array.from(
+        new Set(
+            (groups["Desktop Entry"]?.Actions ?? "")
+                .split(";")
+                .map((id) => id.trim())
+                .filter(Boolean),
+        ),
+    );
+    const actions: DesktopAction[] = [];
+    for (const id of ids) {
+        const group = groups[`Desktop Action ${id}`];
+        if (!group) continue;
+        const { exec: command, env } = splitEnvPrefix(group.Exec?.replace(/%.?/g, "").trim() ?? "");
+        const exec = command.trim();
+        if (!exec) continue;
+        actions.push({
+            id,
+            name: group.Name || "",
+            nameLocal: localValue(group, "Name", lans),
+            icon: group.Icon || "",
+            exec,
+            ...(Object.keys(env).length > 0 ? { env } : {}),
+        });
+    }
+    return actions;
+}
 
 /** `env A=1 B=2 cmd` → { exec: "cmd", env: { A: "1", B: "2" } }；没有 env 前缀就原样返回 */
 function splitEnvPrefix(exec: string) {
@@ -72,15 +170,16 @@ async function _getDesktopEntry(appId: string, dirs: string[], lans: string[] = 
         const filePath = path.join(dir, desktopFile);
         try {
             const content = await fs.readFile(filePath, "utf-8");
-            const parsed = ini.parse(content);
-            const entry = parsed["Desktop Entry"] || {};
-            if (entry.NoDisplay === true) return undefined;
+            const groups = parseDesktopFile(content);
+            const entry = groups["Desktop Entry"] || {};
+            if (entry.NoDisplay === "true") return undefined;
             const exec = entry.Exec || "";
-            const name = entry[lans.map((i) => `Name[${i}]`).find((l) => l in entry) || "Name"];
-            const comment = entry[lans.map((i) => `Comment[${i}]`).find((l) => l in entry) || "Comment"] || "";
+            const name = localValue(entry, "Name", lans);
+            const comment = localValue(entry, "Comment", lans);
             if (exec) {
-                const pureExec = (exec as string).replace(/%.?/g, "");
+                const pureExec = exec.replace(/%.?/g, "");
                 const { exec: command, env } = splitEnvPrefix(pureExec.trim());
+                const actions = parseActions(groups, lans);
                 return {
                     name: entry.Name || "",
                     nameLocal: name,
@@ -89,6 +188,7 @@ async function _getDesktopEntry(appId: string, dirs: string[], lans: string[] = 
                     icon: entry.Icon || "",
                     exec: command.trim(),
                     ...(Object.keys(env).length > 0 ? { env } : {}),
+                    ...(actions.length > 0 ? { actions } : {}),
                     desktopFile: appId,
                 } as DesktopEntry;
             }
@@ -396,4 +496,5 @@ async function _getDesktopIcon(_icon: string, op: DesktopIconConfig | undefined,
     }
 }
 
+export type { DesktopAction, DesktopEntry };
 export { getDesktopEntries, getDesktopEntry, getDesktopIcon, refreshDesktopEntries, stopWatching };

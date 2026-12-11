@@ -44,13 +44,15 @@ const { server, runApp } = MSysApi.server({ render });
 ```typescript
 // 获取桌面应用列表（带缓存，自动监听目录变化）
 const apps = await MSysApi.getDesktopEntries();
-// [{ name, nameLocal, exec, icon }]
+// [{ name, nameLocal, exec, icon, actions? }]
 
 // 强制刷新缓存
 const apps = await MSysApi.refreshDesktopEntries();
 
 // 获取单个应用信息
 const app = await MSysApi.getDesktopEntry("firefox");
+// app.actions: [{ id, name, nameLocal, icon, exec, env? }]
+// `Actions=NewWindow;Private;` 声明的动作，可直接交给 runApp(action.exec, { env: action.env })
 
 // 获取图标 (返回 blob URL，带缓存)
 const iconUrl = await MSysApi.getDesktopIcon("firefox", { theme: "breeze" });
