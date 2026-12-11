@@ -819,7 +819,7 @@ type ViewScreen = {
     empty: boolean;
     /** 启动台：固定在最右的应用图标屏，和空桌面一样不参与全局预览 */
     launchpad: boolean;
-    /** 全局置顶窗口的专用屏：窗口在常规模式固定覆盖在所有屏之上 */
+    /** 全局置顶窗口的专用屏：窗口在常规模式固定覆盖在舞台上，滑向空桌面/启动台时跟随本卡片滑出 */
     pinned?: boolean;
     /** 待拉取远端窗口的屏：始终排在最旧一端，拉取后才进入最近使用排序 */
     pendingRemote?: boolean;
@@ -1119,6 +1119,12 @@ class ViewData {
         return screen?.pinned === true;
     }
 
+    /** 置顶窗口的固定覆盖是否还在舞台上：当前屏是空桌面/启动台时，它们跟随置顶卡片滑出视口 */
+    private get pinnedOverlayOnStage() {
+        const screen = this.currentScreen();
+        return screen !== undefined && !screen.empty && !screen.launchpad;
+    }
+
     get gestureActive() {
         return this.gesture !== undefined;
     }
@@ -1228,25 +1234,26 @@ class ViewData {
         this.levelGear.moveTo({ v: target }, onComplete ? { ...transition, onComplete } : transition);
     }
 
-    /** 只允许当前虚拟屏里的窗口接收指针，滚动同理；置顶窗口在所有屏都接收 */
+    /** 只允许当前虚拟屏里的窗口接收指针，滚动同理；置顶窗口的覆盖在舞台上时所有屏都接收 */
     isCurrentWin(winid: MWinId) {
-        if (this.isPinnedWindow(winid)) return true;
+        if (this.isPinnedWindow(winid)) return this.pinnedOverlayOnStage;
         return this.win2Screen.get(winid)?.id === this.currentId;
     }
 
     /**
      * 只有聚焦虚拟屏上的窗口跟随输出刷新率，其余屏上的窗口压到接近 30Hz。
-     * 置顶窗口在所有屏都可见，始终跟随输出刷新率。
+     * 置顶窗口的覆盖在舞台上时可见，跟随输出刷新率；滑出到空桌面/启动台后同非当前屏。
      * 屏幕切换、窗口增删/移动都会经过 applyAxes，这里只做差分下发。
      */
     private syncWindowFrameRates() {
         const current = this.currentId;
+        const pinnedOnStage = this.pinnedOverlayOnStage;
         for (const [handle, screen] of this.win2Screen) {
             // 桌面内部窗口没有 Wayland surface，不需要也不能下发帧率
             if (internalWindows.has(handle) || !server.server.windows.get(handle)) continue;
             const fps =
                 this.streamingFrameRates.get(handle) ??
-                (screen.id === current || screen.pinned ? null : BACKGROUND_WINDOW_FPS);
+                (screen.id === current || (screen.pinned && pinnedOnStage) ? null : BACKGROUND_WINDOW_FPS);
             if (this.appliedFrameRates.get(handle) === fps) continue;
             this.appliedFrameRates.set(handle, fps);
             server.server.notify("window.setFrameRate", handle, fps);
@@ -1375,14 +1382,7 @@ class ViewData {
     /** 启动动画先占一个应用屏；窗口创建后通过 attachWindowToScreen 绑定 */
     addPendingAppScreen() {
         this.cancelGesture();
-        const screen = this.createScreen("app");
-        const emptyIndex = this.screens.findIndex((s) => s.empty);
-        if (emptyIndex >= 0) this.screens.splice(emptyIndex, 0, screen);
-        else {
-            const launchpadIndex = this.screens.findIndex((s) => s.launchpad);
-            this.screens.splice(launchpadIndex >= 0 ? launchpadIndex : this.screens.length, 0, screen);
-        }
-        screen.used = ++this.usedSeq;
+        const screen = this.createAppScreen();
         this.setOverview(false, false);
         this.setFocusById(screen.id, true);
         this.scheduleReorder();
@@ -1473,6 +1473,10 @@ class ViewData {
         if (!empty.winIds.includes(winid)) empty.winIds.push(winid);
         empty.used = ++this.usedSeq;
         this.win2Screen.set(winid, empty);
+        // 占用空桌面后就地转成应用屏：挪回应用屏区末端，保持屏序不变量
+        const from = this.screens.indexOf(empty);
+        if (from >= 0) this.screens.splice(from, 1);
+        this.screens.splice(this.specialScreenIndex(), 0, empty);
         this.createEmptyScreen();
         this.setOverview(false, false);
         this.setFocusById(empty.id, true);
@@ -1481,14 +1485,21 @@ class ViewData {
         return empty;
     }
 
-    /** 在空桌面左边插一张新的应用屏；`atIndex` 用于退出置顶时原地换成普通屏 */
+    /**
+     * 屏序不变量：[应用屏（含待拉取）…][置顶屏][空桌面][启动台]。
+     * 新应用屏/置顶屏一律插在特殊屏（置顶屏、空桌面、启动台）之前，与最近使用重排的结果一致；
+     * 置顶窗口的固定覆盖以置顶卡片为界，应用屏一旦越过置顶屏就会被当成空桌面一侧。
+     */
+    private specialScreenIndex() {
+        const index = this.screens.findIndex((s) => s.pinned || s.empty || s.launchpad);
+        return index >= 0 ? index : this.screens.length;
+    }
+
+    /** 在应用屏区末端（置顶屏/空桌面/启动台之前）插一张新的应用屏；`atIndex` 用于退出置顶时原地换成普通屏 */
     private createAppScreen(startFrom?: ViewTransform, atIndex?: number) {
         const screen = this.createScreen("app", startFrom);
-        let index = atIndex === undefined ? this.screens.length : Math.max(0, Math.min(atIndex, this.screens.length));
-        if (atIndex === undefined) {
-            const emptyIndex = this.screens.findIndex((s) => s.empty);
-            if (emptyIndex >= 0) index = emptyIndex;
-        }
+        const index =
+            atIndex === undefined ? this.specialScreenIndex() : Math.max(0, Math.min(atIndex, this.screens.length));
         this.screens.splice(index, 0, screen);
         screen.used = ++this.usedSeq;
         return screen;
@@ -1497,8 +1508,7 @@ class ViewData {
     /** 在空桌面左边插一张置顶窗口专用屏 */
     private createPinnedScreen(startFrom?: ViewTransform) {
         const screen = this.createScreen("pinned", startFrom);
-        const emptyIndex = this.screens.findIndex((s) => s.empty);
-        this.screens.splice(emptyIndex >= 0 ? emptyIndex : this.screens.length, 0, screen);
+        this.screens.splice(this.specialScreenIndex(), 0, screen);
         screen.used = ++this.usedSeq;
         return screen;
     }
@@ -2554,17 +2564,20 @@ class ViewData {
 
     /**
      * 置顶窗口的舞台坐标：
-     * - 常规模式：固定覆盖在舞台上，不随虚拟屏滑动；
-     * - 离开常规后跟随聚焦面板；
+     * - 常规模式：固定覆盖在舞台上，不随虚拟屏滑动，但以置顶卡片为界——置顶卡片还在舞台
+     *   右侧（工作区、置顶屏）时保持固定，滑向空桌面/启动台后跟随置顶卡片滑出视口；
+     * - 离开常规后跟随聚焦面板（锚点同取面板与置顶卡片的较左者）；
      * - 进入 grid 后移动到自己的屏卡片。
      */
     private pinnedOverlayTransform(screen: ViewScreen): ViewTransform {
-        if (this.levelValue <= 0) return { x: 0, y: 0, scale: 1, opacity: 1, blur: 0 };
         const panel = this.focusCardTransform();
         const card = screen.visual;
         const t = clampNumber(this.pinnedCardMix, 0, 1);
+        // 锚点取面板与置顶卡片的较左者：工作区上卡片在舞台右侧，锚点就是面板（固定覆盖）；
+        // 空桌面/启动台上卡片滑到舞台左侧，锚点跟着卡片滑出
+        const anchorX = Math.min(panel.x, card.x);
         return {
-            x: panel.x + (card.x - panel.x) * t,
+            x: anchorX + (card.x - anchorX) * t,
             y: panel.y + (card.y - panel.y) * t,
             scale: panel.scale + (card.scale - panel.scale) * t,
             opacity: 1,
@@ -6778,16 +6791,14 @@ function launchTargetContentSize(info: WindowInfo) {
 
 /** 启动期空 mask 白面板：飞行/生长期间盖住内容（防抢帧），首帧/接管后由替换线渐隐撤除 */
 function attachLaunchMask(frame: WindowFrame) {
-    const mask = view()
-        .data({ "desktop-ui": "pending-frame" })
-        .style({
-            position: "absolute",
-            inset: "0",
-            zIndex: "7",
-            opacity: "1",
-            background: "#fff",
-            borderRadius: "inherit",
-        });
+    const mask = view().data({ "desktop-ui": "pending-frame" }).style({
+        position: "absolute",
+        inset: "0",
+        zIndex: "7",
+        opacity: "1",
+        background: "#fff",
+        borderRadius: "inherit",
+    });
     frame.el.add(mask);
     frame.mask = mask;
     frame.launching = true;

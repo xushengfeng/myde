@@ -52,7 +52,7 @@ describe("全局置顶", () => {
         if (desktop) await desktop.close();
     });
 
-    run("预览里置顶窗口，置顶屏在空桌面左边，退出预览后固定覆盖", { timeout: 30000 }, async () => {
+    run("预览里置顶窗口，置顶屏在空桌面左边，空桌面上跟随置顶卡片滑出", { timeout: 30000 }, async () => {
         const win = await launchMock(desktop, { appid: "pin-a", width: 640, height: 420 });
         await enterOverview();
         await desktop.waitFor(
@@ -97,17 +97,9 @@ describe("全局置顶", () => {
         expect(pinStyle.background).toBe("rgb(17, 17, 17)");
         expect(pinStyle.filter).toContain("invert");
 
-        // 退出预览，切到空桌面：置顶窗口不属于当前屏，但仍应固定在视口里
+        // 退出预览的屏/面板动画走完，置顶窗口在置顶屏上固定覆盖
         await desktop.key("Tab", { modifiers: META });
         await waitState(desktop, (value) => !value.overview);
-        await desktop.key("ArrowLeft", { modifiers: META });
-        const empty = await waitState(
-            desktop,
-            (value) => !value.overview && value.screens.some((screen) => screen.current && screen.empty),
-        );
-        expect(empty.current).not.toBe(pinnedWindow.screen);
-
-        // 退出预览的屏/面板动画走完，置顶窗口回到固定覆盖
         await desktop.waitFor(
             `(() => {
                 const el = document.querySelector("[data-client-window='${win.handle}']");
@@ -124,9 +116,44 @@ describe("全局置顶", () => {
             })()`,
         );
         expect(transform).toBe("none");
-        const frame = await frameBox(desktop, win.handle);
-        expect(frame).toBeTruthy();
-        expect((frame?.x ?? -1) < empty.stage.width && (frame?.y ?? -1) < empty.stage.height).toBe(true);
+        const onStage = await frameBox(desktop, win.handle);
+        expect(onStage).toBeTruthy();
+        const normal = await state(desktop);
+        expect((onStage?.x ?? -1) >= 0 && (onStage?.x ?? -1) < normal.stage.width).toBe(true);
+
+        // 切到空桌面：置顶窗口不属于当前屏，跟随置顶卡片滑出视口（正好一屏之隔）
+        await desktop.key("ArrowLeft", { modifiers: META });
+        const empty = await waitState(
+            desktop,
+            (value) => !value.overview && value.screens.some((screen) => screen.current && screen.empty),
+        );
+        expect(empty.current).not.toBe(pinnedWindow.screen);
+        await desktop.waitFor(
+            `(() => {
+                const el = document.querySelector("[data-client-window='${win.handle}']");
+                const slot = el?.parentElement;
+                if (!slot) return false;
+                const t = getComputedStyle(slot).transform;
+                const x = t === "none" ? 0 : new DOMMatrixReadOnly(t).e;
+                return Math.abs(x + ${empty.stage.width}) < 2;
+            })()`,
+            5000,
+        );
+        const offStage = await frameBox(desktop, win.handle);
+        expect(offStage).toBeTruthy();
+        expect((offStage?.x ?? 0) + (offStage?.width ?? 0)).toBeLessThan(2);
+
+        // 切回置顶屏恢复固定覆盖
+        await desktop.key("ArrowRight", { modifiers: META });
+        await waitState(desktop, (value) => !value.overview && value.current === pinnedWindow.screen);
+        await desktop.waitFor(
+            `(() => {
+                const el = document.querySelector("[data-client-window='${win.handle}']");
+                const slot = el?.parentElement;
+                return !!slot && getComputedStyle(slot).transform === "none";
+            })()`,
+            5000,
+        );
 
         // 重新进入预览并退出置顶：窗口回到新的应用屏，预览不退出
         await enterOverview();
