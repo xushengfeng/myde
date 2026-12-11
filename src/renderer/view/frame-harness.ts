@@ -17,7 +17,8 @@ import {
     setFrameContent,
     writeFrameBox,
 } from "../../../desktop/official/src/frame";
-import type { ClientFrameContent, ClientWindowFrame } from "../../../desktop/official/src/window_frame";
+import { createLocalFrameContent, type LocalFrameContentDeps } from "../../../desktop/official/src/frame_content";
+import type { ClientWindowFrame } from "../../../desktop/official/src/window_frame";
 import { WindowSemantic } from "../../../desktop/official/src/window_management";
 import {
     type MockBufferPattern,
@@ -142,20 +143,24 @@ function createWindow(op: { x: number; y: number; width: number; height: number 
     return id;
 }
 
+/** 内容构建器的桌面行为假件：视觉 harness 不需要聚焦/拖动，popup 宿主仍走真渲染层 */
+const harnessContentDeps: LocalFrameContentDeps = {
+    toggleMaximize: () => {},
+    close: () => {},
+    consumeTitlebarClick: () => false,
+    beginMove: () => {},
+    setPopupHost: (renderId, host) => render.setPopupHost(renderId, host),
+};
+
 /** mask → 内容替换（生产 attachWindowToLaunch 的最小版）；mask 淡出由启动收尾负责，这里直接摘 */
 function revealContent(w: HarnessWindow, width: number, height: number): void {
     const frame = w.frame;
     frame.pending = false;
     frame.surfaceWidth = width;
     frame.surfaceHeight = height;
-    // 内容结构与生产一致：el 包 decor，decor 包 surface（ghost 会挂进 decor）
+    // 真内容构建器（chrome/装饰层/popup 宿主），桌面行为用假 deps
     const surface = render.getXdgSurfaceEle(w.renderId) as HTMLElement;
-    const decor = view();
-    decor.el.appendChild(surface);
-    const contentEl = view();
-    contentEl.add(decor);
-    const content: ClientFrameContent = { el: contentEl, decor, body: surface, decorated: true };
-    setFrameContent(frame, content);
+    setFrameContent(frame, createLocalFrameContent(frame, w.handle, surface, harnessContentDeps));
     frame.semantic.paintedSize = { width, height };
     frame.mask?.remove();
     frame.mask = undefined;
