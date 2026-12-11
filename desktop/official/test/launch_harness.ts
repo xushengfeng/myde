@@ -6,6 +6,7 @@
 import { view } from "dkh-ui";
 import type { WinHandle } from "../../../src/desktop-api";
 import { createFrameGeometry, type FrameHost, initFrame } from "../src/frame";
+import { cancelWindowBoxTransition, startWindowBoxTransition } from "../src/frame_box";
 import type { LaunchChild, LaunchHost, LaunchPanelHandle } from "../src/launch_controller";
 import type { ScreenId, ScreenPort, ScreenTransform } from "../src/screen_port";
 import type { ClientWindowFrame, WindowBox } from "../src/window_frame";
@@ -124,11 +125,32 @@ export function createDomLaunchHost(workArea: LaunchRectLike = { left: 0, top: 0
             });
         },
         currentFrameBox: (frame) => boxesByFrame.get(frame),
-        retimeFrameBox: () => {},
+        // 真机器（frame_box 统一盒动画）：写盒走挂具记录，打断=重开恒定时长
+        animateFrameBox: (frame, target, opts) => {
+            const { rebase, ...boxOpts } = opts ?? {};
+            if (rebase) cancelWindowBoxTransition(frame.box);
+            return startWindowBoxTransition(
+                {
+                    handle: frame.handle,
+                    current: () => boxesByFrame.get(frame),
+                    write: (box) => {
+                        boxesByFrame.set(frame, box);
+                        records.boxes.push({ ...box, phase: "transition", frame });
+                        frame.el.style({
+                            left: `${box.left}px`,
+                            top: `${box.top}px`,
+                            width: `${box.width}px`,
+                            height: `${box.height}px`,
+                        });
+                    },
+                },
+                frame.box,
+                target,
+                boxOpts,
+            );
+        },
         releaseFrameBox: () => {},
         cancelFrameLayoutTransition: () => {},
-        measureContent: () => ({ width: 640, height: 480 }),
-        hasClientFrame: () => true,
         windowSlot: (el) => {
             const slot = view().style({ position: "absolute" });
             slot.el.appendChild(el);
@@ -159,7 +181,6 @@ export function createDomLaunchHost(workArea: LaunchRectLike = { left: 0, top: 0
             records.killedPids.push(pid);
         },
         closeWindow: (winid) => records.closed.push(winid),
-        workArea: () => ({ ...workArea }),
         centeredPosition: (width, height) => ({
             left: Math.round(workArea.left + (workArea.width - width) / 2),
             top: Math.round(workArea.top + (workArea.height - height) / 2),
@@ -170,6 +191,22 @@ export function createDomLaunchHost(workArea: LaunchRectLike = { left: 0, top: 0
 }
 
 type LaunchRectLike = { left: number; top: number; width: number; height: number };
+
+/**
+ * resize 事件的挂具胶水：生产序是 applyFrameSurfaceSize（写 boxTarget + 盒动画打断重开）
+ * → notifySized。挂具没有 main.ts 的内容线，这里复刻盒线部分（目标尺寸更新 + 重开恒定时长）。
+ */
+export function frameResizeEvent(host: LaunchHost, frame: ClientWindowFrame, width: number, height: number): void {
+    frame.surfaceWidth = width;
+    frame.surfaceHeight = height;
+    frame.boxTarget = frame.semantic.toOuterSize({ width, height });
+    const prev = frame.box.target ?? host.currentFrameBox(frame) ?? { left: 0, top: 0, width, height };
+    host.animateFrameBox(frame, {
+        ...prev,
+        width: frame.boxTarget.width,
+        height: frame.boxTarget.height,
+    });
+}
 
 export type FakeScreens = {
     port: ScreenPort;

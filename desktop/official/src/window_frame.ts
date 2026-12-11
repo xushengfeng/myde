@@ -38,6 +38,13 @@ export type WindowBox = { left: number; top: number; width: number; height: numb
 export type WindowBoxState = {
     gear?: AnimationGear<WindowBox>;
     target?: WindowBox;
+    /** 当前动画值（每帧镜像）；飞行合成写盒读这里 */
+    values?: WindowBox;
+    /**
+     * 写盒位置的覆盖（启动飞行的中心轨道）：提供后按它摆位置，
+     * centered 逻辑失效；飞行落定后摘掉。
+     */
+    positionOf?: (value: { width: number; height: number }) => { left: number; top: number };
     /** 动画中是否按当前尺寸重新居中 */
     centered: boolean;
     /** 这次动画自己加的居中暂停，结束时要还回去 */

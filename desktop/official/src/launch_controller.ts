@@ -79,16 +79,20 @@ export type LaunchHost = {
         phase?: FrameBoxPhase,
     ): void;
     currentFrameBox(frame: WindowFrame): WindowBox | undefined;
-    /** 把在跑的盒动画重新瞄准（尺寸变化时） */
-    retimeFrameBox(frame: WindowFrame, duration?: number): void;
+    /**
+     * 统一盒动画（打断=从当前值向新目标重开一段恒定时长）。
+     * 飞行期间位置由 frame.box.positionOf（中心轨道）覆盖。
+     * `rebase`：坐标系换算（接管跟屏）时丢弃旧动画、从当前 DOM 盒重新起一段。
+     */
+    animateFrameBox(
+        frame: WindowFrame,
+        target: WindowBox,
+        opts?: { centered?: boolean; pauseCentering?: boolean; onFinish?: () => void; rebase?: boolean },
+    ): boolean;
     /** 收尾盒动画，交还真实尺寸 */
     releaseFrameBox(frame: WindowFrame): void;
     /** 取消外框整框过渡 */
     cancelFrameLayoutTransition(frame: WindowFrame): void;
-    /** 内容显示尺寸（DOM 测量） */
-    measureContent(frame: ClientWindowFrame): { width: number; height: number };
-    /** 这个客户端窗口还活着（盒动画回调的存活检查） */
-    hasClientFrame(handle: WinHandle): boolean;
     /** 舞台槽与启动层 */
     windowSlot(el: HTMLElement): ElType<HTMLElement>;
     removeWindowSlot(el: HTMLElement): void;
@@ -115,7 +119,6 @@ export type LaunchHost = {
     /** 已有窗口的取消走窗口关闭 */
     closeWindow(winid: WinHandle): void;
     /** 落点缺省：工作区与居中锚点 */
-    workArea(): LaunchRect;
     centeredPosition(width: number, height: number): { left: number; top: number };
     /** 屏过渡时长（接管追平用它，手势中也有界） */
     readonly screenTransitionMs: number;
@@ -145,17 +148,14 @@ export type PendingLaunch = {
     trackFrom?: { p: number; centerX: number; centerY: number };
     flightTarget?: { x: number; y: number; scale: number };
     flightProgress: number;
-    /** 当前盒尺寸（渲染轴）；起飞时是图标大小，之后由 resize 独立驱动 */
-    flightSize: { width: number; height: number };
+    /** 飞行中心（写盒位置由 frame.box.positionOf 用它合成）；固定阶段是视口坐标，接管后是屏内坐标 */
+    visualCenter: { x: number; y: number };
     /** 当前盒矩形；固定阶段是视口坐标，接管后是屏内坐标 */
     currentRect?: LaunchRect;
     winHandle?: WinHandle;
-    /** 默认窗口尺寸（已乘输出缩放）；窗口出现后换成真实尺寸 */
+    /** 默认窗口尺寸（已乘输出缩放）；boxTarget 缺省时的目标 */
     targetWidth: number;
     targetHeight: number;
-    /** 从 WindowInfo 先算出的窗口外框尺寸（显示 px，含服务端装饰标题栏） */
-    windowWidth?: number;
-    windowHeight?: number;
     /** 启动定位（launchApp 逐次指定）；缺省图标起飞、居中落点 */
     position?: LaunchPositioning;
     replacing: boolean;
@@ -166,7 +166,6 @@ export type PendingLaunch = {
     /** 取消按钮是否已经开始淡入 */
     cancelShown: boolean;
     flightGear?: AnimationGear<{ p: number }>;
-    sizeGear?: AnimationGear<{ width: number; height: number }>;
     /** 接管后的追平进度：从当前局部中心走到目标中心 */
     catchGear?: AnimationGear<{ p: number }>;
     catchProgress: number;
@@ -265,7 +264,7 @@ export class LaunchController {
             trackScreen: false,
             flightProgress: 0,
             catchProgress: 0,
-            flightSize: { width: rect.width, height: rect.height },
+            visualCenter: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
             currentRect: rect,
             targetWidth,
             targetHeight,
@@ -361,7 +360,7 @@ export class LaunchController {
         return undefined;
     }
 
-    /** 首帧尺寸回调：更新真实外框并启动 mask 替换；尺寸归 resize，独立重新瞄准 */
+    /** 首帧尺寸回调：撤启动白底、mask 开始渐隐；盒尺寸归统一盒动画（applyFrameSurfaceSize 先行） */
     notifySized(frame: ClientWindowFrame): void {
         const state = this.stateForFrame(frame);
         if (!state) return;
@@ -372,17 +371,8 @@ export class LaunchController {
         frame.painted = true;
         frame.el.el.style.background = "";
         frame.el.el.style.borderRadius = "";
-        const outer = this.frameOuterSize(frame, state);
-        state.windowWidth = outer.width;
-        state.windowHeight = outer.height;
-        // 首帧：mask 替换和盒 resize 同时开始、用同一段时长、同时结束
-        if (firstFrame && !state.replacing) {
-            this.revealLaunch(state);
-            return;
-        }
-        // 后续尺寸变化：位置完全不受影响，盒围绕目标中心重新瞄准
-        if (frame.boxGear) this.host.retimeFrameBox(frame);
-        else this.retimeLaunchSize(state);
+        // 首帧：mask 自管渐隐（固定时长）；盒 resize 和内容过渡（ghost）各走各的线
+        if (firstFrame && !state.replacing) this.beginLaunchReplacement(state);
     }
 
     /** 窗口关闭：撤掉还没收尾的启动状态 */
@@ -424,44 +414,6 @@ export class LaunchController {
         this.forceQuitLaunch(state);
     }
 
-    /** 首帧到达：盒 resize 和 mask 替换用同一段时长，同时开始、同时结束 */
-    revealLaunch(state: PendingLaunch): void {
-        const duration = LAUNCH_REVEAL.duration;
-        this.resizeLaunchBox(state, duration);
-        this.beginLaunchReplacement(state, duration);
-    }
-
-    /**
-     * 把在跑的飞入尺寸齿轮交给 frame 的盒动画继续写盒（窗口晚到/接管后）。
-     * 没有在跑的齿轮返回 false，由调用方收尾盒。
-     */
-    adoptBoxGear(state: PendingLaunch, frame: WindowFrame): boolean {
-        const gear = state.sizeGear;
-        if (!gear?.getRunningAnimation().isRunning) return false;
-        frame.boxGear = gear;
-        gear.setUpdateCallback((value) => {
-            if (frame.boxGear !== gear || (!frame.internal && !this.host.hasClientFrame(frame.handle))) return;
-            // 中心每帧按当前可用区重取：视口 resize 后动画仍落在居中位置
-            const center = this.launchCenterLocal(state);
-            this.host.writeFrameBox(
-                frame,
-                center.x - value.width / 2,
-                center.y - value.height / 2,
-                value.width,
-                value.height,
-                "transition",
-            );
-        });
-        this.host.retimeFrameBox(frame);
-        return true;
-    }
-
-    /** 目标尺寸变化只重新瞄准盒尺寸；用剩余时间，不拉长结束时刻 */
-    retimeSizeForFrame(frame: WindowFrame): void {
-        const state = this.stateForFrame(frame);
-        if (state) this.retimeLaunchSize(state);
-    }
-
     // ── 内部：状态机 ──
 
     private setPanelRect(panel: ElType<HTMLElement>, rect: LaunchRect): void {
@@ -478,41 +430,14 @@ export class LaunchController {
         this.host.writeFrameBox(state.frame, rect.left, rect.top, rect.width, rect.height, phase);
     }
 
-    private frameOuterSize(frame: ClientWindowFrame, state?: PendingLaunch) {
-        const content = this.host.measureContent(frame);
-        const fallbackWidth = state?.windowWidth || frame.surfaceWidth || 1;
-        const fallbackHeight = state?.windowHeight || frame.surfaceHeight + frame.semantic.bar || 1;
-        return {
-            width: Math.max(1, content.width || fallbackWidth),
-            height: Math.max(1, content.height > 0 ? content.height + frame.semantic.bar : fallbackHeight),
-        };
-    }
-
-    /** 面板在虚拟屏里的目标矩形：真实窗口出现后贴住窗口，否则居中 800×600（乘输出缩放） */
+    /** 面板在虚拟屏里的目标矩形：统一目标源 frame.boxTarget（缺省默认窗口尺寸，乘输出缩放） */
     private launchTargetLocalRect(state: PendingLaunch): LaunchRect {
         const frame = state.frame;
-        if (!frame.pending) {
-            // 盒动画期间不能读 offsetWidth（那是动画中的值）；用真实目标外框
-            const target = frame.boxTarget ?? {
-                width: frame.surfaceWidth,
-                height: frame.surfaceHeight + frame.semantic.bar,
-            };
-            const width = Math.max(1, target.width);
-            const height = Math.max(1, target.height);
-            const position = this.host.centeredPosition(width, height);
-            return resolveLaunchTarget(state.position, { width, height }, position);
-        }
-        const area = this.host.workArea();
-        const width = Math.max(1, state.windowWidth ?? state.targetWidth);
-        const height = Math.max(1, state.windowHeight ?? state.targetHeight);
-        return resolveLaunchTarget(
-            state.position,
-            { width, height },
-            {
-                left: Math.round(area.left + (area.width - width) / 2),
-                top: Math.round(area.top + (area.height - height) / 2),
-            },
-        );
+        // 盒动画期间不能读 offsetWidth（那是动画中的值）；用真实目标外框
+        const target = frame.boxTarget ?? { width: state.targetWidth, height: state.targetHeight };
+        const width = Math.max(1, target.width);
+        const height = Math.max(1, target.height);
+        return resolveLaunchTarget(state.position, { width, height }, this.host.centeredPosition(width, height));
     }
 
     /** 启动盒的中心（屏内坐标）：窗口最终位置的中心 */
@@ -584,16 +509,19 @@ export class LaunchController {
 
         // 飞行默认固定在视口坐标：盒从图标本身的矩形开始，槽保持恒等，屏在后面滑。
         // 盒不必保持目标比例：内容会非等比拉伸填满，mask 里的图标由 DOM 居中。
-        const targetLocal = this.launchTargetLocalRect(state);
-        state.flightSize = {
+        const startSize = {
             width: Math.max(1, state.startRect.width),
             height: Math.max(1, state.startRect.height),
         };
+        state.visualCenter = {
+            x: state.startRect.left + state.startRect.width / 2,
+            y: state.startRect.top + state.startRect.height / 2,
+        };
         this.setLaunchVisual(state, {
-            left: state.startRect.left + (state.startRect.width - state.flightSize.width) / 2,
-            top: state.startRect.top + (state.startRect.height - state.flightSize.height) / 2,
-            width: state.flightSize.width,
-            height: state.flightSize.height,
+            left: state.visualCenter.x - startSize.width / 2,
+            top: state.visualCenter.y - startSize.height / 2,
+            width: startSize.width,
+            height: startSize.height,
         });
         state.slotFollowsView = false;
         this.host.applySlotTransform(state.slot, { x: 0, y: 0, scale: 1, opacity: 1, blur: 0 });
@@ -604,28 +532,35 @@ export class LaunchController {
         gear.setUpdateCallback(({ p }) => {
             state.flightProgress = p;
         });
-        const sizeGear = createAnimationGear(
-            { width: state.flightSize.width, height: state.flightSize.height },
-            { transition: LAUNCH_FLIGHT },
-        );
-        state.sizeGear = sizeGear;
-        sizeGear.setUpdateCallback((value) => {
-            if (!this.pending.has(state)) return;
-            state.flightSize = value;
+        // 尺寸线 = 统一盒动画：出生生长（图标盒 → 默认/真实目标）和中途 resize 都是它，
+        // 打断=重开恒定时长；飞行期间位置由中心轨道覆盖（frame.box.positionOf）
+        const frame = state.frame;
+        frame.box.positionOf = (value) => ({
+            left: state.visualCenter.x - value.width / 2,
+            top: state.visualCenter.y - value.height / 2,
         });
-        sizeGear.moveTo(
-            { width: targetLocal.width, height: targetLocal.height },
-            { ...LAUNCH_FLIGHT, onComplete: () => this.finishLaunchIfReady(state) },
-        );
+        this.host.animateFrameBox(frame, this.machineTarget(state), {
+            onFinish: () => this.finishLaunchIfReady(state),
+        });
         gear.moveTo({ p: 1 }, LAUNCH_FLIGHT);
         this.startLaunchTick(state);
     }
 
-    /** 中心来自飞入（固定或接管后追平），尺寸来自独立的 resize；这里只组合出盒矩形 */
+    /** 盒动画目标（当前写盒坐标系）：接管前是视口盒，接管后是屏内盒 */
+    private machineTarget(state: PendingLaunch): WindowBox {
+        const local = this.launchTargetLocalRect(state);
+        if (state.trackScreen) return local;
+        return screenRectOf(state.flightTarget ?? { x: 0, y: 0, scale: 1 }, local);
+    }
+
+    /** 中心来自飞入（固定或接管后追平），尺寸来自统一盒动画；这里只组合出盒矩形 */
     private renderLaunchGeometry(state: PendingLaunch): void {
         const screen = state.screen;
         if (!screen || !this.pending.has(state)) return;
-        const size = state.flightSize;
+        const size = state.frame.box.values ?? {
+            width: Math.max(1, state.startRect.width),
+            height: Math.max(1, state.startRect.height),
+        };
         let center: { x: number; y: number };
         if (state.trackScreen && state.trackFrom) {
             const target = this.launchCenterLocal(state);
@@ -639,6 +574,7 @@ export class LaunchController {
             );
             center = lerpCenter(rectCenter(state.startRect), rectCenter(targetViewport), state.flightProgress);
         }
+        state.visualCenter = center;
         this.setLaunchVisual(state, boxAroundCenter(center, size), "transition");
     }
 
@@ -652,7 +588,6 @@ export class LaunchController {
         // 视口矩形 -> 屏内矩形：切换这一瞬间视觉位置不变
         const local = localRectOf(visual, rect);
         state.trackScreen = true;
-        state.flightSize = { width: local.width, height: local.height };
         state.currentRect = local;
         state.trackFrom = {
             p: 0,
@@ -673,22 +608,13 @@ export class LaunchController {
         });
         catchGear.moveTo({ p: 1 }, { duration, map: catchUp.map });
 
-        // 尺寸也换到屏内单位；旧的尺寸齿轮停写，新的从当前值瞄准最终盒
-        state.sizeGear?.setUpdateCallback(() => {});
-        const target = this.launchTargetLocalRect(state);
-        const sizeGear = createAnimationGear(
-            { width: local.width, height: local.height },
-            { transition: { duration, map: LAUNCH_FLIGHT.map } },
-        );
-        state.sizeGear = sizeGear;
-        sizeGear.setUpdateCallback((value) => {
-            if (!this.pending.has(state)) return;
-            state.flightSize = value;
+        // 尺寸换算到屏内单位：重开盒动画（from = 换算后写进 DOM 的盒，视觉不跳）
+        state.visualCenter = { x: local.left + local.width / 2, y: local.top + local.height / 2 };
+        this.setLaunchVisual(state, local);
+        this.host.animateFrameBox(state.frame, this.machineTarget(state), {
+            rebase: true,
+            onFinish: () => this.finishLaunchIfReady(state),
         });
-        sizeGear.moveTo(
-            { width: target.width, height: target.height },
-            { duration, map: LAUNCH_FLIGHT.map, onComplete: () => this.finishLaunchIfReady(state) },
-        );
     }
 
     /** 支配条件：飞行结束；固定坐标阶段还要等屏停稳（停稳后固定位置和屏幕位置重合） */
@@ -778,10 +704,13 @@ export class LaunchController {
             const rect = state.currentRect;
             if (visual && rect) {
                 const local = localRectOf(visual, rect);
-                state.flightSize = { width: local.width, height: local.height };
+                state.visualCenter = { x: local.left + local.width / 2, y: local.top + local.height / 2 };
                 this.setLaunchVisual(state, local);
             }
         }
+        // 落定只是位置所有权交接：轨道终点=目标中心，positionOf 自然冻结在那里
+        // （交还真实尺寸时才摘）。不碰尺寸动画——支配交接不随 resize，
+        // 尺寸按「最后一次 resize + 恒定时长」原样走完。
         state.slot.data({ "window-screen": screen });
         const visual = this.screens.visualTransform(screen);
         if (visual) this.host.applySlotTransform(state.slot, visual);
@@ -793,17 +722,15 @@ export class LaunchController {
             // mask 已经替换完：正常把窗口交给屏幕
             state.slotFollowsView = false;
             frame.launching = false;
-            // resize 独立：支配后继续由它写盒，和 view 的槽互不冲突
-            if (!this.adoptBoxGear(state, frame)) this.host.releaseFrameBox(frame);
+            // 盒动画独立：支配后继续由它写盒，和 view 的槽互不冲突
+            if (!frame.box.gear) this.host.releaseFrameBox(frame);
         } else {
-            // 首帧还没出来：mask 继续盖着，盒也留给首帧的 resize；
+            // 首帧还没出来：mask 继续盖着，盒动画继续跑（首帧 resize 由它接手）；
             // 槽由 pending 循环带着跟随屏，等替换完成后再交给窗口。
-            // 首帧的 resize 可能已经起跑但飞入已结束，这里把它交给 frame 继续写盒。
             state.slotFollowsView = true;
-            this.adoptBoxGear(state, frame);
         }
         // 内部窗口内容一开始就完整：接管后立刻开始 mask 替换，不等客户端首帧
-        if (frame.internal && !state.revealed && !state.replacing) this.revealLaunch(state);
+        if (frame.internal && !state.revealed && !state.replacing) this.beginLaunchReplacement(state);
         // 接管后立刻落回屏的层叠，不等下一次布局：置顶窗口始终在所有窗口之上。
         // 和置顶窗口有重叠时直接换层会被看见，先用模糊盖住
         if (this.launchOverlapsPinnedWindow(state)) this.blurLaunchLayer(state);
@@ -839,7 +766,8 @@ export class LaunchController {
     }
 
     /** 外壳/真实窗口的封面淡出，窗口本身已经在槽里；时长与首帧 resize 相同 */
-    private beginLaunchReplacement(state: PendingLaunch, duration: number): void {
+    /** mask 自管渐隐：固定时长，与盒 resize/内容过渡（ghost）互不影响 */
+    private beginLaunchReplacement(state: PendingLaunch): void {
         const frame = state.frame;
         if (!frame || frame.pending || !this.pending.has(state) || state.replacing || state.closing) return;
         state.replacing = true;
@@ -847,7 +775,7 @@ export class LaunchController {
         frame.el.style({ pointerEvents: "none" });
 
         const mask = frame.mask;
-        const transition = { duration, map: LAUNCH_REVEAL.map };
+        const transition = { duration: LAUNCH_REVEAL.duration, map: LAUNCH_REVEAL.map };
         const gear = createAnimationGear({ fade: 0 }, { transition });
         gear.setUpdateCallback(({ fade }) => {
             if (!this.pending.has(state) || !mask) return;
@@ -879,8 +807,16 @@ export class LaunchController {
             if (visual) this.host.applySlotTransform(state.slot, visual);
         }
         frame.launching = false;
-        // 没有在跑的 resize 就把预览还回真实尺寸；在跑的话由它自己结束
-        if (!frame.boxGear?.getRunningAnimation().isRunning) this.host.releaseFrameBox(frame);
+        // 盒动画还在跑：交还（真实尺寸/全屏钉角）挂到它结束时，打断重开也不丢
+        if (frame.box.gear) {
+            const prev = frame.box.onFinish;
+            frame.box.onFinish = () => {
+                prev?.();
+                this.host.releaseFrameBox(frame);
+            };
+        } else {
+            this.host.releaseFrameBox(frame);
+        }
         // pointer-events 交给样式表按层/预览状态控制；这里清掉启动期间的内联 none
         frame.el.el.style.removeProperty("pointer-events");
         frame.el.style({ opacity: "1", transform: "none", transformOrigin: "" });
@@ -894,72 +830,6 @@ export class LaunchController {
         state.tickPending = false;
         this.pending.delete(state);
         this.host.renderWindowSlots();
-    }
-
-    private retimeLaunchSize(state: PendingLaunch, duration?: number): void {
-        const gear = state.sizeGear;
-        if (!gear) return;
-        const target = this.launchTargetLocalRect(state);
-        const running = gear.getRunningAnimation();
-        const time = duration ?? (running.isRunning ? Math.max(1, running.remainingTime) : LAUNCH_FLIGHT.duration);
-        gear.moveTo(
-            { width: target.width, height: target.height },
-            { duration: time, map: LAUNCH_FLIGHT.map, onComplete: () => this.finishLaunchIfReady(state) },
-        );
-    }
-
-    /**
-     * 首帧到达时把盒 resize 到真实目标，时长和 mask 替换一致。
-     * 飞行中仍由飞入的尺寸齿轮写盒；支配后尺寸齿轮已经停写，改用 frame 自己的盒齿轮。
-     */
-    private resizeLaunchBox(state: PendingLaunch, duration: number): void {
-        const frame = state.frame;
-        // intro 还没播完：飞入的尺寸齿轮马上会从图标直接长到真实目标
-        if (state.phase === "press") return;
-        const target = this.launchTargetLocalRect(state);
-        if (state.phase === "flying" && !frame.boxGear) {
-            this.retimeLaunchSize(state, duration);
-            return;
-        }
-        if (frame.boxGear) {
-            this.host.retimeFrameBox(frame, duration);
-            return;
-        }
-        const current = this.host.currentFrameBox(frame) ?? {
-            left: 0,
-            top: 0,
-            width: Math.max(1, frame.surfaceWidth),
-            height: Math.max(1, frame.surfaceHeight + frame.semantic.bar),
-        };
-        // 立即按当前盒重算一次拉伸，替换期间内容不会以自然尺寸溢出
-        this.host.writeFrameBox(frame, current.left, current.top, current.width, current.height);
-        const transition = { duration, map: LAUNCH_FLIGHT.map };
-        const gear = createAnimationGear({ width: current.width, height: current.height }, { transition });
-        frame.boxGear = gear;
-        gear.setUpdateCallback((value) => {
-            if (frame.boxGear !== gear || (!frame.internal && !this.host.hasClientFrame(frame.handle))) return;
-            // 中心每帧按当前可用区重取：视口 resize 后动画仍落在居中位置
-            const center = this.launchCenterLocal(state);
-            this.host.writeFrameBox(
-                frame,
-                center.x - value.width / 2,
-                center.y - value.height / 2,
-                value.width,
-                value.height,
-                "transition",
-            );
-        });
-        gear.moveTo(
-            { width: target.width, height: target.height },
-            {
-                ...transition,
-                onComplete: () => {
-                    if (frame.boxGear !== gear) return;
-                    if (frame.launching) return;
-                    this.host.releaseFrameBox(frame);
-                },
-            },
-        );
     }
 
     /** 强制退出启动出来的进程树（只用于还没有窗口的阶段） */

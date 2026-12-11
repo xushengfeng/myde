@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { installVirtualClock, type VirtualClock } from "../src/clock";
 import { LaunchController, type PendingLaunch } from "../src/launch_controller";
 import type { ClientWindowFrame, WindowBox } from "../src/window_frame";
-import { createDomLaunchHost, createFakeScreens, makeFakeFrame } from "./launch_harness";
+import { createDomLaunchHost, createFakeScreens, frameResizeEvent, makeFakeFrame } from "./launch_harness";
 import { MockWindowSource } from "./mock_window";
 
 const DT = 1000 / 120;
@@ -133,6 +133,147 @@ describe("启动链（mock 窗口 + 虚拟司机）", () => {
         step(300);
         expect(host.currentFrameBox(frame), "落地后盒保持不变").toEqual(settled);
         expect(records.boxes.length, "落地后不再有盒写入").toBe(writes);
+    });
+
+    it("飞行中 resize：打断=换方向重开恒定时长，中心留在轨道上不突变", () => {
+        const { launch, host, screens } = setup();
+        const { state, frame } = beginDefault(launch);
+        // 支配先按住：专测飞行中的 resize 语义（落定交接另有用例）
+        screens.setSettled(false);
+        stepUntil(() => state.phase === "flying");
+        const startCenter = {
+            x: START_RECT.left + START_RECT.width / 2,
+            y: START_RECT.top + START_RECT.height / 2,
+        };
+        const targetCenter = { x: TARGET_BOX.left + TARGET_BOX.width / 2, y: TARGET_BOX.top + TARGET_BOX.height / 2 };
+        frame.semantic.appDecorated = true;
+        frame.pending = false;
+
+        // 飞行中窗口到达：首帧带真实尺寸（比默认目标大），尺寸线换目标重开
+        frameResizeEvent(host, frame, 1000, 700);
+        launch.notifySized(frame);
+        const outer1 = frame.semantic.toOuterSize({ width: 1000, height: 700 });
+        const outer2 = frame.semantic.toOuterSize({ width: 800, height: 500 });
+
+        const centers: { x: number; y: number }[] = [];
+        const sample = () => {
+            const box = host.currentFrameBox(frame)!;
+            centers.push({ x: box.left + box.width / 2, y: box.top + box.height / 2 });
+            return box;
+        };
+        for (let i = 0; i < 18; i++) {
+            clock.stepFrame(DT);
+            sample();
+        }
+        const widthBefore = host.currentFrameBox(frame)!.width;
+        expect(Math.abs(widthBefore - outer1.width), "第一次 resize 朝目标走").toBeLessThan(100);
+
+        // 第二次 resize（尺寸不同的换帧）：打断=从当前值换方向，重开一段恒定时长
+        frameResizeEvent(host, frame, 800, 500);
+        launch.notifySized(frame);
+        const widthAtInterrupt = host.currentFrameBox(frame)!.width;
+        expect(widthAtInterrupt, "打断时还没到第一次目标，可以换方向").toBeGreaterThan(outer2.width);
+
+        for (let i = 0; i < 18; i++) {
+            clock.stepFrame(DT);
+            sample();
+        }
+        const midWidth = host.currentFrameBox(frame)!.width;
+        expect(midWidth, "换方向：朝小目标走").toBeLessThan(widthAtInterrupt);
+        expect(Math.abs(midWidth - outer2.width), "最后一次 resize + 150ms 还在途中（恒定 180ms）").toBeGreaterThan(1);
+
+        for (let i = 0; i < 8; i++) {
+            clock.stepFrame(DT);
+            sample();
+        }
+        const doneBox = host.currentFrameBox(frame)!;
+        expect(Math.abs(doneBox.width - outer2.width), "最后一次 resize + 恒定时长走完").toBeLessThan(2);
+        expect(Math.abs(doneBox.height - outer2.height), "最后一次 resize + 恒定时长走完").toBeLessThan(2);
+
+        // 中心全程在轨道上单调逼近落点：resize 不使中心突变
+        for (let i = 1; i < centers.length; i++) {
+            expect(centers[i].x, "中心 x 在轨道上单调（不突变）").toBeGreaterThanOrEqual(centers[i - 1].x);
+            expect(centers[i].y, "中心 y 在轨道上单调（不突变）").toBeGreaterThanOrEqual(centers[i - 1].y);
+            expect(centers[i].x, "中心不越过目标").toBeLessThanOrEqual(targetCenter.x + 1);
+            expect(centers[i].y, "中心不越过目标").toBeLessThanOrEqual(targetCenter.y + 1);
+        }
+        expect(centers[0].x, "从起点出发").toBeGreaterThanOrEqual(startCenter.x - 1);
+        expect(
+            Math.hypot(centers.at(-1)!.x - targetCenter.x, centers.at(-1)!.y - targetCenter.y),
+            "落到目标中心",
+        ).toBeLessThan(2);
+    });
+
+    it("支配交接不随 resize：落定不打断尺寸动画，仍按最后一次 resize + 恒定时长结束", () => {
+        const { launch, host } = setup();
+        const { state, frame } = beginDefault(launch);
+        stepUntil(() => state.phase === "flying");
+        frame.semantic.appDecorated = true;
+        frame.pending = false;
+
+        // 飞行末段 resize：40ms 后落定支配
+        for (let i = 0; i < 24; i++) clock.stepFrame(DT);
+        frameResizeEvent(host, frame, 600, 500);
+        launch.notifySized(frame);
+        const outer = frame.semantic.toOuterSize({ width: 600, height: 500 });
+
+        const centers: { x: number; y: number }[] = [];
+        for (let i = 0; i < 18; i++) {
+            clock.stepFrame(DT);
+            const box = host.currentFrameBox(frame)!;
+            centers.push({ x: box.left + box.width / 2, y: box.top + box.height / 2 });
+        }
+        expect(state.phase, "飞行 240ms 后落定支配").toBe("embedded");
+        const midWidth = host.currentFrameBox(frame)!.width;
+        expect(Math.abs(midWidth - outer.width), "最后一次 resize + 150ms 还在途中").toBeGreaterThan(1);
+
+        for (let i = 0; i < 5; i++) {
+            clock.stepFrame(DT);
+            const box = host.currentFrameBox(frame)!;
+            centers.push({ x: box.left + box.width / 2, y: box.top + box.height / 2 });
+        }
+        const doneBox = host.currentFrameBox(frame)!;
+        expect(Math.abs(doneBox.width - outer.width), "最后一次 resize + ~190ms 走完（支配没重开动画）").toBeLessThan(
+            2,
+        );
+        expect(Math.abs(doneBox.height - outer.height), "最后一次 resize + ~190ms 走完（支配没重开动画）").toBeLessThan(
+            2,
+        );
+
+        // 支配交接前后中心连续（不跳）
+        for (let i = 1; i < centers.length; i++) {
+            expect(
+                Math.hypot(centers[i].x - centers[i - 1].x, centers[i].y - centers[i - 1].y),
+                "中心逐帧连续",
+            ).toBeLessThan(5);
+        }
+    });
+
+    it("mask 渐隐独立：飞行中 resize 不打断、不回弹", () => {
+        const { launch, host } = setup();
+        const { state, frame } = beginDefault(launch);
+        stepUntil(() => state.phase === "flying");
+        const maskOpacity = () => Number.parseFloat(frame.mask?.el.style.opacity ?? "1");
+
+        // 首帧：mask 开始自管渐隐（固定时长）
+        frame.semantic.appDecorated = true;
+        frame.pending = false;
+        frameResizeEvent(host, frame, 800, 600);
+        launch.notifySized(frame);
+        expect(maskOpacity(), "渐隐从 1 开始").toBe(1);
+        step(50);
+        const mid = maskOpacity();
+        expect(mid, "渐隐进行中").toBeLessThan(0.99);
+        expect(mid, "渐隐进行中").toBeGreaterThan(0.01);
+
+        // 中途 resize（尺寸不同的换帧）：mask 不受影响，不回弹、继续渐隐
+        frameResizeEvent(host, frame, 1000, 700);
+        launch.notifySized(frame);
+        expect(maskOpacity(), "resize 不把 mask 拉回不透明").toBeLessThanOrEqual(mid + 0.001);
+
+        // 渐隐走完：mask 摘掉，状态收尾
+        step(200);
+        expect(frame.mask, "渐隐完成后 mask 摘掉").toBeUndefined();
     });
 
     it("窗口晚到：mock 事件驱动认领，首帧 buffer 触发 mask 替换与收尾", () => {

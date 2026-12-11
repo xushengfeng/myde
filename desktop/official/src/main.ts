@@ -51,7 +51,14 @@ import {
     writeFrameBox,
     writeFrameBoxSize,
 } from "./frame";
-import { type FrameBoxPhase, FrameBoxSource } from "./frame_box";
+import {
+    type BoxHost,
+    cancelWindowBoxTransition,
+    type FrameBoxPhase,
+    FrameBoxSource,
+    retargetWindowBoxTransition,
+    startWindowBoxTransition,
+} from "./frame_box";
 import {
     createClientFrameContent,
     createClientTitlebar,
@@ -81,9 +88,7 @@ import { latinVariants } from "./latin";
 import { type LaunchPositioning, type LaunchRect, resolveLaunchStart } from "./launch_animation";
 import {
     CLOSE_FADE,
-    LAUNCH_FLIGHT,
     LAUNCH_FLIGHT_SLOT_Z,
-    LAUNCH_REVEAL,
     LaunchController,
     type LaunchHost,
     type LaunchSlotView,
@@ -3001,7 +3006,6 @@ class ViewData {
                     pinned: screen.pinned === true,
                     /** 渲染轴的盒/整框/图像过渡正在跑（可能发生在启动收尾之后） */
                     resizing:
-                        (frame?.boxGear?.getRunningAnimation().isRunning ?? false) ||
                         (frame?.box.gear?.getRunningAnimation().isRunning ?? false) ||
                         clientFrame?.fade.active === true,
                     /** 已经拿到客户端首帧的真实 surface 尺寸（此前是占位尺寸） */
@@ -4405,12 +4409,8 @@ const DEFAULT_WINDOW_HEIGHT = 600;
  */
 type FrameMode = "normal" | "maximized" | "fullscreen";
 
-type WindowBoxHost = {
-    handle: MWinId;
-    current(): WindowBox | undefined;
-    write(box: WindowBox): void;
-    centeredPosition?(width: number, height: number): { left: number; top: number };
-};
+/** 盒动画宿主（机器在 frame_box）：写外框时顺带拉伸内容/ghost */
+type WindowBoxHost = BoxHost;
 
 const clientWindowFrames = new Map<WinHandle, ClientWindowFrame>();
 /** 桌面内部窗口的 frame：外框/盒动画/最大化状态都在这里，内容不自己管理 */
@@ -4895,6 +4895,8 @@ function applyFrameSurfaceSize(frame: ClientWindowFrame, width?: number, height?
     if (clientBackflowBlocked(frame.handle)) return;
     // 背景模糊层不能跟着 surface 一起淡化；尺寸动画只拉伸实时内容。
     if (frame.fade.active && frameHasBackgroundBlur(frame)) frame.fade.cancel();
+    const prevWidth = frame.surfaceWidth;
+    const prevHeight = frame.surfaceHeight;
     if (width !== undefined) frame.surfaceWidth = Math.max(1, width);
     if (height !== undefined) frame.surfaceHeight = Math.max(1, height);
     if (width === undefined && height === undefined) {
@@ -4907,29 +4909,26 @@ function applyFrameSurfaceSize(frame: ClientWindowFrame, width?: number, height?
     }
     // 真实目标外框；盒动画的终点总是它。内容 → 外框的换算（服务器栏）由包装器做
     frame.boxTarget = frame.semantic.toOuterSize({ width: frame.surfaceWidth, height: frame.surfaceHeight });
-    // 启动/盒动画期间由盒动画写外框，这里只更新目标并重新瞄准
-    if (frame.launching || frame.boxGear) {
-        if (frame.boxGear) {
-            retimeFrameBox(frame);
-        } else {
-            launchCtl.retimeSizeForFrame(frame);
-        }
-        // 内容的真实尺寸可能刚在同一个任务里更新：立刻按当前盒重算拉伸，
-        // 不等下一次动画回调，避免中间一帧按旧尺寸溢出或留边
-        const box = currentFrameBox(frame);
-        if (box) writeFrameBox(frame, box.left, box.top, box.width, box.height);
-        return;
-    }
-    // 整框过渡中：位置不动，只更新尺寸目标
+    // 内容过渡线独立于盒/飞行/mask：尺寸不同的替换抓 ghost 起淡化；首帧没有旧内容，不抓
+    const resized = Math.abs(prevWidth - frame.surfaceWidth) > 0.5 || Math.abs(prevHeight - frame.surfaceHeight) > 0.5;
+    const captureGhost = () =>
+        resized && allowAnimate && frame.painted && !frameHasBackgroundBlur(frame) && !frame.fade.active
+            ? captureFrameGhost(frame)
+            : undefined;
+    // 盒动画进行中（含飞行）：只更新尺寸目标、打断重开（恒定时长）
     if (frame.box.gear) {
+        const ghost = captureGhost();
+        if (ghost) frame.fade.start(ghost);
         if (frame.box.target) {
             frame.box.target = {
                 ...frame.box.target,
                 width: frame.boxTarget.width,
                 height: frame.boxTarget.height,
             };
-            retimeFrameLayout(frame);
+            retargetFrameLayout(frame);
         }
+        // 内容的真实尺寸可能刚在同一个任务里更新：立刻按当前盒重算拉伸，
+        // 不等下一次动画回调，避免中间一帧按旧尺寸溢出或留边
         const box = currentFrameBox(frame);
         if (box) writeFrameBox(frame, box.left, box.top, box.width, box.height);
         return;
@@ -4938,7 +4937,7 @@ function applyFrameSurfaceSize(frame: ClientWindowFrame, width?: number, height?
     if (allowAnimate && from && canAnimateFrameLayout(frame)) {
         const target = { left: from.left, top: from.top, width: frame.boxTarget.width, height: frame.boxTarget.height };
         if (Math.abs(from.width - target.width) > 0.5 || Math.abs(from.height - target.height) > 0.5) {
-            startFrameLayoutTransition(frame, target, captureFrameGhost(frame));
+            startFrameLayoutTransition(frame, target, captureGhost());
             return;
         }
     }
@@ -4963,7 +4962,7 @@ function currentFrameTargetPosition(frame: ClientWindowFrame) {
  */
 function rememberFrameRestoreState(frame: ClientWindowFrame, info: WindowInfo) {
     // 启动动画里的位置/尺寸不代表用户意图；等窗口稳定后再次最大化时再记
-    if (frame.pending || frame.launching || frame.boxGear) {
+    if (frame.pending || frame.launching || frame.box.gear) {
         frame.restorePosition = undefined;
         frame.restoreSize = undefined;
         return;
@@ -5033,28 +5032,10 @@ function restoreFramePosition(frame: ClientWindowFrame) {
     setClientFramePosition(frame, position.left, position.top);
 }
 
-/**
- * 盒 resize 重新瞄准：运行中的动画用剩余时间，已经停下就用完整时长。
- * resize 和启动动画互相独立，它可以在支配之后、甚至预览阶段继续跑。
- * 首帧替换时要指定时长，让盒和 mask 淡出同时结束。
- */
-function retimeFrameBox(frame: WindowFrame, duration?: number) {
-    const gear = frame.boxGear;
-    const target = frame.boxTarget;
-    if (!gear || !target) return;
-    const running = gear.getRunningAnimation();
-    const time = duration ?? (running.isRunning ? Math.max(1, running.remainingTime) : LAUNCH_FLIGHT.duration);
-    gear.moveTo(target, { duration: time, map: LAUNCH_FLIGHT.map }, () => {
-        if (frame.boxGear !== gear) return;
-        // 启动还没收尾时保持预览，收尾后由 releaseFrameBox 一次性交还真实尺寸
-        if (frame.launching) return;
-        releaseFrameBox(frame);
-    });
-}
-
 /** 结束盒动画：撤掉预览，回到真实尺寸并恢复自动居中 */
 function releaseFrameBox(frame: WindowFrame) {
-    frame.boxGear = undefined;
+    // 启动期的位置轨道到此为止（通常已冻结在目标中心）；之后的位置动画按目标走
+    frame.box.positionOf = undefined;
     if (frame.internal) {
         // 启动飞行只改外框；收尾把外框落回正常尺寸，再由 frame 恢复居中
         const size = internalWindowNormalSize(frame);
@@ -5079,87 +5060,11 @@ function releaseFrameBox(frame: WindowFrame) {
     windowCenterManager.centerWindow(frame.handle);
 }
 
-/** 自动 resize 是否该走动画：手动拖拽、启动和已有动画都交给原来的路径 */
+/** 自动 resize 是否该走动画：手动拖拽走自己的路径；盒动画进行中由调用方打断重开 */
 function canAnimateFrameLayout(frame: ClientWindowFrame) {
-    if (frame.pending || frame.launching || frame.boxGear || frame.box.gear) return false;
+    if (frame.pending || frame.box.gear) return false;
     if (resizingWindowId === frame.handle || resizeSettleTimers.has(frame.handle)) return false;
     return clientWindowFrames.has(frame.handle);
-}
-
-/**
- * 通用外框动画。只负责几何；写成什么（拉伸内容、写镜像 DOM）由 host.write 决定。
- * 调用方在 start 之前处理自己的内容过渡（本地的 ghost/淡化）。
- */
-function startWindowBoxTransition(
-    host: WindowBoxHost,
-    state: WindowBoxState,
-    target: WindowBox,
-    opts: { centered?: boolean; pauseCentering?: boolean; onFinish?: () => void } = {},
-) {
-    const from = host.current();
-    if (!from) return false;
-    state.target = { ...target };
-    state.centered = opts.centered === true;
-    state.onFinish = opts.onFinish;
-    if (opts.pauseCentering) {
-        windowCenterManager.pauseCentering(host.handle);
-        state.pausedCentering = true;
-    }
-    // 内容尺寸刚改过：先按当前盒渲染，避免动画第一帧以自然尺寸溢出
-    host.write(from);
-    const gear = createAnimationGear(from, { transition: { ...FRAME_LAYOUT_TRANSITION } });
-    state.gear = gear;
-    gear.setUpdateCallback((value) => {
-        if (state.gear !== gear) return;
-        // 会自动居中的窗口跟着当前尺寸居中，别的窗口按动画目标走
-        const position =
-            state.centered && host.centeredPosition
-                ? host.centeredPosition(value.width, value.height)
-                : { left: value.left, top: value.top };
-        host.write({ left: position.left, top: position.top, width: value.width, height: value.height });
-    });
-    retimeWindowBoxTransition(host, state, FRAME_LAYOUT_TRANSITION.duration);
-    return true;
-}
-
-/** 重新瞄准：位置/尺寸变了就按剩余时间走完 */
-function retimeWindowBoxTransition(host: WindowBoxHost, state: WindowBoxState, duration?: number) {
-    const gear = state.gear;
-    const target = state.target;
-    if (!gear || !target) return;
-    const running = gear.getRunningAnimation();
-    const time =
-        duration ?? (running.isRunning ? Math.max(1, running.remainingTime) : FRAME_LAYOUT_TRANSITION.duration);
-    gear.moveTo(
-        { ...target },
-        {
-            duration: time,
-            map: FRAME_LAYOUT_TRANSITION.map,
-            onComplete: () => finishWindowBoxTransition(host, state),
-        },
-    );
-}
-
-/** 取消盒动画（关闭/回收时）：只清理状态，不写最终尺寸 */
-function cancelWindowBoxTransition(state: WindowBoxState) {
-    state.gear = undefined;
-    state.target = undefined;
-    state.pausedCentering = false;
-    state.onFinish = undefined;
-}
-
-/** 盒动画结束：先交还窗口自己的收尾（写最终盒/内容），再恢复这次自己暂停的居中 */
-function finishWindowBoxTransition(host: WindowBoxHost, state: WindowBoxState) {
-    if (!state.gear) return;
-    state.gear = undefined;
-    state.target = undefined;
-    const onFinish = state.onFinish;
-    state.onFinish = undefined;
-    onFinish?.();
-    if (state.pausedCentering) {
-        state.pausedCentering = false;
-        windowCenterManager.resumeCentering(host.handle);
-    }
 }
 
 /** 整框动画是否按当前尺寸逐帧居中；全屏和已暂停居中的窗口按目标位置走 */
@@ -5168,12 +5073,14 @@ function frameLayoutCentered(frame: ClientWindowFrame, center: boolean) {
 }
 
 /** 本地客户端窗口的 BoxHost：写外框时顺带拉伸内容/ghost */
-function frameBoxHost(frame: ClientWindowFrame): WindowBoxHost {
+function frameBoxHost(frame: WindowFrame): WindowBoxHost {
     return {
         handle: frame.handle,
         current: () => currentFrameBox(frame),
         write: (box) => writeFrameBox(frame, box.left, box.top, box.width, box.height, "transition"),
         centeredPosition: (width, height) => windowCenterManager.centeredPosition(width, height),
+        pauseCentering: (handle) => windowCenterManager.pauseCentering(handle),
+        resumeCentering: (handle) => windowCenterManager.resumeCentering(handle),
     };
 }
 
@@ -5204,13 +5111,14 @@ function startFrameLayoutTransition(
 }
 
 /** 自动 resize 重新瞄准：位置/尺寸变了就按剩余时间走完 */
-function retimeFrameLayout(frame: ClientWindowFrame, duration?: number) {
-    retimeWindowBoxTransition(frameBoxHost(frame), frame.box, duration);
+function retargetFrameLayout(frame: ClientWindowFrame) {
+    retargetWindowBoxTransition(frameBoxHost(frame), frame.box);
 }
 
 /** 取消自动 resize（关闭/回收时）：只清理状态，不写最终尺寸 */
 function cancelFrameLayoutTransition(frame: WindowFrame) {
     cancelWindowBoxTransition(frame.box);
+    frame.box.positionOf = undefined;
     if (!frame.internal) frame.fade.cancel();
 }
 
@@ -5245,12 +5153,13 @@ function setClientFrameLayout(
     // mask 替换期间本地 frame 的位置/尺寸只由 mask 自己写
     if (clientBackflowBlocked(frame.handle)) return;
     const fullscreen = opts.fullscreen ?? false;
-    const animate = opts.animate !== false && !frame.box.gear && canAnimateFrameLayout(frame);
+    const animate = opts.animate !== false && canAnimateFrameLayout(frame);
     // 背景模糊依赖实时 DOM 层；一旦开始尺寸过渡，停掉可能残留的 surface 淡化。
     const backgroundBlur = frameHasBackgroundBlur(frame);
     if (backgroundBlur) frame.fade.cancel();
     // 已有图像过渡时复用它，不抓新快照：抓的也只是客户端 surface，接不上正在混合的画面
-    const ghost = animate && !backgroundBlur && !frame.fade.active ? captureFrameGhost(frame) : undefined;
+    const ghost =
+        opts.animate !== false && !backgroundBlur && !frame.fade.active ? captureFrameGhost(frame) : undefined;
     frame.semantic.fullscreen = fullscreen;
     const width = Math.max(1, contentWidth);
     const height = Math.max(1, contentHeight);
@@ -5267,21 +5176,16 @@ function setClientFrameLayout(
     // 还在等图像时又改了目标：按新目标重新等，避免用旧目标提前开始淡化
     if (frame.fade.waiting) frame.fade.retarget(width, height);
 
-    // 过渡中又改了布局：保留原快照，只更新目标尺寸
+    // 过渡中又改了布局：打断重开（恒定时长），只更新目标尺寸
     if (frame.box.gear) {
+        if (ghost) frame.fade.start(ghost);
         if (frame.box.target) {
             frame.box.target = { ...frame.box.target, width: outer.width, height: outer.height };
             // 动画还在跑时也要按这次布局的语义决定是否居中：
             // 从恢复居中的动画切进全屏，如果继续居中，全屏尺寸会被放到可用区中心（顶部冒出去）
             frame.box.centered = frameLayoutCentered(frame, !fullscreen);
-            retimeFrameLayout(frame);
+            retargetFrameLayout(frame);
         }
-        return;
-    }
-    // 启动阶段仍由 launch 的盒动画负责
-    if (frame.launching || frame.boxGear) {
-        ghost?.remove();
-        applyFrameSurfaceSize(frame, width, height, false);
         return;
     }
     if (animate) {
@@ -5304,7 +5208,7 @@ function setClientFramePosition(frame: ClientWindowFrame, left: number, top: num
     if (frame.box.gear && frame.box.target) {
         if (Math.abs(frame.box.target.left - left) > 0.01 || Math.abs(frame.box.target.top - top) > 0.01) {
             frame.box.target = { ...frame.box.target, left, top };
-            retimeFrameLayout(frame);
+            retargetFrameLayout(frame);
         }
         return;
     }
@@ -6773,8 +6677,6 @@ function inLaunchFlow(winid: MWinId): boolean {
 function isWindowLaunching(winid: MWinId): boolean {
     return windowFrameOf(winid)?.launching === true;
 }
-/** 自动 resize（最大化/恢复/全屏/界面缩放/客户端改尺寸）的盒动画沿用首帧替换的时长和曲线 */
-const FRAME_LAYOUT_TRANSITION = { duration: LAUNCH_REVEAL.duration, map: LAUNCH_REVEAL.map };
 
 let launchLayer: ElType<HTMLElement> | undefined;
 let closeLayer: ElType<HTMLElement> | undefined;
@@ -6837,13 +6739,12 @@ function prepareWindowSizeFallback(frame: ClientWindowFrame, info: WindowInfo) {
  * 窗口刚创建时先用 WindowInfo 算出显示尺寸，不等首帧 surface：
  * 内容逻辑尺寸乘输出缩放，服务端装饰再加标题栏高度。
  */
-function prepareLaunchWindowSize(state: PendingLaunch, frame: ClientWindowFrame, info: WindowInfo) {
+function prepareLaunchWindowSize(frame: ClientWindowFrame, info: WindowInfo) {
     const scale = info.scale || screenManager.getScale() || 1;
     frame.surfaceWidth = Math.max(1, Math.round((info.rect.w || DEFAULT_WINDOW_WIDTH) * scale));
     frame.surfaceHeight = Math.max(1, Math.round((info.rect.h || DEFAULT_WINDOW_HEIGHT) * scale));
+    // 统一目标源：applyFrameSurfaceSize 把真实外框写进 frame.boxTarget，启动/盒动画都读它
     applyFrameSurfaceSize(frame);
-    state.windowWidth = frame.surfaceWidth;
-    state.windowHeight = frame.surfaceHeight + frame.semantic.bar;
     if (!frame.painted) {
         // 首帧提交前面板是白色，窗口也用白底过渡，交叉淡入时不会露出透明空洞
         frame.el.el.style.background = "#fff";
@@ -7035,7 +6936,7 @@ function attachWindowToLaunch(state: PendingLaunch, info: WindowInfo, winEl: HTM
     updateClientFrameInfo(frame, info);
     applyClientFrameChrome(frame);
     syncClientFrameMaximized(frame, info.states.maximized);
-    prepareLaunchWindowSize(state, frame, info);
+    prepareLaunchWindowSize(frame, info);
     // kill 换成 close：两个固定 DOM 各自绑定，不重新指派事件
     frame.killBtn?.style({ display: "none", pointerEvents: "none" });
     frame.closeBtn?.style({ display: "flex", pointerEvents: "auto" });
@@ -7044,10 +6945,6 @@ function attachWindowToLaunch(state: PendingLaunch, info: WindowInfo, winEl: HTM
     windowCenterManager.pauseCentering(frame.handle);
     // 内容刚填进来时盒可能还在飞行：订阅时的 followNow 已按当前盒拉伸过一次，
     // 避免第一帧以自然尺寸溢出
-
-    if (state.phase === "press") return;
-    // 窗口晚到、外壳已经停稳：在跑的 resize 直接交给 frame；替换仍等首帧
-    if (state.phase === "embedded") launchCtl.adoptBoxGear(state, frame);
 }
 
 async function killProcessTree(pid: number) {
@@ -8847,11 +8744,14 @@ function createLaunchHost(): LaunchHost {
         writeFrameBox: (frame, left, top, width, height, phase) =>
             writeFrameBox(frame, left, top, width, height, phase),
         currentFrameBox,
-        retimeFrameBox,
+        animateFrameBox: (frame, target, opts) => {
+            const { rebase, ...boxOpts } = opts ?? {};
+            // 接管跟屏换了坐标系：丢弃旧动画，从当前 DOM 盒重新起一段（视觉不跳）
+            if (rebase) cancelWindowBoxTransition(frame.box);
+            return startWindowBoxTransition(frameBoxHost(frame), frame.box, target, boxOpts);
+        },
         releaseFrameBox,
         cancelFrameLayoutTransition,
-        measureContent: (frame) => frameContentDisplaySize(frame),
-        hasClientFrame: (handle) => clientWindowFrames.has(handle),
         windowSlot: (el) => ensureWindowSlot(el),
         removeWindowSlot: (el) => removeWindowSlot(el),
         launchLayer: () => ensureLaunchLayer(),
@@ -8873,7 +8773,6 @@ function createLaunchHost(): LaunchHost {
         },
         killProcessTree,
         closeWindow: (winid) => server.server.notify("window.close", winid),
-        workArea: () => windowManager.workArea(),
         centeredPosition: (width, height) => windowCenterManager.centeredPosition(width, height),
         screenTransitionMs: SCREEN_TRANSITION.duration,
     };
@@ -11136,7 +11035,7 @@ function pullRemoteWindow(key: string): void {
         if (state.gear) {
             state.target = { ...target };
             state.centered = false;
-            retimeWindowBoxTransition(mirrorBoxHost, state);
+            retargetWindowBoxTransition(mirrorBoxHost, state);
         } else {
             const from = mirrorBoxNow();
             const changed =

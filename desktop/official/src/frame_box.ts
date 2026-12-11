@@ -7,9 +7,117 @@
  * 过渡期新旧内容并存：每个内容实例独立订阅、各自决定跟盒方式，
  * 透明度/时序由 content_transition 的协调器管。
  */
+import { timingFunction } from "myde-ui";
+import { createAnimationGear } from "./clock";
+import type { WindowBox, WindowBoxState } from "./window_frame";
 import type { WindowRect, WindowSize } from "./window_management";
 
 export type OuterBox = WindowRect;
+
+/**
+ * 统一盒动画的时长/曲线。打断语义：目标变了就从当前动画值向新目标重开一段恒定时长，
+ * 结束时刻 = 最后一次调用 + 恒定时长（最大化/恢复/全屏/自动 resize/出生生长共用）。
+ */
+export const BOX_ANIM = { duration: 180, map: timingFunction.easeInOut };
+
+/** 盒动画的宿主：写 DOM、量当前盒；居中/暂停居中由桌面侧提供 */
+export type BoxHost = {
+    handle: string;
+    current(): WindowBox | undefined;
+    write(box: WindowBox): void;
+    centeredPosition?(width: number, height: number): { left: number; top: number };
+    pauseCentering?(handle: string): void;
+    resumeCentering?(handle: string): void;
+};
+
+/**
+ * 通用外框动画。只负责几何；写成什么（拉伸内容、写镜像 DOM）由 host.write 决定。
+ * 调用方在 start 之前处理自己的内容过渡（本地的 ghost/淡化）。
+ */
+export function startWindowBoxTransition(
+    host: BoxHost,
+    state: WindowBoxState,
+    target: WindowBox,
+    opts: { centered?: boolean; pauseCentering?: boolean; onFinish?: () => void } = {},
+): boolean {
+    state.target = { ...target };
+    state.centered = opts.centered === true;
+    // 打断不丢已挂的收尾：新收尾排在旧的之后（启动的交还/预览清理不能被布局收尾顶掉）
+    const prevFinish = state.onFinish;
+    if (opts.onFinish) {
+        const next = opts.onFinish;
+        state.onFinish = prevFinish
+            ? () => {
+                  prevFinish();
+                  next();
+              }
+            : next;
+    }
+    if (opts.pauseCentering && !state.pausedCentering) {
+        host.pauseCentering?.(host.handle);
+        state.pausedCentering = true;
+    }
+    if (!state.gear) {
+        const from = host.current();
+        if (!from) return false;
+        state.values = { ...from };
+        // 内容尺寸刚改过：先按当前盒渲染，避免动画第一帧以自然尺寸溢出
+        host.write(from);
+        const gear = createAnimationGear(from, { transition: { ...BOX_ANIM } });
+        state.gear = gear;
+        gear.setUpdateCallback((value) => {
+            if (state.gear !== gear) return;
+            state.values = value;
+            // 位置来源优先级：飞行中心轨道 > 按当前尺寸居中 > 动画自己的位置
+            const position = state.positionOf
+                ? state.positionOf(value)
+                : state.centered && host.centeredPosition
+                  ? host.centeredPosition(value.width, value.height)
+                  : { left: value.left, top: value.top };
+            host.write({ left: position.left, top: position.top, width: value.width, height: value.height });
+        });
+    }
+    retargetWindowBoxTransition(host, state);
+    return true;
+}
+
+/** 打断/重新瞄准：目标已在 state.target，从当前动画值重开一段恒定时长 */
+export function retargetWindowBoxTransition(host: BoxHost, state: WindowBoxState): void {
+    const gear = state.gear;
+    const target = state.target;
+    if (!gear || !target) return;
+    gear.moveTo(
+        { ...target },
+        {
+            duration: BOX_ANIM.duration,
+            map: BOX_ANIM.map,
+            onComplete: () => finishWindowBoxTransition(host, state),
+        },
+    );
+}
+
+/** 取消盒动画（关闭/回收/坐标系重起时）：只清理状态，不写最终尺寸。positionOf 的生命周期归调用方 */
+export function cancelWindowBoxTransition(state: WindowBoxState): void {
+    state.gear = undefined;
+    state.target = undefined;
+    state.values = undefined;
+    state.pausedCentering = false;
+    state.onFinish = undefined;
+}
+
+/** 盒动画结束：先交还窗口自己的收尾（写最终盒/内容），再恢复这次自己暂停的居中 */
+function finishWindowBoxTransition(host: BoxHost, state: WindowBoxState): void {
+    if (!state.gear) return;
+    state.gear = undefined;
+    state.target = undefined;
+    const onFinish = state.onFinish;
+    state.onFinish = undefined;
+    onFinish?.();
+    if (state.pausedCentering) {
+        state.pausedCentering = false;
+        host.resumeCentering?.(host.handle);
+    }
+}
 
 /** 盒变化的时序：transition = 过渡动画每帧；settled = 已经落到目标 */
 export type FrameBoxPhase = "transition" | "settled";
