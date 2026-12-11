@@ -36,18 +36,27 @@ type WindowEvent =
 
 覆盖现在靠真实应用 env 时间戳（`CREATE_AT`/`BUFFER_AT`）模拟的场景：永不建窗、永不首帧、晚建、尺寸追赶（buffer 落后盒子几帧）、fade 期间关窗、替换中途来新 buffer。
 
-### ScreenPort（虚拟屏语义）
+### ScreenPort（屏幕语义）— 已落地（frame 几何面）
 
-启动编排里最纠缠的一块，接口要把语义显式化，不能只是把全局换个名字：
+frame 与启动动画向屏幕语义要的**几何查询**，`src/screen_port.ts`。只收 frame 相关的只读查询和接管判定；屏幕生命周期（占屏、窗口绑定、回收、切屏命令）暂不在这层，编排抽取需要时再扩。生产实现是 `main.ts` 的 `ViewDataScreenPort` 适配器（ViewScreen 渲染对象收在适配器里），测试注入自己的实现（固定落点、可控行停稳）：
 
 ```ts
-type ScreenPort = {
-    committedScreenTransform(screenId: string): { x: number; y: number; scale: number } | undefined;
-    addPendingAppScreen(): AppScreen;
-    setCurrentScreen(screenId: string, animate: boolean): void;
-    isScreenSettled(screenId: string): boolean;          // 停稳=动画 gear 状态，不是视觉缓存比较
-};
+export interface ScreenPort {
+    screenIdOf(winid): ScreenId | undefined;
+    /** 屏停稳后的落点变换：启动飞行的目标位置（总览时是 grid 落点） */
+    committedTransform(screenId): ScreenTransform | undefined;
+    /** 布局落点缓存：落点缺时的兜底 */
+    layoutTarget(screenId): ScreenTransform | undefined;
+    /** 屏当前变换（渲染缓存只读）：槽嵌入、镜像内容换算 */
+    visualTransform(screenId): ScreenTransform | undefined;
+    /** 屏与两轴都停稳：启动支配权交接的门槛 */
+    isScreenSettled(screenId): boolean;
+    /** 手势/总览接管了虚拟屏：启动盒改为跟屏 */
+    viewTakeoverActive(): boolean;
+}
 ```
+
+注意：`isScreenSettled` 现状是「齿轮收敛 + visual≈target 缓存比较」的混合判定，与 readme「target/visual 只是渲染缓存」的句子有冲突（见 todo：收敛到动画 gear 状态改代码，或收窄文档句子，待定夺）。
 
 ### FrameHost（层容器 + 快照）
 

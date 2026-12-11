@@ -60,6 +60,7 @@ import { type BindingSource, Registry } from "./registry";
 import type { id, RegistrySchema } from "./registry_schema";
 import { createPendingMaskPanel, createRemoteMaskPanel, formatMaskPerf, formatMaskVideo } from "./remote_mask";
 import { ScreenManager } from "./screen";
+import type { ScreenId, ScreenPort, ScreenTransform } from "./screen_port";
 import { automaticScreenCastSources, chooseShareSources, type SharePickerHost } from "./screencast_picker";
 import { type SearchAiHandler, SearchEngine, type SearchProvider, type SearchResult, scoreLatin } from "./search";
 import { type ConnectLogEntry, createSettingsContent, type ImePanelPreeditMode } from "./settings";
@@ -1217,6 +1218,11 @@ class ViewData {
 
     screenOf(winid: MWinId) {
         return this.win2Screen.get(winid);
+    }
+
+    /** 按 id 找虚拟屏（ScreenPort 适配用） */
+    screenById(id: ScreenId): ViewScreen | undefined {
+        return this.screens.find((s) => s.id === id);
     }
 
     /** 当前虚拟屏最上层的窗口；空桌面/启动台没有窗口 */
@@ -3124,8 +3130,41 @@ function applyScreenTransform(el: ElType<HTMLElement>, value: ViewTransform) {
     });
 }
 
+/** ViewData 的 frame 几何查询面：ViewScreen 渲染对象收在适配器里，外部只看 id 与变换 */
+class ViewDataScreenPort implements ScreenPort {
+    constructor(private readonly view: ViewData) {}
+
+    screenIdOf(winid: MWinId): ScreenId | undefined {
+        return this.view.screenOf(winid)?.id;
+    }
+
+    committedTransform(screenId: ScreenId): ScreenTransform | undefined {
+        const screen = this.view.screenById(screenId);
+        return screen ? this.view.committedScreenTransform(screen) : undefined;
+    }
+
+    layoutTarget(screenId: ScreenId): ScreenTransform | undefined {
+        return this.view.screenById(screenId)?.target;
+    }
+
+    visualTransform(screenId: ScreenId): ScreenTransform | undefined {
+        return this.view.screenById(screenId)?.visual;
+    }
+
+    isScreenSettled(screenId: ScreenId): boolean {
+        const screen = this.view.screenById(screenId);
+        return screen ? this.view.isScreenSettled(screen) : false;
+    }
+
+    viewTakeoverActive(): boolean {
+        return this.view.gestureActive || this.view.overview;
+    }
+}
+
 /** 在窗口层创建完成后再实例化；之前的函数只在运行时访问它 */
 let viewData!: ViewData;
+/** frame 几何的屏幕查询面：外部只看 id 与变换，ViewScreen 渲染对象收在适配器里 */
+let screenPort!: ScreenPort;
 
 interface WindowCenterConfig {
     enabled: boolean;
@@ -8028,8 +8067,8 @@ function localRectOf(transform: { x: number; y: number; scale: number }, rect: L
 
 /** 创屏滑动以外的操作（手势、总览、切屏按钮等）接管了虚拟屏时，面板才改为跟屏 */
 function launchScreenTakenOver(state: PendingLaunch) {
-    if (viewData.gestureActive || viewData.overview) return true;
-    const target = state.screen ? viewData.committedScreenTransform(state.screen) : undefined;
+    if (screenPort.viewTakeoverActive()) return true;
+    const target = state.screen ? screenPort.committedTransform(state.screen.id) : undefined;
     const base = state.flightTarget;
     if (!target || !base) return false;
     return (
@@ -8058,11 +8097,9 @@ function startLaunchAnimation(state: PendingLaunch) {
     state.flightProgress = 0;
     state.catchProgress = 0;
     state.catchGear = undefined;
-    // 目标是屏停稳后的位置，不能读创屏滑动中的 target
-    const committed = viewData.committedScreenTransform(state.screen);
-    state.flightTarget = committed
-        ? { x: committed.x, y: committed.y, scale: committed.scale }
-        : { x: state.screen.target.x, y: state.screen.target.y, scale: state.screen.target.scale };
+    // 目标是屏停稳后的位置，不能读创屏滑动中的 target；落点缺时退到布局落点缓存
+    const committed = screenPort.committedTransform(state.screen.id) ?? screenPort.layoutTarget(state.screen.id);
+    state.flightTarget = committed ? { x: committed.x, y: committed.y, scale: committed.scale } : undefined;
 
     // 飞行默认固定在视口坐标：盒从图标本身的矩形开始，槽保持恒等，屏在后面滑。
     // 盒不必保持目标比例：内容会非等比拉伸填满，mask 里的图标由 DOM 居中。
@@ -8123,7 +8160,10 @@ function renderLaunchGeometry(state: PendingLaunch) {
         centerY = state.trackFrom.centerY + (target.y - state.trackFrom.centerY) * t;
     } else {
         const targetLocal = launchTargetLocalRect(state);
-        const targetViewport = screenRectOf(state.flightTarget ?? screen.target, targetLocal);
+        const targetViewport = screenRectOf(
+            state.flightTarget ?? screenPort.layoutTarget(screen.id) ?? { x: 0, y: 0, scale: 1 },
+            targetLocal,
+        );
         const startX = state.startRect.left + state.startRect.width / 2;
         const startY = state.startRect.top + state.startRect.height / 2;
         const targetX = targetViewport.left + targetViewport.width / 2;
@@ -8196,7 +8236,7 @@ function launchCanDominate(state: PendingLaunch): boolean {
     if (state.phase !== "flying") return false;
     const gear = state.trackScreen ? state.catchGear : state.flightGear;
     if (gear?.getRunningAnimation().isRunning) return false;
-    if (!state.trackScreen && state.screen && !viewData.isScreenSettled(state.screen)) return false;
+    if (!state.trackScreen && state.screen && !screenPort.isScreenSettled(state.screen.id)) return false;
     return true;
 }
 
@@ -8287,7 +8327,8 @@ function dominateLaunch(state: PendingLaunch) {
         }
     }
     state.slot.data({ "window-screen": screen.id });
-    applyScreenTransform(state.slot, screen.visual);
+    const visual = screenPort.visualTransform(screen.id);
+    if (visual) applyScreenTransform(state.slot, visual);
     if (frame.pending) {
         // 还没有客户端窗口：mask 留在槽里，后续由 view 的屏 transform 接管
         state.slotFollowsView = true;
@@ -8385,7 +8426,8 @@ function finishLaunchIfReady(state: PendingLaunch) {
     const screen = viewData.screenOf(frame.handle) ?? state.screen;
     if (screen) {
         state.slot.data({ "window-screen": screen.id });
-        applyScreenTransform(state.slot, screen.visual);
+        const visual = screenPort.visualTransform(screen.id);
+        if (visual) applyScreenTransform(state.slot, visual);
     }
     frame.launching = false;
     // 没有在跑的 resize 就把预览还回真实尺寸；在跑的话由它自己结束
@@ -10421,6 +10463,7 @@ const windowEl = view()
     .addInto(windowElWarp);
 
 viewData = new ViewData();
+screenPort = new ViewDataScreenPort(viewData);
 
 /** 切屏用的滚轮信息；统一输入事件（evdev）和带语义的 DOM WheelEvent 都能直接传入 */
 type ScreenWheelEvent = WheelEventSemantics & {
@@ -13006,7 +13049,11 @@ function pullRemoteWindow(key: string): void {
             if (mirror.maximized || mirror.fullscreen) setMode("normal", { animate: false });
             const el = mirror.el.el;
             windowCenterManager.pauseCentering(id);
-            const viewScale = Math.max(0.01, viewData.screenOf(id)?.visual.scale ?? 1);
+            const viewScreenId = screenPort.screenIdOf(id);
+            const viewScale = Math.max(
+                0.01,
+                (viewScreenId ? screenPort.visualTransform(viewScreenId) : undefined)?.scale ?? 1,
+            );
             const startX = mousePos.x;
             const startY = mousePos.y;
             const origLeft = el.offsetLeft;
