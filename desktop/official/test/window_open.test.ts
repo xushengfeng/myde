@@ -424,17 +424,11 @@ describe("official desktop window open animation", () => {
                 toMs: openingEnd,
                 activeChangedRatio: 0.001,
             });
-            const intro = motionStats(report, {
-                fromMs: markAt - 50,
-                toMs: flightStart,
-                activeChangedRatio: 0.001,
-            });
             const latency = latenciesOf(report);
             expect(latency.launch, "启动后画面应很快变化").toBeTypeOf("number");
             expect(latency.launch, "启动后画面应很快变化").toBeLessThanOrEqual(RESPONSE_LIMIT_MS);
-            // ── intro 点击反馈（按下+回弹）── 不是启动动画，但必须真的在动，不能只弹出面板就冻结
-            expect(intro.activeFrames, "intro 按压应产生可见运动帧").toBeGreaterThanOrEqual(2);
-            expect(intro.spanMs, "intro 的可见运动应持续一段时间（不能只有面板弹出）").toBeGreaterThanOrEqual(40);
+            // intro 按压的运动断言在 launch_flow.test.ts（假时钟逐帧采样面板 transform）：
+            // 小图标的按压在录制采样里信噪比太低（变化 tile 0.2~0.4%），不再在 e2e 重复
             expect(opening.activeFrames, "启动动画几乎没有中间帧").toBeGreaterThanOrEqual(6);
             expect(opening.spanMs, "启动动画持续时间太短").toBeGreaterThanOrEqual(250);
             expectNoStall(report, flight, "启动动画飞行段中间停顿过长");

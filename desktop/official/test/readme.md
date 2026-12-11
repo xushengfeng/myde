@@ -16,7 +16,9 @@
 
 见「时间源」一节。`src/clock.ts`：`now` / `delay` / `nextFrame` / `createAnimationGear` 同一司机，`installVirtualClock` 换虚拟司机。
 
-### WindowEventSource（假 toplevel）
+### WindowEventSource（假 toplevel）— 已落地
+
+实现为 `test/mock_window.ts`（`MockWindowSource`/`MockToplevel`/`MockBuffer`）。时序不内置 schedule——**调用时机就是事件时机**：测试在虚拟司机推进到想要的时刻调用 `create/configure/commit/close`，控制粒度到帧。buffer 是真像素数据（`MockBuffer.draw` 把棋盘/纯色/渐变/标签图案画进调用方的 canvas），真渲染管线照常消费。
 
 窗口事件与内容的可控源，替代真实应用：
 
@@ -100,8 +102,8 @@ clock.uninstall();
 
 1. **时间源**：`src/clock.ts` 统一司机 + 虚拟司机 + frame 路径定时器迁移。✅
 2. **纯单测补面**：`frame_box.ts`（订阅广播/phase）、`content_transition.ts`（等待→淡化→取消状态机，假时钟逐帧）——1 秒级、无抖动。
-3. **编排抽取**：✅ 启动状态机已迁出——`src/launch_controller.ts`（`LaunchController` + `PendingLaunch` + `LaunchHost`），依赖注入 Clock/ScreenPort/LaunchHost，虚拟时钟 + 假 host 可脱离桌面驱动整条启动链；`ViewData` 经「启动槽投影」（`setLaunchProjection`）拿启动槽视图，解开与控制器的双向引用。WindowFrame 类型簇已外提 `src/window_frame.ts`。mask↔内容替换（ContentFadeTransition 已独立）与 attachWindowToLaunch 的 frame 内容胶水仍在 main.ts。
-4. **事件 mock harness**：测试页 = 抽出的编排 + 真渲染层 + WindowEventSource + 虚拟司机泵帧，用 CDP 截图断言；不需要 weston/Xwayland（mock 不走 wayland）。
+3. **编排抽取**：✅ 启动状态机已迁出——`src/launch_controller.ts`（`LaunchController` + `PendingLaunch` + `LaunchHost`），依赖注入 Clock/ScreenPort/LaunchHost，虚拟时钟 + 假 host 可脱离桌面驱动整条启动链；`ViewData` 经「启动槽投影」（`setLaunchProjection`）拿启动槽视图，解开与控制器的双向引用。WindowFrame 类型簇已外提 `src/window_frame.ts`。✅ 替换核心已迁出——`src/frame.ts`（`setFrameContent` 全套换入换出、跟盒方式、ghost/淡化、盒读写、chrome，`FrameHost` 注入回流阻断/快照/resize 状态/圆角）。剩余：applyFrameSurfaceSize/恢复状态/盒动画胶水与内容构建器（createLocalFrameContent 等）仍在 main.ts。
+4. **事件 mock harness**：✅ mock 窗口已落地——`test/mock_window.ts`（假 toplevel：`WindowInfo` 事件 + `MockBuffer` 真像素图案，`create/configure/commit/close` 时机由调用方控制）；确定性测试 `test/launch_flow.test.ts`（启动链 5 条：intro 按压帧序列/飞行落点/窗口晚到认领/永不首帧取消/接管跟屏）与 `test/frame_replace.test.ts`（替换 5 条：换内容/跟盒切换/淡化生命周期/换内容取消淡化/回流阻断），happy-dom + 虚拟司机 + `test/launch_harness.ts`。待做：真渲染层喂 buffer（renderTools 驱动）、浏览器截图 harness。
 5. **断言下沉与 e2e 收敛**：window_open 等时序断言下沉为确定性断言，e2e 收敛到像素冒烟。
 
 后续：其余 UI 定时器（toast/媒体/网络/输入路径）与 `performance.now()` 启发式逐步迁入时钟，让交互类断言也能确定化。

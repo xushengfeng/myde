@@ -48,13 +48,13 @@
     "dependencies": {
         "dkh-ui": "^0.14.6",
         "ini": "^5.0.0",
+        "msgpackr": "^1.11.0",
         "myde-dbus": "^0.5.4",
         "myde-drm": "workspace:*",
         "myde-input": "workspace:*",
-        "myde-screencast": "workspace:*",
-        "msgpackr": "^1.11.0",
         "myde-pam-client": "^0.1.3",
         "myde-remote-connect": "^0.0.9",
+        "myde-screencast": "workspace:*",
         "myde-ui": "0.0.7",
         "myde-unix-socket": "^0.2.7",
         "myde-xcb": "^0.1.1",
@@ -69,6 +69,7 @@
         "electron": "^45.0.0",
         "electron-builder": "^24.4.0",
         "electron-vite": "^4.0.1",
+        "happy-dom": "^21.0.4",
         "typescript": "^6.0.2",
         "vite": "^7.1.7",
         "vitest": "^4.1.0"
