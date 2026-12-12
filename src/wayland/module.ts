@@ -9,7 +9,7 @@
  * `WaylandDataRegistry` 本身是空的：各协议状态由对应文件的 `declare module`
  * 声明合并进来（`protocols/core/region.ts` 是样板）。
  */
-import type { OutputInfo, ServerNotifyMap } from "./api";
+import type { ClientActionMap, OutputInfo, ServerNotifyMap } from "./api";
 import type { wlSurfaceData } from "./protocols/core/wayland";
 import type { WaylandEnumObj, WaylandEventObj, WaylandInterfaces, WaylandRequestObj } from "./protocols/wayland-types";
 import type { renderTools } from "./render_tools";
@@ -96,14 +96,19 @@ export type RequestMsg<K extends RequestKey = RequestKey> = {
  * （`server.notify(...)`）由协议模块承接，组包、serial、遍历设备、状态维护都在
  * 协议文件里，host 只负责 handle 反查与派发。
  */
-export type ActionKey = keyof ServerNotifyMap;
+export type ActionKey = keyof ServerNotifyMap | keyof ClientActionMap;
 
-/** 命令表去掉首参 handle —— handle 是桌面身份，host 反查后换成 `winId`；无首参的 client 级命令得到 `[]` */
-export type ActionArgs<K extends ActionKey> = K extends unknown
-    ? ServerNotifyMap[K] extends [unknown, ...infer R]
-        ? R
-        : []
-    : never;
+/**
+ * `ServerNotifyMap` 的命令去掉首参 handle（handle 是桌面身份，host 反查后换成 `winId`）；
+ * `ClientActionMap` 是不带窗口的 client 级命令，参数原样保留。
+ */
+export type ActionArgs<K extends ActionKey> = K extends keyof ClientActionMap
+    ? ClientActionMap[K]
+    : K extends keyof ServerNotifyMap
+      ? ServerNotifyMap[K] extends [unknown, ...infer R]
+          ? R
+          : []
+      : never;
 
 export interface ActionMsg<K extends ActionKey = ActionKey> {
     /** handle 反查到的窗口对象（xdg_toplevel id）；`clipboard.*` 等客户端级 action 可忽略 */
@@ -725,6 +730,8 @@ export interface SeatRecord {
     keyboardFocus: SurfaceId | null;
     /** 该 seat 的修饰键位（`mods_depressed` 的掩码原料），两把键盘各记各的 */
     mods: Set<number>;
+    /** 该 seat 的锁定位（`mods_locked` 的掩码）：CapsLock=Lock(1)，NumLock=Mod2(1<<4) */
+    lockedMods: number;
     /** 最近一次指针隐式 grab（button 全松开后仍保留 serial/surface，供延迟到达的请求校验） */
     pointerGrab?: PointerGrab;
     /**
@@ -758,7 +765,10 @@ export interface SeatApi {
     noteKeyboardPress(seat: SeatRecord, serial: number): void;
     /** 记录触摸按下的 serial（move/grab 可能晚于抬手到达） */
     noteTouchPress(seat: SeatRecord, serial: number): void;
-    modifierMask(seat: SeatRecord): number;
+    /** 修饰键/锁定键掩码：done 是仍按下的修饰位，locked 是 CapsLock/NumLock 锁定状态 */
+    modifierState(seat: SeatRecord): { depressed: number; locked: number };
+    /** 设置 CapsLock/NumLock 锁定状态；返回状态实际变化的 seat */
+    setLocks(locks: { capsLock: boolean; numLock: boolean }, seatName?: string): SeatRecord[];
     /** 该键是否逻辑按着（焦点离开收尾后为空） */
     isKeyPressed(seat: SeatRecord, key: number): boolean;
     /** 按下键：去重 + 维护 `pressedKeys` / 修饰位；返回 false 表示已经按着 */

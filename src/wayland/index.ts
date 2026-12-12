@@ -33,6 +33,7 @@ export type {
     DragIcon,
     DragStartInfo,
     GestureCommand,
+    KeyboardLocks,
     OutputInfo,
     PointerCommand,
     Rect,

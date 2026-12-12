@@ -594,6 +594,8 @@ const KEY_PRESS_SERIAL_KEEP = 16;
 export class SeatStore {
     #seats = new Map<WaylandObjectId2<"wl_seat">, SeatRecord>();
     #byName = new Map<string, SeatRecord>();
+    /** 客户端还没有 wl_seat 时先记住锁定状态，绑定 seat 时再带进去 */
+    #defaultLockedMods = 0;
 
     addSeat(id: WaylandObjectId2<"wl_seat">, name: string): void {
         // 同一把 seat 可能被客户端在不同 registry 上重复 bind（Firefox 会这么做）。
@@ -613,6 +615,7 @@ export class SeatStore {
             touchPoints: new Map(),
             keyboardFocus: null,
             mods: new Set(),
+            lockedMods: this.#defaultLockedMods,
             pressedKeys: new Set(),
             keyboardPressSerials: [],
             touchPressSerials: [],
@@ -723,15 +726,36 @@ export class SeatStore {
         return { keys, modifiersChanged };
     }
 
-    /** `wl_keyboard.modifiers.mods_depressed` 的位掩码：按仍按下的逻辑键算，左右同名键不会互相覆盖 */
-    modifierMask(seat: SeatRecord): number {
-        let mask = 0;
+    /**
+     * `wl_keyboard.modifiers` 的两个掩码：
+     * - `depressed` 按仍按下的逻辑键算，左右同名键不会互相覆盖；
+     * - `locked` 是 CapsLock/NumLock 的锁定状态，不随按住/松开变化。
+     */
+    modifierState(seat: SeatRecord): { depressed: number; locked: number } {
+        let depressed = 0;
         for (const key of seat.pressedKeys) {
             const bit = MOD_KEY_TO_BIT[key];
-            if (bit !== undefined) mask |= 1 << bit;
+            if (bit !== undefined) depressed |= 1 << bit;
         }
-        for (const bit of seat.mods) mask |= 1 << bit;
-        return mask;
+        for (const bit of seat.mods) depressed |= 1 << bit;
+        return { depressed, locked: seat.lockedMods };
+    }
+
+    /**
+     * 设置锁定状态。还没有绑定 seat 的客户端先记在默认值里，绑定时带进 SeatRecord。
+     * 返回状态实际发生变化的 seat（调用方负责发 `wl_keyboard.modifiers`）。
+     */
+    setLocks(locks: { capsLock: boolean; numLock: boolean }, seatName?: string): SeatRecord[] {
+        const mask = (locks.capsLock ? CAPS_LOCK_BIT : 0) | (locks.numLock ? NUM_LOCK_BIT : 0);
+        this.#defaultLockedMods = mask;
+        const changed: SeatRecord[] = [];
+        for (const seat of this.all()) {
+            if (seatName !== undefined && seat.name !== seatName) continue;
+            if (seat.lockedMods === mask) continue;
+            seat.lockedMods = mask;
+            changed.push(seat);
+        }
+        return changed;
     }
 }
 
@@ -1060,14 +1084,17 @@ export class wlSubSurfaceData {
 const MOD_KEY_TO_BIT: { [k: number]: number } = {
     [InputEventCodes.KEY_LEFTSHIFT]: 0, // Shift -> bit 0
     [InputEventCodes.KEY_RIGHTSHIFT]: 0,
-    [InputEventCodes.KEY_CAPSLOCK]: 1, // CapsLock -> bit 1
     [InputEventCodes.KEY_LEFTCTRL]: 2, // Ctrl -> bit 2
     [InputEventCodes.KEY_RIGHTCTRL]: 2,
-    [InputEventCodes.KEY_LEFTALT]: 3, // Alt -> bit 3
+    [InputEventCodes.KEY_LEFTALT]: 3, // Alt -> Mod1 bit 3
     [InputEventCodes.KEY_RIGHTALT]: 3,
-    [InputEventCodes.KEY_LEFTMETA]: 4, // Meta/Super -> bit 4
-    [InputEventCodes.KEY_RIGHTMETA]: 4,
+    [InputEventCodes.KEY_LEFTMETA]: 6, // Meta/Super -> Mod4 bit 6
+    [InputEventCodes.KEY_RIGHTMETA]: 6,
 };
+
+/** xkb 锁定修饰位：CapsLock = Lock，NumLock = Mod2 */
+const CAPS_LOCK_BIT = 1 << 1;
+const NUM_LOCK_BIT = 1 << 4;
 
 /**
  * 解析 `input.*` 的 `seat` 参数：**选择器语义**，缺省 `"seat0"`（本机光标），不是广播位——
@@ -1130,8 +1157,8 @@ function releaseKeyboardKeys(ctx: ModuleCtx, seat: SeatRecord): void {
     }
     if (!modifiersChanged || keyboards.length === 0) return;
     const serial = ctx.domain.serial.next();
-    const mask = ctx.domain.seat.modifierMask(seat);
-    for (const keyboard of keyboards) keyboardModifiers(ctx, keyboard, serial, mask);
+    const { depressed, locked } = ctx.domain.seat.modifierState(seat);
+    for (const keyboard of keyboards) keyboardModifiers(ctx, keyboard, serial, depressed, locked);
 }
 
 /**
@@ -1160,9 +1187,10 @@ function focusKeyboard(ctx: ModuleCtx, surface: SurfaceId | null, seatName?: str
         const enterSerial = ctx.domain.serial.next();
         const modifiersSerial = ctx.domain.serial.next();
         const keys = Uint32Array.from(seat.pressedKeys);
+        const { depressed, locked } = ctx.domain.seat.modifierState(seat);
         for (const keyboard of keyboards) {
             keyboardEnter(ctx, keyboard, enterSerial, surface, keys);
-            keyboardModifiers(ctx, keyboard, modifiersSerial, ctx.domain.seat.modifierMask(seat));
+            keyboardModifiers(ctx, keyboard, modifiersSerial, depressed, locked);
         }
     }
     seat.keyboardFocus = surface;
@@ -1348,8 +1376,8 @@ function sendKey(ctx: ModuleCtx, seat: SeatRecord, key: number, state: "pressed"
     const time = Date.now();
     for (const keyboard of keyboards) keyboardKey(ctx, keyboard, serial, time, key, state);
     if (MOD_KEY_TO_BIT[key] === undefined) return;
-    const mask = store.modifierMask(seat);
-    for (const keyboard of keyboards) keyboardModifiers(ctx, keyboard, serial, mask);
+    const { depressed, locked } = store.modifierState(seat);
+    for (const keyboard of keyboards) keyboardModifiers(ctx, keyboard, serial, depressed, locked);
 }
 
 /**
@@ -2764,7 +2792,8 @@ export const waylandCoreModule = defineModule({
                     Uint32Array.from(seat.pressedKeys),
                     ctx.send,
                 );
-                keyboardModifiers(ctx, keyboardId, modifiersSerial, ctx.domain.seat.modifierMask(seat), ctx.send);
+                const { depressed, locked } = ctx.domain.seat.modifierState(seat);
+                keyboardModifiers(ctx, keyboardId, modifiersSerial, depressed, locked, ctx.send);
             }
         },
         /** `wl_pointer.release` 是 destructor：对象已由分发器删除，这里只清 seat 的资源表 */
@@ -2967,6 +2996,22 @@ export const waylandCoreModule = defineModule({
             }
             // 桌面按落点选中了窗口；焦点缺失/停在别的窗口时先补 enter，再发 axis
             if (ensurePointerFocusForWindow(ctx, seat, msg.winId)) sendScroll(ctx, seat, msg.args[0]);
+        },
+        /**
+         * 键盘锁定状态：整机状态，不依附窗口。没有绑定 seat 的客户端先记在默认值里，
+         * 后续绑定 / 聚焦时由 `get_keyboard` / `focusKeyboard` 带出去。
+         */
+        "input.locks": (msg, ctx) => {
+            const [locks, seatName] = msg.args;
+            const seats = ctx.domain.seat.setLocks(locks, seatName);
+            for (const seat of seats) {
+                if (seat.keyboardFocus === null) continue;
+                const keyboards = activeKeyboards(ctx, seat);
+                if (keyboards.length === 0) continue;
+                const serial = ctx.domain.serial.next();
+                const { depressed, locked } = ctx.domain.seat.modifierState(seat);
+                for (const keyboard of keyboards) keyboardModifiers(ctx, keyboard, serial, depressed, locked);
+            }
         },
         "input.key": (msg, ctx) => {
             const seat = resolveSeat(ctx, msg.args[2]);

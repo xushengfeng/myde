@@ -362,6 +362,20 @@ export type ServerEvents = {
 
 // ───────────────────────── 命令（桌面 → server → client） ─────────────────────────
 
+/** 键盘锁定状态；和 xkb 的 Lock/Mod2 位对应 */
+export type KeyboardLocks = {
+    capsLock: boolean;
+    numLock: boolean;
+};
+
+/**
+ * 不带窗口的 client 级动作：host 不按 handle 反查，直接原样送进连接的协议 action。
+ * 锁定状态是整机状态，桌面通过 `server.setKeyboardLocks()` 广播，不指向任何窗口。
+ */
+export type ClientActionMap = {
+    "input.locks": [locks: KeyboardLocks, seat?: string];
+};
+
 /**
  * server 内部按 handle 反查 `(client, winId)` 后下发，桌面不接触 Wayland 对象 id。
  * client 级命令（`clipboard.set` / `clipboard.clear` / `dnd.move` / `dnd.drop` / `dnd.cancel`）

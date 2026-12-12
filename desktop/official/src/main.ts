@@ -9463,6 +9463,8 @@ function vkbSendDomKey(target: HTMLElement, press: VkbKeyPress) {
 
 /** 把按键送给聚焦的 Wayland 客户端；输入法可用时先经过输入法 */
 function vkbSendImeKey(press: VkbKeyPress) {
+    // 虚拟键盘不经过 DOM 派发，锁定键状态要在这里手动更新（客户端是否收到不影响整机锁定）
+    inputSim.handleLockKey(press.code);
     const handle = viewData.getImeFocus();
     if (handle === undefined) return;
     const mods = {
@@ -14736,6 +14738,8 @@ tools.registerTool(
 // （它不是兼容鼠标事件）且派发在合成 click 之后，于是同一次物理点击会被处理两遍
 const inputSim = MSysApi.inputSim;
 const inputApi = MSysApi.input;
+// CapsLock/NumLock 是整机锁定状态：桌面输入层是唯一状态源，变化时同步给 Wayland 客户端
+inputSim.onLockChange((locks) => server.server.setKeyboardLocks(locks));
 
 const exitModifiers = { meta: false, shift: false, ctrl: false, alt: false };
 

@@ -141,7 +141,15 @@ export type SimEventInit =
           ctrlKey: boolean;
           altKey: boolean;
           metaKey: boolean;
+          capsLock: boolean;
+          numLock: boolean;
       };
+
+/** 键盘锁定状态（CapsLock / NumLock） */
+export interface InputLocks {
+    capsLock: boolean;
+    numLock: boolean;
+}
 
 /** 宿主实现的 DOM 操作，便于纯 node 环境注入替换 */
 export interface InputSimHost {
@@ -175,6 +183,8 @@ export class inputSim {
     private multiTouch = false;
     private shift = false;
     private capsLock = false;
+    private numLock = false;
+    private readonly lockListeners = new Set<(locks: InputLocks) => void>();
     private ctrl = false;
     private alt = false;
     private meta = false;
@@ -189,6 +199,40 @@ export class inputSim {
     private getHost(): InputSimHost {
         if (!this.host) this.host = domInputSimHost();
         return this.host;
+    }
+
+    /** 当前 CapsLock / NumLock 状态（桌面用它同步给 Wayland 客户端） */
+    getLocks(): InputLocks {
+        return { capsLock: this.capsLock, numLock: this.numLock };
+    }
+
+    /** 锁定状态变化；返回取消订阅函数 */
+    onLockChange(cb: (locks: InputLocks) => void): () => void {
+        this.lockListeners.add(cb);
+        return () => this.lockListeners.delete(cb);
+    }
+
+    private emitLockChange() {
+        const locks = this.getLocks();
+        for (const cb of this.lockListeners) {
+            try {
+                cb(locks);
+            } catch (e) {
+                console.warn("[inputSim] 锁定状态监听器失败:", e);
+            }
+        }
+    }
+
+    /**
+     * 非 DOM 派发来源（虚拟键盘送客户端）的 CapsLock / NumLock：只更新桌面锁定状态，
+     * 不生成 DOM 事件。返回是否是锁定键。
+     */
+    handleLockKey(code: string): boolean {
+        if (code === "CapsLock") this.capsLock = !this.capsLock;
+        else if (code === "NumLock") this.numLock = !this.numLock;
+        else return false;
+        this.emitLockChange();
+        return true;
     }
 
     private pointerState(pointerType: string, pointerId: number): PointerState {
@@ -386,23 +430,39 @@ export class inputSim {
         const host = this.getHost();
         const web = e.webCode ?? evdevToWebCode(e.code);
         const down = e.type === "down";
+        const repeat = e.repeat ?? false;
         if (web === "ShiftLeft" || web === "ShiftRight") this.shift = down;
         else if (web === "ControlLeft" || web === "ControlRight") this.ctrl = down;
         else if (web === "AltLeft" || web === "AltRight") this.alt = down;
         else if (web === "MetaLeft" || web === "MetaRight") this.meta = down;
-        else if (web === "CapsLock" && down) this.capsLock = !this.capsLock;
-        const key = e.key ?? evdevToKey(web, this.shift, this.capsLock);
+        // 锁定键只在真正按下时翻转；长按 repeat 不能连续切换
+        // 事件上的 Lock 位用「按下前」的状态（Linux/X11 约定，Rime 的 ascii_composer
+        // 按它判断 CapsLock 是开大写还是切中英）；翻转后的状态留给后续按键。
+        let capsEvent = this.capsLock;
+        let numEvent = this.numLock;
+        if (web === "CapsLock" && down && !repeat) {
+            capsEvent = this.capsLock;
+            this.capsLock = !this.capsLock;
+            this.emitLockChange();
+        } else if (web === "NumLock" && down && !repeat) {
+            numEvent = this.numLock;
+            this.numLock = !this.numLock;
+            this.emitLockChange();
+        }
+        const key = e.key ?? evdevToKey(web, this.shift, this.capsLock, this.numLock);
         const target = e.target ?? host.activeTarget();
         host.dispatch(target, {
             kind: "key",
             type: e.type,
             code: web,
             key,
-            repeat: e.repeat ?? false,
+            repeat,
             shiftKey: this.shift,
             ctrlKey: this.ctrl,
             altKey: this.alt,
             metaKey: this.meta,
+            capsLock: capsEvent,
+            numLock: numEvent,
         });
     }
 }
@@ -508,6 +568,8 @@ function makeDomEvent(e: SimEventInit): Event {
                 ctrlKey: e.ctrlKey,
                 altKey: e.altKey,
                 metaKey: e.metaKey,
+                modifierCapsLock: e.capsLock,
+                modifierNumLock: e.numLock,
             });
     }
 }
@@ -682,6 +744,21 @@ function evdevToWebCode(code: number): string {
     return evdevToWebMap.get(code) ?? "Unidentified";
 }
 
+/** NumLock 关闭时数字键盘的导航键（美式布局） */
+const NUMPAD_NAV: Record<string, string> = {
+    Numpad0: "Insert",
+    Numpad1: "End",
+    Numpad2: "ArrowDown",
+    Numpad3: "PageDown",
+    Numpad4: "ArrowLeft",
+    Numpad5: "Clear",
+    Numpad6: "ArrowRight",
+    Numpad7: "Home",
+    Numpad8: "ArrowUp",
+    Numpad9: "PageUp",
+    NumpadDecimal: "Delete",
+};
+
 // 可打印字符：[普通, 上档]（美式布局）
 const SHIFT_CHARS: Record<string, [string, string]> = {
     Space: [" ", " "],
@@ -756,7 +833,12 @@ const NAMED_KEYS: Record<string, string> = {
 };
 
 // DOM KeyboardEvent.code → KeyboardEvent.key（美式布局，CapsLock 与 Shift 对字母取异或）
-function evdevToKey(web: string, shift: boolean, capsLock: boolean): string {
+function evdevToKey(web: string, shift: boolean, capsLock: boolean, numLock: boolean): string {
+    // NumLock 关闭时数字键盘输出导航键；加减乘除不受影响
+    if (!numLock) {
+        const nav = NUMPAD_NAV[web];
+        if (nav !== undefined) return nav;
+    }
     const chars = SHIFT_CHARS[web];
     if (chars) return shift ? chars[1] : chars[0];
     if (/^Key[A-Z]$/.test(web)) {

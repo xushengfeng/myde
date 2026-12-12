@@ -1,4 +1,4 @@
-import { buildXkb } from "myde-xcb";
+import { buildXkb, US_LAYOUT } from "myde-xcb";
 import type { ModuleCtx, SurfaceId, WaylandObjectId2 } from "../../module";
 import { newFd } from "../../utils/fd";
 import { getEnumValue } from "../../utils/wayland-proto";
@@ -161,12 +161,53 @@ export function touchCancel(ctx: ModuleCtx, touch: WaylandObjectId2<"wl_touch">)
     ctx.sendNow(touch, "wl_touch.cancel", {});
 }
 
+/**
+ * 数字键盘要两套符号：NumLock 关（Level1）是导航键，开（Level2）是数字。
+ * myde-xcb 的默认 US_LAYOUT 只有数字、且没指定 KEYPAD 类型，NumLock 位对它们不起作用。
+ */
+const KEYPAD_SYMBOLS: Record<string, string[]> = {
+    KP0: ["KP_Insert", "KP_0"],
+    KP1: ["KP_End", "KP_1"],
+    KP2: ["KP_Down", "KP_2"],
+    KP3: ["KP_Next", "KP_3"],
+    KP4: ["KP_Left", "KP_4"],
+    KP5: ["KP_Begin", "KP_5"],
+    KP6: ["KP_Right", "KP_6"],
+    KP7: ["KP_Home", "KP_7"],
+    KP8: ["KP_Up", "KP_8"],
+    KP9: ["KP_Prior", "KP_9"],
+    KPDL: ["KP_Delete", "KP_Decimal"],
+};
+
+const KEYMAP_KEYS = Object.entries(US_LAYOUT).map(([key, symbols]) => {
+    const navigation = KEYPAD_SYMBOLS[key];
+    if (navigation) return { key, type: "KEYPAD", symbols: [navigation] };
+    return { key, symbols };
+});
+
+/**
+ * 生成 keymap 的 modifier_map：myde-xcb 默认只映射 Ctrl/Alt/Super，
+ * 这里补上 Shift、CapsLock(Lock) 和 NumLock(Mod2)，让客户端 xkb 状态和锁定位对应。
+ */
+const KEYMAP_MODIFIER_MAP = [
+    { key: "<LFSH>", modifier: "Shift" },
+    { key: "<RTSH>", modifier: "Shift" },
+    { key: "<LCTL>", modifier: "Control" },
+    { key: "<RCTL>", modifier: "Control" },
+    { key: "<LALT>", modifier: "Mod1" },
+    { key: "<RALT>", modifier: "Mod1" },
+    { key: "<LMTA>", modifier: "Mod4" },
+    { key: "<RMTA>", modifier: "Mod4" },
+    { key: "<CAPS>", modifier: "Lock" },
+    { key: "<NMLK>", modifier: "Mod2" },
+];
+
 export function keyboardKeymap(
     ctx: ModuleCtx,
     keyboard: WaylandObjectId2<"wl_keyboard">,
     send: ModuleCtx["send"] = ctx.sendNow,
 ): void {
-    const { fd, size } = newFd(buildXkb());
+    const { fd, size } = newFd(buildXkb({ symbols: { keys: KEYMAP_KEYS, modifierMap: KEYMAP_MODIFIER_MAP } }));
     send(keyboard, "wl_keyboard.keymap", {
         format: getEnumValue("wl_keyboard.keymap_format", "xkb_v1"),
         fd,
@@ -223,13 +264,14 @@ export function keyboardModifiers(
     keyboard: WaylandObjectId2<"wl_keyboard">,
     serial: number,
     modsDepressed: number,
+    modsLocked: number,
     send: ModuleCtx["send"] = ctx.sendNow,
 ): void {
     send(keyboard, "wl_keyboard.modifiers", {
         serial,
         mods_depressed: modsDepressed,
         mods_latched: 0,
-        mods_locked: 0,
+        mods_locked: modsLocked,
         group: 0,
     });
 }

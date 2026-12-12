@@ -94,6 +94,8 @@ if (typeof document !== "undefined") {
                             button: 0,
                         });
                         await sleep(plan.settle);
+                        // 小键盘默认按数字注入：NumLock 关时 Numpad0 是 Insert，锁定位单独在 keyboard_locks.test 里测
+                        server.setKeyboardLocks({ capsLock: false, numLock: true });
                         for (let i = 0; i < plan.keys.length; i++) {
                             const key = plan.keys[i];
                             server.notify("input.key", info.handle, key, "pressed");

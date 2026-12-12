@@ -199,6 +199,7 @@ commit」的，被丢掉的提交不会有人再补画。所以像素链路分�
 | `dma-buf.test.ts` | dmabuf 单帧渲染，`preview()` 像素采样 |
 | `window.test.ts` | 窗口创建、内容显示、resize、maximize、cursor、关闭 |
 | `keyboard.test.ts` | `input.key` 的键码映射与按键序列（按键事件按顺序对账） |
+| `keyboard_locks.test.ts` | CapsLock/NumLock 经 `mods_locked` 影响客户端大小写与数字键盘导航键 |
 | `pointer.test.ts` | `input.pointer`（move / down / up 三键落点与坐标）、`input.scroll` 滚轮方向、`cursor.changed` |
 | `text_input.test.ts` | `input.text` → `zwp_text_input_v3` 的 `commit_string` 落进编辑框 |
 | `clipboard.test.ts` | 双向剪贴板：`clipboard.set`/`offer` → `requestData` 回填；客户端 `set_selection` → `clipboard.changed` → `clipboard.read` |
@@ -401,5 +402,12 @@ export const exampleModule = defineModule({
   `input.key` 的去重吞掉，焦点切换不保留上一焦点的按键状态。
   xdg 的 `actived` 是另一条独立的轴，规范对 `configure(activated)` 与 `wl_keyboard.enter` 的顺序无要求。
   `wl_surface.destroy` 只**静默清**焦点槽（不能向已销毁对象发事件），text-input 经 `onDestroy` 收敛。
+- **锁定状态不随焦点变化**：CapsLock/NumLock 由桌面输入层（`inputSim`）维护，经
+  `server.setKeyboardLocks()` 广播；server 把它存在 `SeatRecord.lockedMods`，在
+  `wl_keyboard.modifiers.mods_locked` 发 CapsLock=Lock(bit 1)、NumLock=Mod2(bit 4)。
+  锁定键不再进 `mods_depressed`，Super 的位也改成正确的 Mod4(bit 6)。
+  keymap 给数字键盘补了 `KEYPAD` 两层符号（NumLock 关是 Home/End/方向键，开是数字）
+  以及 Lock/Mod2 的 `modifier_map`。新连接创建时补当前锁定状态，之后
+  `get_keyboard` / `focusKeyboard` 也会把 `mods_locked` 带给客户端。
 - **模块级副作用要加环境守卫**：`utils/shared_texture.ts` 会注册 electron 接收端并连主进程的 unix socket
   （路径来自 `MYDE_SHARED_TEXTURE_SOCKET`），纯 node 环境没有 electron。

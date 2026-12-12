@@ -24,6 +24,7 @@ import type {
     CursorState,
     DesktopClipboard,
     GestureCommand,
+    KeyboardLocks,
     OutputInfo,
     PointerCommand,
     ScrollCommand,
@@ -160,6 +161,8 @@ class WaylandServer {
     private clipboardTokens = new Map<string, ClipboardState>();
     /** 跨客户端拖拽会话 */
     private dnd: DndHub;
+    /** CapsLock/NumLock 是整机状态：新客户端创建时补一次，之后靠 `input.locks` 更新 */
+    private keyboardLocks: KeyboardLocks = { capsLock: false, numLock: false };
     /** 跨 client 的 pointer/keyboard/touch 归属；协议细节仍由各连接的 core 状态机处理 */
     private seatRouter = new SeatRouter((clientId) => this.seatClientActions(clientId));
 
@@ -368,6 +371,17 @@ class WaylandServer {
     /** 内部按 handle 反查 `(client, winId)`，桌面不接触 Wayland 对象 id */
     notify<K extends keyof ServerNotifyMap>(key: K, ...args: ServerNotifyMap[K]): void {
         this.dispatchNotify(key, args);
+    }
+
+    /**
+     * CapsLock/NumLock 是整机状态，不属于某个窗口：记下来并广播给所有连接，
+     * 各连接的 seat 转成 `wl_keyboard.modifiers.mods_locked`；新连接创建时自动补发当前值。
+     */
+    setKeyboardLocks(locks: KeyboardLocks, seat?: string): void {
+        this.keyboardLocks = { ...locks };
+        for (const client of this.rawClients.values()) {
+            client.runAction("input.locks", 0 as WaylandWinId, [locks, seat]);
+        }
     }
 
     /** 把 SeatRouter 的抽象动作落到具体连接的协议 action 上 */
@@ -627,6 +641,8 @@ class WaylandServer {
         };
         const client = new WaylandClient({ id: clientId, socket, render: this.render, host });
         this.rawClients.set(clientId, client);
+        // 锁定状态不属于某个窗口；新连接先把当前值交给它，等它绑定 seat 时再带进 wl_keyboard
+        client.runAction("input.locks", 0 as WaylandWinId, [this.keyboardLocks]);
         this.bindClient(clientId, client);
         this.emitEvent("client.opened", clientId);
 
