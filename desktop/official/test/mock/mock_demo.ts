@@ -1,4 +1,5 @@
 import { addStyle, initDKH, pack } from "dkh-ui";
+import type { Connect } from "../../../../src/connect/connect";
 import type { renderTools } from "../../../../src/wayland/render_tools";
 import {
     createMockClient,
@@ -37,6 +38,7 @@ import {
 import { MockRenderTools } from "../../../../test/mock/render-tools";
 import { delay, installVirtualClock, nextFrame } from "../../src/clock";
 import type { LaunchChild } from "../../src/launch_controller";
+import { createLoopbackLink } from "./loopback";
 import { createMockRemoteDevice, type MockRemoteDevice } from "./remote";
 
 // 浏览器 mock 页面按测试实例跑：启用 __mydeTest 入口，并关掉需要 node 文件系统的 perf 日志
@@ -51,11 +53,17 @@ setMockAppFrameScheduler(nextFrame);
 
 const FRAME_MS = 1000 / 120;
 
+const searchParams = new URLSearchParams(location.search);
+/** iframe 里的远端桌面：由父页面注入 loopback 对端，不再自己造假远端设备 */
+const isPeerDesktop = searchParams.get("role") === "peer";
+/** 本机页面接一整台远端桌面，而不是假远端设备 */
+const useRemoteDesktop = !isPeerDesktop && searchParams.get("remote") === "peer";
+
 /**
  * 默认跟着真实 rAF 走，页面仍然可以当普通 mock 看；测试随时 pause 后精确步进。
  * `?clock=paused` 让页面一开始就停住，等测试推进。
  */
-let live = new URLSearchParams(location.search).get("clock") !== "paused";
+let live = searchParams.get("clock") !== "paused";
 let pumpRaf = 0;
 let lastPumpAt = performance.now();
 
@@ -65,6 +73,7 @@ function pump() {
     const dt = Math.min(FRAME_MS * 4, Math.max(0, at - lastPumpAt));
     lastPumpAt = at;
     clock.stepFrame(dt);
+    peerClock()?.stepFrame(dt);
     pumpRaf = requestAnimationFrame(pump);
 }
 
@@ -85,19 +94,23 @@ function resume() {
 function step(ms = FRAME_MS) {
     pause();
     for (let done = 0; done < ms; done += FRAME_MS) {
-        clock.stepFrame(Math.min(FRAME_MS, ms - done));
+        const dt = Math.min(FRAME_MS, ms - done);
+        clock.stepFrame(dt);
+        peerClock()?.stepFrame(dt);
     }
 }
 
 function stepFrame(dt = FRAME_MS) {
     pause();
     clock.stepFrame(dt);
+    peerClock()?.stepFrame(dt);
 }
 
 /** 只推进世界时间（到期的 delay），不执行帧回调 */
 function advance(ms: number) {
     pause();
     clock.advance(ms);
+    peerClock()?.advance(ms);
 }
 
 if (live) pumpRaf = requestAnimationFrame(pump);
@@ -137,6 +150,121 @@ let clientIdCounter = 0;
 let processCounter = 0;
 let remoteDevice: MockRemoteDevice | undefined;
 
+/** 本机页面里 iframe 中的远端桌面 */
+let peerFrame: HTMLIFrameElement | undefined;
+
+/** 远端桌面页面暴露的 `__desktopMock`（跨 frame 直接调用） */
+type PeerDesktopApi = {
+    clock: {
+        now(): number;
+        pause(): void;
+        resume(): void;
+        step(ms?: number): void;
+        stepFrame(dt?: number): void;
+        advance(ms: number): void;
+        readonly live: boolean;
+    };
+    launch(exec: string, options?: MockLaunchOptions): unknown;
+    launchAt(exec: string, atMs: number, options?: MockLaunchOptions): unknown;
+    defineApp(config: MockAppConfig): string;
+    apps(): Array<{ id: string; name: string; icon: string }>;
+    state(): unknown;
+    setAutoLock?(enabled: boolean): void;
+    lid: unknown;
+};
+
+type PeerDesktopWindow = Window & {
+    __desktopMock?: PeerDesktopApi;
+    __mydeTest?: DesktopTestApi;
+};
+
+function peerWindow(): PeerDesktopWindow | undefined {
+    return (peerFrame?.contentWindow as PeerDesktopWindow | null | undefined) ?? undefined;
+}
+
+function peerDesktop(): PeerDesktopApi | undefined {
+    return peerWindow()?.__desktopMock;
+}
+
+/** 远端桌面的时钟；本机 step/advance 时一起推进 */
+function peerClock(): PeerDesktopApi["clock"] | undefined {
+    return peerDesktop()?.clock;
+}
+
+function mountPeerDesktop(): void {
+    const url = new URL(location.href);
+    url.searchParams.set("role", "peer");
+    url.searchParams.set("clock", "paused");
+    url.searchParams.delete("remote");
+    const frame = document.createElement("iframe");
+    frame.src = url.href;
+    frame.dataset.desktopMockPeer = "";
+    frame.setAttribute("aria-hidden", "true");
+    // 保留布局和定时器，但不要挡住本机桌面；排障时可以临时改成 opacity 1
+    frame.style.cssText = "position:fixed;inset:0;width:100vw;height:100vh;border:0;opacity:0;pointer-events:none;";
+    document.body.appendChild(frame);
+    peerFrame = frame;
+}
+
+async function waitPeerDesktop(timeout = 30000): Promise<void> {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+        if (peerWindow()?.document?.documentElement?.dataset.desktopMockReady === "1") return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error("模拟远端桌面没有准备好");
+}
+
+/** 远端桌面默认放两个 mock 软件窗口，本机可以直接看到待拉取卡片 */
+async function seedPeerDesktop(): Promise<void> {
+    const peer = peerDesktop();
+    if (!peer) return;
+    peer.launch("bouncing-ball", { name: "Remote Bouncing Ball", width: 900, height: 600 });
+    peer.launch("rotating-shape", { name: "Remote Rotating Shape", width: 720, height: 500 });
+    // launchApp 是异步的（图标、启动面板、再 spawn）；边等真实任务边推进远端虚拟时钟
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        peer.clock.step(300);
+        const state = peer.state() as { windows?: unknown[] } | undefined;
+        if ((state?.windows?.length ?? 0) >= 2) break;
+    }
+}
+
+/** 本机侧看到的远端桌面控制面 */
+const remoteDesktop = {
+    get frame() {
+        return peerFrame;
+    },
+    get win() {
+        return peerWindow();
+    },
+    get api() {
+        return peerDesktop();
+    },
+    get ready() {
+        return peerWindow()?.document?.documentElement?.dataset.desktopMockReady === "1";
+    },
+    get clock() {
+        return peerClock();
+    },
+    get lid() {
+        return peerDesktop()?.lid;
+    },
+    launch: (exec: string, options?: MockLaunchOptions) => peerDesktop()?.launch(exec, options),
+    launchAt: (exec: string, atMs: number, options?: MockLaunchOptions) => peerDesktop()?.launchAt(exec, atMs, options),
+    defineApp: (config: MockAppConfig) => peerDesktop()?.defineApp(config),
+    apps: () => peerDesktop()?.apps(),
+    state: () => peerDesktop()?.state(),
+    setAutoLock: (enabled: boolean) => peerDesktop()?.setAutoLock?.(enabled),
+    /** 远端桌面收到的输入和关窗请求（来自窗口共享） */
+    inputs: () =>
+        (peerWindow()?.__mydeTest?.notifyCalls?.() ?? []).filter((call: { key: string }) =>
+            call.key.startsWith("input."),
+        ),
+    clearInputs: () => peerWindow()?.__mydeTest?.clearNotifyCalls?.(),
+};
+
 type MockLaunchOptions = {
     name?: string;
     /** Wayland 连接 id；不传自动生成，不能和已有客户端重复 */
@@ -165,6 +293,8 @@ type DesktopTestApi = {
     state?(): unknown;
     setAutoLock?(enabled: boolean): void;
     setApps?(apps: unknown[]): void;
+    notifyCalls?(): Array<{ key: string; args: unknown[] }>;
+    clearNotifyCalls?(): void;
 };
 
 /** 走桌面真实的启动路径启动 mock 软件；窗口创建时间由 openDelayMs/虚拟时钟决定 */
@@ -235,6 +365,10 @@ function defineMockApp(config: MockAppConfig): string {
     /** 假远端设备：addWindow/updateWindow/removeWindow/inputs */
     get remote() {
         return remoteDevice;
+    },
+    /** 整台远端桌面（`:desktop-peer`）：launch/clock/state/inputs */
+    get remoteDesktop() {
+        return useRemoteDesktop ? remoteDesktop : undefined;
     },
     state: () => (globalThis as { __mydeTest?: DesktopTestApi }).__mydeTest?.state?.(),
     /** 关闭自动锁屏（合盖/挂起/锁屏后自动息屏）；手动 Super+L 不受影响 */
@@ -694,9 +828,26 @@ async function init() {
     const renderTools = new MockRenderTools();
     setGlobalRenderTools(renderTools);
 
-    // 假远端设备：桌面拿到的仍是普通 Connect，只是对端在同一个页面里的 loopback
-    const remote = await createMockRemoteDevice();
-    remoteDevice = remote;
+    // 连接来源：假远端设备 / iframe 里的整台远端桌面 / iframe 自己的 loopback 对端
+    let connectProvider: () => Connect;
+    let startConnect: () => Promise<void> = async () => {};
+    if (isPeerDesktop) {
+        const host = (window.parent as { __mydeMockPeerLink?: { connect: Connect } }).__mydeMockPeerLink;
+        if (!host?.connect) throw new Error("mock 远端桌面：父页面没有注入 __mydeMockPeerLink");
+        connectProvider = () => host.connect;
+    } else if (useRemoteDesktop) {
+        const link = createLoopbackLink({ localName: "本机", remoteName: "模拟远程桌面" });
+        (globalThis as { __mydeMockPeerLink?: unknown }).__mydeMockPeerLink = { connect: link.remote };
+        mountPeerDesktop();
+        connectProvider = () => link.local;
+        startConnect = link.start;
+    } else {
+        // 假远端设备：桌面拿到的仍是普通 Connect，只是对端在同一个页面里的 loopback
+        const device = await createMockRemoteDevice();
+        remoteDevice = device;
+        connectProvider = () => device.connect;
+        startConnect = device.start;
+    }
 
     // 创建带自定义数据的mock配置
     const mockConfig: MockConfig = {
@@ -711,7 +862,7 @@ async function init() {
         mprisManager,
         trayManager,
         volumeManager,
-        connect: () => remote.connect,
+        connect: connectProvider,
         sysApi: {
             getDesktopEntries: async () => mockData.desktopEntries as any,
             getDesktopEntry: async (id: string) => {
@@ -735,6 +886,17 @@ async function init() {
                 // 使用传入的renderTools（来自op.render）
                 const render = op.render || renderTools;
                 const mockServer = createMockServer();
+
+                // mock 软件的窗口帧在 renderTools 里；窗口共享的源帧直接取最近一次提交，
+                // 否则预览只能是 createMockWindow 的 1×1 占位 canvas。
+                const getCanvas = (render as { getCanvas?: (id: string) => OffscreenCanvas | undefined }).getCanvas;
+                if (getCanvas) {
+                    const rawPreview = mockServer.windows.preview;
+                    mockServer.windows.preview = (handle: string) => {
+                        const info = mockServer.windows.get(handle);
+                        return (info && getCanvas.call(render, info.renderId)) || rawPreview(handle);
+                    };
+                }
 
                 return {
                     runApp: (exec: string, runOp?: { env?: Record<string, string> }) => {
@@ -856,8 +1018,21 @@ async function init() {
 
     // 导入官方桌面实现
     await import("../../src/main");
+
+    // iframe 里的远端桌面：父页面等这个标记后再建立连接
+    if (isPeerDesktop) {
+        document.documentElement.dataset.desktopMockReady = "1";
+        return;
+    }
+
+    if (useRemoteDesktop) {
+        // 等远端桌面把 WindowShareHub 建好，再放默认窗口并连接本机
+        await waitPeerDesktop();
+        await seedPeerDesktop();
+    }
+
     // 桌面 main 已经调用过 connect.init()；这里把 loopback 对端接上
-    await remote.start();
+    await startConnect();
     document.documentElement.dataset.desktopMockReady = "1";
 }
 

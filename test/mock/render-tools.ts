@@ -8,6 +8,8 @@ export class MockRenderTools implements renderTools {
         { element: HTMLElement; canvasId: string; geometry?: { width: number; height: number } }
     >();
     private xdgSizes = new Map<string, { width: number; height: number }>();
+    /** 每个 surface 最近提交的帧，窗口共享直接用它当预览源 */
+    private lastCanvas = new Map<string, OffscreenCanvas>();
     private blurEls = new Map<string, HTMLElement>();
     private blurRegions = new Map<string, { x: number; y: number; width: number; height: number; type: "+" | "-" }[]>();
     private _on: renderToolsOn = {};
@@ -36,6 +38,7 @@ export class MockRenderTools implements renderTools {
     renderCanvas(canvas: OffscreenCanvas, id: string, op?: { logicalWidth: number; logicalHeight: number }): void {
         const info = this.canvasMap.get(id);
         if (!info) return;
+        this.lastCanvas.set(id, canvas);
 
         info.canvas.width = canvas.width;
         info.canvas.height = canvas.height;
@@ -60,6 +63,7 @@ export class MockRenderTools implements renderTools {
     }
 
     destroyCanvas(id: string): void {
+        this.lastCanvas.delete(id);
         const info = this.canvasMap.get(id);
         if (info) {
             this.blurEls.get(id)?.remove();
@@ -68,6 +72,11 @@ export class MockRenderTools implements renderTools {
             info.container.remove();
             this.canvasMap.delete(id);
         }
+    }
+
+    /** 最近一次提交到该 surface 的帧 */
+    getCanvas(id: string): OffscreenCanvas | undefined {
+        return this.lastCanvas.get(id);
     }
 
     /** popup 宿主：mock 应用没有 popup，宿主只做占位 */
@@ -229,5 +238,6 @@ export class MockRenderTools implements renderTools {
         this.canvasMap.clear();
         this.blurEls.clear();
         this.blurRegions.clear();
+        this.lastCanvas.clear();
     }
 }

@@ -5,9 +5,8 @@
  * 源窗口来自一个 mock Wayland server。远端窗口列表、输入、拉取、遮罩、视频订阅
  * 都走真实 window-share 协议，不需要第二台机器或 WebRTC。
  */
-import { LoopbackAdapterManager } from "myde-remote-connect/loopback_adapter_manager";
 import { createAppClient } from "../../../../src/connect/app";
-import { Connect } from "../../../../src/connect/connect";
+import type { Connect } from "../../../../src/connect/connect";
 import type { WaylandServer } from "../../../../src/wayland";
 import {
     createMockClient,
@@ -17,6 +16,7 @@ import {
     type MockWaylandServer,
 } from "../../../../test/mock";
 import { createWindowShareHub, type WindowShareHub } from "../../src/window_share";
+import { createLoopbackLink } from "./loopback";
 
 export type MockRemoteWindowOptions = {
     /** 源窗口 id；不传自动生成 */
@@ -75,8 +75,6 @@ type SourceWindow = {
     frame: number;
 };
 
-const LOCAL_ID = "local";
-const REMOTE_ID = "remote";
 const FRAME_INTERVAL_MS = 100;
 
 let windowSeq = 0;
@@ -97,29 +95,8 @@ export async function createMockRemoteDevice(
 ): Promise<MockRemoteDevice> {
     const remoteName = options.deviceName ?? "模拟远程设备";
     const localName = options.localName ?? "本机";
-    const manager = new LoopbackAdapterManager();
-    const local = new Connect({ id: LOCAL_ID, adapter: () => manager.newAdapter() });
-    const remote = new Connect({ id: REMOTE_ID, adapter: () => manager.newAdapter() });
-
-    local.setConnectionConfig({
-        targetId: Connect.pointDeviceId(REMOTE_ID),
-        from: Connect.pointId(`${LOCAL_ID}-${REMOTE_ID}`),
-        to: Connect.pointId(`${REMOTE_ID}-${LOCAL_ID}`),
-        remoteDeviceName: remoteName,
-        cert: "",
-    });
-    remote.setConnectionConfig({
-        targetId: Connect.pointDeviceId(LOCAL_ID),
-        from: Connect.pointId(`${REMOTE_ID}-${LOCAL_ID}`),
-        to: Connect.pointId(`${LOCAL_ID}-${REMOTE_ID}`),
-        remoteDeviceName: localName,
-        cert: "",
-    });
-
-    // 桌面 main 会调 connect.init()；和我们后面的 start() 共用同一次初始化
-    let localInit: Promise<void> | undefined;
-    const rawLocalInit = local.init.bind(local);
-    local.init = () => (localInit ??= rawLocalInit().then(() => {}));
+    const link = createLoopbackLink({ localName, remoteName });
+    const { local, remote } = link;
 
     // 远端先就绪，等桌面连上来；此时还没有建立连接
     await remote.init();
@@ -301,33 +278,9 @@ export async function createMockRemoteDevice(
         for (const handle of sourceWindows.keys()) drawWindow(handle);
     }, FRAME_INTERVAL_MS);
 
-    let started = false;
-    const start = async () => {
-        if (started) return;
-        started = true;
-        const connected = new Promise<void>((resolve) => {
-            const off = local.on("connected", (targetId: string) => {
-                if (targetId !== REMOTE_ID) return;
-                off();
-                resolve();
-            });
-            setTimeout(() => {
-                off();
-                resolve();
-            }, 3000);
-        });
-        try {
-            await local.init();
-            await local.connect({ targetId: REMOTE_ID });
-            await connected;
-        } catch (error) {
-            console.warn("[mock-remote] loopback 连接失败", error);
-        }
-    };
-
     return {
         connect: local,
-        targetId: REMOTE_ID,
+        targetId: link.targetId,
         addWindow,
         updateWindow,
         removeWindow,
@@ -347,7 +300,7 @@ export async function createMockRemoteDevice(
         clearInputs: () => {
             inputs.length = 0;
         },
-        start,
+        start: link.start,
         dispose: () => {
             clearInterval(timer);
             for (const handle of [...sourceWindows.keys()]) removeWindow(handle);

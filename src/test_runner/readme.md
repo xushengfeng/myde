@@ -63,7 +63,7 @@ try {
 
 或使用 `testRunnerDesktop(fn, opts)`，失败也会关闭。
 
-- `desktop`：相对项目根的桌面目录，或绝对路径；内置页面有 `:test`（测试桌面）、`:frame-harness`（frame 视觉 harness）、`:desktop-mock`（桌面 mock + 假远端设备，默认暂停虚拟时钟）。
+- `desktop`：相对项目根的桌面目录，或绝对路径；内置页面有 `:test`（测试桌面）、`:frame-harness`（frame 视觉 harness）、`:desktop-mock`（桌面 mock + 假远端设备）、`:desktop-peer`（桌面 mock + 整台远端桌面）；两个 mock 页面默认暂停虚拟时钟。
 - 桌面需要先构建：`desktop/official` 读 `dist/index.js`，先 `pnpm build:desktop`；其他桌面按各自 README 构建。
 - `showWindow`：在私有 headless 显示里真正显示窗口（默认隐藏）。逐帧像素/流畅度测试需要持续合成帧时必须打开；窗口不会出现在宿主桌面上。
 - 接口：`evaluate`、`waitFor`、`screenshot`（可传 `clip`/`format`）、`move`/`click`/`mouse`、`key`/`text`、`logs`、`output`、`send`、`on`。

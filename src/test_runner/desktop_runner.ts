@@ -234,7 +234,8 @@ export type DesktopRunnerOptions = {
 
 function resolveDesktop(desktop: string, root: string): string {
     // `:xxx` 是内置测试页面（`:test` 测试桌面、`:frame-harness` frame 视觉 harness、
-    // `:desktop-mock` 桌面 mock + 假远端设备），不走桌面包
+    // `:desktop-mock` 桌面 mock + 假远端设备、`:desktop-peer` 桌面 mock + 整台远端桌面），
+    // 不走桌面包
     if (desktop.startsWith(":")) return desktop;
     const dir = path.isAbsolute(desktop) ? desktop : path.join(root, desktop);
     const packagePath = path.join(dir, "package.json");

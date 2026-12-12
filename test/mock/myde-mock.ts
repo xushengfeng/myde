@@ -73,6 +73,7 @@ export interface MockWaylandWindow {
         updatePointerFocus(p: { x: number; y: number }): { x: number; y: number } | undefined;
         sendPointerEvent(type: "move" | "down" | "up", p: { x: number; y: number; button: number }): void;
         sendScrollEvent(op: { p: { deltaX: number; deltaY: number; deltaZ: number } }): void;
+        sendKeyEvent(code: number, state: "pressed" | "released"): void;
     };
     getPreview(): OffscreenCanvas;
     getTitle(): string;
@@ -306,6 +307,9 @@ export function createMockClient(op?: string | { id?: string; server?: MockWayla
                 case "windowTitle":
                     if (handle) server.setWindowTitle(handle, args[1] as string);
                     break;
+                case "windowFrame":
+                    if (handle) server.emit("window.frame", handle);
+                    break;
                 case "windowStartMove":
                     if (handle) server.emit("window.startMove", handle);
                     break;
@@ -352,6 +356,11 @@ export function createMockServer(): MockWaylandServer {
     };
     const key = (clientId: string, winId: string) => `${clientId}|${winId}`;
     const changed = (info: MockWindowInfo) => dispatch("window.changed", info);
+    /** 该窗口对应的客户端窗口对象；输入事件直接落到它上面 */
+    const winOf = (info: MockWindowInfo) => {
+        const winId = winByHandle.get(info.handle);
+        return winId === undefined ? undefined : clients.get(info.clientId)?.getWindows().get(winId);
+    };
     let output = {
         name: "output0",
         description: "Output 0",
@@ -526,6 +535,37 @@ export function createMockServer(): MockWaylandServer {
                 case "window.close":
                     server.closeWindow(handle);
                     break;
+                case "input.pointer": {
+                    const payload = args[1] as
+                        | { type?: "move" | "down" | "up"; x?: number; y?: number; button?: number }
+                        | undefined;
+                    if (!payload?.type) break;
+                    winOf(info)?.point.sendPointerEvent(payload.type, {
+                        x: payload.x ?? 0,
+                        y: payload.y ?? 0,
+                        button: payload.button ?? 0,
+                    });
+                    break;
+                }
+                case "input.scroll": {
+                    const payload = args[1] as { deltaX?: number; deltaY?: number; deltaZ?: number } | undefined;
+                    if (!payload) break;
+                    winOf(info)?.point.sendScrollEvent({
+                        p: {
+                            deltaX: payload.deltaX ?? 0,
+                            deltaY: payload.deltaY ?? 0,
+                            deltaZ: payload.deltaZ ?? 0,
+                        },
+                    });
+                    break;
+                }
+                case "input.key": {
+                    const code = args[1] as number | undefined;
+                    const state = args[2] as "pressed" | "released" | undefined;
+                    if (code === undefined || !state) break;
+                    winOf(info)?.point.sendKeyEvent(code, state);
+                    break;
+                }
                 default:
                     // input.* / clipboard.* / setBox：mock 不模拟客户端
                     break;
@@ -623,6 +663,7 @@ export function createMockWindow(id: string, hooks?: MockWindowHooks): MockWayla
             },
             sendPointerEvent(_type, _p) {},
             sendScrollEvent(_op) {},
+            sendKeyEvent(_code, _state) {},
         },
         getPreview() {
             return canvas;

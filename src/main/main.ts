@@ -259,13 +259,15 @@ async function createWin() {
                 env: JSON.stringify(process.env),
             },
         });
-    } else if (process.env.desktop === ":desktop-mock") {
-        // 桌面 mock harness：真实桌面 + myde mock + 假远端设备；默认暂停虚拟时钟，等测试推进
+    } else if (process.env.desktop === ":desktop-mock" || process.env.desktop === ":desktop-peer") {
+        // 桌面 mock harness：真实桌面 + myde mock + 假远端设备/远端桌面；默认暂停虚拟时钟，等测试推进
+        const peerDesktop = process.env.desktop === ":desktop-peer";
         rendererPath(main_window.webContents, "desktop_mock.html", {
             query: {
                 userData: app.getPath("userData"),
                 env: JSON.stringify(process.env),
                 clock: "paused",
+                ...(peerDesktop ? { remote: "peer" } : {}),
             },
         });
     } else {

@@ -97,6 +97,9 @@ export abstract class MockApp {
         this.window.point.sendPointerEvent = (type, p) => {
             this.handlePointer(type, p.x, p.y);
         };
+        this.window.point.sendKeyEvent = (code, state) => {
+            this.handleKey(String(code), state);
+        };
 
         this.client.getWindows().set(this.windowId, this.window);
 
@@ -259,6 +262,8 @@ export abstract class MockApp {
             if (this.renderTools && this.surfaceId) {
                 this.renderTools.renderCanvas(this.canvas, this.surfaceId);
             }
+            // 窗口共享按 window.frame 判断有新帧；自己的 client 再 fan-in 到 server
+            if (this.windowId) this.client?.emit("windowFrame", this.windowId);
             frameScheduler(animate);
         };
         frameScheduler(animate);

@@ -61,6 +61,7 @@ __desktopMock.clock.step(1000); // 500ms 时创建窗口，随后逐帧执行启
 | `launchAt(exec, atMs, options?)` | 同上，窗口在虚拟时刻 `atMs` 创建 |
 | `apps()` / `state()` | 可启动的应用列表 / 桌面状态快照 |
 | `remote` | 假远端设备：`addWindow` / `updateWindow` / `removeWindow` / `inputs` |
+| `remoteDesktop` | 整台远端桌面（`:desktop-peer`）：`launch` / `clock` / `state` / `inputs` |
 | `lid.setClosed(bool)` | 模拟合盖/开盖，配合 `setAutoLock` 验证锁屏 |
 | `setAutoLock(enabled)` | 关闭自动锁屏（合盖/挂起/锁屏后自动息屏）；手动 Super+L 不受影响 |
 
@@ -166,6 +167,45 @@ await desktop.screenshot();
 ```
 
 `:desktop-mock` 默认 `?clock=paused`，测试用 `__desktopMock.clock.step/advance` 推进；远端列表、输入和视频帧按真实时间工作。示例见 `desktop/official/test/mock_remote.test.ts`。
+
+### 整台远端桌面
+
+假远端设备只有测试图案窗口；如果希望“被拉取窗口”里面也是 mock 软件的真实画面，可以用整台远端桌面：
+
+- 手动页面在 `pnpm test:mock` 的 URL 上加 `?remote=peer`；
+- 内置页面用 `startDesktopRunner({ desktop: ":desktop-peer" })`。
+
+实现是在同一个页面里放一个隐藏 iframe，跑第二份官方桌面（自己的 myde mock、虚拟时钟、窗口管理和 `WindowShareHub`），通过 loopback `Connect` 连到本机。远端桌面启动后默认打开 `Remote Bouncing Ball` 和 `Remote Rotating Shape`；本机看到待拉取卡片，拉取后的视频源是远端 mock 软件 render 出来的真实帧，指针/按键会转发给远端应用（例如点击 Bouncing Ball 加球）。
+
+控制面在 `__desktopMock.remoteDesktop`：
+
+| 接口 | 说明 |
+|---|---|
+| `ready` | iframe 里的远端桌面是否初始化完成 |
+| `api` | 远端桌面的 `__desktopMock`，可直接 `launch` / `defineApp` / `clock` / `state` |
+| `launch(exec, options?)` / `launchAt(...)` | 在远端桌面启动 mock 软件 |
+| `apps()` / `state()` | 远端应用列表 / 桌面状态 |
+| `clock` | 远端虚拟时钟；本机 `clock.step/advance` 默认也会一起推进 |
+| `inputs()` / `clearInputs()` | 远端桌面收到的 `input.*` 和关窗请求 |
+| `setAutoLock` / `lid` | 透传到远端桌面 |
+
+```typescript
+const desktop = await startDesktopRunner({ desktop: ":desktop-peer", showWindow: true });
+await desktop.waitFor("document.documentElement.dataset.desktopMockReady === '1'", 60000);
+await desktop.waitFor("__desktopMock.remoteDesktop.ready === true", 30000);
+
+await desktop.evaluate(`
+    __desktopMock.remoteDesktop.launch("custom", {
+        name: "Remote Notes",
+        width: 520,
+        height: 360,
+    })
+`);
+// 两边虚拟时钟一起推进：远端启动动画 + 本机待拉取卡片
+await desktop.evaluate("__desktopMock.clock.step(2000)");
+```
+
+`:desktop-peer` 默认暂停双方虚拟时钟；远端列表、输入和视频编码仍按真实时间工作。测试见 `desktop/official/test/mock_remote_peer.test.ts`。
 
 ## 动态设备管理
 
