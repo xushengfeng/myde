@@ -357,7 +357,7 @@ resize ↔ `move` / `all_scroll` / `all_resize` 过渡时优先用十字的一�
   下方帧时间图表按需启动，实时采样桌面界面的 `requestAnimationFrame` 帧间隔，并按当前输出刷新率画出预算线
 - 电池：最近 72 小时的电量曲线、上次充满时间、上次充满后累计放电时长，以及按最近 12 小时变化速度估算的剩余/充满时间
 - 输入设备：按指针设备分开设置指针速度、自适应加速度；触摸板另有双指滚动速度 `scrollGain` 和自然滚动 `naturalScroll`。设置保存在 `desktop.inputDevices`，key 是设备的 `phys`（换 USB 接口会得到新 key）；同一个 `phys` 的触摸板和伴随鼠标节点合成一项，优先显示触摸板，速度/加速度同时作用于实际给出位移的相对节点。没有单独保存过的触摸板沿用 `desktop.touchpadSpeed` / `desktop.touchpadAcceleration` / `desktop.touchpadScrollGain` / `desktop.naturalScroll`。设备按行为分成相对鼠标、触摸板、绝对定位（虚拟机平板、数位板）和触屏：绝对定位和触屏的位置直接由坐标映射，只显示设备信息，不提供速度/加速度；触摸板虽然也报绝对坐标，但桌面先换算成相对位移，所以速度/加速度作用于换算后的位移。窗口模式由宿主处理指针，只显示提示。
-- 手势：三指横滑切屏倍率 `desktop.switchGestureGain`（默认 4×）、切屏后重排延迟 `desktop.reorderDelay`（默认 3000ms）
+- 手势：三指横滑切屏倍率 `desktop.switchGestureGain`（1× ~ 10×，默认 4×）、切屏后重排延迟 `desktop.reorderDelay`（默认 3000ms）
 - 输入法：候选窗预编辑 `ime.panelPreedit`（`auto` / `always` / `never`）
 - 互联：启用开关、本机 ID、已配对设备列表和忘记设备；添加设备时显示本机配对 ID/PIN，输入对方配对 ID/PIN 和是否记住
 - 窗口：新窗口居中，保存到 `desktop.centerWindows` 命名空间

@@ -950,7 +950,7 @@ let reorderDelay = DEFAULT_REORDER_DELAY;
 
 function normalizeGestureGain(value: unknown) {
     const n = typeof value === "number" && Number.isFinite(value) ? value : DEFAULT_GESTURE_GAIN;
-    return Math.min(8, Math.max(1, n));
+    return Math.min(10, Math.max(1, n));
 }
 
 function normalizeReorderDelay(value: unknown) {

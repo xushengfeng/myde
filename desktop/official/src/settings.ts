@@ -1518,6 +1518,8 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                                     { name: "4×", value: 4 },
                                     { name: "5×", value: 5 },
                                     { name: "6×", value: 6 },
+                                    { name: "8×", value: 8 },
+                                    { name: "10×", value: 10 },
                                 ],
                                 op.getSwitchGestureGain,
                                 op.setSwitchGestureGain,
