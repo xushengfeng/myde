@@ -118,4 +118,56 @@ describe("远程互联 mock", () => {
             5000,
         );
     });
+
+    it("自动拉取的镜像从屏幕中心起飞，飞行期间槽归 launch 所有", async () => {
+        // 前置依赖上一个拉取测试：w1（clientId remote-editor）被手动拉取，自动拉取标记已打上
+        const handle = await desktop.evaluate<string>(`
+            __desktopMock.remote.addWindow({
+                id: "fly",
+                clientId: "remote-editor",
+                appid: "mock.remote.editor",
+                title: "Fly Window",
+                width: 700,
+                height: 500,
+            })
+        `);
+        const id = `remote-window:remote/${handle}`;
+        // 不点任何按钮：命中客户端标记的新窗口直接以镜像出现，且不建待拉取 mask
+        await desktop.waitFor(`!!document.querySelector("[data-internal-window='${id}']")`, 10000);
+        const pending = await desktop.evaluate<string[]>(
+            `[...document.querySelectorAll("[data-internal-window^='remote-pending:']")].map((el) => el.getAttribute("data-internal-window") ?? "")`,
+        );
+        expect(pending).not.toContain(`remote-pending:remote/${handle}`);
+
+        const probe = () =>
+            desktop.evaluate<{ width: number; z: string | null; transform: string | null }>(`
+                (() => {
+                    const root = document.querySelector("[data-internal-window='${id}']");
+                    const slot = root?.parentElement;
+                    return {
+                        width: root ? parseFloat(root.style.width) : 0,
+                        z: slot ? getComputedStyle(slot).zIndex : null,
+                        transform: slot ? getComputedStyle(slot).transform : null,
+                    };
+                })()
+            `);
+
+        // 起飞前：屏幕中心 64×64 小盒，槽留在飞行层（z=5000）、不跟虚拟屏 transform
+        const start = await probe();
+        expect(start.width).toBeLessThan(150);
+        expect(start.z).toBe("5000");
+        expect(start.transform).toBe("none");
+
+        // 飞行中：盒子放大但槽仍归 launch 所有——不能被虚拟屏提前接管
+        await desktop.evaluate("__desktopMock.clock.step(300)");
+        const flying = await probe();
+        expect(flying.width).toBeGreaterThan(600);
+        expect(flying.z).toBe("5000");
+        expect(flying.transform).toBe("none");
+
+        // 落定并等屏停稳后才交还虚拟屏层叠
+        await desktop.evaluate("__desktopMock.clock.step(2000)");
+        const settled = await probe();
+        expect(settled.z).not.toBe("5000");
+    }, 30000);
 });

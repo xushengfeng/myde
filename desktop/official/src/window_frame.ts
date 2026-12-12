@@ -140,6 +140,11 @@ export type InternalWindowFrame = FrameCommon & {
     logicalSize: { width: number; height: number };
     /** 用户手动 resize 过：尺寸不再跟随界面缩放 */
     userSized: boolean;
+    /**
+     * 外框盒由内容自己的布局持有（预构建内容：远端镜像按源窗口元数据、待拉取 mask 按源尺寸）：
+     * 通用 relayout/居中不碰它的盒，缩放重排由各自的 sync/scale 钩子负责。
+     */
+    contentOwned?: boolean;
     /** 最大化前的外框和居中状态 */
     restoreBox?: WindowBox;
     wasPaused: boolean;

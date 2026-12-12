@@ -4721,7 +4721,7 @@ function removeWindowSlot(el: HTMLElement) {
 /**
  * 位置跟随、尺寸另有属主时的外框位置写入：走几何轴（缓存跟着更新、广播给内容），
  * mask/适配器接管期也用它——回流守门挡的是客户端写入，这里绕开守门直接写自己的盒。
- * 没有 frame 的元素（预构建内部窗口/镜像）退回直写样式。
+ * 没有 frame 的元素退回直写样式。
  */
 function writeWindowBoxPosition(winid: MWinId, el: HTMLElement, left: number, top: number) {
     const frame = windowFrameOf(winid);
@@ -4750,7 +4750,7 @@ const OVERLAP_LIMIT = 0.8;
 type ScreenRect = { x: number; y: number; w: number; h: number };
 
 function windowLocalRect(winid: MWinId): ScreenRect | undefined {
-    // 几何轴缓存即真相；预构建内部窗口（镜像/待拉取 mask）没有 frame，退回读元素
+    // 几何轴缓存即真相；没有 frame 的元素退回读元素
     const box = windowFrameOf(winid)?.boxSource.current;
     if (box) return { x: box.left, y: box.top, w: box.width, h: box.height };
     const el = windowElement(winid);
@@ -6019,11 +6019,13 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
         dispose: content.dispose,
     });
     addWindow(screen, root.el, op.id, parent === undefined && op.center !== false);
+    frame = createInternalWindowFrame(op, root, inner);
+    internalWindowFrames.set(op.id, frame);
+    const entry = internalWindows.get(op.id);
+    if (entry) entry.frame = frame;
+    // 初始外框转成显式 px；未手动 resize 时 applyUiScale 会按逻辑尺寸重新写
+    writeFrameBox(frame, root.el.offsetLeft, root.el.offsetTop, root.el.offsetWidth, root.el.offsetHeight);
     if (!prebuilt) {
-        frame = createInternalWindowFrame(op, root, inner);
-        internalWindowFrames.set(op.id, frame);
-        const entry = internalWindows.get(op.id);
-        if (entry) entry.frame = frame;
         // 内容订阅几何轴：和 mask 一样是重排型跟盒——内容根铺满逻辑盒，内部布局自己重排。
         // 内部窗口的标题栏在内容里，frame 级没有栏，内容根就是整个外框的逻辑投影
         frame.boxSource.subscribe((box) => {
@@ -6033,8 +6035,6 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
                 height: `${Math.max(1, box.height / scale)}px`,
             });
         });
-        // 初始外框转成显式 px；未手动 resize 时 applyUiScale 会按逻辑尺寸重新写
-        writeFrameBox(frame, root.el.offsetLeft, root.el.offsetTop, root.el.offsetWidth, root.el.offsetHeight);
         if (op.maximizable) installInternalWindowMaximize(frame);
         // 内部窗口走统一 frame 启动（与普通窗口同一入口）：顶层从来源/可用中心、
         // 带 parent 的（文件选择器等）从父窗中心起飞。自绘 DOM 一开始就完整（painted），
@@ -6073,6 +6073,8 @@ function createInternalWindowFrame(
 ): InternalWindowFrame {
     const width = Math.max(1, root.el.offsetWidth);
     const height = Math.max(1, root.el.offsetHeight);
+    // 预构建内容（远端镜像/待拉取 mask）自己按内容尺寸排盒：最大化/全屏要盖过工具栏占位
+    const contentOwned = op.content !== undefined;
     // 内部窗口没有服务器栏（内容自带标题栏布局），语义只记状态；内容按布局重排，不订阅拉伸
     const semantic = new WindowSemantic(() => windowManager.titlebarHeight());
     return {
@@ -6087,6 +6089,7 @@ function createInternalWindowFrame(
                     top: `${box.top}px`,
                     width: `${box.width}px`,
                     height: `${box.height}px`,
+                    ...(contentOwned ? { maxWidth: "none", maxHeight: "none" } : {}),
                 }),
             () => currentWindowBox(root.el),
         ),
@@ -6095,7 +6098,9 @@ function createInternalWindowFrame(
         box: { centered: false, pausedCentering: false },
         internal: true,
         logicalSize: { width: op.width, height: op.height },
-        userSized: false,
+        // 预构建内容的尺寸由内容自己管理（镜像跟源窗口、mask 跟源尺寸），不随界面缩放重写
+        userSized: contentOwned,
+        contentOwned,
         wasPaused: false,
         painted: true,
         pending: false,
@@ -7091,16 +7096,27 @@ type FrameLaunchOptions = {
     screen: ViewScreen;
     /** 起飞点（视口矩形，如点击的图标位）；缺省可用中心 64×64 */
     from?: LaunchRect;
+    /** 显式落点（最终外框盒，屏内坐标）；缺省按内容外框自动居中 */
+    to?: WindowBox;
+    /** 内容一开始就完整（远端镜像的拉取等待页）：不盖 launch 白 mask，直接露出 */
+    bare?: boolean;
 };
 
 /**
  * 顶层窗口的 frame 启动（客户端直建 / 设置这类自绘内部窗口共用）：
  * 从来源矩形或可用中心 64×64 小盒起飞，空 mask 白面板盖住内容（防抢帧），
- * 落点=自动居中，首帧/接管后 mask 自管渐隐。切屏/摆屏照旧——启动轨道每帧跟踪屏，屏在后面滑。
+ * 落点=自动居中（`to` 显式落点优先），首帧/接管后 mask 自管渐隐。
+ * 切屏/摆屏照旧——启动轨道每帧跟踪屏，屏在后面滑。
  */
 function beginTopLevelLaunch(frame: WindowFrame, opts: FrameLaunchOptions) {
-    attachLaunchMask(frame);
-    const outer = setLaunchTarget(frame, opts.content);
+    if (opts.bare) {
+        // 没有白 mask 要替换：内容一开始就完整，落定后由替换线直接收尾
+        frame.launching = true;
+        frame.pending = false;
+    } else {
+        attachLaunchMask(frame);
+    }
+    const outer = opts.to ?? setLaunchTarget(frame, opts.content);
     const center = windowCenterManager.centeredPosition(64, 64);
     const start = opts.from ?? { left: center.left, top: center.top, width: 64, height: 64 };
     const state = launchCtl.begin(
@@ -7112,7 +7128,7 @@ function beginTopLevelLaunch(frame: WindowFrame, opts: FrameLaunchOptions) {
         opts.appid,
         outer.width,
         outer.height,
-        undefined,
+        opts.to ? { to: { left: opts.to.left, top: opts.to.top } } : undefined,
         { intro: false, screen: opts.screen.id },
     );
     state.winHandle = frame.handle;
@@ -11177,14 +11193,25 @@ function syncPendingMaskLayout(mask: PendingRemoteMask, initial?: WindowBox) {
     const mode = pendingRemoteMode(mask.remote);
     const target = mode === "normal" ? normalBox : windowManager.box(mode, normalSpec);
     mask.mode = mode;
-    mask.el.style({
-        left: `${Math.round(target.left)}px`,
-        top: `${Math.round(target.top)}px`,
-        width: `${Math.max(1, Math.round(target.width))}px`,
-        height: `${Math.max(1, Math.round(target.height))}px`,
-        maxWidth: "none",
-        maxHeight: "none",
-    });
+    const frame = internalWindowFrames.get(mask.id);
+    if (frame) {
+        writeFrameBox(
+            frame,
+            Math.round(target.left),
+            Math.round(target.top),
+            Math.max(1, Math.round(target.width)),
+            Math.max(1, Math.round(target.height)),
+        );
+    } else {
+        mask.el.style({
+            left: `${Math.round(target.left)}px`,
+            top: `${Math.round(target.top)}px`,
+            width: `${Math.max(1, Math.round(target.width))}px`,
+            height: `${Math.max(1, Math.round(target.height))}px`,
+            maxWidth: "none",
+            maxHeight: "none",
+        });
+    }
     const decorated = mode !== "fullscreen";
     mask.el.el.toggleAttribute("data-maximized", mode === "maximized");
     mask.el.el.toggleAttribute("data-fullscreen", mode === "fullscreen");
@@ -11441,11 +11468,12 @@ function pullRemoteWindow(key: string, auto = false): void {
     let metadataSuppressUntil = 0;
     let mirror: RemoteMirror;
     /**
-     * 镜像的几何轴和窗口语义：预构建内容没有 InternalWindowFrame，但外框写入照样
-     * 走几何轴广播给内容层（远端 deco canvas），装饰归属/状态记在语义里。
+     * 镜像的几何轴和窗口语义：镜像是预构建内容，外框写入照样走内部窗口 frame 的几何轴
+     * 广播给内容层（远端 deco canvas），装饰归属/状态记在 frame 的语义里。
      */
-    const mirrorSemantic = new WindowSemantic(() => windowManager.titlebarHeight());
-    let mirrorBoxSource: FrameBoxSource | undefined;
+    let mirrorFrame: InternalWindowFrame;
+    let mirrorSemantic: WindowSemantic;
+    let mirrorBoxSource: FrameBoxSource;
     const display: RemoteDisplay = {
         width: initialContent.width,
         height: initialContent.height,
@@ -11473,25 +11501,15 @@ function pullRemoteWindow(key: string, auto = false): void {
 
     const writeMirrorBox = (box: WindowBox, phase: FrameBoxPhase = "settled") => {
         if (!mirror) return;
-        // 全屏/最大化必须能盖过工具栏占位；普通尺寸本来就在视口内
-        mirror.el.style({ maxWidth: "none", maxHeight: "none" });
         const target = {
             left: Math.round(box.left),
             top: Math.round(box.top),
             width: Math.max(1, Math.round(box.width)),
             height: Math.max(1, Math.round(box.height)),
         };
-        // 外框走几何轴广播：远端 deco canvas 等内容按内容区跟随
-        if (mirrorBoxSource) {
-            mirrorBoxSource.write(target, phase);
-            return;
-        }
-        mirror.el.style({
-            left: `${target.left}px`,
-            top: `${target.top}px`,
-            width: `${target.width}px`,
-            height: `${target.height}px`,
-        });
+        // 外框走几何轴广播：远端 deco canvas 等内容按内容区跟随；
+        // contentOwned 的写入端会放开工具栏占位的尺寸夹取（全屏/最大化盖满输出）
+        mirrorBoxSource.write(target, phase);
     };
 
     const mirrorBoxHost: WindowBoxHost = {
@@ -11852,13 +11870,19 @@ function pullRemoteWindow(key: string, auto = false): void {
     }
 
     const rootEl = handle.el as ElType<HTMLDivElement>;
+    // 预构建内容也走内部窗口 frame：几何轴/语义/盒动画都用它的，不再另起一套
+    const frame = internalWindowFrames.get(id);
+    if (!frame) return;
+    mirrorFrame = frame;
+    mirrorSemantic = frame.semantic;
+    mirrorBoxSource = frame.boxSource;
     mirror = {
         key,
         handle,
         el: rootEl,
         header: rootEl.el.querySelector<HTMLElement>("[data-internal-window-header]"),
         display,
-        box: { centered: false, pausedCentering: false },
+        box: frame.box,
         committed: { width: startContent.width, height: startContent.height },
         layoutScale: layoutSpec(startContent).scale,
         maximized: initialMode === "maximized",
@@ -11956,8 +11980,8 @@ function pullRemoteWindow(key: string, auto = false): void {
             const onMove = (ev: PointerEvent) => {
                 const left = Math.round(origLeft + (ev.clientX - startX) / viewScale);
                 const top = Math.round(origTop + (ev.clientY - startY) / viewScale);
-                const box = mirrorBoxSource?.current;
-                if (mirrorBoxSource && box) {
+                const box = mirrorBoxSource.current;
+                if (box) {
                     mirrorBoxSource.write({ left, top, width: box.width, height: box.height });
                 } else {
                     el.style.left = `${left}px`;
@@ -11977,22 +12001,10 @@ function pullRemoteWindow(key: string, auto = false): void {
     };
     remoteMirrors.set(key, mirror);
     remoteMirrorByWindowId.set(id, mirror);
-    // 镜像的几何轴：外框写入广播给内容层；语义记账装饰归属（canvas 之上的服务器标题栏）和状态
+    // 语义记账装饰归属（canvas 之上的服务器标题栏）和状态；几何轴就是 frame 的那条
     mirrorSemantic.appDecorated = remote.window.decorated;
     mirrorSemantic.maximized = mirror.maximized;
     mirrorSemantic.fullscreen = mirror.fullscreen;
-    mirrorBoxSource = new FrameBoxSource(
-        (box) =>
-            rootEl.style({
-                left: `${box.left}px`,
-                top: `${box.top}px`,
-                width: `${box.width}px`,
-                height: `${box.height}px`,
-                maxWidth: "none",
-                maxHeight: "none",
-            }),
-        () => currentWindowBox(rootEl.el) ?? mirrorBoxNow(),
-    );
     // 远端 deco canvas 是像素内容：zoom 子树里按逻辑坐标贴内容区（标题栏之下），canvas 靠 fill 铺满
     if (remoteBodyEl) {
         const remoteBody = remoteBodyEl;
@@ -12081,23 +12093,22 @@ function pullRemoteWindow(key: string, auto = false): void {
         });
     }
 
-    // 自动拉取没有过点击来源：镜像像无来源直建窗口那样从屏幕中心（可用中心 64×64）起飞，
-    // 落到最终盒。飞行期间内容就是拉取等待页，不用 launch 的白色空 mask；
-    // 盒动画是 launch 飞行每帧写盒用的同一台机器，写镜像自己的几何轴，不进 launch 飞行槽。
+    // 自动拉取没有过点击来源：和无来源直建窗口走同一条起飞路径（beginTopLevelLaunch）——
+    // launch 飞行槽把镜像从屏幕中心（可用中心 64×64）带向最终盒，飞行期间屏在后面滑，
+    // 落定才交还给虚拟屏。内容（拉取等待页）一开始就完整（bare：不盖 launch 白 mask）。
     // 手动拉取是待拉取 mask 原地换内容，不播出场。
     if (auto) {
-        const frame = internalWindowFrames.get(id);
         const finalBox = mirrorBoxNow();
-        if (frame && finalBox) {
-            // 飞行归启动所有：这期间 uiScale 重排等路径不写镜像外框
-            frame.launching = true;
-            writeMirrorBox({ ...windowCenterManager.centeredPosition(64, 64), width: 64, height: 64 });
-            const flown = startWindowBoxTransition(mirrorBoxHost, mirror.box, finalBox, {
-                onFinish: () => {
-                    frame.launching = false;
-                },
+        const screen = viewData.screenOf(id);
+        if (finalBox && screen) {
+            beginTopLevelLaunch(mirrorFrame, {
+                name: `${remote.deviceName} · ${remote.window.title}`,
+                appid: undefined,
+                content: initialContent,
+                screen,
+                to: finalBox,
+                bare: true,
             });
-            if (!flown) frame.launching = false;
         }
     }
 
@@ -15937,10 +15948,11 @@ function applyUiScale(scale: number) {
     for (const mirror of remoteMirrorByWindowId.values()) mirror.syncScale();
     // 待拉取 mask 同样按逻辑尺寸重算，且不进入下面的内部窗口自动居中
     for (const mask of pendingRemoteMasks.values()) mask.sync();
-    // 界面缩放会改变内部窗口的外框尺寸；未手动 resize 的窗口按逻辑尺寸重写，最大化窗口铺满可用区
+    // 界面缩放会改变内部窗口的外框尺寸；未手动 resize 的窗口按逻辑尺寸重写，最大化窗口铺满可用区。
+    // 内容自排盒的窗口（远端镜像/待拉取 mask）由各自的 sync/scale 钩子重排，这里不碰
     const area = windowManager.workArea();
     for (const [id, frame] of internalWindowFrames) {
-        if (frame.launching) continue;
+        if (frame.launching || frame.contentOwned) continue;
         if (frame.semantic.maximized) {
             writeFrameBox(frame, area.left, area.top, area.width, area.height);
             continue;
@@ -15951,11 +15963,6 @@ function applyUiScale(scale: number) {
             frame.surfaceHeight = size.height;
             writeFrameBoxSize(frame, size.width, size.height);
         }
-        if (!windowCenterManager.isPaused(id)) windowCenterManager.centerWindow(id);
-    }
-    // 预构建内部窗口（远端镜像/mask）仍按自己的内容尺寸重排，这里只处理居中
-    for (const id of internalWindows.keys()) {
-        if (internalWindowFrames.has(id)) continue;
         if (!windowCenterManager.isPaused(id)) windowCenterManager.centerWindow(id);
     }
 }
