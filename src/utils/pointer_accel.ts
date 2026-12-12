@@ -1,4 +1,5 @@
-// 触摸板指针加速：曲线和速度设置参照 libinput 的 filter-touchpad.c。
+// 指针加速：触摸板曲线和速度设置参照 libinput 的 filter-touchpad.c，
+// 相对鼠标使用 filter-mouse.c 的线性曲线；两者共用速度设置和速度估算。
 //
 // libinput 的自适应曲线在 7~130 mm/s 之间保持 1:1（平台段），更慢时减速到约 1/3，
 // 更快时最高到约 5.3 倍。libinput 还会乘一个固定的触摸板减速系数（0.2968），
@@ -52,6 +53,27 @@ export function touchpadAccelFactor(speedMmS: number, speed = 0, enabled = true)
     return (factor / baseline) * speedFactor;
 }
 
+/** libinput filter-mouse.c 的线性曲线：阈值（1000 DPI 归一化，单位/毫秒） */
+export const MOUSE_ACCEL_THRESHOLD = 0.4;
+/** 速度设置 0 时的最大加速倍率 */
+export const MOUSE_ACCEL_MAX = 2;
+/** 阈值以上的加速斜率 */
+export const MOUSE_ACCEL_INCLINE = 1.1;
+
+/**
+ * 相对鼠标的 libinput 线性曲线，speed 是 1000 DPI 归一化的设备计数/毫秒。
+ * 设备没有可靠的 DPI 信息，按 libinput 的默认 1000 DPI 处理；
+ * 速度设置和触摸板一致，只作为整体倍率，关闭加速时也保留。
+ */
+export function mouseAccelFactor(speedPerMs: number, speed = 0, enabled = true): number {
+    const speedFactor = pointerSpeedFactor(speed);
+    if (!enabled) return speedFactor;
+    const v = Math.max(0, speedPerMs);
+    const factor =
+        v < 0.07 ? 10 * v + 0.3 : v < MOUSE_ACCEL_THRESHOLD ? 1 : MOUSE_ACCEL_INCLINE * (v - MOUSE_ACCEL_THRESHOLD) + 1;
+    return Math.min(MOUSE_ACCEL_MAX, factor) * speedFactor;
+}
+
 /** 8 个方向，用于 libinput 式速度平均时判断方向是否一致 */
 const DIR_ALL = 0xff;
 
@@ -74,12 +96,26 @@ type VelocitySample = {
 const VELOCITY_SAMPLES = 16;
 /** 超过这个间隔的位移不再和更早的采样合并（毫秒） */
 const MOTION_TIMEOUT_MS = 1000;
-/** 速度变化超过这个值时停止向前平均（mm/s） */
+/** 速度变化超过这个值时停止向前平均（mm/s 或设备计数/秒） */
 const MAX_VELOCITY_DIFF = 25.4;
 
-/** 按 libinput trackers 的方式，从最近若干帧的位移估算速度（mm/s） */
+type VelocityTrackerOptions = {
+    /** 参与平均的采样数；触摸板 16，鼠标同 libinput 用 2 */
+    samples?: number;
+    /** 速度变化上限，单位与 velocity 相同 */
+    maxVelocityDiff?: number;
+};
+
+/** 按 libinput trackers 的方式，从最近若干帧的位移估算速度（mm/s 或计数/秒） */
 export class PointerVelocityTracker {
     private samples: VelocitySample[] = [];
+    private readonly maxSamples: number;
+    private readonly maxDiff: number;
+
+    constructor(options: VelocityTrackerOptions = {}) {
+        this.maxSamples = options.samples ?? VELOCITY_SAMPLES;
+        this.maxDiff = options.maxVelocityDiff ?? MAX_VELOCITY_DIFF;
+    }
 
     /** 开始新一轮接触；time 之后的第一帧按这段间隔计算速度 */
     reset(time: number): void {
@@ -92,7 +128,7 @@ export class PointerVelocityTracker {
             sample.y += dy;
         }
         this.samples.push({ time, x: 0, y: 0, direction: direction(dx, dy) });
-        if (this.samples.length > VELOCITY_SAMPLES) this.samples.shift();
+        if (this.samples.length > this.maxSamples) this.samples.shift();
     }
 
     velocity(time: number): number {
@@ -120,7 +156,7 @@ export class PointerVelocityTracker {
             }
             if (initial === 0 || offset <= 2) {
                 result = initial = velocity;
-            } else if (Math.abs(initial - velocity) > MAX_VELOCITY_DIFF) {
+            } else if (Math.abs(initial - velocity) > this.maxDiff) {
                 break;
             } else {
                 result = velocity;
@@ -128,6 +164,11 @@ export class PointerVelocityTracker {
         }
         return result;
     }
+}
+
+/** libinput 用 Simpson 规则平滑当前速度和上一帧速度之间的加速倍率 */
+function simpsonFactor(profile: (velocity: number) => number, velocity: number, lastVelocity: number): number {
+    return (profile(velocity) + profile(lastVelocity) + 4 * profile((velocity + lastVelocity) / 2)) / 6;
 }
 
 /** 触摸板单指移动的加速状态：速度估算 + libinput 的 Simpson 平均 */
@@ -146,9 +187,29 @@ export class TouchpadAccelerator {
         this.tracker.feed(dx, dy, time);
         const velocity = this.tracker.velocity(time);
         const profile = (v: number) => touchpadAccelFactor(v, speed, enabled);
-        // libinput 用 Simpson 规则平滑当前速度和上一帧速度之间的加速倍率
-        const factor =
-            (profile(velocity) + profile(this.lastVelocity) + 4 * profile((velocity + this.lastVelocity) / 2)) / 6;
+        const factor = simpsonFactor(profile, velocity, this.lastVelocity);
+        this.lastVelocity = velocity;
+        return factor;
+    }
+}
+
+/** 相对鼠标的加速状态：2 帧速度估算 + libinput 鼠标曲线，dx/dy 是设备计数 */
+export class MouseAccelerator {
+    private readonly tracker = new PointerVelocityTracker({ samples: 2, maxVelocityDiff: 1000 });
+    private lastVelocity = 0;
+
+    reset(time: number): void {
+        this.tracker.reset(time);
+        this.lastVelocity = 0;
+    }
+
+    /** 返回本帧位移要乘的倍率；速度换成 1000 DPI 归一化的计数/毫秒 */
+    factor(dx: number, dy: number, time: number, enabled: boolean, speed: number): number {
+        if (dx === 0 && dy === 0) return enabled ? 1 : pointerSpeedFactor(speed);
+        this.tracker.feed(dx, dy, time);
+        const velocity = this.tracker.velocity(time) / 1000;
+        const profile = (v: number) => mouseAccelFactor(v, speed, enabled);
+        const factor = simpsonFactor(profile, velocity, this.lastVelocity);
         this.lastVelocity = velocity;
         return factor;
     }

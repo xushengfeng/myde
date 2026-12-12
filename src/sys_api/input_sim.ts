@@ -50,6 +50,8 @@ export interface UniPointerEvent {
     wheelEnd?: boolean;
     /** 滚轮设备类型；只有原生 evdev 能区分，窗口模式缺省 */
     wheelDevice?: "mouse" | "touchpad";
+    /** 产生本帧滚动的设备使用自然滚动；缺省用桌面全局设置，转发给客户端时作为 axis_relative_direction */
+    naturalScroll?: boolean;
     /** 本帧鼠标滚轮格数（1 格 = 120 value120）；触摸板不设置，按 delta 像素算 */
     wheelStepsX?: number;
     wheelStepsY?: number;

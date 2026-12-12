@@ -251,7 +251,7 @@ todo：启动器的 h/n/t 与状态空间的 level 并不完全对应，当前�
 
 ### 触摸板
 
-desktop（evdev）模式下触摸板事件由仓库的 `src/utils/touchpad.ts` 封装成 `move`/`scroll`/`button`/`pinch`/`hold`/`multi*` 语义事件，桌面只订阅转换结果。绝对坐标只用于计算位移、手指数和捏合几何，不映射成光标位置。
+desktop（evdev）模式下触摸板事件由仓库的 `src/utils/touchpad.ts` 封装成 `move`/`scroll`/`button`/`pinch`/`hold`/`multi*` 语义事件，桌面只订阅转换结果。绝对坐标只用于计算位移、手指数和捏合几何，不映射成光标位置。单指移动的速度和加速度按设备单独设置（设置 → 输入设备），滚动方向和倍率也随设备；触摸板即使上报绝对坐标，这里也是先换算成相对位移再套用加速曲线。虚拟机绝对指针（VirtualBox / QEMU USB Tablet 等）也报 `ABS_X`/`ABS_Y`，但没有 `BTN_TOUCH`/`BTN_TOOL_*` 手指信号，按绝对定位设备直接映射到屏幕，不进入触摸板路径。
 
 - 单指轻触左键、双指轻触右键、三指轻触中键；轻触要求接触不超过 180ms、位移不超过 1.3mm（按设备分辨率折算，分辨率缺失时按 libinput 的 69×50mm 触摸板估算）；判定期间不移动光标，这段位移直接丢弃，确认是移动/拖拽后只发当前帧位移，避免开始移动时跳一下
 - 单指移动光标；接触中移动超过 1.3mm 就按移动处理，不点击；按住超过 180ms 没有移动也不点击（libinput 的 hold 行为）
@@ -356,7 +356,7 @@ resize ↔ `move` / `all_scroll` / `all_resize` 过渡时优先用十字的一�
   客户端 buffer 与窗口 DOM 尺寸按比例放大，桌面自绘 UI（工具栏、启动台、设置窗口、输入法候选、光标和窗口 resize 热区）也跟随同一个缩放。winit 后端和普通窗口模式跟随宿主桌面，myde 内部固定 1x。
   下方帧时间图表按需启动，实时采样桌面界面的 `requestAnimationFrame` 帧间隔，并按当前输出刷新率画出预算线
 - 电池：最近 72 小时的电量曲线、上次充满时间、上次充满后累计放电时长，以及按最近 12 小时变化速度估算的剩余/充满时间
-- 触摸板：单指指针速度 `desktop.touchpadSpeed`（libinput 速度设置 -1 ~ 1）、自适应加速度 `desktop.touchpadAcceleration`、双指滚动速度 `desktop.touchpadScrollGain`、自然滚动 `desktop.naturalScroll`
+- 输入设备：按指针设备分开设置指针速度、自适应加速度；触摸板另有双指滚动速度 `scrollGain` 和自然滚动 `naturalScroll`。设置保存在 `desktop.inputDevices`，key 是设备的 `phys`（换 USB 接口会得到新 key）；同一个 `phys` 的触摸板和伴随鼠标节点合成一项，优先显示触摸板，速度/加速度同时作用于实际给出位移的相对节点。没有单独保存过的触摸板沿用 `desktop.touchpadSpeed` / `desktop.touchpadAcceleration` / `desktop.touchpadScrollGain` / `desktop.naturalScroll`。设备按行为分成相对鼠标、触摸板、绝对定位（虚拟机平板、数位板）和触屏：绝对定位和触屏的位置直接由坐标映射，只显示设备信息，不提供速度/加速度；触摸板虽然也报绝对坐标，但桌面先换算成相对位移，所以速度/加速度作用于换算后的位移。窗口模式由宿主处理指针，只显示提示。
 - 手势：三指横滑切屏倍率 `desktop.switchGestureGain`（默认 4×）、切屏后重排延迟 `desktop.reorderDelay`（默认 3000ms）
 - 输入法：候选窗预编辑 `ime.panelPreedit`（`auto` / `always` / `never`）
 - 互联：启用开关、本机 ID、已配对设备列表和忘记设备；添加设备时显示本机配对 ID/PIN，输入对方配对 ID/PIN 和是否记住

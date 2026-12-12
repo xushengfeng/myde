@@ -9,6 +9,7 @@ import type {
     ConnectTransportStats,
     PairingSession,
 } from "../../../src/desktop-api";
+import type { InputDeviceKind } from "../../../src/input_map/device";
 import { createBatteryChart } from "./battery_chart";
 import { createFrameChart } from "./frame_chart";
 import type { BatteryReport } from "./perf_log";
@@ -16,6 +17,28 @@ import { aLineText, gGlassStyle, gRadius, gTextStyle, px, rRange, sSize, sSize2 
 import type { WallpaperSlot } from "./wallpaper";
 
 export type ImePanelPreeditMode = "auto" | "always" | "never";
+
+/** 设置里列出的一个指针设备 */
+export type InputDeviceSettingsInfo = {
+    /** 保存设置用的设备身份 */
+    id: string;
+    name: string;
+    kind: InputDeviceKind;
+    /** 物理位置和 USB id，用于区分同型号设备 */
+    detail: string;
+};
+
+/** 单个设备的指针设置；绝对定位设备没有速度/加速度的语义 */
+export type InputDeviceConfig = {
+    /** libinput 速度设置，-1 ~ 1，0 为标准 */
+    speed: number;
+    /** 自适应加速度 */
+    acceleration: boolean;
+    /** 触摸板双指滚动倍率（1 = 1:1 跟随手指） */
+    scrollGain: number;
+    /** 触摸板自然滚动（内容跟随手指） */
+    naturalScroll: boolean;
+};
 
 /** 设置里展示的连接日志；时间、级别和可能的设备。 */
 export type ConnectLogEntry = {
@@ -92,18 +115,14 @@ export type SettingsContentOptions = {
     getBatteryReport(): BatteryReport | null;
     /** 电池日志变化；返回取消订阅 */
     subscribeBatteryLog(callback: () => void): () => void;
-    /** 触摸板单指移动的指针速度（libinput 速度设置，-1 ~ 1） */
-    getTouchpadSpeed(): number;
-    setTouchpadSpeed(speed: number): void;
-    /** 触摸板单指移动的自适应加速（libinput 曲线） */
-    getTouchpadAcceleration(): boolean;
-    setTouchpadAcceleration(enabled: boolean): void;
-    /** 触摸板双指滚动速度倍率（1 = 1:1 跟随手指） */
-    getTouchpadScrollGain(): number;
-    setTouchpadScrollGain(gain: number): void;
-    /** 触摸板自然滚动（内容跟随手指） */
-    getNaturalScroll(): boolean;
-    setNaturalScroll(enabled: boolean): void;
+    /** 窗口模式由宿主处理指针，没有可设置的 evdev 设备 */
+    inputDevicesAvailable: boolean;
+    /** 当前接入的指针设备；绝对定位设备也在列表里，只是没有速度设置 */
+    listInputDevices(): InputDeviceSettingsInfo[];
+    /** 设备增删时通知 */
+    subscribeInputDevices(callback: () => void): () => void;
+    getInputDeviceConfig(id: string, kind: InputDeviceKind): InputDeviceConfig;
+    setInputDeviceConfig(id: string, kind: InputDeviceKind, patch: Partial<InputDeviceConfig>): void;
     /** 三指横滑切屏倍率 */
     getSwitchGestureGain(): number;
     setSwitchGestureGain(gain: number): void;
@@ -912,6 +931,153 @@ function openConnectDetailsDialog(op: SettingsContentOptions, device: ConnectCon
     void load();
 }
 
+const INPUT_DEVICE_KIND_LABEL: Record<InputDeviceKind, string> = {
+    mouse: "相对指针",
+    touchpad: "触摸板",
+    absolute: "绝对定位",
+    touchscreen: "触屏",
+};
+
+const POINTER_SPEED_OPTIONS = [
+    { name: "很慢", value: -0.5 },
+    { name: "慢", value: -0.25 },
+    { name: "标准", value: 0 },
+    { name: "快", value: 0.25 },
+    { name: "很快", value: 0.5 },
+];
+
+const SCROLL_GAIN_OPTIONS = [
+    { name: "0.5×", value: 0.5 },
+    { name: "0.75×", value: 0.75 },
+    { name: "1×", value: 1 },
+    { name: "1.5×", value: 1.5 },
+    { name: "2×", value: 2 },
+    { name: "3×", value: 3 },
+];
+
+/** 设备卡片内的一行：左说明、右控件，不再套一层背景 */
+function inputDeviceRow(label: string, desc: string, control: ElType<HTMLElement>) {
+    return view("x")
+        .style({ alignItems: "center", gap: px(sSize2.padding) })
+        .add([
+            view("y")
+                .style({ gap: "2px", minWidth: "0", flexGrow: "1" })
+                .add([
+                    aLineText().sv(label),
+                    txt(desc).style({ fontSize: "11.5px", opacity: "0.55", lineHeight: "1.4" }),
+                ]),
+            control,
+        ]);
+}
+
+function createInputDeviceCard(op: SettingsContentOptions, device: InputDeviceSettingsInfo) {
+    const config = op.getInputDeviceConfig(device.id, device.kind);
+    const update = (patch: Partial<InputDeviceConfig>) => op.setInputDeviceConfig(device.id, device.kind, patch);
+
+    const card = view("y")
+        .style({
+            gap: "10px",
+            padding: `${px(sSize2.padding)} ${px(sSize2.padding + 4)}`,
+            borderRadius: px(sSize2.radius1),
+            ...gGlassStyle.itemInBg,
+        })
+        .add([
+            view("x")
+                .style({ alignItems: "center", gap: "8px" })
+                .add([
+                    view("y")
+                        .style({ gap: "2px", minWidth: "0", flexGrow: "1" })
+                        .add([
+                            aLineText().sv(device.name),
+                            txt(device.detail).style({
+                                fontSize: "11px",
+                                opacity: "0.5",
+                                fontFamily: "monospace",
+                                overflowWrap: "anywhere",
+                                userSelect: "text",
+                            }),
+                        ]),
+                    txt(INPUT_DEVICE_KIND_LABEL[device.kind]).style({
+                        fontSize: "11px",
+                        padding: "2px 7px",
+                        borderRadius: "999px",
+                        background: "#0000000d",
+                        opacity: "0.7",
+                        flexShrink: "0",
+                    }),
+                ]),
+        ]);
+
+    if (device.kind === "mouse") {
+        card.add([
+            inputDeviceRow(
+                "指针速度",
+                "相对位移的速度倍率；0 为标准，数值越大同样移动距离光标走得越远。",
+                createSegmented(
+                    POINTER_SPEED_OPTIONS,
+                    () => config.speed,
+                    (speed) => update({ speed }),
+                ),
+            ),
+            inputDeviceRow(
+                "指针加速度",
+                "开启后慢速移动更精细、快速移动更快（libinput 鼠标曲线）；关闭时只按上面的速度倍率缩放。",
+                createToggle(
+                    () => config.acceleration,
+                    (acceleration) => update({ acceleration }),
+                ),
+            ),
+        ]);
+    } else if (device.kind === "touchpad") {
+        card.add([
+            inputDeviceRow(
+                "指针速度",
+                "单指移动按 libinput 触摸板曲线缩放；标准速度保持 1:1，数值越大同样手势移动越快。",
+                createSegmented(
+                    POINTER_SPEED_OPTIONS,
+                    () => config.speed,
+                    (speed) => update({ speed }),
+                ),
+            ),
+            inputDeviceRow(
+                "指针加速度",
+                "开启后使用 libinput 的自适应曲线：慢速移动更精细，快速移动加速；关闭后按固定倍率移动。",
+                createToggle(
+                    () => config.acceleration,
+                    (acceleration) => update({ acceleration }),
+                ),
+            ),
+            inputDeviceRow(
+                "滚动速度",
+                "双指滚动默认按手指位移 1:1 滚动；应用窗口和桌面界面共用同一倍率。",
+                createSegmented(
+                    SCROLL_GAIN_OPTIONS,
+                    () => config.scrollGain,
+                    (scrollGain) => update({ scrollGain }),
+                ),
+            ),
+            inputDeviceRow(
+                "自然滚动",
+                "开启时内容跟随手指移动；关闭后方向相反，接近传统滚轮。",
+                createToggle(
+                    () => config.naturalScroll,
+                    (naturalScroll) => update({ naturalScroll }),
+                ),
+            ),
+        ]);
+    } else {
+        card.add(
+            txt(
+                device.kind === "absolute"
+                    ? "绝对定位设备：指针位置直接由设备坐标映射（虚拟机平板、数位板等），没有相对位移，速度/加速度不适用。"
+                    : "触屏：接触点就是指针位置，速度和加速度不适用。",
+            ).style({ fontSize: "11.5px", opacity: "0.55", lineHeight: "1.45" }),
+        );
+    }
+
+    return card;
+}
+
 export function createSettingsContent(op: SettingsContentOptions): SettingsContent {
     let sectionCleanup: (() => void) | undefined;
     const sections: Section[] = [
@@ -1293,54 +1459,43 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
             },
         },
         {
-            id: "scroll",
-            name: "触摸板",
+            id: "devices",
+            name: "输入设备",
             build: () => {
+                const list = view("y").style({ gap: px(sSize2.padding) });
+                const render = () => {
+                    list.clear();
+                    if (!op.inputDevicesAvailable) {
+                        list.add(
+                            txt("当前为窗口模式，指针和滚轮由宿主桌面处理，没有可单独设置的 evdev 设备。").style({
+                                fontSize: "12px",
+                                opacity: "0.55",
+                                lineHeight: "1.5",
+                            }),
+                        );
+                        return;
+                    }
+                    const devices = op.listInputDevices();
+                    if (devices.length === 0) {
+                        list.add(
+                            txt(
+                                "没有读到指针设备。原生模式需要 logind 或 input 组权限（可用 script/input_access.sh）。",
+                            ).style({ fontSize: "12px", opacity: "0.55", lineHeight: "1.5" }),
+                        );
+                        return;
+                    }
+                    for (const device of devices) list.add(createInputDeviceCard(op, device));
+                };
+                sectionCleanup = op.subscribeInputDevices(render);
+                render();
                 return view("y")
                     .style({ gap: px(sSize2.padding + 8) })
                     .add([
-                        sectionTitle("触摸板", "物理触摸板的单指指针速度和双指滚动行为。"),
-                        settingRow(
-                            "指针速度",
-                            "物理触摸板按 libinput 的速度曲线缩放单指移动；标准速度保持 1:1，数值越大同样手势移动越快。",
-                            createSegmented(
-                                [
-                                    { name: "很慢", value: -0.5 },
-                                    { name: "慢", value: -0.25 },
-                                    { name: "标准", value: 0 },
-                                    { name: "快", value: 0.25 },
-                                    { name: "很快", value: 0.5 },
-                                ],
-                                op.getTouchpadSpeed,
-                                op.setTouchpadSpeed,
-                            ),
+                        sectionTitle(
+                            "输入设备",
+                            "分别调整每个指针设备的速度和加速度。绝对定位设备（虚拟机平板、数位板）和触屏的位置由设备直接给出，只显示设备信息。",
                         ),
-                        settingRow(
-                            "指针加速度",
-                            "开启后物理触摸板使用 libinput 的自适应曲线：慢速移动更精细，快速移动加速；关闭后按固定倍率移动。",
-                            createToggle(op.getTouchpadAcceleration, op.setTouchpadAcceleration),
-                        ),
-                        settingRow(
-                            "滚动速度",
-                            "双指滚动默认按手指位移 1:1 滚动；应用窗口和桌面界面共用同一倍率。",
-                            createSegmented(
-                                [
-                                    { name: "0.5×", value: 0.5 },
-                                    { name: "0.75×", value: 0.75 },
-                                    { name: "1×", value: 1 },
-                                    { name: "1.5×", value: 1.5 },
-                                    { name: "2×", value: 2 },
-                                    { name: "3×", value: 3 },
-                                ],
-                                op.getTouchpadScrollGain,
-                                op.setTouchpadScrollGain,
-                            ),
-                        ),
-                        settingRow(
-                            "自然滚动",
-                            "开启时内容跟随手指移动；关闭后方向相反，接近传统滚轮。",
-                            createToggle(op.getNaturalScroll, op.setNaturalScroll),
-                        ),
+                        list,
                     ]);
             },
         },

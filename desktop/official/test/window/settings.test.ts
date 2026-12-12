@@ -173,4 +173,21 @@ describe("设置窗口", () => {
         expect(restoredChrome.maximized).toBe(false);
         expect(restoredChrome.radius, "恢复后由 frame 写回圆角").not.toBe("0px");
     });
+
+    run("输入设备分区在窗口模式下说明由宿主处理", { timeout: 20000 }, async () => {
+        await desktop.evaluate("__mydeTest.openSettings()");
+        await desktop.waitFor(`document.querySelector("[data-internal-window='${SETTINGS}']") !== null`, 10000);
+        const clicked = await desktop.evaluate<boolean>(`
+            (() => {
+                const win = document.querySelector("[data-internal-window='${SETTINGS}']");
+                const items = [...(win?.querySelectorAll("div") ?? [])];
+                const item = items.find((el) => el.textContent?.trim() === "输入设备" && el.childElementCount <= 1);
+                if (!item) return false;
+                item.click();
+                return true;
+            })()
+        `);
+        expect(clicked, "设置导航里有输入设备分区").toBe(true);
+        await desktop.waitFor(`document.body.innerText.includes("当前为窗口模式")`, 5000);
+    });
 });

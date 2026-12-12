@@ -22,7 +22,7 @@ import type { wifiDevice } from "../../../src/sys_api/network";
 import type { NotificationData } from "../../../src/sys_api/notification";
 import type { powerDevice } from "../../../src/sys_api/power";
 import { createRemoteInputRouter } from "../../../src/sys_api/remote";
-import { normalizePointerSpeed } from "../../../src/utils/pointer_accel";
+import { MouseAccelerator, normalizePointerSpeed } from "../../../src/utils/pointer_accel";
 import { TouchpadInput } from "../../../src/utils/touchpad";
 import type { CursorState, DragStartInfo, GestureCommand, TextInputState, WindowInfo } from "../../../src/wayland";
 import { type ClipboardItem, type ClipboardStation, initClipboard } from "./clipboard";
@@ -73,9 +73,13 @@ import { createImeTool } from "./ime/tool";
 import {
     BTN_TO_BUTTON,
     canKey,
+    canPoint,
     HI_RES_SCALE,
     hasRelativeXY,
+    type InputDeviceKind,
     type InputPointerPos,
+    inputDeviceKey,
+    inputDeviceKind,
     isTouchpad,
     isTouchscreen,
     pointerKindOf,
@@ -110,7 +114,13 @@ import { ScreenManager } from "./screen";
 import type { ScreenId, ScreenPort, ScreenTransform } from "./screen_port";
 import { automaticScreenCastSources, chooseShareSources, type SharePickerHost } from "./screencast_picker";
 import { type SearchAiHandler, SearchEngine, type SearchProvider, type SearchResult, scoreLatin } from "./search";
-import { type ConnectLogEntry, createSettingsContent, type ImePanelPreeditMode } from "./settings";
+import {
+    type ConnectLogEntry,
+    createSettingsContent,
+    type ImePanelPreeditMode,
+    type InputDeviceConfig,
+    type InputDeviceSettingsInfo,
+} from "./settings";
 import { createBluePanel, createClockPanel, createConnectPanel, createPowerPanel, createWifiPanel } from "./tool_panel";
 import {
     aLineText,
@@ -6268,26 +6278,11 @@ function openSettingsWindow(source?: { rect?: LaunchRect; iconSrc?: string }) {
                 clearColorLut: (id) => clearColorLut(id),
                 getBatteryReport: () => perfLog?.batteryReport() ?? null,
                 subscribeBatteryLog: (callback) => perfLog?.subscribe(callback) ?? (() => {}),
-                getTouchpadSpeed: () => touchpadSpeed,
-                setTouchpadSpeed: (speed) => {
-                    touchpadSpeed = normalizePointerSpeed(speed);
-                    desktopSetting.nset("touchpadSpeed", touchpadSpeed);
-                },
-                getTouchpadAcceleration: () => touchpadAcceleration,
-                setTouchpadAcceleration: (enabled) => {
-                    touchpadAcceleration = enabled;
-                    desktopSetting.nset("touchpadAcceleration", enabled);
-                },
-                getTouchpadScrollGain: () => touchpadScrollGain,
-                setTouchpadScrollGain: (gain) => {
-                    touchpadScrollGain = gain;
-                    desktopSetting.nset("touchpadScrollGain", gain);
-                },
-                getNaturalScroll: () => naturalScroll,
-                setNaturalScroll: (enabled) => {
-                    naturalScroll = enabled;
-                    desktopSetting.nset("naturalScroll", enabled);
-                },
+                inputDevicesAvailable: inputDevicesAvailable(),
+                listInputDevices,
+                subscribeInputDevices,
+                getInputDeviceConfig: (id, kind) => inputDeviceConfig(id, kind),
+                setInputDeviceConfig: (id, _kind, patch) => saveInputDeviceConfig(id, patch),
                 getSwitchGestureGain: () => gestureSwitchGain,
                 setSwitchGestureGain: (gain) => {
                     gestureSwitchGain = normalizeGestureGain(gain);
@@ -7707,6 +7702,8 @@ type ScrollInput = {
     value120Y?: number;
     /** 原生 evdev 的滚轮序列结束；转发给 Wayland 客户端时作为 axis_stop */
     wheelEnd?: boolean;
+    /** 源设备自然滚动；缺省用全局设置 */
+    naturalScroll?: boolean;
     /** 已命中的 DOM 目标；缺省按坐标取（和 inputSim 的命中测试一致） */
     target?: unknown;
 };
@@ -7750,7 +7747,7 @@ function sendScrollEvent(p: ScrollInput) {
             value120Y: p.value120Y ?? (source === "wheel" ? deltaY * 1.2 : undefined),
             stop: p.wheelEnd,
             // 触摸板按自然滚动时，手指方向和 axis 方向相反；滚轮不在这里翻转
-            relativeDirection: source !== "wheel" && naturalScroll ? "inverted" : "identical",
+            relativeDirection: source !== "wheel" && (p.naturalScroll ?? naturalScroll) ? "inverted" : "identical",
         });
     }
 }
@@ -7774,6 +7771,8 @@ const desktopSetting = MSetting.init({
         touchpadScrollGain: 1,
         /** 触摸板自然滚动（内容跟随手指） */
         naturalScroll: true,
+        /** 每台指针设备自己的速度/加速度；新的或未单独设置的设备用上面的触摸板值/默认值 */
+        inputDevices: {} as Record<string, Partial<InputDeviceConfig>>,
         /** 三指横滑切屏倍率 */
         switchGestureGain: DEFAULT_GESTURE_GAIN,
         /** 切屏后重排新旧顺序的延迟（毫秒） */
@@ -7876,11 +7875,97 @@ function saveDisplayColor(id: string, patch: Partial<SavedDisplayColor>): void {
     desktopSetting.nset("screenColor", next);
 }
 
-// 输入回调里都会读到，缓存设置避免每次同步读配置文件
-let touchpadScrollGain = desktopSetting.nget("touchpadScrollGain") ?? 1;
-let touchpadAcceleration = desktopSetting.nget("touchpadAcceleration") ?? true;
-let touchpadSpeed = normalizePointerSpeed(desktopSetting.nget("touchpadSpeed"));
-let naturalScroll = desktopSetting.nget("naturalScroll") ?? true;
+// 未单独保存设置的设备沿用的默认值；触摸板的旧全局设置仍作为新设备的初始值
+const touchpadScrollGain = desktopSetting.nget("touchpadScrollGain") ?? 1;
+const touchpadAcceleration = desktopSetting.nget("touchpadAcceleration") ?? true;
+const touchpadSpeed = normalizePointerSpeed(desktopSetting.nget("touchpadSpeed"));
+const naturalScroll = desktopSetting.nget("naturalScroll") ?? true;
+/** 每台指针设备自己的设置；key 是设备的 phys（见 inputDeviceKey） */
+let savedInputDevices: Record<string, Partial<InputDeviceConfig>> = {
+    ...(desktopSetting.nget("inputDevices") ?? {}),
+};
+/** 设置窗口打开时订阅设备增删 */
+const inputDeviceListeners = new Set<() => void>();
+
+function notifyInputDevices(): void {
+    for (const listener of inputDeviceListeners) listener();
+}
+
+function subscribeInputDevices(callback: () => void): () => void {
+    inputDeviceListeners.add(callback);
+    return () => inputDeviceListeners.delete(callback);
+}
+
+/** 没有单独保存过的设备：触摸板沿用旧的全局触摸板设置，鼠标默认 1:1、不开加速 */
+function defaultInputDeviceConfig(kind: InputDeviceKind): InputDeviceConfig {
+    if (kind === "touchpad") {
+        return {
+            speed: touchpadSpeed,
+            acceleration: touchpadAcceleration,
+            scrollGain: touchpadScrollGain,
+            naturalScroll,
+        };
+    }
+    return { speed: 0, acceleration: false, scrollGain: 1, naturalScroll: true };
+}
+
+function normalizeScrollGain(value: unknown): number {
+    const n = typeof value === "number" && Number.isFinite(value) ? value : 1;
+    return Math.min(10, Math.max(0.1, n));
+}
+
+/** 读取一台设备当前生效的设置；设置窗口和输入回调共用 */
+function inputDeviceConfig(key: string, kind: InputDeviceKind): InputDeviceConfig {
+    const base = defaultInputDeviceConfig(kind);
+    const saved = savedInputDevices[key];
+    if (!saved) return base;
+    return {
+        speed: normalizePointerSpeed(saved.speed ?? base.speed),
+        acceleration: saved.acceleration ?? base.acceleration,
+        scrollGain: normalizeScrollGain(saved.scrollGain ?? base.scrollGain),
+        naturalScroll: saved.naturalScroll ?? base.naturalScroll,
+    };
+}
+
+function saveInputDeviceConfig(key: string, patch: Partial<InputDeviceConfig>): void {
+    const entry = { ...(savedInputDevices[key] ?? {}) };
+    if (patch.speed !== undefined) entry.speed = normalizePointerSpeed(patch.speed);
+    if (patch.acceleration !== undefined) entry.acceleration = patch.acceleration;
+    if (patch.scrollGain !== undefined) entry.scrollGain = normalizeScrollGain(patch.scrollGain);
+    if (patch.naturalScroll !== undefined) entry.naturalScroll = patch.naturalScroll;
+    savedInputDevices = { ...savedInputDevices, [key]: entry };
+    desktopSetting.nset("inputDevices", savedInputDevices);
+}
+
+function inputDeviceDetail(info: DeviceInfo): string {
+    const usbId = `${info.vendor.toString(16).padStart(4, "0")}:${info.product.toString(16).padStart(4, "0")}`;
+    return info.phys ? `${usbId} · ${info.phys}` : `${usbId} · ${info.path}`;
+}
+
+/** 设置里列出的指针设备；同一个 phys 的触摸板和伴随鼠标节点合成一项，优先显示触摸板 */
+function listInputDevices(): InputDeviceSettingsInfo[] {
+    const byId = new Map<string, InputDeviceSettingsInfo>();
+    for (const info of inputApi?.getDevices() ?? []) {
+        if (!canPoint(info)) continue;
+        const id = inputDeviceKey(info);
+        const kind = inputDeviceKind(info);
+        const previous = byId.get(id);
+        if (previous && !(previous.kind !== "touchpad" && kind === "touchpad")) continue;
+        byId.set(id, {
+            id,
+            name: info.name || info.path,
+            kind,
+            detail: inputDeviceDetail(info),
+        });
+    }
+    return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** evdev 设备设置只在桌面自己读设备时有意义；窗口模式由宿主处理指针 */
+function inputDevicesAvailable(): boolean {
+    return MSysApi.display.getType() === "desktop" && !!inputApi?.isInitialized();
+}
+
 /** 桌面自绘 UI 的缩放，跟随屏幕/客户端缩放；窗口模式和 winit 下由宿主 DPR 负责 */
 let uiScale = 1;
 /** 虚拟屏内窗口共用的布局和尺寸限制；普通/最大化/全屏以及远端镜像都从这里取盒子 */
@@ -14960,6 +15045,9 @@ tools.registerTool(
 // （它不是兼容鼠标事件）且派发在合成 click 之后，于是同一次物理点击会被处理两遍
 const inputSim = MSysApi.inputSim;
 const inputApi = MSysApi.input;
+// 设置窗口列出设备，热插拔时刷新
+inputApi?.on("deviceAdded", notifyInputDevices);
+inputApi?.on("deviceRemoved", notifyInputDevices);
 // CapsLock/NumLock 是整机锁定状态：桌面输入层是唯一状态源，变化时同步给 Wayland 客户端，
 // 并点亮物理键盘的指示灯（只作用于正在读取的设备，window 模式下没有读取设备）
 inputSim.onLockChange((locks) => {
@@ -16029,16 +16117,22 @@ function useEvdevDevice(
     lastTouchpadScroll: Map<string, number>,
     /** 正在滚动的触摸板 phys */
     touchpadScrolling: Set<string>,
+    /** 这台设备当前生效的速度/加速度等设置；设置窗口修改后立即反映 */
+    getConfig: () => InputDeviceConfig,
 ) {
     const dev = input.getDevice(path);
     if (!dev) return () => {};
     const info = dev.info;
     const kind = pointerKindOf(info);
+    const deviceKind = inputDeviceKind(info);
     const touchpad = isTouchpad(info);
     const touchscreen = isTouchscreen(info);
     const rel = hasRelativeXY(info);
     const abs = MInputMap.absPosMapping(info);
     const keyboard = canKey(info);
+    // 相对指针（普通鼠标）自己按设置缩放位移；绝对设备位置由坐标直接给出，不缩放
+    const pointerAccelerator = deviceKind === "mouse" && rel ? new MouseAccelerator() : undefined;
+    pointerAccelerator?.reset(performance.now());
     if (debugGesture && touchpad) {
         console.log("[touchpad] device", {
             name: info.name,
@@ -16163,8 +16257,8 @@ function useEvdevDevice(
                   },
                   ignoreAbs: companionActive,
                   acceleration: {
-                      enabled: () => touchpadAcceleration,
-                      speed: () => touchpadSpeed,
+                      enabled: () => getConfig().acceleration,
+                      speed: () => getConfig().speed,
                   },
                   debugGesture: debugGesture ? (g) => console.log("[touchpad] two-finger", g) : undefined,
               })
@@ -16186,17 +16280,19 @@ function useEvdevDevice(
             lastTouchpadScroll.set(info.phys, performance.now());
             touchpadScrolling.add(info.phys);
         }
-        const sign = naturalScroll ? 1 : -1;
+        const config = getConfig();
+        const sign = config.naturalScroll ? 1 : -1;
         const start = beginWheel();
         emit({
             kind: "pointer",
             type: "wheel",
             x: pointerPos.x,
             y: pointerPos.y,
-            deltaX: deltaX * sign * touchpadScrollGain,
-            deltaY: deltaY * sign * touchpadScrollGain,
+            deltaX: deltaX * sign * config.scrollGain,
+            deltaY: deltaY * sign * config.scrollGain,
             wheelSource: "finger",
             wheelDevice: "touchpad",
+            naturalScroll: config.naturalScroll,
             wheelStart: start || undefined,
             source: "evdev",
         });
@@ -16288,6 +16384,12 @@ function useEvdevDevice(
     });
 
     function flushFrame() {
+        if (pointerAccelerator && (dx || dy)) {
+            const config = getConfig();
+            const factor = pointerAccelerator.factor(dx, dy, performance.now(), config.acceleration, config.speed);
+            dx *= factor;
+            dy *= factor;
+        }
         if ((dx || dy) && touchpad && companionActive()) {
             dx = 0;
             dy = 0;
@@ -16637,6 +16739,11 @@ function useEvdevInput(input: InputManager, emit: (e: UniInputEvent) => void, po
         // 同一 path 重新出现时先收尾旧设备，避免重复订阅和残留按键
         detach(info.path);
         if (info.phys && isTouchpad(info)) touchpadPhys.add(info.phys);
+        const key = inputDeviceKey(info);
+        const kind = inputDeviceKind(info);
+        // 触摸板的伴随鼠标节点与触摸板共用 phys：继续用触摸板的设置，
+        // 指针位移实际由这个相对节点给出（见 companionActive）
+        const configKind = (): InputDeviceKind => (info.phys && touchpadPhys.has(info.phys) ? "touchpad" : kind);
         attached.set(
             info.path,
             useEvdevDevice(
@@ -16648,6 +16755,7 @@ function useEvdevInput(input: InputManager, emit: (e: UniInputEvent) => void, po
                 touchpadPhys,
                 lastTouchpadScroll,
                 touchpadScrolling,
+                () => inputDeviceConfig(key, configKind()),
             ),
         );
     };
@@ -16764,6 +16872,7 @@ if (testMode) {
             new Set<string>(),
             new Map<string, number>(),
             new Set<string>(),
+            () => defaultInputDeviceConfig("touchpad"),
         );
         return { dev, dispose };
     };
