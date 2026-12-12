@@ -208,4 +208,33 @@ describe("光标判断", () => {
         await desktop.waitFor("__mydeTest.lock().state === 'normal'", 5000);
         await waitCursor(`c.window === ${JSON.stringify(win.handle)} && c.state.shape === 'text'`, 8000);
     });
+
+    run("客户端隐藏光标后，指针移开/切屏再回来仍保持隐藏", { timeout: 60000 }, async () => {
+        const first = await launchMock(desktop, { appid: "cursor-hidden-a", width: 400, height: 300 });
+        const second = await launchMock(desktop, { appid: "cursor-hidden-b", width: 400, height: 300 });
+        const value = await state(desktop);
+        expect(value.current).toBe(second.screen);
+        const center = await centerPoint(second.handle);
+        const away = await emptyPoint();
+
+        await desktop.mouse({ type: "move", ...center });
+        await waitCursor(`c.window === ${JSON.stringify(second.handle)}`);
+        // 视频播放：客户端隐藏光标
+        await desktop.evaluate(`__mydeTest.setWindowCursor(${JSON.stringify(second.handle)})`);
+        await waitCursor("c.state.type === 'hidden'");
+
+        // 指针移开再回来：hidden 和形状/图片一样进记忆
+        await desktop.mouse({ type: "move", ...away });
+        await waitCursor("c.window === undefined && c.state.type === 'default'");
+        await desktop.mouse({ type: "move", ...center });
+        await waitCursor(`c.window === ${JSON.stringify(second.handle)} && c.state.type === 'hidden'`);
+
+        // 切屏离开再回来（指针不动，布局带动指针下的内容换）：同样按记忆恢复
+        await desktop.key("ArrowRight", { modifiers: META });
+        await waitState(desktop, (next) => next.current === first.screen, 8000, "切到另一屏");
+        await waitCursor(`c.window !== ${JSON.stringify(second.handle)}`);
+        await desktop.key("ArrowLeft", { modifiers: META });
+        await waitState(desktop, (next) => next.current === second.screen, 8000, "切回窗口屏");
+        await waitCursor(`c.window === ${JSON.stringify(second.handle)} && c.state.type === 'hidden'`, 8000);
+    });
 });

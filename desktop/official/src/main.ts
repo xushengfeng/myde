@@ -15698,7 +15698,7 @@ uiScaleReady = true;
 applyUiScale(screenManager.getScale());
 
 /**
- * 客户端光标变化：按窗口记忆，指针归属在该窗口上时才显示。
+ * 客户端光标变化：按窗口记忆（含 hidden，视频播放等主动隐藏跨归属变化保持），指针归属在该窗口上时才显示。
  * `window` 是 server 按变化时的 pointer focus 归到的窗口；同一个客户端有两个窗口
  * （例如一个在本地、一个被远端驱动）时，光标不会从其中一个串到另一个。
  * 没有窗口线索（pointer focus 为空）的状态不进入记忆：下一次进入窗口时客户端会重新设置。
@@ -15706,6 +15706,9 @@ applyUiScale(screenManager.getScale());
 function applyClientCursorChanged(clientId: string, state: CursorState, window?: WinHandle) {
     // 客户端断开后 close 流程还会补发一次 hidden，忽略已经不在册的客户端
     if (!server.server.clients.get(clientId)) return;
+    // 窗口已关后退出/销毁流程还会补发光标状态（多为 hidden）：forgetWindow 刚清过记忆，
+    // 迟到的补发不能再写回去，否则留下一条看不见的光标
+    if (window !== undefined && !server.server.windows.get(window)) return;
     if (window === undefined) return;
     // 窗口被远端占用（mask）期间内容已经在别的设备上，那里的光标变化只出现在远端
     // （窗口共享照常转发给接收方）；本地不再响应这个窗口的光标事件

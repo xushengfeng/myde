@@ -786,7 +786,9 @@ const DEFAULT_STATE: cursorState = { type: "default" };
  * 进入另一个窗口时用另一个窗口自己的记忆。光标协议不携带 surface，server 已把它归到
  * 变化时 pointer focus 所在的窗口（`cursor.changed` 的 `window`），所以同一客户端的
  * 两个窗口不会互相串光标（例如一个窗口在本地、另一个被远端驱动）。
- * `hidden` 只影响当前焦点，不参与记忆，防止退出流程里的隐藏把光标永久留空。
+ * `hidden` 与形状/图片一样进记忆：视频播放等主动隐藏的光标，指针移开（切屏、锁屏）
+ * 再回来仍然保持隐藏。退出流程补发的隐藏由调用方挡在记忆外（客户端已断、窗口已关的
+ * 事件不收），窗口关闭 `forgetWindow` 兜底清记忆。
  *
  * 形状之间用 AnimationGear 补间基座几何；装饰层独立淡入淡出。
  * 图片/隐藏没有可连续的形状，直接切换。
@@ -911,12 +913,9 @@ export class Cursor {
         return this.windowStates.get(window) ?? DEFAULT_STATE;
     }
 
-    /** 记忆窗口设置的光标，指针焦点在该窗口上时才显示（协议规定焦点外不改变光标） */
+    /** 记忆窗口设置的光标（含 hidden），指针焦点在该窗口上时才显示（协议规定焦点外不改变光标） */
     private windowUpdate(window: string, state: cursorState) {
-        // hidden 只在当前焦点下生效，不进入记忆：隐藏往往发生在软件退出/窗口销毁的收尾阶段，
-        // 若记下来，指针下次进入（与其它窗口无关）就会得到一把看不见的光标
-        if (state.type === "hidden") this.windowStates.delete(window);
-        else this.windowStates.set(window, state);
+        this.windowStates.set(window, state);
         if (this.focusedWindow === window) this.apply(state);
     }
 
