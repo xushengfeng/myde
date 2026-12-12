@@ -1067,6 +1067,8 @@ class ViewData {
     private stageHeight = 1;
     private gesture:
         | {
+              /** swipe = 三指手势（两轴）；wheel = 滚轮切屏（只接管横轴） */
+              mode: "swipe" | "wheel";
               startLevel: number;
               startFocus: number;
               totalX: number;
@@ -1347,11 +1349,6 @@ class ViewData {
         this.launcher?.setStageSize(height);
         this.cancelGesture();
         this.render(false);
-    }
-
-    /** 三指横滑/触摸板滚轮切到相邻虚拟屏所需的位移（CSS px），与手势共用倍率设置 */
-    get screenSwitchDistance() {
-        return Math.max(1, this.stageWidth) / (2 * gestureSwitchGain);
     }
 
     private createScreen(kind: "empty" | "launchpad" | "app" | "pinned", startFrom?: ViewTransform) {
@@ -2203,23 +2200,32 @@ class ViewData {
         this.render(true);
     }
 
-    startGesture() {
+    /**
+     * 手势/滚轮驱动起手，接管横轴（`wheel` 模式只接管横轴，纵轴保持命令落点）。
+     * 三指起手优先于滚轮：滚轮驱动中起三指，先按最近屏落定滚轮的中间值再接手。
+     */
+    startGesture(mode: "swipe" | "wheel" = "swipe") {
+        if (this.gesture?.mode === "wheel" && mode === "swipe") this.endGesture();
         // 预览里也允许起手，用来识别三指下滑退出
-        if (this.gesture || (!this.overview && this.screens.length < 2)) return;
+        if (this.gesture || (!this.overview && this.screens.length < 2)) return false;
         // 起手清掉上一次导航的在途重排定时器：两轴交给手势后不能被瞬拉，松手/命令重新计时
         this.cancelReorder();
         // 横轴以命令目标为基准：切屏动画没结束时起手，不把“当前屏”停在半路
         this.focusValue = this.focusTarget;
         this.focusGear.moveTo({ v: this.focusTarget }, 0);
-        // 纵轴从当前视觉接管：进行中的预览/搜索动画不跳到终点，手势沿当前路径继续
-        this.levelGear.moveTo({ v: this.levelValue }, 0);
+        if (mode === "swipe") {
+            // 纵轴从当前视觉接管：进行中的预览/搜索动画不跳到终点，手势沿当前路径继续
+            this.levelGear.moveTo({ v: this.levelValue }, 0);
+        }
         windowEl.el.toggleAttribute("data-gesture", true);
         this.gesture = {
+            mode,
             startLevel: this.levelValue,
             startFocus: this.focusValue,
             totalX: 0,
             totalY: 0,
         };
+        return true;
     }
 
     /** 把纵向位移换算成连续模式坐标，跨过 0 后改用搜索栏的行程；dy 已去死区 */
@@ -2264,45 +2270,66 @@ class ViewData {
         return Math.max(100, this.stageHeight * LAUNCHER_SWIPE_DISTANCE);
     }
 
+    /** 轴起点死区：净位移先扣掉 `GESTURE_AXIS_DEADZONE`，三指手势和滚轮切屏同口径 */
+    private axisAfterDeadzone(total: number) {
+        return Math.sign(total) * Math.max(0, Math.abs(total) - GESTURE_AXIS_DEADZONE);
+    }
+
+    /** 横轴位移（CSS px）换算成屏下标步长；三指手势和滚轮切屏同口径 */
+    private focusStepsFromPx(px: number) {
+        return (px * gestureSwitchGain) / Math.max(1, this.stageWidth);
+    }
+
+    /**
+     * 横轴的唯一写入口：三指手势和滚轮切屏共用。
+     * 横轴在常规和预览里实时改选中屏；搜索叠加里仍松手才提交。
+     * 桌面（搜索栏/总览/锁屏）已经接管键盘时只改选择，不抢客户端焦点。
+     */
+    private driveFocus(focus: number) {
+        focus = clampNumber(focus, 0, Math.max(0, this.screens.length - 1));
+        this.focusValue = focus;
+        // 0 时长写值；applyAxes 在回调里读到新值
+        this.focusGear.moveTo({ v: focus }, 0);
+        const nextIndex = clampNumber(Math.round(focus), 0, this.screens.length - 1);
+        if (this.levelValue >= 0 && nextIndex !== this.currentIndex()) {
+            this.focusTarget = nextIndex;
+            if (!this.overlayHeldKeys) {
+                const target = this.screenFocus(this.screens[nextIndex]);
+                if (target !== undefined) this.focusWin(target);
+                else this.blurAll();
+            }
+        }
+        // 驱动中 overviewProgress 已经变了：立刻让全屏工具栏响应，不等松手
+        this.chromeProgressCallback?.();
+    }
+
     moveGesture(dx: number, dy: number) {
         const gesture = this.gesture;
-        if (!gesture) return;
+        if (gesture?.mode !== "swipe") return;
         gesture.totalX += dx;
         gesture.totalY += dy;
-        const dX = Math.sign(gesture.totalX) * Math.max(0, Math.abs(gesture.totalX) - GESTURE_AXIS_DEADZONE);
-        const dY = Math.sign(gesture.totalY) * Math.max(0, Math.abs(gesture.totalY) - GESTURE_AXIS_DEADZONE);
+        const dX = this.axisAfterDeadzone(gesture.totalX);
+        const dY = this.axisAfterDeadzone(gesture.totalY);
 
         const level =
             this.launcherRoute === "direct"
                 ? this.levelFromDirectSwipe(gesture.startLevel, dY)
                 : this.levelFromSwipe(gesture.startLevel, dY);
-        const focus = clampNumber(
-            gesture.startFocus - (dX * gestureSwitchGain) / Math.max(1, this.stageWidth),
-            0,
-            Math.max(0, this.screens.length - 1),
-        );
         this.levelValue = level;
-        this.focusValue = focus;
-
-        // 横轴在常规和预览里实时改选中屏；搜索叠加里仍松手才提交。
-        // 桌面（搜索栏/总览/锁屏）已经接管键盘时只改选择，不抢客户端焦点。
-        if (level >= 0) {
-            const nextIndex = clampNumber(Math.round(focus), 0, this.screens.length - 1);
-            if (nextIndex !== this.currentIndex()) {
-                this.focusTarget = nextIndex;
-                if (!this.overlayHeldKeys) {
-                    const target = this.screenFocus(this.screens[nextIndex]);
-                    if (target !== undefined) this.focusWin(target);
-                    else this.blurAll();
-                }
-            }
-        }
-
-        // 两个轴各自走 0 时长；applyAxes 会同时读到新值
+        this.driveFocus(gesture.startFocus - this.focusStepsFromPx(dX));
+        // 纵轴走 0 时长；applyAxes 会同时读到两个轴的新值
         this.levelGear.moveTo({ v: level }, 0);
-        this.focusGear.moveTo({ v: focus }, 0);
-        // 手势中 overviewProgress 已经变了：立刻让全屏工具栏响应，不等松手
-        this.chromeProgressCallback?.();
+    }
+
+    /**
+     * 滚轮切屏：滚动位移直接驱动横轴，可以停在中间值，抬手（`endGesture`）再吸附最近屏。
+     * 方向沿用滚轮约定（正向 = 下一屏），位移换算与三指手势同口径。
+     */
+    moveWheelGesture(delta: number) {
+        const gesture = this.gesture;
+        if (gesture?.mode !== "wheel") return;
+        gesture.totalX += delta;
+        this.driveFocus(gesture.startFocus + this.focusStepsFromPx(this.axisAfterDeadzone(gesture.totalX)));
     }
 
     endGesture() {
@@ -2315,6 +2342,16 @@ class ViewData {
         const targetFocus = clampNumber(Math.round(this.focusValue), 0, this.screens.length - 1);
         const targetScreen = this.screens[targetFocus];
         this.focusTarget = targetFocus;
+
+        if (gesture.mode === "wheel") {
+            // 滚轮驱动只接管横轴：纵轴保持命令落点，焦点/重排口径与松手一致
+            if (this.levelTarget === 0) this.commitScreenFocus();
+            if (this.levelTarget < 0.5) this.scheduleReorder();
+            else if (!this.overview) this.cancelReorder();
+            if (targetScreen) this.setFocusById(targetScreen.id, true);
+            this.applyAxes();
+            return;
+        }
 
         // 纵轴：直线按 ±0.5 吸附到 n/h/t；直连只回 n/t
         const targetLevel =
@@ -3020,6 +3057,7 @@ class ViewData {
             overviewFocus: this.overview || this.overviewProgress > 0 ? this.currentId : undefined,
             gesture: this.gesture
                 ? {
+                      mode: this.gesture.mode,
                       level: this.levelValue,
                       startLevel: this.gesture.startLevel,
                       totalX: this.gesture.totalX,
@@ -9454,41 +9492,60 @@ type ScreenWheelEvent = WheelEventSemantics & {
     deltaX?: number;
     deltaY?: number;
 };
-/** 窗口模式没有设备信息，沿用 100px 一屏累计 */
+/** 离散步进换算：桌面约定滚轮一格 100px；高精度滚轮的 1/120 刻度在 evdev 层已折算成像素 */
 const SCREEN_WHEEL_STEP = WHEEL_STEP;
 /** 没有 wheelStart/wheelEnd 的来源（窗口模式），间隔这么久视为新序列 */
 const SCREEN_WHEEL_GAP = 200;
 let screenWheelAccum = 0;
 let screenWheelAxis: "x" | "y" | undefined;
-/** 触摸板本轮序列还剩多少起点死区，与三指手势一致 */
-let screenWheelDeadzone = 0;
 let screenWheelAt = 0;
+/** 触摸板滚轮正在连续驱动屏间滑动；序列内移出按钮、松开 Super 也不放手 */
+let screenWheelDriving = false;
 
 function resetScreenWheel() {
     screenWheelAccum = 0;
     screenWheelAxis = undefined;
-    screenWheelDeadzone = 0;
 }
 
 function isTouchpadWheel(e: ScreenWheelEvent) {
     return e.wheelDevice === "touchpad" || (e.wheelSource !== undefined && e.wheelSource !== "wheel");
 }
 
+/** 连续驱动中的滚屏序列是否归切屏管；命中判定跟着它走，序列中途不放手 */
+function screenWheelSequence() {
+    return screenWheelDriving;
+}
+
+function endScreenWheel() {
+    if (!screenWheelDriving) return;
+    screenWheelDriving = false;
+    viewData.endGesture();
+}
+
 /**
  * 滚轮切屏/移动预览焦点，等同 Super+←/→。
- * 鼠标一个 wheel 事件切一屏；触摸板按三指手势的换算累计位移，
- * 一屏 = `stageWidth / (2 * switchGestureGain)`，并扣掉同样的起点死区。
+ * 触摸板按位移直接驱动屏间滑动（与三指手势同一横轴口径）：滚动多少滑多少，可以停在
+ * 两屏之间，抬手才吸附最近屏；鼠标一格切一屏，窗口模式没有设备信息、按 100px 一屏
+ * 累计跳屏。
  */
 function handleScreenWheel(e: ScreenWheelEvent) {
-    if (state.getState() !== "normal") return false;
+    if (state.getState() !== "normal") {
+        endScreenWheel();
+        return false;
+    }
     if (e.wheelEnd) {
+        endScreenWheel();
         resetScreenWheel();
         return false;
     }
+    const touchpad = isTouchpadWheel(e);
     const now = performance.now();
-    if (e.wheelStart === true || now - screenWheelAt > SCREEN_WHEEL_GAP) {
+    // 触摸板序列由 wheelStart/wheelEnd 界定：中途停顿只是停在中间值，不能当新序列拆开
+    const newSequence =
+        e.wheelStart === true || ((!touchpad || !screenWheelDriving) && now - screenWheelAt > SCREEN_WHEEL_GAP);
+    if (newSequence) {
+        endScreenWheel();
         resetScreenWheel();
-        if (isTouchpadWheel(e)) screenWheelDeadzone = GESTURE_AXIS_DEADZONE;
     }
     screenWheelAt = now;
 
@@ -9499,24 +9556,19 @@ function handleScreenWheel(e: ScreenWheelEvent) {
     const delta = screenWheelAxis === "x" ? dx : dy;
     if (delta === 0) return false;
 
-    const touchpad = isTouchpadWheel(e);
-    // 鼠标一个事件切一屏，不累计距离
-    if (!touchpad && (e.wheelDevice === "mouse" || e.wheelSource === "wheel")) {
-        screenWheelAccum = 0;
-        viewData.moveOverviewFocus(delta > 0 ? 1 : -1);
+    if (touchpad) {
+        // 连续驱动：位移直接映射成屏间滑动，不再按整屏跳
+        if (!screenWheelDriving) {
+            if (!viewData.startGesture("wheel")) return false;
+            screenWheelDriving = true;
+        }
+        viewData.moveWheelGesture(delta);
         return true;
     }
 
-    let amount: number;
-    if (touchpad) {
-        // 与三指手势一致：先扣起点死区，再按手势的切屏距离换算
-        const abs = Math.abs(delta);
-        const skip = Math.min(screenWheelDeadzone, abs);
-        screenWheelDeadzone -= skip;
-        amount = (Math.sign(delta) * (abs - skip)) / viewData.screenSwitchDistance;
-    } else {
-        amount = delta / SCREEN_WHEEL_STEP;
-    }
+    // 离散步进：100px 一屏累计，攒满一格跳一屏；高精度滚轮的小步进自然凑整
+    endScreenWheel();
+    const amount = delta / SCREEN_WHEEL_STEP;
     if (amount === 0) return false;
     // 反向滚动立即换向，不把上一方向没走完的零头算进来
     if (screenWheelAccum !== 0 && Math.sign(amount) !== Math.sign(screenWheelAccum)) screenWheelAccum = 0;
@@ -15272,7 +15324,9 @@ function dispatchInput(e: UniInputEvent) {
         // 这类滚轮不转发给客户端，但仍模拟成 DOM wheel，让桌面 UI 统一按 DOM 事件处理。
         const target = e.target instanceof Element ? e.target : document.elementFromPoint(e.x, e.y);
         const overOverview = target instanceof Element && target.closest('[data-tool="overview"]') !== null;
-        const screenWheel = overOverview || ((e.metaKey === true || exitModifiers.meta) && !polkitDialog?.isOpen());
+        const screenWheel =
+            overOverview ||
+            ((screenWheelSequence() || e.metaKey === true || exitModifiers.meta) && !polkitDialog?.isOpen());
         if (!screenWheel) sendScrollEvent(e);
         inputSim.emit({ ...e, metaKey: e.metaKey === true || exitModifiers.meta });
         return;
@@ -15360,12 +15414,13 @@ for (const type of SWALLOWED_EVENTS) {
 /**
  * inputSim 把所有滚轮统一模拟成 DOM wheel，原生序列语义也挂在事件上。
  * 这里处理全局预览按钮和 Super+滚轮；其它 UI 可以只监听 wheel 读同样的属性。
+ * 连续驱动中的滚屏序列全程归切屏管，序列中途移出按钮、松开 Super 也不放手。
  */
 function onDesktopWheel(e: WheelEvent) {
     if (e.isTrusted) return;
     const target = e.target instanceof Element ? e.target : undefined;
     const overOverview = target !== undefined && target.closest('[data-tool="overview"]') !== null;
-    const superWheel = e.metaKey && !polkitDialog?.isOpen();
+    const superWheel = (e.metaKey || screenWheelSequence()) && !polkitDialog?.isOpen();
     if (!overOverview && !superWheel) return;
     e.preventDefault();
     e.stopPropagation();

@@ -64,6 +64,7 @@ export type DesktopState = {
     overviewFocus: string | undefined;
     gesture:
         | {
+              mode: "swipe" | "wheel";
               level: number;
               startLevel: number;
               totalX: number;

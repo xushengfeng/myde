@@ -6,7 +6,7 @@
  * content 换入换出，跟盒方式随内容声明。桌面副作用经 `FrameHost` 注入
  * （回流阻断、内容快照、手动 resize 状态、圆角），虚拟司机 + 假 host 即可 DOM 级单测。
  */
-import { type ElType, ele, pack, txt, view } from "dkh-ui";
+import { type ElType, pack, txt, view } from "dkh-ui";
 import type { WinHandle } from "../../../src/desktop-api";
 import { type FrameBoxPhase, FrameBoxSource, StretchLayer } from "./frame_box";
 import { gTextStyle } from "./ui";
