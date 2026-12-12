@@ -49,6 +49,9 @@ export type SettingsContentOptions = {
     /** 录屏时是否弹出源选择器；关闭时直接整屏 */
     getScreencastPicker(): boolean;
     setScreencastPicker(enabled: boolean): void;
+    /** 是否显示屏幕底部的 dock 栏（开始菜单与运行应用） */
+    getDockVisible(): boolean;
+    setDockVisible(visible: boolean): void;
     /** Wayland 客户端/窗口缩放（1 = 100%） */
     getScale(): number;
     setScale(scale: number): void;
@@ -950,6 +953,11 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                                 op.getWindowRadius,
                                 op.setWindowRadius,
                             ),
+                        ),
+                        settingRow(
+                            "底部 dock",
+                            "显示屏幕底部的开始菜单和运行应用；关闭后窗口可用区延伸到屏幕底部。",
+                            createToggle(op.getDockVisible, op.setDockVisible),
                         ),
                         settingRow(
                             "桌面壁纸",

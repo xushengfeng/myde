@@ -6114,6 +6114,8 @@ function openSettingsWindow(source?: { rect?: LaunchRect; iconSrc?: string }) {
                 },
                 getScreencastPicker: () => desktopSetting.nget("screencastPicker") ?? false,
                 setScreencastPicker: (enabled) => desktopSetting.nset("screencastPicker", enabled),
+                getDockVisible: () => desktopSetting.nget("dock") ?? true,
+                setDockVisible: (visible) => setDockVisible(visible),
                 getScale: () => screenManager.getScale(),
                 setScale: (scale) => screenManager.setScale(scale),
                 scaleFollowsHost: () => screenManager.scaleFollowsHost(),
@@ -7639,6 +7641,8 @@ const desktopSetting = MSetting.init({
         windowRadius: 18,
         /** 录屏时是否弹出源选择器；关闭时直接给整屏 */
         screencastPicker: false,
+        /** 是否显示屏幕底部的 dock 栏（开始菜单与运行应用） */
+        dock: true,
         /** 每台显示器的颜色设置；按 display 颜色 API 的 id 保存 */
         screenColor: {} as Record<
             string,
@@ -8767,6 +8771,8 @@ const bg = wallpaper.bind("desktop", image(defaultWallpaperSrc, "wallpaper")).st
 const wino = { t: 0, l: 0, r: 0, b: 0 };
 /** 工具栏容器；界面缩放变化后按视觉尺寸重新计算 wino */
 const chromePlants: { el: ElType<HTMLElement>; posi: Plant["posi"] }[] = [];
+/** 底部的 dock 栏；设置里可以整条隐藏 */
+let dockPlantEl: ElType<HTMLElement> | undefined;
 /** 启动台内容的外层；用视觉 px 避让工具栏，内部内容再按 zoom 缩放 */
 let launchpadContentEl: ElType<HTMLElement> | undefined;
 
@@ -15141,7 +15147,18 @@ for (const p of planteData) {
         }
         plantEl.add(tt.getEl(({ top: "bottom", bottom: "top", left: "right", right: "left" } as const)[p.posi]));
     }
+    if (p.posi === "bottom") {
+        dockPlantEl = plantEl;
+        if (!(desktopSetting.nget("dock") ?? true)) plantEl.style({ display: "none" });
+    }
     chromePlants.push({ el: plantEl, posi: p.posi });
+}
+
+/** 显示/隐藏底部 dock 栏，并让窗口可用区跟着重新计算 */
+function setDockVisible(visible: boolean) {
+    desktopSetting.nset("dock", visible);
+    dockPlantEl?.style({ display: visible ? "flex" : "none" });
+    measureChromeInsets();
 }
 
 /** 工具栏在 toolsEl 里跟着界面缩放；窗口可用区要用缩放后的视觉尺寸 */
