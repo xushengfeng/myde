@@ -305,6 +305,7 @@ export async function createMockRemoteDevice(
             clearInterval(timer);
             for (const handle of [...sourceWindows.keys()]) removeWindow(handle);
             hub.dispose();
+            link.dispose();
         },
     };
 }

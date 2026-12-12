@@ -434,9 +434,14 @@ export function createMockServer(): MockWaylandServer {
             changed(info);
         },
         closeWindow(handle) {
-            if (!infos.delete(handle)) return;
+            const info = infos.get(handle);
+            if (!info) return;
+            const winId = winByHandle.get(handle);
+            infos.delete(handle);
             winByHandle.delete(handle);
             for (const [k, v] of handleByWin) if (v === handle) handleByWin.delete(k);
+            // 桌面或远端关闭窗口时，客户端应用也要停下来（surface/帧循环）
+            if (winId !== undefined) clients.get(info.clientId)?.emit("windowClosed", winId);
             dispatch("window.closed", handle);
         },
         closeWindowOf(clientId, winId) {

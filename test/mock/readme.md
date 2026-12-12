@@ -188,6 +188,7 @@ await desktop.screenshot();
 | `clock` | 远端虚拟时钟；本机 `clock.step/advance` 默认也会一起推进 |
 | `inputs()` / `clearInputs()` | 远端桌面收到的 `input.*` 和关窗请求 |
 | `setAutoLock` / `lid` | 透传到远端桌面 |
+| `dispose()` | 移除 iframe、断开 loopback、清掉远端窗口；幂等，页面 `pagehide` 自动调用 |
 
 ```typescript
 const desktop = await startDesktopRunner({ desktop: ":desktop-peer", showWindow: true });
@@ -205,7 +206,7 @@ await desktop.evaluate(`
 await desktop.evaluate("__desktopMock.clock.step(2000)");
 ```
 
-`:desktop-peer` 默认暂停双方虚拟时钟；远端列表、输入和视频编码仍按真实时间工作。测试见 `desktop/official/test/mock_remote_peer.test.ts`。
+`:desktop-peer` 默认暂停双方虚拟时钟；远端列表、输入和视频编码仍按真实时间工作。页面关闭时通过 `pagehide` 释放 iframe、loopback 和假远端设备的定时器；窗口关闭会回发 `windowClosed`，mock 软件同时停掉帧循环。测试见 `desktop/official/test/mock_remote_peer.test.ts`。
 
 ## 动态设备管理
 

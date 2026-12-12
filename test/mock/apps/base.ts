@@ -42,6 +42,7 @@ export abstract class MockApp {
     protected surfaceId: string | null = null;
     protected title: string;
     protected isMaximized = false;
+    private destroyed = false;
 
     constructor(protected config: MockAppConfig) {
         this.width = config.width;
@@ -119,6 +120,11 @@ export abstract class MockApp {
             if (id === this.windowId) {
                 this.isMaximized = false;
             }
+        });
+
+        // 桌面/远端关闭窗口时 server 会回发 windowClosed；停掉渲染和 surface，避免应用继续空转
+        this.client.on("windowClosed", (id: string) => {
+            if (id === this.windowId) this.destroy();
         });
 
         this.init();
@@ -283,6 +289,8 @@ export abstract class MockApp {
     }
 
     destroy(): void {
+        if (this.destroyed) return;
+        this.destroyed = true;
         this.stopAnimation();
         if (this.renderTools && this.surfaceId) {
             this.renderTools.destroyXdgSurfaceEle(this.surfaceId, "toplevel");

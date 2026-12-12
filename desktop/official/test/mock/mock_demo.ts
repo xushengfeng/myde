@@ -38,7 +38,7 @@ import {
 import { MockRenderTools } from "../../../../test/mock/render-tools";
 import { delay, installVirtualClock, nextFrame } from "../../src/clock";
 import type { LaunchChild } from "../../src/launch_controller";
-import { createLoopbackLink } from "./loopback";
+import { createLoopbackLink, type LoopbackLink } from "./loopback";
 import { createMockRemoteDevice, type MockRemoteDevice } from "./remote";
 
 // 浏览器 mock 页面按测试实例跑：启用 __mydeTest 入口，并关掉需要 node 文件系统的 perf 日志
@@ -152,6 +152,7 @@ let remoteDevice: MockRemoteDevice | undefined;
 
 /** 本机页面里 iframe 中的远端桌面 */
 let peerFrame: HTMLIFrameElement | undefined;
+let peerLink: LoopbackLink | undefined;
 
 /** 远端桌面页面暴露的 `__desktopMock`（跨 frame 直接调用） */
 type PeerDesktopApi = {
@@ -263,6 +264,15 @@ const remoteDesktop = {
             call.key.startsWith("input."),
         ),
     clearInputs: () => peerWindow()?.__mydeTest?.clearNotifyCalls?.(),
+    /** 移除远端桌面 iframe 并断开 loopback；页面关闭时自动调用 */
+    dispose: () => {
+        const frame = peerFrame;
+        peerFrame = undefined;
+        peerLink?.dispose();
+        peerLink = undefined;
+        delete (globalThis as { __mydeMockPeerLink?: unknown }).__mydeMockPeerLink;
+        frame?.remove();
+    },
 };
 
 type MockLaunchOptions = {
@@ -837,6 +847,7 @@ async function init() {
         connectProvider = () => host.connect;
     } else if (useRemoteDesktop) {
         const link = createLoopbackLink({ localName: "本机", remoteName: "模拟远程桌面" });
+        peerLink = link;
         (globalThis as { __mydeMockPeerLink?: unknown }).__mydeMockPeerLink = { connect: link.remote };
         mountPeerDesktop();
         connectProvider = () => link.local;
@@ -1034,6 +1045,18 @@ async function init() {
     // 桌面 main 已经调用过 connect.init()；这里把 loopback 对端接上
     await startConnect();
     document.documentElement.dataset.desktopMockReady = "1";
+}
+
+// 页面关闭/重载时释放 iframe 里的远端桌面、loopback 和假远端设备的定时器
+if (!isPeerDesktop) {
+    window.addEventListener(
+        "pagehide",
+        () => {
+            remoteDesktop.dispose();
+            remoteDevice?.dispose();
+        },
+        { once: true },
+    );
 }
 
 init();

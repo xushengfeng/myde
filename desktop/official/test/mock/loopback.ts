@@ -17,6 +17,8 @@ export type LoopbackLink = {
     readonly targetId: string;
     /** 远端桌面准备好后建立连接 */
     start(): Promise<void>;
+    /** 断开两端并释放运行时；页面关闭或远端桌面移除时调用 */
+    dispose(): void;
 };
 
 /**
@@ -58,6 +60,7 @@ export function createLoopbackLink(op: { localName?: string; remoteName?: string
     idempotentInit(remote);
 
     let started = false;
+    let connectTimer: ReturnType<typeof setTimeout> | undefined;
     const start = async () => {
         if (started) return;
         started = true;
@@ -67,9 +70,10 @@ export function createLoopbackLink(op: { localName?: string; remoteName?: string
             const off = local.on("connected", (targetId: string) => {
                 if (targetId !== REMOTE_DEVICE_ID) return;
                 off();
+                if (connectTimer) clearTimeout(connectTimer);
                 resolve();
             });
-            setTimeout(() => {
+            connectTimer = setTimeout(() => {
                 off();
                 resolve();
             }, 3000);
@@ -84,5 +88,12 @@ export function createLoopbackLink(op: { localName?: string; remoteName?: string
         }
     };
 
-    return { local, remote, targetId: REMOTE_DEVICE_ID, start };
+    const dispose = () => {
+        if (connectTimer) clearTimeout(connectTimer);
+        // setEnabled(false) 会销毁两端的 SConnect、心跳和 Peer，事件监听一并释放
+        void local.setEnabled(false).catch(() => {});
+        void remote.setEnabled(false).catch(() => {});
+    };
+
+    return { local, remote, targetId: REMOTE_DEVICE_ID, start, dispose };
 }

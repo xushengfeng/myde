@@ -134,4 +134,20 @@ describe("远程桌面 mock", () => {
         expect(ids.length).toBe(2);
         expect(await desktop.evaluate<number>("__desktopMock.remoteDesktop.api.state().windows.length")).toBe(3);
     });
+
+    it("dispose 移除 iframe、断开连接并清掉待拉取窗口", { timeout: 20000 }, async () => {
+        await desktop.evaluate("__desktopMock.remoteDesktop.dispose()");
+        await desktop.waitFor("!document.querySelector('iframe[data-desktop-mock-peer]')", 5000);
+        expect(await desktop.evaluate("__desktopMock.remoteDesktop.ready")).toBe(false);
+        await desktop.waitFor(
+            `document.querySelectorAll("[data-internal-window^='remote-pending:']").length === 0`,
+            5000,
+        );
+        await desktop.waitFor(
+            `document.querySelectorAll("[data-internal-window^='remote-window:']").length === 0`,
+            5000,
+        );
+        // 幂等：页面 pagehide 还会再调一次
+        await desktop.evaluate("__desktopMock.remoteDesktop.dispose()");
+    });
 });
