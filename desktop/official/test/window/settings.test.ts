@@ -190,4 +190,36 @@ describe("设置窗口", () => {
         expect(clicked, "设置导航里有输入设备分区").toBe(true);
         await desktop.waitFor(`document.body.innerText.includes("当前为窗口模式")`, 5000);
     });
+
+    run("显示分区使用自绘下拉框", { timeout: 20000 }, async () => {
+        await desktop.evaluate("__mydeTest.openSettings()");
+        await desktop.waitFor(`document.querySelector("[data-internal-window='${SETTINGS}']") !== null`, 10000);
+        const opened = await desktop.evaluate<{ triggers: number; visible: boolean; items: number }>(`
+            (() => {
+                const display = myde.MSysApi.display;
+                const original = display.supports;
+                display.supports = (feature) => (feature === "screen-mode" ? true : original.call(display, feature));
+                try {
+                    const win = document.querySelector("[data-internal-window='${SETTINGS}']");
+                    const navItem = [...(win?.querySelectorAll("div") ?? [])].find(
+                        (el) => el.textContent?.trim() === "显示" && el.childElementCount <= 1,
+                    );
+                    navItem?.click();
+                    const trigger = win?.querySelector("[data-dropdown-trigger]");
+                    trigger?.click();
+                    const list = win?.querySelector("[data-dropdown-list]");
+                    return {
+                        triggers: win?.querySelectorAll("[data-dropdown]").length ?? 0,
+                        visible: list instanceof HTMLElement && getComputedStyle(list).display !== "none",
+                        items: list?.childElementCount ?? 0,
+                    };
+                } finally {
+                    display.supports = original;
+                }
+            })()
+        `);
+        expect(opened.triggers, "分辨率和刷新率都换成自绘下拉框").toBe(2);
+        expect(opened.visible, "点击后展开自绘列表").toBe(true);
+        expect(opened.items, "空列表也有占位项，不会闪出空白").toBeGreaterThan(0);
+    });
 });

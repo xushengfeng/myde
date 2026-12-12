@@ -1,4 +1,4 @@
-import { button, dynamicSelect, type ElType, image, input, select, spacer, txt, view } from "dkh-ui";
+import { button, type ElType, image, input, spacer, txt, view } from "dkh-ui";
 import type {
     ColorDisplay,
     ConnectConnection,
@@ -11,6 +11,7 @@ import type {
 } from "../../../src/desktop-api";
 import type { InputDeviceKind } from "../../../src/input_map/device";
 import { createBatteryChart } from "./battery_chart";
+import { createDropdown } from "./dropdown";
 import { createFrameChart } from "./frame_chart";
 import type { BatteryReport } from "./perf_log";
 import { aLineText, gGlassStyle, gRadius, gTextStyle, px, rRange, sSize, sSize2 } from "./ui";
@@ -1158,8 +1159,8 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                 const modeAvailable = op.screenModeAvailable();
                 const resolution = op.getResolution();
                 const resolutions = op.getResolutions();
-                const refreshSelect = dynamicSelect();
                 let fillRefresh = () => {};
+                const dropdowns: ReturnType<typeof createDropdown>[] = [];
 
                 let resolutionControl: ElType<HTMLElement>;
                 if (!modeAvailable) {
@@ -1169,23 +1170,29 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                             : `${resolution.width} × ${resolution.height}（当前 wrap 不支持切换）`,
                     ).style({ opacity: "0.7" });
                 } else {
-                    const resolutionSelect = select(
+                    const resolutionSelect = createDropdown(
                         resolutions.map((item) => ({
                             name: `${item.width} × ${item.height}`,
                             value: `${item.width}x${item.height}`,
                         })),
-                    ).sv(`${resolution.width}x${resolution.height}`);
-                    resolutionSelect.on("change", () => {
-                        const [width, height] = resolutionSelect.gv.split("x").map(Number);
-                        void op.setResolution(width, height).then((ok) => {
-                            if (!ok) {
-                                const current = op.getResolution();
-                                resolutionSelect.sv(`${current.width}x${current.height}`);
-                            }
-                            fillRefresh();
-                        });
-                    });
-                    resolutionControl = fieldStyle(resolutionSelect);
+                        () => {
+                            const current = op.getResolution();
+                            return `${current.width}x${current.height}`;
+                        },
+                        (value) => {
+                            const [width, height] = value.split("x").map(Number);
+                            void op.setResolution(width, height).then((ok) => {
+                                if (!ok) {
+                                    const current = op.getResolution();
+                                    resolutionSelect.setValue(`${current.width}x${current.height}`);
+                                }
+                                fillRefresh();
+                            });
+                        },
+                    );
+                    resolutionSelect.setValue(`${resolution.width}x${resolution.height}`);
+                    dropdowns.push(resolutionSelect);
+                    resolutionControl = resolutionSelect.el;
                 }
 
                 let refreshControl: ElType<HTMLElement>;
@@ -1196,21 +1203,26 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                             : `${op.getRefreshRate()} Hz（当前 wrap 不支持切换）`,
                     ).style({ opacity: "0.7" });
                 } else {
+                    const refreshSelect = createDropdown(
+                        [],
+                        () => String(op.getRefreshRate()),
+                        (value) => {
+                            void op.setRefreshRate(Number(value));
+                        },
+                    );
                     fillRefresh = () => {
                         const rates = op.getRefreshRates();
-                        refreshSelect.setList(
+                        refreshSelect.setOptions(
                             rates.map((rate) => ({
                                 name: `${rate} Hz`,
                                 value: String(rate),
                             })),
                         );
-                        refreshSelect.el.sv(String(op.getRefreshRate()));
+                        refreshSelect.setValue(String(op.getRefreshRate()));
                     };
                     fillRefresh();
-                    refreshSelect.el.on("change", () => {
-                        void op.setRefreshRate(Number(refreshSelect.el.gv));
-                    });
-                    refreshControl = fieldStyle(refreshSelect.el);
+                    dropdowns.push(refreshSelect);
+                    refreshControl = refreshSelect.el;
                 }
 
                 // 预算线跟随当前输出刷新率；没有测量需求时不跑 rAF，点图表里的开始再采样
@@ -1220,7 +1232,10 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                     refreshRate: () => op.getRefreshRate(),
                     autoStart: false,
                 });
-                sectionCleanup = () => frameChart.destroy();
+                sectionCleanup = () => {
+                    for (const dropdown of dropdowns) dropdown.dispose();
+                    frameChart.destroy();
+                };
 
                 return view("y")
                     .style({ gap: px(sSize2.padding + 8) })
@@ -1871,13 +1886,15 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
         flexShrink: "0",
         boxSizing: "border-box",
     });
-    const content = view("y").style({
-        flexGrow: "1",
-        minWidth: "0",
-        padding: px(sSize2.padding + 12),
-        overflowY: "auto",
-        boxSizing: "border-box",
-    });
+    const content = view("y")
+        .style({
+            flexGrow: "1",
+            minWidth: "0",
+            padding: px(sSize2.padding + 12),
+            overflowY: "auto",
+            boxSizing: "border-box",
+        })
+        .data({ "dropdown-boundary": "1" });
     const navItems = new Map<string, ElType<HTMLDivElement>>();
 
     function show(id: string) {

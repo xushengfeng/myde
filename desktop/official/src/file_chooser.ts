@@ -1,6 +1,7 @@
-import { button, type ElType, input, select, textarea, txt, view } from "dkh-ui";
+import { button, type ElType, input, textarea, txt, view } from "dkh-ui";
 import type { FileChooserRequest, NativeFsEntry, PortalChoice, PortalFilter } from "../../../src/desktop-api";
 import { matchFilter } from "../../../src/sys_api/xdg_desktop_portal/filters";
+import { createDropdown } from "./dropdown";
 import { aLineText, gGlassStyle, gTextStyle, px, sSize2 } from "./ui";
 
 type Place = {
@@ -267,6 +268,7 @@ export function createFileChooserContent(op: FileChooserContentOptions): FileCho
     const mode = req.mode;
     let disposed = false;
     let loadToken = 0;
+    const dropdowns: ReturnType<typeof createDropdown>[] = [];
 
     let places: Place[] = [
         { id: "home", label: "主目录", path: myde.MSysApi.getEnv().HOME || "/", icon: "user-home" },
@@ -294,11 +296,13 @@ export function createFileChooserContent(op: FileChooserContentOptions): FileCho
 
     const initialName = req.currentName || (req.currentFile ? baseName(req.currentFile) : (req.files[0] ?? ""));
 
-    const el = view("y").style({
-        flexGrow: "1",
-        minHeight: "0",
-        minWidth: "0",
-    });
+    const el = view("y")
+        .style({
+            flexGrow: "1",
+            minHeight: "0",
+            minWidth: "0",
+        })
+        .data({ "dropdown-boundary": "1" });
 
     // ── 左侧位置栏 ─────────────────────────────────────────────────────────────
     const placesEl = view("y").style({ gap: "2px" });
@@ -455,16 +459,19 @@ export function createFileChooserContent(op: FileChooserContentOptions): FileCho
         const control =
             choice.options.length > 0
                 ? (() => {
-                      const sel = select(
+                      const sel = createDropdown(
                           choice.options.map((option) => ({
                               name: option.label || option.id,
                               value: option.id,
                           })),
-                      ).sv(choiceValues[choice.id]);
-                      sel.on("change", () => {
-                          choiceValues[choice.id] = sel.gv;
-                      });
-                      return fieldStyle(sel, "150px");
+                          () => choiceValues[choice.id],
+                          (value) => {
+                              choiceValues[choice.id] = value;
+                          },
+                          "150px",
+                      );
+                      dropdowns.push(sel);
+                      return sel.el;
                   })()
                 : createToggle(
                       () => choiceValues[choice.id] === "true",
@@ -482,18 +489,21 @@ export function createFileChooserContent(op: FileChooserContentOptions): FileCho
         footer.add(view("x").style({ flexWrap: "wrap", gap: "8px 16px", alignItems: "center" }).add(choiceEls));
     }
 
-    let filterSelect: ElType<HTMLSelectElement> | undefined;
+    let filterSelect: ReturnType<typeof createDropdown> | undefined;
     if (req.filters.length > 0 && !req.directory) {
-        filterSelect = select(
+        filterSelect = createDropdown(
             req.filters.map((filter, index) => ({
                 name: filter.name || `过滤器 ${index + 1}`,
                 value: String(index),
             })),
-        ).sv(String(filterIndex));
-        filterSelect.on("change", () => {
-            filterIndex = Number(filterSelect?.gv ?? 0);
-            renderList();
-        });
+            () => String(filterIndex),
+            (value) => {
+                filterIndex = Number(value);
+                renderList();
+            },
+            "168px",
+        );
+        dropdowns.push(filterSelect);
     }
 
     const statusText = txt("").style({
@@ -513,7 +523,7 @@ export function createFileChooserContent(op: FileChooserContentOptions): FileCho
 
     const actionRow = view("x")
         .style({ alignItems: "center", gap: "8px", minWidth: "0", flexWrap: "wrap" })
-        .add([...(filterSelect ? [fieldStyle(filterSelect, "168px")] : []), statusText, cancelBtn, acceptBtn]);
+        .add([...(filterSelect ? [filterSelect.el] : []), statusText, cancelBtn, acceptBtn]);
     footer.add(actionRow);
 
     const main = view("y")
@@ -1109,6 +1119,7 @@ export function createFileChooserContent(op: FileChooserContentOptions): FileCho
         dispose: () => {
             disposed = true;
             unsubscribeCancel();
+            for (const dropdown of dropdowns) dropdown.dispose();
             el.el.removeEventListener("keydown", onKeyDown);
         },
     };
