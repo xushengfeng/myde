@@ -130,19 +130,30 @@ export type FrameBoxPhase = "transition" | "settled";
 export type FrameBoxListener = (box: OuterBox, phase: FrameBoxPhase) => void;
 
 /**
- * 外框几何轴：写 frame DOM 并广播。广播事件对象复用，动画路径零分配；
- * 订阅者只读事件里的 box，不要持有引用。
+ * 外框几何轴：几何唯一真相是 `write` 收下的缓存盒，DOM 只是输出。
+ * 位置/尺寸的每个写入者都必须走 `write`（只写一半的变体见 `writeFrameBoxPosition`/
+ * `writeFrameBoxSize`），缓存和 DOM 才不会漂；命中检测/居中/躲让/订阅者一律读缓存。
+ * 广播事件对象复用，动画路径零分配；订阅者只读事件里的 box，不要持有引用。
  */
 export class FrameBoxSource {
     private readonly listeners: FrameBoxListener[] = [];
     private readonly eventBox: OuterBox = { left: 0, top: 0, width: 1, height: 1 };
+    /** 最近一次写出去的外框盒（真相缓存） */
+    private currentBox: OuterBox | undefined;
 
     constructor(
         /** 把外框盒写进 frame 的 DOM */
         private readonly writeDom: (box: OuterBox) => void,
-        /** 从 DOM 读当前外框（生产者之间以 DOM 为准，避免缓存漂移） */
+        /** 初值：出生契约把盒直接写在 DOM 上；此后的真相只经 write 更新 */
         private readonly readDom: () => OuterBox | undefined,
     ) {}
+
+    /** 当前外框盒；读取方都用它，不碰 DOM、不触发布局测量。
+     * 首读时从出生契约的 DOM 样式取初值（构造时 frame 还没建完，读不到） */
+    get current(): OuterBox | undefined {
+        this.currentBox ??= this.readDom();
+        return this.currentBox;
+    }
 
     /**
      * 订阅跟盒；`followNow` 时立即按当前盒跟一次（订阅即贴合，
@@ -150,9 +161,9 @@ export class FrameBoxSource {
      */
     subscribe(listener: FrameBoxListener, followNow = true): () => void {
         this.listeners.push(listener);
-        if (followNow) {
-            const box = this.readDom();
-            if (box) listener(box, "settled");
+        const box = followNow ? this.current : undefined;
+        if (box) {
+            listener(box, "settled");
         }
         return () => {
             const index = this.listeners.indexOf(listener);
@@ -162,13 +173,14 @@ export class FrameBoxSource {
 
     /** 让所有订阅者按当前盒再跟一次（栏高/状态变化后重摆内容） */
     replay(): void {
-        const box = this.readDom();
+        const box = this.current;
         if (!box) return;
         for (const listener of this.listeners) listener(box, "settled");
     }
 
     write(box: OuterBox, phase: FrameBoxPhase = "settled"): void {
-        this.writeDom(box);
+        this.currentBox = { left: box.left, top: box.top, width: box.width, height: box.height };
+        this.writeDom(this.currentBox);
         const event = this.eventBox;
         event.left = box.left;
         event.top = box.top;

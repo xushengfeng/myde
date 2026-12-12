@@ -6,7 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { installVirtualClock, type VirtualClock } from "../src/clock";
-import { type BoxHost, cancelWindowBoxTransition, startWindowBoxTransition } from "../src/frame_box";
+import { type BoxHost, cancelWindowBoxTransition, FrameBoxSource, startWindowBoxTransition } from "../src/frame_box";
 import type { WindowBox, WindowBoxState } from "../src/window_frame";
 
 const DT = 1000 / 120;
@@ -108,5 +108,52 @@ describe("统一盒动画（frame_box 机器）", () => {
         step(80);
         const done = currentBox();
         expect(Math.abs(done.width - 300), "最后一次打断 + 恒定时长走完").toBeLessThan(2);
+    });
+});
+
+describe("几何缓存（FrameBoxSource 真相）", () => {
+    /** 出生契约：构造前盒已写在 DOM 上 */
+    function sourceSetup() {
+        let domBox: WindowBox | undefined = { left: 10, top: 20, width: 300, height: 200 };
+        const source = new FrameBoxSource(
+            (box) => {
+                domBox = { ...box };
+            },
+            () => domBox,
+        );
+        return { source, domBox: () => domBox };
+    }
+
+    it("构造初值来自出生契约；write 后缓存就是实际写出去的盒", () => {
+        const { source, domBox } = sourceSetup();
+        expect(source.current, "构造初值即出生盒").toEqual({ left: 10, top: 20, width: 300, height: 200 });
+        source.write({ left: 5, top: 6, width: 400, height: 250 });
+        expect(source.current, "缓存 = 写出去的盒").toEqual({ left: 5, top: 6, width: 400, height: 250 });
+        expect(domBox(), "DOM 只是输出").toEqual({ left: 5, top: 6, width: 400, height: 250 });
+    });
+
+    it("位置/尺寸两种写入都收进缓存（只写一半的变体走同一条 write）", () => {
+        const { source } = sourceSetup();
+        source.write({ left: 0, top: 0, width: 100, height: 100 });
+        source.write({ left: 40, top: 50, width: 100, height: 100 });
+        expect(source.current, "只写位置").toEqual({ left: 40, top: 50, width: 100, height: 100 });
+        source.write({ left: 40, top: 50, width: 220, height: 180 });
+        expect(source.current, "只写尺寸").toEqual({ left: 40, top: 50, width: 220, height: 180 });
+    });
+
+    it("订阅即贴合/重放都按缓存盒跟一次", () => {
+        const { source } = sourceSetup();
+        source.write({ left: 0, top: 0, width: 500, height: 300 });
+        const seen: Array<{ box: WindowBox; phase: string }> = [];
+        source.subscribe((box, phase) => seen.push({ box: { ...box }, phase }));
+        expect(seen, "订阅即按当前盒跟一次").toEqual([
+            { box: { left: 0, top: 0, width: 500, height: 300 }, phase: "settled" },
+        ]);
+        source.write({ left: 1, top: 2, width: 500, height: 300 });
+        source.replay();
+        expect(seen.at(-1), "重放也按缓存盒").toEqual({
+            box: { left: 1, top: 2, width: 500, height: 300 },
+            phase: "settled",
+        });
     });
 });

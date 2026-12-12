@@ -48,6 +48,7 @@ import {
     syncClientFrameMaximized,
     updateClientFrameControls,
     writeFrameBox,
+    writeFrameBoxPosition,
     writeFrameBoxSize,
 } from "./frame";
 import {
@@ -84,7 +85,7 @@ import {
 } from "./input_evdev";
 import { createInterconnectBridge } from "./interconnect";
 import { latinVariants } from "./latin";
-import { type LaunchPositioning, type LaunchRect, resolveLaunchStart } from "./launch_animation";
+import { type LaunchPositioning, type LaunchRect, resolveLaunchStart, screenRectOf } from "./launch_animation";
 import {
     CLOSE_FADE,
     LAUNCH_FLIGHT_SLOT_Z,
@@ -2661,14 +2662,26 @@ class ViewData {
     }
 
     /**
+     * 屏上窗口槽当前的 transform：与 renderWindowSlots 写 DOM 的判定链唯一
+     * （置顶屏走置顶面板插值，其余跟屏的 visual）。命中检测用它合成窗口视口矩形，
+     * 屏幕上窗口在哪，数据说它就在哪。
+     */
+    slotTransformOf(screen: ViewScreen): ViewTransform {
+        if (screen.pinned) {
+            const pinned = this.pinnedScreen;
+            const overlay = pinned ? this.pinnedOverlayTransform(pinned) : undefined;
+            if (overlay) return overlay;
+        }
+        return screen.visual;
+    }
+
+    /**
      * 窗口的舞台槽：每个窗口独立拿屏的 transform，不再继承屏 DOM。
      * 屏内坐标仍是布局真相，这里只把它们映射到舞台，并按屏分组分配 z。
      */
     renderWindowSlots() {
         const overviewVisual = this.overviewProgress > 0;
         const activeId = this.currentId;
-        const pinned = this.pinnedScreen;
-        const pinnedTransform = pinned ? this.pinnedOverlayTransform(pinned) : undefined;
         // 置顶窗口在所有窗口之上；它自己的卡片只是预览里的落点
         const slotBaseOf = (screen: ViewScreen) => {
             const base = overviewVisual ? (screen.id === activeId ? 2000 : 1000) : screen.id === activeId ? 1000 : 0;
@@ -2691,7 +2704,7 @@ class ViewData {
                     const frame = windowFrameOf(stackId);
                     if (slot.el.dataset.windowScreen !== screen.id) slot.data({ "window-screen": screen.id });
                     slot.el.toggleAttribute("data-pinned-window", screen.pinned === true);
-                    applyScreenTransform(slot, screen.pinned && pinnedTransform ? pinnedTransform : screen.visual);
+                    applyScreenTransform(slot, this.slotTransformOf(screen));
                     // 换层过渡中仍停在飞入层，模糊到顶后才落回屏内层叠
                     const held = frame?.layerHold === true || this.launchHeld(stackId);
                     slot.style({ zIndex: `${held ? LAUNCH_FLIGHT_SLOT_Z : slotBase + 1 + order}` });
@@ -3350,10 +3363,17 @@ class WindowCenterManager {
     centerWindow(windowId: string) {
         if (this.shouldCenter && !this.shouldCenter(windowId)) return;
         const element = this.windowElements.get(windowId);
-        if (!element) return;
-        const position = this.centeredPosition(element.offsetWidth, element.offsetHeight);
-        element.style.left = `${position.left}px`;
-        element.style.top = `${position.top}px`;
+        const box = windowFrameOf(windowId)?.boxSource.current;
+        if (!element && !box) return;
+        // 尺寸/位置都走几何轴缓存（offsetWidth/Height 是强制回流），位置写入也回收进几何轴
+        const width = box?.width ?? element?.offsetWidth ?? 0;
+        const height = box?.height ?? element?.offsetHeight ?? 0;
+        const position = this.centeredPosition(width, height);
+        if (windowFrameOf(windowId)) setWindowPosition(windowId, position.left, position.top);
+        else if (element) {
+            element.style.left = `${position.left}px`;
+            element.style.top = `${position.top}px`;
+        }
     }
 
     /** 尺寸变化后自动居中；用户拖动/缩放过的窗口保持原位置 */
@@ -3439,14 +3459,54 @@ function pointerKey(p: PointerEvent) {
     return `${p.pointerType || "mouse"}:${p.pointerId ?? 1}`;
 }
 
+/** 窗口 xdg 内容区在视口里的矩形（CSS px） */
+type ViewportRect = { left: number; top: number; width: number; height: number };
+
+/**
+ * 窗口 xdg 内容区在视口里的矩形，由窗口管理数据合成：
+ * frame 外框盒（内联样式是几何真相，读它不触发布局）+ 语义栏高 → 槽内内容区，
+ * 再经窗口槽的屏变换（与 renderWindowSlots 写 DOM 同一条判定链）映射到视口。
+ * 不做 DOM 布局测量——指针每次移动都要命中检测，逐窗口 getBoundingClientRect 会强制回流。
+ * 启动飞行中的窗口槽 transform 归 launch 动画（恒等/跟屏之间切换），退回 DOM 测量。
+ */
+function xdgViewportRect(info: WindowInfo): ViewportRect | undefined {
+    const el = render.getXdgSurfaceEle(info.renderId);
+    if (!el) return undefined;
+    if (!isWindowLaunching(info.handle)) {
+        const frame = clientWindowFrames.get(info.handle);
+        const box = frame ? (frame.boxSource.current ?? currentFrameBox(frame)) : undefined;
+        const screen = viewData.screenOf(info.handle);
+        if (frame && box && screen) {
+            const area = frame.semantic.contentArea(box);
+            return screenRectOf(viewData.slotTransformOf(screen), {
+                left: box.left + area.left,
+                top: box.top + area.top,
+                width: area.width,
+                height: area.height,
+            });
+        }
+    }
+    return el.getBoundingClientRect();
+}
+
+/**
+ * 视口坐标 → 窗口元素（几何原点）局部逻辑坐标。
+ * 矩形宽高按几何尺寸归一化：盒动画拉伸期间内容被 scale 拉满内容区，单纯 ÷ scale 会把坐标
+ * 按新盒放大到旧 surface 之外；稳定时两者等价（矩形宽 = 几何宽 × scale）。
+ */
+function toSurfaceLocal(info: WindowInfo, p: { x: number; y: number }) {
+    const rect = xdgViewportRect(info);
+    if (!rect) return undefined;
+    return {
+        x: ((p.x - rect.left) * info.rect.w) / Math.max(0.0001, rect.width),
+        y: ((p.y - rect.top) * info.rect.h) / Math.max(0.0001, rect.height),
+    };
+}
+
 /** 视口坐标 → 命中窗口的 surface-local 逻辑坐标；窗口已关闭时返回 undefined */
 function pointerLocal(hit: PointerHit, p: { x: number; y: number }) {
     const info = server.server.windows.get(hit.handle);
-    const rect = info ? render.getXdgSurfaceEle(info.renderId)?.getBoundingClientRect() : undefined;
-    if (!info || !rect) return undefined;
-    // DOM 是桌面物理 px；Wayland 坐标是 surface-local 逻辑 px
-    const scale = info.scale || 1;
-    return { x: (p.x - rect.left) / scale, y: (p.y - rect.top) / scale };
+    return info ? toSurfaceLocal(info, p) : undefined;
 }
 
 /** 正在用鼠标拖拽缩放的窗口 id；期间指针事件不转发给 Wayland 客户端 */
@@ -4247,8 +4307,8 @@ function beginWindowResize(
             // 位置随指针走；尺寸等客户端提交后由渲染层回调同步，避免外框/阴影提前变大
             setClientFramePosition(frame, left, top);
         } else {
-            el.style.left = `${Math.round(left)}px`;
-            el.style.top = `${Math.round(top)}px`;
+            // mask/适配器接管期绕开回流守门，经几何轴写位置（缓存不漂、内容层跟随）
+            writeWindowBoxPosition(windowId, el, left, top);
             if (adapter) {
                 // 远端镜像：尺寸由源窗口自己的 commit 决定，这里只发请求。
                 adapter.requestSize({ left, top, width, height });
@@ -4334,8 +4394,7 @@ function beginWindowResize(
                         height: Math.max(1, Math.round(height / scale)),
                     });
                 } else if (adapter) {
-                    el.style.left = `${Math.round(left)}px`;
-                    el.style.top = `${Math.round(top)}px`;
+                    writeWindowBoxPosition(windowId, el, left, top);
                     adapter.requestSize({ left, top, width, height });
                     adapter.flushSize?.();
                 } else {
@@ -4547,13 +4606,30 @@ function removeWindowSlot(el: HTMLElement) {
     slot.remove();
 }
 
+/**
+ * 位置跟随、尺寸另有属主时的外框位置写入：走几何轴（缓存跟着更新、广播给内容），
+ * mask/适配器接管期也用它——回流守门挡的是客户端写入，这里绕开守门直接写自己的盒。
+ * 没有 frame 的元素（预构建内部窗口/镜像）退回直写样式。
+ */
+function writeWindowBoxPosition(winid: MWinId, el: HTMLElement, left: number, top: number) {
+    const frame = windowFrameOf(winid);
+    const box = frame ? (frame.boxSource.current ?? currentFrameBox(frame)) : undefined;
+    if (frame && box) {
+        frame.boxSource.write({ left: Math.round(left), top: Math.round(top), width: box.width, height: box.height });
+        return;
+    }
+    el.style.left = `${Math.round(left)}px`;
+    el.style.top = `${Math.round(top)}px`;
+}
+
 function setWindowPosition(winid: MWinId, left: number, top: number): void {
     const frame = clientWindowFrames.get(winid);
     if (frame) {
         setClientFramePosition(frame, left, top);
         return;
     }
-    internalWindows.get(winid)?.el.style({ left: `${Math.round(left)}px`, top: `${Math.round(top)}px` });
+    const internal = internalWindows.get(winid);
+    if (internal) writeWindowBoxPosition(winid, internal.el.el, left, top);
 }
 
 /** 覆盖阈值：交集面积 ÷ 较小窗口面积 */
@@ -4562,6 +4638,9 @@ const OVERLAP_LIMIT = 0.8;
 type ScreenRect = { x: number; y: number; w: number; h: number };
 
 function windowLocalRect(winid: MWinId): ScreenRect | undefined {
+    // 几何轴缓存即真相；预构建内部窗口（镜像/待拉取 mask）没有 frame，退回读元素
+    const box = windowFrameOf(winid)?.boxSource.current;
+    if (box) return { x: box.left, y: box.top, w: box.width, h: box.height };
     const el = windowElement(winid);
     if (!el) return undefined;
     return { x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: el.offsetHeight };
@@ -4796,7 +4875,8 @@ function moveChildWindows(parent: MWinId, dx: number, dy: number): void {
         } else {
             const el = windowElement(child);
             if (!el) continue;
-            setWindowPosition(child, el.offsetLeft + dx, el.offsetTop + dy);
+            const box = windowFrameOf(child)?.boxSource.current;
+            setWindowPosition(child, (box?.left ?? el.offsetLeft) + dx, (box?.top ?? el.offsetTop) + dy);
         }
         moveChildWindows(child, dx, dy);
     }
@@ -5091,7 +5171,7 @@ function frameLayoutCentered(frame: ClientWindowFrame, center: boolean) {
 function frameBoxHost(frame: WindowFrame): WindowBoxHost {
     return {
         handle: frame.handle,
-        current: () => currentFrameBox(frame),
+        current: () => frame.boxSource.current ?? currentFrameBox(frame),
         write: (box) => writeFrameBox(frame, box.left, box.top, box.width, box.height, "transition"),
         centeredPosition: (width, height) => windowCenterManager.centeredPosition(width, height),
         pauseCentering: (handle) => windowCenterManager.pauseCentering(handle),
@@ -5202,7 +5282,7 @@ function setClientFramePosition(frame: ClientWindowFrame, left: number, top: num
         }
         return;
     }
-    frame.el.style({ left: `${Math.round(left)}px`, top: `${Math.round(top)}px` });
+    writeFrameBoxPosition(frame, Math.round(left), Math.round(top));
 }
 
 function updateClientFrameIcon(frame: ClientWindowFrame, appid: string) {
@@ -5275,7 +5355,7 @@ function beginClientFrameMove(
                 applyDodges(moves);
             }
         }
-        frame.el.style({ left: `${left}px`, top: `${top}px` });
+        writeFrameBoxPosition(frame, left, top);
         moveChildWindows(handle, left - lastLeft, top - lastTop);
         lastLeft = left;
         lastTop = top;
@@ -5788,7 +5868,7 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
                 if (Math.abs(ev.clientY - startY) > TITLEBAR_CLICK_MOVE_TOLERANCE) moved = true;
                 const left = Math.round(ev.clientX - startX + origLeft);
                 const top = Math.round(ev.clientY - startY + origTop);
-                root.style({ left: `${left}px`, top: `${top}px` });
+                writeWindowBoxPosition(op.id, root.el, left, top);
                 moveChildWindows(op.id, left - lastLeft, top - lastTop);
                 lastLeft = left;
                 lastTop = top;
@@ -5918,7 +5998,7 @@ function internalWindowNormalSize(frame: InternalWindowFrame): { width: number; 
 function internalFrameHost(frame: InternalWindowFrame): WindowBoxHost {
     return {
         handle: frame.handle,
-        current: () => currentWindowBox(frame.el.el),
+        current: () => frame.boxSource.current ?? currentWindowBox(frame.el.el),
         write: (box) => writeFrameBox(frame, box.left, box.top, box.width, box.height, "transition"),
         centeredPosition: (width, height) => windowCenterManager.centeredPosition(width, height),
     };
@@ -7133,15 +7213,13 @@ function pointerHits(p: { x: number; y: number; target?: EventTarget | null }): 
         if (hasModalChild(info.handle)) continue;
         // 每个客户端只处理第一个命中的窗口；子窗口按 depth 排在父窗口前面
         if (handled.has(info.clientId)) continue;
-        const rect = render.getXdgSurfaceEle(info.renderId)?.getBoundingClientRect();
-        if (!rect) continue;
-        // DOM 是桌面物理 px；Wayland 坐标是 surface-local 逻辑 px
-        const scale = info.scale || 1;
-        const nx = (p.x - rect.left) / scale;
-        const ny = (p.y - rect.top) / scale;
+        // 视口矩形由窗口管理数据合成（外框盒 + 槽的屏变换），不逐窗口读布局；
+        // popup 可超出外框，这里不做盒预筛，超界命中交给 hitTest
+        const local = toSurfaceLocal(info, p);
+        if (!local) continue;
         // 交给 wayland 的完整几何命中检测：popup 超出顶层窗口范围时也能命中
         // todo 指针离开窗口时下发 wl_pointer.leave（待 server 提供），见 xdg 域 hitTest 的未命中分支
-        if (!server.server.windows.hitTest(info.handle, { x: nx, y: ny })) continue;
+        if (!server.server.windows.hitTest(info.handle, local)) continue;
         handled.add(info.clientId);
         hits.push({ handle: info.handle, clientId: info.clientId });
     }
@@ -7193,23 +7271,17 @@ function dndTargetAt(x: number, y: number): { handle: WinHandle; x: number; y: n
     const hit = pointerHits({ x, y })[0];
     if (!hit) return undefined;
     const info = server.server.windows.get(hit.handle);
-    const rect = info ? render.getXdgSurfaceEle(info.renderId)?.getBoundingClientRect() : undefined;
-    if (!info || !rect) return undefined;
-    const scale = info.scale || 1;
-    return { handle: hit.handle, x: (x - rect.left) / scale, y: (y - rect.top) / scale };
+    const local = info ? toSurfaceLocal(info, { x, y }) : undefined;
+    if (!local) return undefined;
+    return { handle: hit.handle, x: local.x, y: local.y };
 }
 
 function sendPointerTo(hit: PointerHit, type: "move" | "down" | "up", p: PointerEvent) {
     const info = server.server.windows.get(hit.handle);
     if (!info) return;
-    const rect = render.getXdgSurfaceEle(info.renderId)?.getBoundingClientRect();
-    if (!rect) return;
-    // DOM 是桌面物理 px；Wayland 坐标是 surface-local 逻辑 px
-    const scale = info.scale || 1;
-    const nx = (p.x - rect.left) / scale;
-    const ny = (p.y - rect.top) / scale;
-
-    const ev = { type, x: nx, y: ny, button: p.button };
+    const local = toSurfaceLocal(info, p);
+    if (!local) return;
+    const ev = { type, x: local.x, y: local.y, button: p.button };
     server.server.notify("input.pointer", info.handle, ev);
     if (type === "down") {
         focusClientWindow(info);
@@ -11132,6 +11204,13 @@ const remoteCursorStates = new Map<string, SharedWindowCursor>();
 
 /** 指针当前是否停在远端镜像内容上，是则用源窗口的光标替换桌面光标 */
 function syncRemoteCursor() {
+    // 没有共享窗口在跟随就不做命中检测（省掉每次指针移动一次 elementFromPoint）
+    if (remoteCursorStates.size === 0) {
+        cursor.setRemoteCursor(undefined);
+        return;
+    }
+    // 手势/缩放期间归属口径冻结，镜像光标也不重判
+    if (viewData.gestureActive || resizingWindowId !== undefined) return;
     const target = document.elementFromPoint(mousePos.x, mousePos.y);
     const host = target instanceof Element ? target.closest<HTMLElement>("[data-remote-cursor]") : undefined;
     const key = host?.dataset.remoteCursor;
@@ -11732,8 +11811,15 @@ function pullRemoteWindow(key: string): void {
             const origLeft = el.offsetLeft;
             const origTop = el.offsetTop;
             const onMove = (ev: PointerEvent) => {
-                el.style.left = `${Math.round(origLeft + (ev.clientX - startX) / viewScale)}px`;
-                el.style.top = `${Math.round(origTop + (ev.clientY - startY) / viewScale)}px`;
+                const left = Math.round(origLeft + (ev.clientX - startX) / viewScale);
+                const top = Math.round(origTop + (ev.clientY - startY) / viewScale);
+                const box = mirrorBoxSource?.current;
+                if (mirrorBoxSource && box) {
+                    mirrorBoxSource.write({ left, top, width: box.width, height: box.height });
+                } else {
+                    el.style.left = `${left}px`;
+                    el.style.top = `${top}px`;
+                }
             };
             const finish = () => {
                 window.removeEventListener("pointermove", onMove, true);
@@ -11944,12 +12030,13 @@ function updateMaskNormalBox(windowId: string): void {
     const entry = sourceMasks.get(windowId);
     if (entry?.mode !== "normal") return;
     const frame = entry.frame;
-    entry.normalBox = {
-        left: frame.el.el.offsetLeft,
-        top: frame.el.el.offsetTop,
-        width: frame.el.el.offsetWidth,
-        height: frame.el.el.offsetHeight,
-    };
+    entry.normalBox = frame.boxSource.current ??
+        currentFrameBox(frame) ?? {
+            left: frame.el.el.offsetLeft,
+            top: frame.el.el.offsetTop,
+            width: frame.el.el.offsetWidth,
+            height: frame.el.el.offsetHeight,
+        };
     entry.normalSurface = { width: frame.surfaceWidth, height: frame.surfaceHeight };
 }
 
@@ -11993,12 +12080,13 @@ function showSourceMask(state: SourceWindowMask): void {
     // 窗口被远端占用：本地默认失焦，焦点归远端（本地指针也由遮罩接管）
     if (viewData.focusHandle === state.windowId) viewData.blurAll();
     const localContent = frame.content;
-    const rawBox = {
-        left: frame.el.el.offsetLeft,
-        top: frame.el.el.offsetTop,
-        width: frame.el.el.offsetWidth,
-        height: frame.el.el.offsetHeight,
-    };
+    const rawBox = frame.boxSource.current ??
+        currentFrameBox(frame) ?? {
+            left: frame.el.el.offsetLeft,
+            top: frame.el.el.offsetTop,
+            width: frame.el.el.offsetWidth,
+            height: frame.el.el.offsetHeight,
+        };
     const rawSurface = { width: frame.surfaceWidth, height: frame.surfaceHeight };
     // 全屏是本地主动状态，保留整块输出；最大化/普通窗口都收进可用区
     const initial = frame.semantic.fullscreen
@@ -15673,7 +15761,7 @@ function applyUiScale(scale: number) {
         if (size) {
             frame.surfaceWidth = size.width;
             frame.surfaceHeight = size.height;
-            writeFrameBox(frame, frame.el.el.offsetLeft, frame.el.el.offsetTop, size.width, size.height);
+            writeFrameBoxSize(frame, size.width, size.height);
         }
         if (!windowCenterManager.isPaused(id)) windowCenterManager.centerWindow(id);
     }

@@ -35,7 +35,7 @@
 
 frame负责窗口尺寸resize、位置、缩放（这里缩放指的不是resize，而是缩小在虚拟桌面的控制）
 
-frame 的几何轴只管外框盒：所有尺寸生产者（盒动画 gear、手动 resize 收尾、客户端尺寸回流）把外框盒写进统一的写入口，写 frame DOM 并广播给订阅的内容。内容层自己决定跟盒方式，与客户端自绘装饰地位等同：自绘的应用自己管标题栏的渲染和大小（外框=内容），服务端装饰由桌面帮应用画，栏高和窗口状态归应用窗口侧的语义包装器（`window_management.ts` 的 `WindowSemantic`：装饰归属、normal/maximized/fullscreen、栏高含全屏归零），「内容 ↔ 外框」换算和像素内容区几何（顶边=栏下、拉伸尺寸=外框减栏）只在包装器做，frame 不知道栏的存在。像素内容（本地 xdg body/popup、远端 deco canvas）订阅内容区跟随：本地按已画内容尺寸非等比拉伸（transform scale，等真实 buffer 追上再撤），远端 canvas 在 zoom 子树里按逻辑坐标贴内容区、自身靠 object-fit 铺满；mask 用重排回调（按内容尺寸写 body，文字/卡片不变形），内部窗口按布局重排。订阅即贴合（新订阅立即按当前盒跟一次）。启动 mask 没有内容可拉伸：白底自己铺满盒子
+frame 的几何轴只管外框盒：所有几何生产者（盒动画 gear、手动 resize 收尾、客户端尺寸回流、拖动/居中/落位这类位置写入）都把外框盒写进统一的写入口（只写一半的变体 `writeFrameBoxPosition`/`writeFrameBoxSize` 也走它），写入口收下的盒是几何唯一真相（缓存），frame DOM 和广播给订阅的内容都只是它的输出；命中检测、居中、躲让数学一律读缓存，不做布局测量。内容层自己决定跟盒方式，与客户端自绘装饰地位等同：自绘的应用自己管标题栏的渲染和大小（外框=内容），服务端装饰由桌面帮应用画，栏高和窗口状态归应用窗口侧的语义包装器（`window_management.ts` 的 `WindowSemantic`：装饰归属、normal/maximized/fullscreen、栏高含全屏归零），「内容 ↔ 外框」换算和像素内容区几何（顶边=栏下、拉伸尺寸=外框减栏）只在包装器做，frame 不知道栏的存在。像素内容（本地 xdg body/popup、远端 deco canvas）订阅内容区跟随：本地按已画内容尺寸非等比拉伸（transform scale，等真实 buffer 追上再撤），远端 canvas 在 zoom 子树里按逻辑坐标贴内容区、自身靠 object-fit 铺满；mask 用重排回调（按内容尺寸写 body，文字/卡片不变形），内部窗口按布局重排。订阅即贴合（新订阅立即按当前盒跟一次）。启动 mask 没有内容可拉伸：白底自己铺满盒子
 
 frame的内容层包括：启动mask、本地内容、远程内容、远程mask、待拉取mask、自绘窗口，同一时间取其一（resize 时旧内容拉伸，新 buffer 到了直接换）。待拉取mask 和远程mask 一样由 `createClientFrameContent` 生成，作为窗口 content 换进 frame，不是额外覆盖层；待拉取窗口没有客户端 frame，这个 content 挂在内部窗口的内容槽里。本地内容的内部结构：
 

@@ -227,6 +227,45 @@ describe("鼠标窗口操作", () => {
         expect(screenById(after, covered.screen)?.windows).toEqual([covered.handle, cover.handle]);
     });
 
+    run("重叠窗口按层序命中：叠压处归上层，露出处归下层", { timeout: 30000 }, async () => {
+        const lower = await launchDecorated("pointer-hit-a", 360, 260);
+        const upper = await launchDecorated("pointer-hit-b", 360, 260);
+        await desktop.evaluate(
+            `__mydeTest.placeWindow(${JSON.stringify(lower.handle)}, ${JSON.stringify(lower.screen)}, 120, 140)`,
+        );
+        await desktop.evaluate(
+            `__mydeTest.placeWindow(${JSON.stringify(upper.handle)}, ${JSON.stringify(lower.screen)}, 120, 280)`,
+        );
+        await sleep(100);
+
+        const lowerBox = await elementBox(desktop, `[data-client-window='${lower.handle}']`);
+        const upperBox = await elementBox(desktop, `[data-client-window='${upper.handle}']`);
+        expect(lowerBox && upperBox).toBeTruthy();
+        if (!lowerBox || !upperBox) return;
+        expect(upperBox.y - lowerBox.y, "上下窗口应错开叠放").toBeGreaterThan(80);
+
+        const pointerTargets = async () => {
+            const calls = await desktop.evaluate<{ key: string; args: unknown[] }[]>("__mydeTest.notifyCalls()");
+            return calls.filter((call) => call.key === "input.pointer").map((call) => call.args[0]);
+        };
+
+        // 叠压处（上层内容区，同时在下层范围内）：指针归上层
+        await desktop.evaluate("__mydeTest.clearNotifyCalls()");
+        await desktop.mouse({ type: "click", x: upperBox.x + upperBox.width / 2, y: upperBox.y + 100 });
+        await desktop.waitFor("__mydeTest.notifyCalls().some((call) => call.key === 'input.pointer')", 5000);
+        const overlap = await pointerTargets();
+        expect(overlap, "叠压处的指针应归上层").toContain(upper.handle);
+        expect(overlap, "叠压处不应漏给下层").not.toContain(lower.handle);
+
+        // 露出处（下层内容区顶条，上层之上）：指针归下层
+        await desktop.evaluate("__mydeTest.clearNotifyCalls()");
+        await desktop.mouse({ type: "click", x: lowerBox.x + lowerBox.width / 2, y: lowerBox.y + 100 });
+        await desktop.waitFor("__mydeTest.notifyCalls().some((call) => call.key === 'input.pointer')", 5000);
+        const strip = await pointerTargets();
+        expect(strip, "露出处的指针应归下层").toContain(lower.handle);
+        expect(strip, "露出处不应漏给上层").not.toContain(upper.handle);
+    });
+
     run("标题栏关闭按钮发出关窗请求并回收虚拟屏", { timeout: 30000 }, async () => {
         const win = await launchDecorated("pointer-h");
         await desktop.evaluate("__mydeTest.clearCloseRequests()");

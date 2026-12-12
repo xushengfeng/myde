@@ -134,6 +134,8 @@ export function currentFrameBox(frame: WindowFrame): WindowBox | undefined {
  * 外框几何轴的写入口：写 frame 的外框盒并广播给内容适配器。
  * 内容怎么跟盒（像素内容非等比拉伸 / mask 重排）由各内容适配器自己决定，
  * 这里只写几何、不碰透明度；模糊层跟着内容层一起拉伸（允许）。
+ * 盒缓存（`boxSource.current`）只在这些写入口更新，DOM 是它的输出；
+ * 位置/尺寸只写一半的变体见 `writeFrameBoxPosition` / `writeFrameBoxSize`。
  */
 export function writeFrameBox(
     frame: WindowFrame,
@@ -149,11 +151,20 @@ export function writeFrameBox(
 }
 
 /**
+ * 只写外框位置、保持尺寸：尺寸有属主（内容尺寸回流/盒动画），位置更新不抢写它。
+ * 拖动、居中、窗口落位这类纯位置写入都走这里，缓存跟着更新。
+ */
+export function writeFrameBoxPosition(frame: WindowFrame, left: number, top: number) {
+    const box = frame.boxSource.current ?? currentFrameBox(frame);
+    if (box) writeFrameBox(frame, left, top, box.width, box.height);
+}
+
+/**
  * 只写外框尺寸、保持位置：出生契约保证外框盒完整（`createClientWindowFrame` 必带位置+大小），
  * 位置始终有属主（定位/居中），尺寸更新不抢写它。
  */
-export function writeFrameBoxSize(frame: ClientWindowFrame, width: number, height: number) {
-    const box = currentFrameBox(frame);
+export function writeFrameBoxSize(frame: WindowFrame, width: number, height: number) {
+    const box = frame.boxSource.current ?? currentFrameBox(frame);
     if (box) writeFrameBox(frame, box.left, box.top, width, height);
 }
 
@@ -161,7 +172,7 @@ export function writeFrameBoxSize(frame: ClientWindowFrame, width: number, heigh
 export function settleFrameContentStretch(frame: ClientWindowFrame) {
     if (frame.pending || frame.launching) return;
     if (host.isResizing(frame.handle)) return;
-    const box = currentFrameBox(frame);
+    const box = frame.boxSource.current ?? currentFrameBox(frame);
     if (!box) return;
     // 盒动画中：新 buffer 刚到，立刻按当前盒重算缩放，不等下一次动画回调，
     // 否则会有一帧拿新画布配旧缩放。
