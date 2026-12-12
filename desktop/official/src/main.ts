@@ -6773,7 +6773,9 @@ function loadAppIcon(
         .then(async (iconPath) => {
             if (!iconPath) return;
             const src = op?.rasterSize === undefined ? iconPath : await rasterizeIcon(iconPath, op.rasterSize);
+            // 记下原始图标：启动动画要放大显示，用低分辨率位图会糊
             image(src, name)
+                .data({ "icon-src": iconPath })
                 .attr({ loading: "lazy", decoding: "async", draggable: false })
                 .style({
                     width: "100%",
@@ -6853,7 +6855,9 @@ function elementRect(el: HTMLElement): LaunchRect {
 }
 
 function sourceIconSrc(el: HTMLElement | undefined) {
-    return el?.querySelector("img")?.getAttribute("src") || undefined;
+    const img = el?.querySelector("img");
+    // 图标位里是列表用的光栅化小图，启动动画优先用原始图标（SVG/大图），放大才清晰
+    return img?.getAttribute("data-icon-src") || img?.getAttribute("src") || undefined;
 }
 
 function ensureLaunchLayer() {
