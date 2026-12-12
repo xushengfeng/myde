@@ -29,7 +29,6 @@ import { type ClipboardItem, type ClipboardStation, initClipboard } from "./clip
 import { clipboardPreview, clipboardTime, createClipboardStationTool } from "./clipboard_tool";
 import { type Cancel, createAnimationGear, delay, nextFrame, setAnimationSpeed } from "./clock";
 import { DEFAULT_COLOR_TEMPERATURE, parseCubeLut } from "./color";
-import type { GhostFadeLayer } from "./content_transition";
 import { Cursor } from "./cursor";
 import { DragIcon } from "./drag_icon";
 import { createFileChooserContent, fileChooserHeaderIcon, fileChooserTitle } from "./file_chooser";
@@ -39,12 +38,10 @@ import {
     CLIENT_FRAME_TITLE_STYLE,
     CLIENT_FRAME_TITLEBAR_STYLE,
     CLIENT_TITLEBAR_HEIGHT,
-    captureFrameGhost,
     createFrameGeometry,
     currentFrameBox,
     currentWindowBox,
     frameContentDisplaySize,
-    frameHasBackgroundBlur,
     initFrame,
     setFrameContent,
     settleFrameContentStretch,
@@ -3020,10 +3017,8 @@ class ViewData {
                     parent: windowParents.get(handle),
                     modal: modalWindows.has(handle),
                     pinned: screen.pinned === true,
-                    /** 渲染轴的盒/整框/图像过渡正在跑（可能发生在启动收尾之后） */
-                    resizing:
-                        (frame?.box.gear?.getRunningAnimation().isRunning ?? false) ||
-                        clientFrame?.fade.active === true,
+                    /** 渲染轴的盒/整框过渡正在跑（可能发生在启动收尾之后） */
+                    resizing: frame?.box.gear?.getRunningAnimation().isRunning ?? false,
                     /** 已经拿到客户端首帧的真实 surface 尺寸（此前是占位尺寸） */
                     painted: frame?.painted ?? false,
                 };
@@ -3778,10 +3773,6 @@ addStyle({
         width: "var(--resize-preview-width) !important",
         height: "var(--resize-preview-height) !important",
     },
-    // 自动 resize 只淡化 surface 像素；blur 的 backdrop-filter 在 div 上，保持常驻
-    "[data-content-fade] canvas": {
-        opacity: "var(--content-fade-opacity, 1)",
-    },
     // 服务端装饰：标题栏和主体都放在 [data-frame-decor] 里，圆角、阴影、裁剪由同一个 DOM 负责。
     // --frame-radius 由 content 创建时按布局坐标系写入：
     // - overlay（本地/mask）不在 zoom 里，值是缩放后的视觉圆角；
@@ -4414,18 +4405,13 @@ const DEFAULT_WINDOW_WIDTH = 800;
 const DEFAULT_WINDOW_HEIGHT = 600;
 
 /**
- * 图像过渡（新旧内容交叉淡化）由 content_transition 的协调器驱动：
- * ghost 快照和新内容是两个并存的内容层，时序归协调器，frame 只保留几何。
- */
-
-/**
  * 一个窗口的内容：服务端装饰外壳（标题栏、阴影、圆角）和主体（xdg / canvas）拼在一起。
  * 无服务端装饰时就是客户端自己的 xdg / canvas。启动 mask、远端 canvas、
  * 远端 mask 都作为不同的 content 换进 frame，各自决定跟盒方式（拉伸或重排）。
  */
 type FrameMode = "normal" | "maximized" | "fullscreen";
 
-/** 盒动画宿主（机器在 frame_box）：写外框时顺带拉伸内容/ghost */
+/** 盒动画宿主（机器在 frame_box）：写外框时顺带拉伸内容 */
 type WindowBoxHost = BoxHost;
 
 const clientWindowFrames = new Map<WinHandle, ClientWindowFrame>();
@@ -4931,10 +4917,6 @@ function applyWindowModal(winid: MWinId, modal: boolean): void {
 function applyFrameSurfaceSize(frame: ClientWindowFrame, width?: number, height?: number, allowAnimate = true) {
     // 被远端占用的窗口：本地 frame 由 mask 自己管，源客户端的尺寸变化不能带动它
     if (clientBackflowBlocked(frame.handle)) return;
-    // 背景模糊层不能跟着 surface 一起淡化；尺寸动画只拉伸实时内容。
-    if (frame.fade.active && frameHasBackgroundBlur(frame)) frame.fade.cancel();
-    const prevWidth = frame.surfaceWidth;
-    const prevHeight = frame.surfaceHeight;
     if (width !== undefined) frame.surfaceWidth = Math.max(1, width);
     if (height !== undefined) frame.surfaceHeight = Math.max(1, height);
     if (width === undefined && height === undefined) {
@@ -4947,16 +4929,8 @@ function applyFrameSurfaceSize(frame: ClientWindowFrame, width?: number, height?
     }
     // 真实目标外框；盒动画的终点总是它。内容 → 外框的换算（服务器栏）由包装器做
     frame.boxTarget = frame.semantic.toOuterSize({ width: frame.surfaceWidth, height: frame.surfaceHeight });
-    // 内容过渡线独立于盒/飞行/mask：尺寸不同的替换抓 ghost 起淡化；首帧没有旧内容，不抓
-    const resized = Math.abs(prevWidth - frame.surfaceWidth) > 0.5 || Math.abs(prevHeight - frame.surfaceHeight) > 0.5;
-    const captureGhost = () =>
-        resized && allowAnimate && frame.painted && !frameHasBackgroundBlur(frame) && !frame.fade.active
-            ? captureFrameGhost(frame)
-            : undefined;
     // 盒动画进行中（含飞行）：只更新尺寸目标、打断重开（恒定时长）
     if (frame.box.gear) {
-        const ghost = captureGhost();
-        if (ghost) frame.fade.start(ghost);
         if (frame.box.target) {
             frame.box.target = {
                 ...frame.box.target,
@@ -4975,7 +4949,7 @@ function applyFrameSurfaceSize(frame: ClientWindowFrame, width?: number, height?
     if (allowAnimate && from && canAnimateFrameLayout(frame)) {
         const target = { left: from.left, top: from.top, width: frame.boxTarget.width, height: frame.boxTarget.height };
         if (Math.abs(from.width - target.width) > 0.5 || Math.abs(from.height - target.height) > 0.5) {
-            startFrameLayoutTransition(frame, target, captureGhost());
+            startFrameLayoutTransition(frame, target);
             return;
         }
     }
@@ -5113,7 +5087,7 @@ function frameLayoutCentered(frame: ClientWindowFrame, center: boolean) {
     return center && !windowCenterManager.isPaused(frame.handle) && windowCenterManager.willCenter(frame.handle);
 }
 
-/** 本地客户端窗口的 BoxHost：写外框时顺带拉伸内容/ghost */
+/** 本地客户端窗口的 BoxHost：写外框时顺带拉伸内容 */
 function frameBoxHost(frame: WindowFrame): WindowBoxHost {
     return {
         handle: frame.handle,
@@ -5125,23 +5099,10 @@ function frameBoxHost(frame: WindowFrame): WindowBoxHost {
     };
 }
 
-/** 自动 resize：盒动画先走；图像淡化由 image 状态机在客户端提交新尺寸后独立驱动 */
-function startFrameLayoutTransition(
-    frame: ClientWindowFrame,
-    target: WindowBox,
-    ghost: GhostFadeLayer | undefined,
-    center = true,
-) {
+/** 自动 resize：盒动画走完整框过渡，内容只拉伸实时内容，新 buffer 到了直接换（硬切） */
+function startFrameLayoutTransition(frame: ClientWindowFrame, target: WindowBox, center = true) {
     const from = currentFrameBox(frame);
-    if (!from) {
-        ghost?.remove();
-        return;
-    }
-    if (ghost) {
-        // 新的盒动画同时开一段新的图像过渡；已有图像过渡时由调用方复用，不抓新快照。
-        // fade.start 会取消在途过渡，旧 ghost 由协调器撤掉
-        frame.fade.start(ghost);
-    }
+    if (!from) return;
     startWindowBoxTransition(frameBoxHost(frame), frame.box, target, {
         // 全屏必须铺到 0,0：不能按窗口可用区（工具栏内缩）重新居中；
         // 已暂停居中的窗口（用户摆过、刚从最大化/全屏恢复）也按目标位置走
@@ -5160,10 +5121,9 @@ function retargetFrameLayout(frame: ClientWindowFrame) {
 function cancelFrameLayoutTransition(frame: WindowFrame) {
     cancelWindowBoxTransition(frame.box);
     frame.box.positionOf = undefined;
-    if (!frame.internal) frame.fade.cancel();
 }
 
-/** 自动 resize 结束：盒停在这次的目标，图像淡化继续由内容过渡协调器负责 */
+/** 自动 resize 结束：盒停在这次的目标 */
 function finishFrameLayoutTransition(frame: ClientWindowFrame) {
     frame.body.style.left = "0px";
     applyClientFrameChrome(frame);
@@ -5182,7 +5142,7 @@ function finishFrameLayoutTransition(frame: ClientWindowFrame) {
 
 /**
  * 桌面主动设定内容尺寸（最大化/恢复/全屏/界面缩放）。
- * 自动 resize 时先截旧内容快照，再改内容尺寸，并起一段位置+尺寸+交叉淡化的整框过渡；
+ * 自动 resize 时改内容尺寸并起一段位置+尺寸的整框过渡，内容拉伸实时内容、新 buffer 到了硬切；
  * 紧随其后的 setClientFramePosition 会把目标位置补进来。
  */
 function setClientFrameLayout(
@@ -5195,12 +5155,6 @@ function setClientFrameLayout(
     if (clientBackflowBlocked(frame.handle)) return;
     const fullscreen = opts.fullscreen ?? false;
     const animate = opts.animate !== false && canAnimateFrameLayout(frame);
-    // 背景模糊依赖实时 DOM 层；一旦开始尺寸过渡，停掉可能残留的 surface 淡化。
-    const backgroundBlur = frameHasBackgroundBlur(frame);
-    if (backgroundBlur) frame.fade.cancel();
-    // 已有图像过渡时复用它，不抓新快照：抓的也只是客户端 surface，接不上正在混合的画面
-    const ghost =
-        opts.animate !== false && !backgroundBlur && !frame.fade.active ? captureFrameGhost(frame) : undefined;
     frame.semantic.fullscreen = fullscreen;
     const width = Math.max(1, contentWidth);
     const height = Math.max(1, contentHeight);
@@ -5214,12 +5168,8 @@ function setClientFrameLayout(
     const outer = frame.semantic.toOuterSize({ width, height });
     frame.boxTarget = outer;
 
-    // 还在等图像时又改了目标：按新目标重新等，避免用旧目标提前开始淡化
-    if (frame.fade.waiting) frame.fade.retarget(width, height);
-
     // 过渡中又改了布局：打断重开（恒定时长），只更新目标尺寸
     if (frame.box.gear) {
-        if (ghost) frame.fade.start(ghost);
         if (frame.box.target) {
             frame.box.target = { ...frame.box.target, width: outer.width, height: outer.height };
             // 动画还在跑时也要按这次布局的语义决定是否居中：
@@ -5233,11 +5183,10 @@ function setClientFrameLayout(
         const from = currentFrameBox(frame);
         // 尺寸没变就不做整框过渡，避免重复布局时内容闪一下
         if (from && (Math.abs(from.width - outer.width) > 0.5 || Math.abs(from.height - outer.height) > 0.5)) {
-            startFrameLayoutTransition(frame, { left: from.left, top: from.top, ...outer }, ghost, !fullscreen);
+            startFrameLayoutTransition(frame, { left: from.left, top: from.top, ...outer }, !fullscreen);
             return;
         }
     }
-    ghost?.remove();
     writeFrameBoxSize(frame, outer.width, outer.height);
     settleFrameContentStretch(frame);
     windowCenterManager.centerWindowIfAuto(frame.handle);
@@ -7840,8 +7789,6 @@ render.on({
         placeChildWindow(frame.handle);
         // 启动面板等到首帧真实尺寸后再替换成窗口
         launchCtl.notifySized(frame);
-        // 自动 resize 在等目标尺寸：这一帧到齐后开始图像淡化
-        frame.fade.notifyPainted();
     },
 });
 const server = MSysApi.server({ render });
@@ -9182,7 +9129,6 @@ viewData.setLaunchProjection(
 initFrame({
     isBackflowBlocked: (handle) => clientBackflowBlocked(handle),
     isResizing: (handle) => resizingWindowId === handle || resizeSettleTimers.has(handle),
-    previewContent: (handle) => server.server.windows.preview(handle, { contentOnly: true }),
     windowRadius: () => windowRadius,
 });
 

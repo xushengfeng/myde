@@ -385,7 +385,7 @@ export class LaunchController {
         frame.painted = true;
         frame.el.el.style.background = "";
         frame.el.el.style.borderRadius = "";
-        // 首帧：mask 自管渐隐（固定时长）；盒 resize 和内容过渡（ghost）各走各的线
+        // 首帧：mask 自管渐隐（固定时长）；盒 resize 走自己的线
         if (firstFrame && !state.replacing) this.beginLaunchReplacement(state);
     }
 
@@ -835,7 +835,7 @@ export class LaunchController {
     }
 
     /** 外壳/真实窗口的封面淡出，窗口本身已经在槽里；时长与首帧 resize 相同 */
-    /** mask 自管渐隐：固定时长，与盒 resize/内容过渡（ghost）互不影响 */
+    /** mask 自管渐隐：固定时长，与盒 resize 互不影响 */
     private beginLaunchReplacement(state: PendingLaunch): void {
         const frame = state.frame;
         if (!frame || frame.pending || !this.pending.has(state) || state.replacing || state.closing) return;

@@ -421,7 +421,7 @@ describe("鼠标窗口操作", () => {
         expect(final?.x).toBe(Math.round(before.available.x + (before.available.width - (final?.w ?? 0)) / 2));
     });
 
-    run("最大化用整框过渡和内容淡化", { timeout: 30000 }, async () => {
+    run("最大化用整框过渡", { timeout: 30000 }, async () => {
         const win = await launchDecorated("pointer-anim", 480, 360);
         await desktop.evaluate("__mydeTest.setAnimationSpeed(1)");
         await desktop.evaluate(`(() => {
@@ -441,7 +441,6 @@ describe("鼠标窗口操作", () => {
                     x: rect?.left ?? 0,
                     w: rect?.width ?? 0,
                     ghost: ghostEl ? 1 : 0,
-                    ghostOpacity: ghostEl ? Number(getComputedStyle(ghostEl).opacity) : null,
                     opacity: surface ? Number(getComputedStyle(surface).opacity) : null,
                 });
                 if (performance.now() - started < 900) requestAnimationFrame(tick);
@@ -456,7 +455,6 @@ describe("鼠标窗口操作", () => {
                 x: number;
                 w: number;
                 ghost: number;
-                ghostOpacity: number | null;
                 opacity: number | null;
             }[]
         >("window.__autoResizeSamples ?? []");
@@ -479,15 +477,10 @@ describe("鼠标窗口操作", () => {
             "位置应该有中间值",
         ).toBe(true);
 
-        // 不透明窗口：只淡出旧内容快照，内容层始终不透明
-        const fading = samples.filter((sample) => sample.ghost > 0);
-        expect(fading.length, "应该有旧内容快照在淡出").toBeGreaterThan(0);
-        expect(
-            fading.some((sample) => (sample.ghostOpacity ?? 1) > 0.1 && (sample.ghostOpacity ?? 1) < 0.9),
-            "旧内容快照应该在淡出",
-        ).toBe(true);
-        for (const sample of fading) {
-            expect(sample.opacity, "不透明窗口的内容层不应变透明").toBeGreaterThan(0.99);
+        // resize 硬切：全程没有旧内容快照，内容层不变透明
+        for (const sample of samples) {
+            expect(sample.ghost, `@${sample.t.toFixed(0)}ms 不应有旧内容快照`).toBe(0);
+            expect(sample.opacity, `@${sample.t.toFixed(0)}ms 内容层不应变透明`).toBeGreaterThan(0.99);
         }
 
         const final = await desktop.evaluate<{ ghost: number; opacity: number | null; w: number }>(`(() => {
@@ -502,8 +495,8 @@ describe("鼠标窗口操作", () => {
                 w: frame?.getBoundingClientRect().width ?? 0,
             };
         })()`);
-        expect(final.ghost, "结束后旧内容快照应移除").toBe(0);
-        expect(final.opacity, "结束后内容应恢复不透明").toBe(1);
+        expect(final.ghost, "不应有旧内容快照").toBe(0);
+        expect(final.opacity, "内容应保持不透明").toBe(1);
         expect(final.w, "结束后盒应铺满可用区").toBeGreaterThanOrEqual(target - 2);
         await desktop.evaluate("__mydeTest.closeWindows();");
     });

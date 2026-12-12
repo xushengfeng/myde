@@ -107,9 +107,6 @@ async function startSampler() {
 const takeSamples = () => desktop.evaluate<ContentSample[]>("window.__contentSamples ?? []");
 
 function expectContentFitsFrame(samples: ContentSample[], label: string) {
-    /** 快照来自过渡开始前的内容；用它比较宽高比，避免把旧画面按新目标判断 */
-    let lastContentSize: { w: number; h: number } | undefined;
-    let ghostReference: { w: number; h: number } | undefined;
     for (const sample of samples) {
         if (!sample.canvasRect) continue;
         const expectedHeight = sample.frameRect.h - sample.contentTop;
@@ -125,22 +122,8 @@ function expectContentFitsFrame(samples: ContentSample[], label: string) {
             Math.abs(sample.canvasRect.y - (sample.frameRect.y + sample.contentTop)),
             `${where}：内容顶部没有贴住内容区`,
         ).toBeLessThanOrEqual(FIT_TOLERANCE);
-
-        // 旧内容快照必须是过渡前的窗口内容本身：Firefox 的 preview 带着 shadow，整张塞进内容区会缩小
-        if (sample.ghostSize) {
-            ghostReference ??= lastContentSize;
-            if (ghostReference && ghostReference.w > 1 && ghostReference.h > 1) {
-                const ghostRatio = sample.ghostSize.w / sample.ghostSize.h;
-                const referenceRatio = ghostReference.w / ghostReference.h;
-                expect(
-                    Math.abs(ghostRatio - referenceRatio),
-                    `${where}：旧内容快照的宽高比和过渡前的内容不一致`,
-                ).toBeLessThan(0.01);
-            }
-        } else {
-            ghostReference = undefined;
-            if (sample.contentSize.w > 1 && sample.contentSize.h > 1) lastContentSize = sample.contentSize;
-        }
+        // resize 硬切：没有旧内容快照层
+        expect(sample.ghostSize, `${where}：不应有旧内容快照`).toBeNull();
     }
 }
 
@@ -185,25 +168,16 @@ async function runFullscreenCycle(appid: string, env: Record<string, string>) {
 }
 
 describe("全屏动画", () => {
-    run("最大化 → 全屏 → 最大化时，旧内容始终铺满动画中的外框", { timeout: 60000 }, async () => {
+    run("最大化 → 全屏 → 最大化时，内容始终铺满动画中的外框", { timeout: 60000 }, async () => {
         const { handle, samples } = await runFullscreenCycle("fullscreen-anim", {});
         expect(samples.length, "没有采到动画帧").toBeGreaterThan(10);
         expect(
             samples.some((sample) => sample.phase === "fullscreen"),
             "没有采到全屏阶段",
         ).toBe(true);
-        // 确认确实采到了 ghost 淡出，而不是只有静止帧
-        const ghosting = samples.filter((sample) => sample.ghostSize);
-        expect(ghosting.length, "没有采到旧内容快照").toBeGreaterThan(0);
-        expect(
-            ghosting.some((sample) => sample.ghostOpacity > 0.1 && sample.ghostOpacity < 0.9),
-            "没有采到 ghost 淡出过程",
-        ).toBe(true);
-        // 测试窗口是不透明的：内容层应始终为 1，只有 ghost 在淡出
-        for (const sample of ghosting) {
-            expect(sample.contentOpacity, `@${sample.t.toFixed(0)}ms 不透明窗口的内容层不应变透明`).toBeGreaterThan(
-                0.99,
-            );
+        // resize 硬切：全程没有旧内容快照，内容层不变透明
+        for (const sample of samples) {
+            expect(sample.contentOpacity, `@${sample.t.toFixed(0)}ms 内容层不应变透明`).toBeGreaterThan(0.99);
         }
 
         expectContentFitsFrame(samples, "全屏动画");
@@ -232,28 +206,12 @@ describe("全屏动画", () => {
         expect(current?.fullscreen).toBe(false);
     });
 
-    run("半透明窗口淡化时合成 alpha 保持稳定", { timeout: 60000 }, async () => {
-        const alpha = 128 / 255;
+    run("半透明窗口尺寸过渡不改内容透明度", { timeout: 60000 }, async () => {
         const { samples } = await runFullscreenCycle("fullscreen-alpha", { ALPHA: "128" });
-        const ghosting = samples.filter((sample) => sample.ghostSize);
-        expect(ghosting.length, "没有采到旧内容快照").toBeGreaterThan(0);
-        expect(
-            ghosting.some((sample) => sample.ghostOpacity > 0.1 && sample.ghostOpacity < 0.9),
-            "没有采到 ghost 淡出过程",
-        ).toBe(true);
-        expect(
-            ghosting.some((sample) => sample.contentOpacity > 0.1 && sample.contentOpacity < 0.9),
-            "没有采到半透明内容的补偿曲线",
-        ).toBe(true);
-
+        // 硬切：没有快照/淡化参与，半透明窗口的合成 alpha 就是它自己像素的 alpha
         for (const sample of samples) {
-            const composite = sample.ghostSize
-                ? alpha * sample.ghostOpacity + alpha * sample.contentOpacity * (1 - alpha * sample.ghostOpacity)
-                : sample.contentOpacity * alpha;
-            expect(
-                Math.abs(composite - alpha),
-                `@${sample.t.toFixed(0)}ms 合成 alpha 偏离了 ${alpha.toFixed(3)}`,
-            ).toBeLessThan(0.02);
+            expect(sample.ghostSize, `@${sample.t.toFixed(0)}ms 不应有旧内容快照`).toBeNull();
+            expect(sample.contentOpacity, `@${sample.t.toFixed(0)}ms 内容层不应变透明`).toBeGreaterThan(0.99);
         }
 
         expectContentFitsFrame(samples, "半透明全屏动画");

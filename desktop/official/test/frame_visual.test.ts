@@ -14,7 +14,6 @@ type HarnessState = {
     frameRect: Rect | null;
     bodyRect: Rect | null;
     maskVisible: boolean;
-    fadeActive: boolean;
     committed: number;
 };
 
@@ -170,7 +169,7 @@ describe("frame 视觉（真渲染层喂 buffer + 截图）", () => {
         expect(runY, "非等比：纵向保持 8px").toBeLessThan(9.5);
     });
 
-    it("ghost 交叉淡化：旧内容快照与新内容合成，完成后只有新内容", async () => {
+    it("resize 硬切：新 buffer 到了直接换内容，没有新旧合成", async () => {
         const id = await api<number>("createWindow({ x: 120, y: 60, width: 800, height: 600 })");
         await api(`commit(${id}, "checker")`);
         await api("step(300)");
@@ -179,20 +178,17 @@ describe("frame 视觉（真渲染层喂 buffer + 截图）", () => {
         const before = avgLuma(image, st.bodyRect!, { yTop: 0, yBottom: 0.5 });
         expect(Math.abs(before - CHECKER_LUMA), "替换前是棋盘").toBeLessThan(15);
 
-        // 客户端 resize（640×480 内容）：ghost 旧快照与新 buffer（标签底色）交叉淡化
+        // 客户端 resize（640×480 内容）：新 buffer 一到整层换掉，不抓快照、不做交叉淡化
         await api(`resize(${id}, 640, 480, { label: "B" })`);
-        await api("step(80)");
         st = await api<HarnessState>(`state(${id})`);
-        image = await shot();
-        const mid = avgLuma(image, st.bodyRect!, { yTop: 0, yBottom: 0.5 });
-        expect(mid, "淡化中途：新旧内容合成（介于两者之间）").toBeGreaterThan(before + 5);
-        expect(mid, "淡化中途：新旧内容合成（介于两者之间）").toBeLessThan(LABEL_LUMA - 8);
-
-        await api("step(220)");
-        st = await api<HarnessState>(`state(${id})`);
-        expect(st.fadeActive, "淡化完成").toBe(false);
         image = await shot();
         const after = avgLuma(image, st.bodyRect!, { yTop: 0, yBottom: 0.5 });
-        expect(Math.abs(after - LABEL_LUMA), "完成后只剩新内容").toBeLessThan(15);
+        expect(Math.abs(after - LABEL_LUMA), "硬切：新内容直接上屏").toBeLessThan(15);
+
+        // 旧内容快照层不应存在：body 之外没有别的 canvas
+        const ghostCount = await desktop.evaluate<number>(
+            `(() => document.querySelectorAll("canvas").length - document.querySelectorAll("[data-frame-body] canvas").length)()`,
+        );
+        expect(ghostCount, "不应有旧内容快照层").toBe(0);
     });
 });

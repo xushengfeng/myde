@@ -7,14 +7,14 @@
  * mock 只切在「窗口事件/内容源」——MockBuffer 的图案画进 OffscreenCanvas 后照常走
  * renderTools 的 renderCanvas，buffer→canvas→CSS 的渲染管线保真。
  */
-import { addStyle, initDKH, view } from "dkh-ui";
+import { initDKH, view } from "dkh-ui";
 import { installVirtualClock } from "../../../desktop/official/src/clock";
 import {
-    captureFrameGhost,
     createFrameGeometry,
     currentFrameBox,
     initFrame,
     setFrameContent,
+    settleFrameContentStretch,
     writeFrameBox,
 } from "../../../desktop/official/src/frame";
 import { createLocalFrameContent, type LocalFrameContentDeps } from "../../../desktop/official/src/frame_content";
@@ -32,23 +32,16 @@ const TITLEBAR = 38;
 const DT = 1000 / 120;
 
 initDKH({ pureStyle: true });
-// 淡化只作用于 surface 像素（与桌面 main.ts 的规则一致）
-addStyle({
-    "[data-content-fade] canvas": { opacity: "var(--content-fade-opacity, 1)" },
-});
 document.body.style.margin = "0";
 document.body.style.background = "#303030";
 
 const clock = installVirtualClock(0);
 const render = new renderToolsHtmlEl();
 const source = new MockWindowSource();
-/** handle → 最近一次提交的 buffer canvas（ghost 快照源，替代 windows.preview） */
-const previews = new Map<string, OffscreenCanvas | undefined>();
 
 initFrame({
     isBackflowBlocked: () => false,
     isResizing: () => false,
-    previewContent: (handle) => previews.get(handle),
     windowRadius: () => 18,
 });
 
@@ -170,7 +163,6 @@ function drawBuffer(w: HarnessWindow, pattern: MockBufferPattern | undefined): {
     const buffer = w.toplevel.commit(pattern ?? "checker");
     const canvas = new OffscreenCanvas(buffer.width, buffer.height);
     buffer.draw({ getContext: () => canvas.getContext("2d") });
-    previews.set(w.handle, canvas);
     const logicalWidth = buffer.width / (w.toplevel.info.scale || 1);
     const logicalHeight = buffer.height / (w.toplevel.info.scale || 1);
     // xdg window geometry（协议层在 commit 时给）：xdg 根元素的显示尺寸来源
@@ -192,11 +184,11 @@ function commit(id: number, pattern?: MockBufferPattern): void {
     w.frame.surfaceWidth = size.width;
     w.frame.surfaceHeight = size.height;
     w.frame.semantic.paintedSize = { width: size.width, height: size.height };
-    w.frame.fade.notifyPainted();
+    settleFrameContentStretch(w.frame);
 }
 
 /**
- * 客户端 resize：ghost 旧内容快照 → 盒动画 + 新 buffer 交叉淡化
+ * 客户端 resize：盒动画拉伸实时内容，新 buffer 到了直接换（硬切）
  * （生产 applyFrameSurfaceSize/startFrameLayoutTransition 的最小时序）。
  * width/height 是新的内容（surface）尺寸。
  */
@@ -204,10 +196,8 @@ function resize(id: number, width: number, height: number, pattern?: MockBufferP
     const w = windows.get(id);
     if (!w) throw new Error(`没有窗口 ${id}`);
     const frame = w.frame;
-    const ghost = captureFrameGhost(frame);
     frame.surfaceWidth = width;
     frame.surfaceHeight = height;
-    if (ghost) frame.fade.start(ghost);
     const box = currentFrameBox(frame);
     writeFrameBox(frame, box?.left ?? 0, box?.top ?? 0, width, height + TITLEBAR, "transition");
     w.toplevel.configure(width, height);
@@ -241,7 +231,6 @@ function state(id: number) {
         frameRect: rectOf(w.frame.el.el),
         bodyRect: rectOf(w.frame.body),
         maskVisible: w.frame.el.el.querySelector("[data-harness-mask]") !== null,
-        fadeActive: w.frame.fade.active,
         committed: w.committed,
     };
 }

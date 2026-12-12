@@ -340,7 +340,7 @@ export class WindowSemantic {
 
     /**
      * 外框盒里的像素内容区（frame 内绝对定位坐标，视觉 px）：
-     * 服务器标题栏之下整块区域。本地 body/popup、ghost 快照都住在这一块，
+     * 服务器标题栏之下整块区域。本地 body/popup 住在这一块，
      * 顶边和拉伸尺寸都从这里出，任何层不再自己减栏。
      */
     contentArea(box: WindowRect): WindowRect {

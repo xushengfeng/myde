@@ -1,6 +1,6 @@
 /**
  * frame 的内容层与替换核心：内容换入换出（`setFrameContent`）、跟盒方式（拉伸/重排）、
- * ghost 快照与淡化协作、外框盒读写、标题栏 chrome。
+ * 外框盒读写、标题栏 chrome。
  *
  * 全套替换（启动 mask↔本地内容↔待拉取 mask↔远端 mask↔自绘内容）都走同一条
  * content 换入换出，跟盒方式随内容声明。桌面副作用经 `FrameHost` 注入
@@ -8,7 +8,6 @@
  */
 import { type ElType, ele, pack, txt, view } from "dkh-ui";
 import type { WinHandle } from "../../../src/desktop-api";
-import { ContentFadeTransition, type GhostFadeLayer } from "./content_transition";
 import { type FrameBoxPhase, FrameBoxSource, StretchLayer } from "./frame_box";
 import { gTextStyle } from "./ui";
 import type { ClientFrameContent, ClientWindowFrame, WindowBox, WindowFrame } from "./window_frame";
@@ -46,8 +45,6 @@ export type FrameHost = {
     isBackflowBlocked(handle: WinHandle): boolean;
     /** 手动 resize 中/待收尾：内容拉伸收尾跳过重算 */
     isResizing(handle: WinHandle): boolean;
-    /** 当前内容快照（ghost / 淡化 alpha 采样） */
-    previewContent(handle: WinHandle): OffscreenCanvas | undefined;
     /** 窗口圆角（标题栏按钮与圆角对齐用） */
     windowRadius(): number;
 };
@@ -72,9 +69,6 @@ export function setFrameContent(
     keepOld = false,
     follow: ContentFollow = "stretch",
 ): void {
-    // 进行中的图像过渡属于旧内容：ghost 挂在旧内容的 decor 里、淡化 var 写在旧 body 上，
-    // 换内容前先取消，避免状态残留和淡化打到新内容上
-    frame.fade.cancel();
     if (!keepOld) frame.content.el.remove();
     frame.content = content;
     frame.popupHost = content.popupHost;
@@ -174,112 +168,6 @@ export function settleFrameContentStretch(frame: ClientWindowFrame) {
     writeFrameBox(frame, box.left, box.top, box.width, box.height);
 }
 
-/** 从 preview 中心区域取一个代表性 alpha：避开圆角/半透明阴影，中位数抗少量透明像素 */
-export function estimatePreviewAlpha(preview: OffscreenCanvas): number {
-    try {
-        const sample = document.createElement("canvas");
-        sample.width = 32;
-        sample.height = 32;
-        const ctx = sample.getContext("2d");
-        if (!ctx) return 1;
-        const insetX = preview.width * 0.2;
-        const insetY = preview.height * 0.2;
-        const sourceWidth = Math.max(1, preview.width * 0.6);
-        const sourceHeight = Math.max(1, preview.height * 0.6);
-        ctx.drawImage(preview, insetX, insetY, sourceWidth, sourceHeight, 0, 0, 32, 32);
-        const data = ctx.getImageData(0, 0, 32, 32).data;
-        const alphas: number[] = [];
-        for (let i = 3; i < data.length; i += 4) alphas.push(data[i]);
-        alphas.sort((a, b) => a - b);
-        return (alphas[Math.floor(alphas.length / 2)] ?? 255) / 255;
-    } catch {
-        return 1;
-    }
-}
-
-/** 渲染器为 surface 准备了背景模糊层（桌面 DOM，不在 contentOnly 快照里） */
-export function frameHasBackgroundBlur(frame: ClientWindowFrame): boolean {
-    return frame.body.querySelector("[data-background-blur]") !== null;
-}
-
-/**
- * 截一张当前内容快照，作为自动 resize 交叉淡出的旧层；没画过就跳过淡化。
- * 快照是一个独立的内容层：按自己的自然尺寸跟随外框拉伸，透明度由过渡协调器驱动。
- */
-export function captureFrameGhost(frame: ClientWindowFrame): GhostFadeLayer | undefined {
-    // 背景模糊层不在快照里，ghost 盖上去会让模糊消失/变透明；
-    // 这类窗口直接拉伸实时内容，模糊半径跟着外框拉伸（允许）。
-    if (frameHasBackgroundBlur(frame)) return undefined;
-    // 只要窗口内容：Firefox 的根 surface 还带着 shadow，整张缩略图塞进内容区会把旧画面缩小
-    const preview = host.previewContent(frame.handle);
-    const size = frameContentDisplaySize(frame);
-    if (!preview || size.width <= 1 || size.height <= 1) return undefined;
-    const el = ele("canvas")
-        .attr({ width: preview.width, height: preview.height })
-        .style({
-            position: "absolute",
-            left: "0",
-            top: "0",
-            width: `${size.width}px`,
-            height: `${size.height}px`,
-            pointerEvents: "none",
-            zIndex: "5",
-            transformOrigin: "0 0",
-            opacity: "1",
-        });
-    const ctx = el.el.getContext("2d");
-    if (!ctx) {
-        el.remove();
-        return undefined;
-    }
-    ctx.drawImage(preview, 0, 0);
-    // 装饰层存在时 ghost 也要被同一个圆角裁；客户端自绘装饰时直接放内容根。
-    const decorated = frame.semantic.serverDecorated;
-    (decorated ? frame.content.decor : frame.content.el).add(el);
-    // ghost 是独立的像素内容层：和内容体各自按自然尺寸拉伸到同一个内容区，
-    // 顶边也由内容几何统一摆放（服务器标题栏之下）
-    const layer = new StretchLayer(
-        () => [el.el],
-        () => ({ width: size.width, height: size.height }),
-        (box) => frame.semantic.contentArea(box),
-    );
-    const unsubscribe = frame.boxSource.subscribe(layer.apply);
-    return {
-        alpha: estimatePreviewAlpha(preview),
-        setOpacity: (opacity) => el.style({ opacity: `${opacity}` }),
-        remove: () => {
-            unsubscribe();
-            el.remove();
-        },
-    };
-}
-
-export function createFrameFade(getFrame: () => ClientWindowFrame): ContentFadeTransition {
-    return new ContentFadeTransition({
-        targetSize: () => ({ width: getFrame().surfaceWidth, height: getFrame().surfaceHeight }),
-        paintedAtTarget: (target) => {
-            if (target.width <= 1 || target.height <= 1) return false;
-            const painted = getFrame().semantic.paintedSize;
-            return Math.abs(painted.width - target.width) <= 1.5 && Math.abs(painted.height - target.height) <= 1.5;
-        },
-        previewAlpha: () => {
-            const preview = host.previewContent(getFrame().handle);
-            return preview && preview.width > 1 && preview.height > 1 ? estimatePreviewAlpha(preview) : undefined;
-        },
-        setContentFade: (opacity, fading) => {
-            const body = getFrame().body;
-            if (fading) {
-                body.style.setProperty("--content-fade-opacity", `${opacity}`);
-                body.setAttribute("data-content-fade", "");
-            } else {
-                body.style.removeProperty("--content-fade-opacity");
-                body.removeAttribute("data-content-fade");
-            }
-        },
-        onFinish: () => settleFrameContentStretch(getFrame()),
-    });
-}
-
 /**
  * frame 的几何轴和内容层。几何轴写外框 DOM 并广播；像素内容的拉伸适配器
  * 按 `semantic.paintedSize` 拉伸 body/popup 层。内容换进 frame 时再决定订阅哪种跟盒方式
@@ -287,7 +175,7 @@ export function createFrameFade(getFrame: () => ClientWindowFrame): ContentFadeT
  */
 export function createFrameGeometry(
     getFrame: () => ClientWindowFrame,
-): Pick<ClientWindowFrame, "boxSource" | "stretch" | "fade"> {
+): Pick<ClientWindowFrame, "boxSource" | "stretch"> {
     return {
         boxSource: new FrameBoxSource(
             (box) =>
@@ -304,7 +192,6 @@ export function createFrameGeometry(
             () => framePaintedContentSize(getFrame()),
             (box) => getFrame().semantic.contentArea(box),
         ),
-        fade: createFrameFade(getFrame),
     };
 }
 

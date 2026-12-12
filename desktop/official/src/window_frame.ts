@@ -1,7 +1,6 @@
 import type { ElType } from "dkh-ui";
 import type { AnimationGear } from "myde-ui";
 import type { WinHandle } from "../../../src/desktop-api";
-import type { ContentFadeTransition } from "./content_transition";
 import type { FrameBoxSource, StretchLayer } from "./frame_box";
 import type { WindowSemantic } from "./window_management";
 
@@ -33,7 +32,7 @@ export type WindowBox = { left: number; top: number; width: number; height: numb
 
 /**
  * 外框动画状态。BoxHost 负责实际写 DOM；BoxState 只保存这次过渡。
- * 内容过渡（ghost/淡化/客户端 buffer 拉伸）不属于这里，由窗口类型自己的写入实现处理。
+ * 内容的跟盒（客户端 buffer 拉伸/重排）不属于这里，由窗口类型自己的写入实现处理。
  */
 export type WindowBoxState = {
     gear?: AnimationGear<WindowBox>;
@@ -121,11 +120,9 @@ export type ClientWindowFrame = FrameCommon & {
     renderId: string;
     /**
      * 本地像素内容的拉伸适配器：按 `semantic.paintedSize` 非等比拉伸铺满内容区，
-     * 等客户端新 buffer 追上目标再撤 transform。过渡期和 ghost 快照各是一个内容层。
+     * 等客户端新 buffer 追上目标再撤 transform。
      */
     stretch: StretchLayer;
-    /** 内容过渡协调器：ghost 与新内容并存时的等待与交叉淡化 */
-    fade: ContentFadeTransition;
     /** 当前内容层的订阅退订句柄（mask 替换内容时解除拉伸订阅） */
     stretchSub?: () => void;
     /** mask 内容的重排适配器订阅句柄 */

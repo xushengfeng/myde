@@ -12,7 +12,7 @@ import type { ScreenId, ScreenPort, ScreenTransform } from "../src/screen_port";
 import type { ClientWindowFrame, WindowBox } from "../src/window_frame";
 import { WindowSemantic } from "../src/window_management";
 
-/** fake frame：真实语义包装器 + 真实几何轴/拉伸/淡化（createFrameGeometry），DOM 是 happy-dom 元素 */
+/** fake frame：真实语义包装器 + 真实几何轴/拉伸（createFrameGeometry），DOM 是 happy-dom 元素 */
 export function makeFakeFrame(handle: WinHandle = "fake-win-0"): ClientWindowFrame {
     const el = view();
     const body = document.createElement("div");
@@ -24,7 +24,6 @@ export function makeFakeFrame(handle: WinHandle = "fake-win-0"): ClientWindowFra
         semantic,
         boxSource: undefined as unknown as ClientWindowFrame["boxSource"],
         stretch: undefined as unknown as ClientWindowFrame["stretch"],
-        fade: undefined as unknown as ClientWindowFrame["fade"],
         surfaceWidth: 1,
         surfaceHeight: 1,
         header: view(),
@@ -55,21 +54,18 @@ export function makeFakeFrame(handle: WinHandle = "fake-win-0"): ClientWindowFra
     return frame;
 }
 
-/** 替换/几何测试的 fake FrameHost：内容快照可注入，其余副作用只记录 */
+/** 替换/几何测试的 fake FrameHost：副作用只记录 */
 export function initFakeFrameHost(): {
-    previewCanvas: { value: OffscreenCanvas | undefined };
     blocked: Set<WinHandle>;
 } {
-    const previewCanvas = { value: undefined as OffscreenCanvas | undefined };
     const blocked = new Set<WinHandle>();
     const host: FrameHost = {
         isBackflowBlocked: (handle) => blocked.has(handle),
         isResizing: () => false,
-        previewContent: () => previewCanvas.value,
         windowRadius: () => 18,
     };
     initFrame(host);
-    return { previewCanvas, blocked };
+    return { blocked };
 }
 
 export type LaunchHostRecords = {

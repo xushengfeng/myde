@@ -4,8 +4,7 @@
  *
  * 单位语义：这里的盒子永远是外框（含标题栏，不管谁画）。
  * 栏高的换算在应用窗口侧的 WindowSemantic，本模块和 frame 都不知道栏的存在。
- * 过渡期新旧内容并存：每个内容实例独立订阅、各自决定跟盒方式，
- * 透明度/时序由 content_transition 的协调器管。
+ * 每个内容实例独立订阅、各自决定跟盒方式（拉伸/重排）。
  */
 import { timingFunction } from "myde-ui";
 import { createAnimationGear } from "./clock";
@@ -32,7 +31,6 @@ export type BoxHost = {
 
 /**
  * 通用外框动画。只负责几何；写成什么（拉伸内容、写镜像 DOM）由 host.write 决定。
- * 调用方在 start 之前处理自己的内容过渡（本地的 ghost/淡化）。
  */
 export function startWindowBoxTransition(
     host: BoxHost,
@@ -182,7 +180,7 @@ export class FrameBoxSource {
 
 /**
  * 像素内容的拉伸：按「已画内容」的自然尺寸非等比拉伸铺满内容区。
- * 本地 body、popup 层、ghost 快照都是像素内容，各是一个 StretchLayer，
+ * 本地 body、popup 层都是像素内容，各是一个 StretchLayer，
  * 共享同一套拉伸数学；内容区几何（顶边 + 尺寸）由包装器的 `contentArea` 给出。
  *
  * 客户端可能晚几帧才提交新尺寸：拉伸保留到自然尺寸追上内容区，再撤 transform 1:1 贴合，

@@ -4,13 +4,13 @@
 
 ## 原则
 
-- mock 只切在「窗口事件/内容源」：假 toplevel 产**真 buffer 格式数据**，buffer→canvas 渲染管线（`render_tools_el`）、拉伸、ghost 合成全部保真——看渲染视觉变化是目的，mock 掉渲染就没了。
+- mock 只切在「窗口事件/内容源」：假 toplevel 产**真 buffer 格式数据**，buffer→canvas 渲染管线（`render_tools_el`）、拉伸全部保真——看渲染视觉变化是目的，mock 掉渲染就没了。
 - 一切时间走统一时钟（`src/clock.ts`），司机可换：生产真实司机，测试虚拟司机。
 - 真实应用只留 2~3 个冒烟用例互证 mock 语义不漂移，其余断言全部下沉。
 
 ## 注入点（接口草案）
 
-抽取启动/替换编排（`main.ts` 的 PendingLaunch 状态机、mask↔内容替换、fade/ghost 时序）时依赖注入四个点：
+抽取启动/替换编排（`main.ts` 的 PendingLaunch 状态机、mask↔内容替换时序）时依赖注入四个点：
 
 ### Clock（时间源）— 已落地
 
@@ -36,7 +36,7 @@ type WindowEvent =
     | { type: "closed" };
 ```
 
-覆盖现在靠真实应用 env 时间戳（`CREATE_AT`/`BUFFER_AT`）模拟的场景：永不建窗、永不首帧、晚建、尺寸追赶（buffer 落后盒子几帧）、fade 期间关窗、替换中途来新 buffer。
+覆盖现在靠真实应用 env 时间戳（`CREATE_AT`/`BUFFER_AT`）模拟的场景：永不建窗、永不首帧、晚建、尺寸追赶（buffer 落后盒子几帧）、替换中途来新 buffer。
 
 ### ScreenPort（屏幕语义）— 已落地（frame 几何面）
 
@@ -60,13 +60,13 @@ export interface ScreenPort {
 
 注意：`isScreenSettled` 现状是「齿轮收敛 + visual≈target 缓存比较」的混合判定，与 readme「target/visual 只是渲染缓存」的句子有冲突（见 todo：收敛到动画 gear 状态改代码，或收窄文档句子，待定夺）。
 
-### FrameHost（层容器 + 快照）
+### FrameHost（桌面副作用面）
 
 ```ts
 type FrameHost = {
-    launchLayer(): HTMLElement;                          // intro/mask 面板宿主
-    windowSlot(frameEl: HTMLElement): HTMLElement;       // 槽（屏 transform 跟随）
-    captureContent(handle: string): GhostSnapshot | undefined;  // ghost 快照（替代 windows.preview）
+    isBackflowBlocked(handle: string): boolean;  // mask 替换后本地 frame 回流阻断
+    isResizing(handle: string): boolean;         // 手动 resize 中跳过拉伸收尾
+    windowRadius(): number;                      // 窗口圆角（标题栏按钮对齐）
 };
 ```
 
@@ -77,11 +77,10 @@ type FrameHost = {
 - **内部窗口**：与普通窗口同一入口——**设置这类顶层**从来源矩形（面板/搜索图标位）或可用中心 64×64 起飞、落点=自动居中；**文件选择器等带 parent 的**（文件选择器/壁纸选择器）按子窗口入口从父窗中心起飞、落点=placeChildWindow。唯一与客户端窗口的差别：内容是自绘 DOM（`painted` 一开始就置位，无首帧等待，空 mask 在支配交接时直接开替换）。远程镜像等自带出场的传 `launch: false` 不进启动（`InternalWindowOptions`）。
 - **认领隔离（claim）**：`window.created` 的启动认领只匹配「还没有窗口」的占位启动（`launchApp` 的图标启动）。直建/子窗口的 frame 启动状态生来就带着真实窗口（`winHandle` 已填、`state.frame` 是那个窗口的 frame），**不参与认领**——否则同应用近同时开的第二个窗口（如 electron devtools）会认领到第一个窗口的启动状态，被 `attachWindowToLaunch` 塞进同一个 frame：两套标题栏/内容/手柄叠放、两个 handle 共 frame 共屏（总览一卡、拖动整体走）。竞态窗口 = 第一个窗口启动收尾（落定+mask 替换完、状态出池）之前。
 - **晚到 parent 改判**：`info.parent` 可能晚于 `window.created`（`window.changed` 差分才到），启动中认出是子窗口时**换轨**——`dropAsChild` 作废直建飞行、拆 mask、盒落回真实尺寸，随即 `beginChildLaunch` 从父窗中心重新起飞；已落定的窗口只重摆不重飞。首帧早已画过的窗口（换轨/重开）不等 `notifySized`，支配时直接开 mask 替换。
-- **内容过渡三线解耦**：
-  1. **mask 渐隐**：首帧 commit 后自管渐隐（固定 `LAUNCH_REVEAL` 180ms），盖在首帧上；不受 resize/ghost 影响，也不拖住它们；
-  2. **ghost 交叉淡化**：内容↔内容、尺寸不同的替换（resize 型），与盒/飞行/mask 互不影响；
-  3. **同尺寸换帧**：无过渡，直接画。
-- 首帧到达但尺寸≠当前盒：盒走统一盒动画到真实外框，mask 盖着不走 ghost（没有旧内容）；永不出首帧 mask 一直盖着（取消按钮照旧）。
+- **内容过渡两线解耦**：
+  1. **mask 渐隐**：首帧 commit 后自管渐隐（固定 `LAUNCH_REVEAL` 180ms），盖在首帧上；不受 resize 影响，也不拖住它；
+  2. **resize 硬切**：盒动画只拉伸实时内容，新 buffer 到了直接换，没有快照/交叉淡化。
+- 首帧到达但尺寸≠当前盒：盒走统一盒动画到真实外框；永不出首帧 mask 一直盖着（取消按钮照旧）。
 - 目标来源单一：`frame.boxTarget`（`applyFrameSurfaceSize` 写入）。
 - 跟盒（拉伸/重排）由 `FrameBoxSource.subscribe` 订阅兜住，见 frame_replace「跟盒切换」。
 - 确定性断言：`frame_box.test.ts`「换轨（rebase）：旧时间线不打新状态」「打断不丢收尾钩子」「打断=恒定时长」；`launch_flow.test.ts`「飞行中 resize：打断=换方向重开恒定时长，中心留在轨道上不突变」「支配交接不随 resize」「mask 渐隐独立：飞行中 resize 不打断、不回弹」。
@@ -110,17 +109,17 @@ clock.uninstall();
 
 ## 断言分层
 
-1. **DOM 几何/transform/opacity**（最便宜、逐虚拟帧断言）：盒、拉伸比例、ghost/内容 alpha、mask 存废。
-2. **截图形状 diff**（阈值/感知比较，不逐像素——字体抗锯齿是噪声源）：拉伸不变形、圆角裁剪、ghost 与新内容合成正确。
+1. **DOM 几何/transform/opacity**（最便宜、逐虚拟帧断言）：盒、拉伸比例、mask 存废。
+2. **截图形状 diff**（阈值/感知比较，不逐像素——字体抗锯齿是噪声源）：拉伸不变形、圆角裁剪。
 3. **真应用冒烟**（2~3 个）：window_open 精简版，防 mock 语义漂移。
 
 ## 路线
 
 1. **时间源**：`src/clock.ts` 统一司机 + 虚拟司机 + frame 路径定时器迁移。✅
-2. **纯单测补面**：✅ `frame_box.ts` 打断/换轨/收尾已落地（`test/frame_box.test.ts` 3 条，含「旧时间线不打新状态」回归）。待补：订阅广播/phase、`content_transition.ts`（等待→淡化→取消状态机，假时钟逐帧）——1 秒级、无抖动。
-3. **编排抽取**：✅ 启动状态机已迁出——`src/launch_controller.ts`（`LaunchController` + `PendingLaunch` + `LaunchHost`），依赖注入 Clock/ScreenPort/LaunchHost，虚拟时钟 + 假 host 可脱离桌面驱动整条启动链；`ViewData` 经「启动槽投影」（`setLaunchProjection`）拿启动槽视图，解开与控制器的双向引用。WindowFrame 类型簇已外提 `src/window_frame.ts`。✅ 替换核心已迁出——`src/frame.ts`（`setFrameContent` 全套换入换出、跟盒方式、ghost/淡化、盒读写、chrome，`FrameHost` 注入回流阻断/快照/resize 状态/圆角）。✅ 内容构建器已迁出——`src/frame_content.ts`（`createClientTitlebar`/`createClientFrameContent`/`createLocalFrameContent`，标题栏 chrome + 内容组装 + 本地内容策略，桌面行为经 `LocalFrameContentDeps` 注入）。剩余：applyFrameSurfaceSize/恢复状态/盒动画胶水仍在 main.ts。
-4. **事件 mock harness**：✅ mock 窗口已落地——`test/mock_window.ts`（假 toplevel：`WindowInfo` 事件 + `MockBuffer` 真像素图案，`create/configure/commit/close` 时机由调用方控制）；确定性测试 `test/launch_flow.test.ts`（启动链 10 条：intro 按压帧序列/飞行逐帧连续/飞行落点/飞行中 resize/mask 渐隐独立/支配交接不随 resize/窗口晚到认领/直建状态认领隔离/永不首帧取消/接管跟屏）与 `test/frame_replace.test.ts`（替换 5 条：换内容/跟盒切换/淡化生命周期/换内容取消淡化/回流阻断），happy-dom + 虚拟司机 + `test/launch_harness.ts`。✅ 真渲染层喂 buffer + 浏览器截图已落地——`:frame-harness` 裸页面（`src/renderer/frame_harness.html` + `view/frame-harness.ts`，不注入 myde/dbus/wayland/系统 api）挂 frame 机器 + `renderToolsHtmlEl` + mock 窗口，`test/frame_visual.test.ts` 经 CDP 驱动、虚拟司机定死动画时刻、截图像素断言（首帧替换白底/棋盘拉伸与非等比/ghost 交叉淡化）。harness 用真内容构建器（`createLocalFrameContent` + 假 `LocalFrameContentDeps`），chrome/装饰层/popup 宿主与生产同源。
-5. **断言下沉与 e2e 收敛**：✅ window_open 已收敛到「结构 + 事件存在性 + 像素」（截图像素断言用 `desktop.screenshot()` + `decodePng/toLuma`），运动/时序采样断言全部下沉确定性测试（飞行逐帧连续、intro 按压在 launch_flow；换内容/淡化在 frame_replace；像素保真在 frame_visual）。待补：切全屏过渡的确定性断言（动画中间帧/单帧跳变暂无替身）。
+2. **纯单测补面**：✅ `frame_box.ts` 打断/换轨/收尾已落地（`test/frame_box.test.ts` 3 条，含「旧时间线不打新状态」回归）。待补：订阅广播/phase。
+3. **编排抽取**：✅ 启动状态机已迁出——`src/launch_controller.ts`（`LaunchController` + `PendingLaunch` + `LaunchHost`），依赖注入 Clock/ScreenPort/LaunchHost，虚拟时钟 + 假 host 可脱离桌面驱动整条启动链；`ViewData` 经「启动槽投影」（`setLaunchProjection`）拿启动槽视图，解开与控制器的双向引用。WindowFrame 类型簇已外提 `src/window_frame.ts`。✅ 替换核心已迁出——`src/frame.ts`（`setFrameContent` 全套换入换出、跟盒方式、盒读写、chrome，`FrameHost` 注入回流阻断/resize 状态/圆角）。✅ 内容构建器已迁出——`src/frame_content.ts`（`createClientTitlebar`/`createClientFrameContent`/`createLocalFrameContent`，标题栏 chrome + 内容组装 + 本地内容策略，桌面行为经 `LocalFrameContentDeps` 注入）。剩余：applyFrameSurfaceSize/恢复状态/盒动画胶水仍在 main.ts。
+4. **事件 mock harness**：✅ mock 窗口已落地——`test/mock_window.ts`（假 toplevel：`WindowInfo` 事件 + `MockBuffer` 真像素图案，`create/configure/commit/close` 时机由调用方控制）；确定性测试 `test/launch_flow.test.ts`（启动链 10 条：intro 按压帧序列/飞行逐帧连续/飞行落点/飞行中 resize/mask 渐隐独立/支配交接不随 resize/窗口晚到认领/直建状态认领隔离/永不首帧取消/接管跟屏）与 `test/frame_replace.test.ts`（替换 3 条：换内容/跟盒切换/回流阻断），happy-dom + 虚拟司机 + `test/launch_harness.ts`。✅ 真渲染层喂 buffer + 浏览器截图已落地——`:frame-harness` 裸页面（`src/renderer/frame_harness.html` + `view/frame-harness.ts`，不注入 myde/dbus/wayland/系统 api）挂 frame 机器 + `renderToolsHtmlEl` + mock 窗口，`test/frame_visual.test.ts` 经 CDP 驱动、虚拟司机定死动画时刻、截图像素断言（首帧替换白底/棋盘拉伸与非等比/resize 硬切）。harness 用真内容构建器（`createLocalFrameContent` + 假 `LocalFrameContentDeps`），chrome/装饰层/popup 宿主与生产同源。
+5. **断言下沉与 e2e 收敛**：✅ window_open 已收敛到「结构 + 事件存在性 + 像素」（截图像素断言用 `desktop.screenshot()` + `decodePng/toLuma`），运动/时序采样断言全部下沉确定性测试（飞行逐帧连续、intro 按压在 launch_flow；换内容在 frame_replace；像素保真在 frame_visual）。待补：切全屏过渡的确定性断言（动画中间帧/单帧跳变暂无替身）。
 
 后续：其余 UI 定时器（toast/媒体/网络/输入路径）与 `performance.now()` 启发式逐步迁入时钟，让交互类断言也能确定化。
 
@@ -135,7 +134,7 @@ e2e（整桌面）只留结构、事件存在性与像素；运动/时序断言�
 | 首帧出现时机、mask 替换 | ✅ `launch_flow.test.ts`「窗口晚到」+ `frame_replace.test.ts`：mock 事件 + 虚拟时刻断言 |
 | 永不建窗/永不首帧/晚建/尺寸追赶 | e2e 留事件存在性与最终结构（用例矩阵由真实应用 env 排程）；确定性场景半覆盖（永不首帧取消、窗口晚到），其余待 mock 排程补 |
 | 首帧亮度（棋盘格替换白底） | ✅ `frame_visual.test.ts` 截图像素；window_open 冒烟留一份 |
-| 拉伸不变形、ghost 与新内容合成 | ✅ `frame_visual.test.ts`（棋盘游程量格子尺寸、淡化中点合成亮度） |
+| 拉伸不变形、resize 硬切无新旧合成 | ✅ `frame_visual.test.ts`（棋盘游程量格子尺寸、切换后直接是新内容） |
 | 虚拟屏只增一个、应用屏创建时刻 | window_open 留集成断言（数量口径）；创建时刻采样断言删除，ScreenPort 桩测试随编排抽取补 |
 | 切全屏过渡动画（中间帧/单帧跳变） | 待下沉：暂无确定性替身 |
 | 响应延迟 ≤500ms（输入→画面变化） | 留 e2e：真实链路延迟，mock 无意义 |
