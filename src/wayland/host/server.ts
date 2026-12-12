@@ -38,6 +38,7 @@ import type {
 import type { ActionArgs, TransferApi, WaylandWinId } from "../module";
 import { assertModuleConflicts } from "../protocols/index";
 import type { renderTools } from "../render_tools";
+import { writeFd } from "../utils/fd";
 import type { WaylandName } from "../utils/wayland-binary";
 import { WaylandProtocols, waylandProtocolsNameMap } from "../utils/wayland-proto";
 import { type ClientHost, WaylandClient } from "./client";
@@ -878,10 +879,14 @@ class WaylandServer {
         }
         void this.requestDesktopData(state.desktopId, mime)
             .then((bytes) => {
-                if (bytes && bytes.length > 0) fs.writeFileSync(fd, bytes);
+                // writeFd 接手 fd，目标不读也不会卡住渲染进程（桌面 UI 在这里）
+                if (bytes && bytes.length > 0) void writeFd(fd, bytes);
+                else this.closeFd(fd);
             })
-            .catch((err) => console.error("clipboard forward: write fd failed", err))
-            .finally(() => this.closeFd(fd));
+            .catch((err) => {
+                console.error("clipboard forward: write fd failed", err);
+                this.closeFd(fd);
+            });
     }
 
     /** 向桌面要数据；桌面没注册 responder / 超时都按 null 处理 */

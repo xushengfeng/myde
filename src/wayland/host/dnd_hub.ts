@@ -1,5 +1,6 @@
 import type { DragEndReason, DragStartInfo } from "../api";
 import type { DndHubApi, DndPeer, DragIconFrame, HitTestResult, WaylandObjectId2, WaylandWinId } from "../module";
+import { writeFd } from "../utils/fd";
 
 const fs = require("node:fs") as typeof import("node:fs");
 
@@ -356,11 +357,14 @@ export class DndHub implements DndHubApi {
         void this.op
             .requestData(session.source.itemId, mime)
             .then((bytes) => {
-                if (bytes && bytes.length > 0) {
-                    fs.writeFileSync(fd, bytes);
-                }
+                // writeFd 接手 fd，目标不读也不会卡住渲染进程（桌面 UI 在这里）
+                if (bytes && bytes.length > 0) void writeFd(fd, bytes);
+                else this.closeFd(fd);
             })
-            .finally(() => this.closeFd(fd));
+            .catch((err) => {
+                console.warn("dnd: requestData failed", err);
+                this.closeFd(fd);
+            });
     }
 
     private targetFinish(token: string, offerId: number): void {

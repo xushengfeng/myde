@@ -253,7 +253,8 @@ cargo run --bin background_effect -- --no-blur   # 对照：不设置模糊区�
 - 客户端粘贴 → `clipboard.offer(handle)` → 目标 `receive(fd)` → server 直接把 fd 转给源客户端的
   `wl_data_source.send`（应用间传输不经过桌面）。
 - 桌面回放历史 → `clipboard.set({ id, mimes })` → 目标 `receive` 时 server 用
-  `clipboard.requestData(id, mime)` 向桌面要字节（3s 超时）。
+  `clipboard.requestData(id, mime)` 向桌面要字节（3s 超时）。写目标 fd 必须异步（`utils/fd.ts` 的
+  `writeFd`）：目标不读 pipe 时同步写会把整个渲染进程（也就是桌面 UI）卡住。拖拽的桌面源同理。
 - 源客户端退出 / 销毁 source → `clipboard.changed(null, "sourceGone")`；桌面想保留内容就自己 `clipboard.set` 回去。
 - 桌面没在 `clipboard.changed` 到达时读的 mime 会随 source 一起消失，不会有人替它缓存。
 
