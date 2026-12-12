@@ -9,6 +9,7 @@ import {
     MockBlueDevice,
     MockBlueManager,
     type MockConfig,
+    MockLidManager,
     MockMprisManager,
     MockMprisPlayer,
     MockNetworkManager,
@@ -24,8 +25,81 @@ import {
     setGlobalRenderTools,
     setupMydeMock,
 } from "../../../../test/mock";
-import { createMockApp, getMockAppIcon, getMockAppList } from "../../../../test/mock/apps";
+import {
+    createMockApp,
+    getMockAppIcon,
+    getMockAppList,
+    type MockApp,
+    type MockAppConfig,
+    registerCustomMockApp,
+    setMockAppFrameScheduler,
+} from "../../../../test/mock/apps";
 import { MockRenderTools } from "../../../../test/mock/render-tools";
+import { delay, installVirtualClock, nextFrame } from "../../src/clock";
+import type { LaunchChild } from "../../src/launch_controller";
+
+// 浏览器 mock 页面按测试实例跑：启用 __mydeTest 入口，并关掉需要 node 文件系统的 perf 日志
+(globalThis as { __mydeTestMode?: boolean }).__mydeTestMode = true;
+
+/**
+ * 全局虚拟时钟：frame、启动编排、view 窗口管理的动画与延迟都走它。
+ * mock 软件也用同一个时钟（窗口开启延迟、逐帧渲染），测试可以完全控制时间。
+ */
+const clock = installVirtualClock(0);
+setMockAppFrameScheduler(nextFrame);
+
+const FRAME_MS = 1000 / 120;
+
+/**
+ * 默认跟着真实 rAF 走，页面仍然可以当普通 mock 看；测试随时 pause 后精确步进。
+ * `?clock=paused` 让页面一开始就停住，等测试推进。
+ */
+let live = new URLSearchParams(location.search).get("clock") !== "paused";
+let pumpRaf = 0;
+let lastPumpAt = performance.now();
+
+function pump() {
+    if (!live) return;
+    const at = performance.now();
+    const dt = Math.min(FRAME_MS * 4, Math.max(0, at - lastPumpAt));
+    lastPumpAt = at;
+    clock.stepFrame(dt);
+    pumpRaf = requestAnimationFrame(pump);
+}
+
+function pause() {
+    live = false;
+    if (pumpRaf) cancelAnimationFrame(pumpRaf);
+    pumpRaf = 0;
+}
+
+function resume() {
+    if (live) return;
+    live = true;
+    lastPumpAt = performance.now();
+    pumpRaf = requestAnimationFrame(pump);
+}
+
+/** 过 ms 虚拟时间，按 120Hz 逐帧执行（内含到期的延迟和帧回调） */
+function step(ms = FRAME_MS) {
+    pause();
+    for (let done = 0; done < ms; done += FRAME_MS) {
+        clock.stepFrame(Math.min(FRAME_MS, ms - done));
+    }
+}
+
+function stepFrame(dt = FRAME_MS) {
+    pause();
+    clock.stepFrame(dt);
+}
+
+/** 只推进世界时间（到期的 delay），不执行帧回调 */
+function advance(ms: number) {
+    pause();
+    clock.advance(ms);
+}
+
+if (live) pumpRaf = requestAnimationFrame(pump);
 
 type DesktopEntry = {
     name: string;
@@ -52,12 +126,115 @@ const blueManager = new MockBlueManager(console.log);
 const networkManager = new MockNetworkManager(console.log);
 const powerManager = new MockPowerManager(console.log);
 const powerProfilesManager = new MockPowerProfilesManager(console.log);
+const lidManager = new MockLidManager(console.log);
 const notificationManager = new MockNotificationManager(console.log);
 const mprisManager = new MockMprisManager(console.log);
 const trayManager = new MockTrayManager(console.log);
 const volumeManager = new MockVolumeManager(console.log);
 
 let clientIdCounter = 0;
+let processCounter = 0;
+
+type MockLaunchOptions = {
+    name?: string;
+    /** Wayland 连接 id；不传自动生成，不能和已有客户端重复 */
+    clientId?: string;
+    /** 该窗口的 xdg app_id；不传用 exec（和 clientId 分开） */
+    appid?: string;
+    /** 启动后过多少虚拟毫秒才创建窗口，默认 0（下一虚拟帧） */
+    openDelayMs?: number;
+    width?: number;
+    height?: number;
+    /** custom mock 的内容颜色 / 标签 */
+    color?: string;
+    label?: string;
+    env?: Record<string, string>;
+    sourceRect?: { left: number; top: number; width: number; height: number };
+};
+
+type DesktopTestApi = {
+    launchApp(req: {
+        exec: string;
+        name: string;
+        appid?: string;
+        env?: Record<string, string>;
+        sourceRect?: MockLaunchOptions["sourceRect"];
+    }): unknown;
+    state?(): unknown;
+    setAutoLock?(enabled: boolean): void;
+    setApps?(apps: unknown[]): void;
+};
+
+/** 走桌面真实的启动路径启动 mock 软件；窗口创建时间由 openDelayMs/虚拟时钟决定 */
+function launchMockApp(exec: string, options: MockLaunchOptions = {}): unknown {
+    const test = (globalThis as { __mydeTest?: DesktopTestApi }).__mydeTest;
+    if (!test) throw new Error("桌面还没初始化完：__mydeTest 不存在");
+    const app = getMockAppList().find((item) => item.id === exec);
+    const name = options.name ?? app?.name ?? exec;
+    return test.launchApp({
+        exec,
+        name,
+        appid: options.appid ?? exec,
+        sourceRect: options.sourceRect,
+        env: {
+            ...options.env,
+            MOCK_APPID: options.appid ?? exec,
+            MOCK_TITLE: name,
+            MOCK_OPEN_DELAY_MS: String(options.openDelayMs ?? 0),
+            ...(options.clientId === undefined ? {} : { MOCK_CLIENT_ID: options.clientId }),
+            ...(options.width === undefined ? {} : { MOCK_WIDTH: String(options.width) }),
+            ...(options.height === undefined ? {} : { MOCK_HEIGHT: String(options.height) }),
+            ...(options.color === undefined ? {} : { MOCK_COLOR: options.color }),
+            ...(options.label === undefined ? {} : { MOCK_LABEL: options.label }),
+        },
+    });
+}
+
+/** 注册一个可启动的自定义 mock 软件（纯色 + 标签），同时补进启动台 */
+function defineMockApp(config: MockAppConfig): string {
+    registerCustomMockApp(config);
+    if (!mockData.desktopEntries.some((entry) => entry.exec === config.id)) {
+        mockData.desktopEntries.push({
+            name: config.name,
+            nameLocal: config.name,
+            comment: "",
+            commentLocal: "",
+            icon: config.icon,
+            exec: config.id,
+            desktopFile: `${config.id}.desktop`,
+        });
+    }
+    (globalThis as { __mydeTest?: DesktopTestApi }).__mydeTest?.setApps?.(mockData.desktopEntries);
+    return config.id;
+}
+
+(globalThis as Record<string, unknown>).__desktopMock = {
+    clock: {
+        now: () => clock.now(),
+        pause,
+        resume,
+        step,
+        stepFrame,
+        advance,
+        get live() {
+            return live;
+        },
+    },
+    /** 注册自定义 mock 软件（纯色 + 标签），返回 id，之后用 launch(id) 启动 */
+    defineApp: defineMockApp,
+    /** 启动 mock 软件，返回桌面 launchApp 的结果（启动动画立即开始） */
+    launch: launchMockApp,
+    /** 在虚拟时刻 atMs 创建窗口：从现在算起要推进的时间交给 openDelayMs */
+    launchAt: (exec: string, atMs: number, options: MockLaunchOptions = {}) =>
+        launchMockApp(exec, { ...options, openDelayMs: Math.max(0, atMs - clock.now()) }),
+    apps: getMockAppList,
+    /** 合盖/开盖：`__desktopMock.lid.setClosed(true)` */
+    lid: lidManager,
+    state: () => (globalThis as { __mydeTest?: DesktopTestApi }).__mydeTest?.state?.(),
+    /** 关闭自动锁屏（合盖/挂起/锁屏后自动息屏）；手动 Super+L 不受影响 */
+    setAutoLock: (enabled: boolean) =>
+        (globalThis as { __mydeTest?: DesktopTestApi }).__mydeTest?.setAutoLock?.(enabled),
+};
 
 // 从外部设置数据的接口
 export function setMockDesktopEntries(entries: typeof mockData.desktopEntries) {
@@ -513,6 +690,7 @@ async function init() {
         networkManager,
         powerManager,
         powerProfilesManager,
+        lidManager,
         notificationManager,
         mprisManager,
         trayManager,
@@ -542,30 +720,95 @@ async function init() {
                 const mockServer = createMockServer();
 
                 return {
-                    runApp: (exec: string) => {
-                        // 为每个应用创建新的客户端
-                        const clientId = `c${++clientIdCounter}`;
+                    runApp: (exec: string, runOp?: { env?: Record<string, string> }) => {
+                        const env = runOp?.env ?? {};
+                        const rawDelay = Number(env.MOCK_OPEN_DELAY_MS ?? 0);
+                        const openDelayMs = Number.isFinite(rawDelay) ? Math.max(0, rawDelay) : 0;
+
+                        // 为每个应用创建一个 Wayland 连接；clientId 可由测试指定
+                        let clientId = env.MOCK_CLIENT_ID?.trim();
+                        if (clientId) {
+                            if (mockServer.clients.has(clientId)) {
+                                throw new Error(`clientId 已被占用: ${clientId}（每个 mock 软件一个客户端）`);
+                            }
+                        } else {
+                            do {
+                                clientId = `c${++clientIdCounter}`;
+                            } while (mockServer.clients.has(clientId));
+                        }
                         const mockClient = createMockClient({ id: clientId, server: mockServer });
                         mockServer.clients.set(clientId, mockClient);
 
+                        let alive = true;
+                        let exited = false;
+                        let clientClosed = false;
+                        let app: MockApp | undefined;
+                        let cancelOpen: (() => void) | undefined;
+                        const exitListeners: Array<() => void> = [];
+
+                        const emitExit = () => {
+                            if (exited) return;
+                            exited = true;
+                            alive = false;
+                            cancelOpen?.();
+                            for (const listener of exitListeners) listener();
+                            exitListeners.length = 0;
+                        };
+
                         // 断开：与真实实现一致，先由 server 统一关闭该客户端全部窗口，再报 client.closed
                         mockClient.on("close", () => {
+                            if (clientClosed) return;
+                            clientClosed = true;
                             for (const info of mockServer.windows.list()) {
                                 if (info.clientId === clientId) mockServer.closeWindow(info.handle);
                             }
                             mockServer.clients.delete(clientId);
                             mockServer.emit("client.closed", clientId);
+                            emitExit();
                         });
 
                         mockServer.emit("client.opened", clientId);
 
-                        // 创建应用，传入render
-                        const result = createMockApp(exec, mockClient, render);
-                        if (result) {
+                        const openWindow = () => {
+                            cancelOpen = undefined;
+                            if (!alive) return;
+                            const width = env.MOCK_WIDTH ? Number(env.MOCK_WIDTH) : undefined;
+                            const height = env.MOCK_HEIGHT ? Number(env.MOCK_HEIGHT) : undefined;
+                            // 创建应用，传入render；窗口创建时机由虚拟时钟的 openDelayMs 决定
+                            const result = createMockApp(exec, mockClient, render, {
+                                appid: env.MOCK_APPID,
+                                title: env.MOCK_TITLE,
+                                width: Number.isFinite(width) ? width : undefined,
+                                height: Number.isFinite(height) ? height : undefined,
+                                color: env.MOCK_COLOR,
+                                label: env.MOCK_LABEL,
+                            });
+                            if (!result) {
+                                emitExit();
+                                return;
+                            }
+                            app = result.app;
                             // 应用抛出 windowCreated → server 分配全局 handle 并发 window.created
                             mockClient.emit("windowCreated", result.app.windowId, result.renderId);
-                        }
-                        return {} as any;
+                        };
+                        // 0 也走 delay：窗口在下一个虚拟帧出现，和真实启动的异步性一致
+                        cancelOpen = delay(openDelayMs, openWindow);
+
+                        const child: LaunchChild = {
+                            pid: 100000 + ++processCounter,
+                            kill: () => {
+                                if (!alive) return;
+                                alive = false;
+                                cancelOpen?.();
+                                app?.destroy();
+                                mockClient.close();
+                                emitExit();
+                            },
+                            once: (event, listener) => {
+                                if (event === "exit") exitListeners.push(listener);
+                            },
+                        };
+                        return child;
                     },
                     startXwayland: async () => undefined,
                     stopXwayland: () => {},

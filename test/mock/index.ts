@@ -1,5 +1,12 @@
 export { MockBrightnessDisplay, MockBrightnessManager } from "./brightness-mock";
-export type { MockConfig, MockWaylandClient, MockWaylandServer, MockWaylandWindow, MockWindowInfo } from "./myde-mock";
+export type {
+    MockConfig,
+    MockWaylandClient,
+    MockWaylandServer,
+    MockWaylandWindow,
+    MockWindowHooks,
+    MockWindowInfo,
+} from "./myde-mock";
 export {
     clearMydeMock,
     createMockClient,
@@ -11,6 +18,7 @@ export {
     MockAccessPoint,
     MockBlueDevice,
     MockBlueManager,
+    MockLidManager,
     MockMprisManager,
     MockMprisPlayer,
     MockNetworkManager,

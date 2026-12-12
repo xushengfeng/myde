@@ -1,7 +1,7 @@
 import type { InputManager } from "myde-input";
 import { Connect } from "../../src/connect/connect";
 import { MemoryConnectStorage } from "../../src/connect/storage";
-import type { DesktopApi } from "../../src/desktop-api";
+import type { DesktopApi, NativeFsNamespace } from "../../src/desktop-api";
 import { EventEmitter } from "../../src/event-emitter/event-emitter";
 import { absPosMapping, absRange, absRatio } from "../../src/input_map/abs";
 import type {
@@ -62,6 +62,10 @@ export interface MockWaylandWindow {
     unmaximize(width: number, height: number): void;
     minimize(): void;
     close(): void;
+    /** 该 toplevel 的 xdg app_id（和连接级 clientId 分开） */
+    getAppid(): string;
+    setAppid(appid: string): void;
+    setTitle(title: string): void;
     point: {
         renderId(): string;
         inWin(p: { x: number; y: number }): boolean;
@@ -144,6 +148,9 @@ export interface MockWaylandServer {
         height?: number;
         /** 是否绘制服务端装饰，默认 false */
         decorated?: boolean;
+        /** 该 toplevel 的 xdg app_id；不传用连接级默认值 */
+        appid?: string;
+        title?: string;
         /** 父窗口 handle：子窗口叠在父窗口所在屏上 */
         parent?: string;
         /** 模态（配合 parent） */
@@ -159,6 +166,9 @@ export interface MockWaylandServer {
     handleOf(clientId: string, winId: string): string | undefined;
     /** client 的 appid 变化后调用，给该客户端每个窗口发 `window.changed` */
     touchAppid(clientId: string): void;
+    /** 改单个窗口的 xdg app_id 并发 `window.changed` */
+    setWindowAppid(handle: string, appid: string): void;
+    setWindowTitle(handle: string, title: string): void;
     on(event: string, cb: (...args: any[]) => void): MockWaylandServer;
     off(event: string, cb: (...args: any[]) => void): MockWaylandServer;
     emit(event: string, ...args: any[]): void;
@@ -271,11 +281,26 @@ export function createMockClient(op?: string | { id?: string; server?: MockWayla
             const winId = args[0] as string | undefined;
             const handle = winId === undefined ? undefined : server.handleOf(id, winId);
             switch (event) {
-                case "windowCreated":
-                    server.openWindow({ clientId: id, winId, renderId: args[1] as string });
+                case "windowCreated": {
+                    const win = winId === undefined ? undefined : windows.get(winId);
+                    server.openWindow({
+                        clientId: id,
+                        winId,
+                        renderId: args[1] as string,
+                        // 窗口没有自己的 appid/标题时回退到连接级默认值
+                        appid: win?.getAppid() || undefined,
+                        title: win?.getTitle() || undefined,
+                    });
                     break;
+                }
                 case "windowClosed":
                     if (winId) server.closeWindowOf(id, winId);
+                    break;
+                case "windowAppid":
+                    if (handle) server.setWindowAppid(handle, args[1] as string);
+                    break;
+                case "windowTitle":
+                    if (handle) server.setWindowTitle(handle, args[1] as string);
                     break;
                 case "windowStartMove":
                     if (handle) server.emit("window.startMove", handle);
@@ -369,9 +394,9 @@ export function createMockServer(): MockWaylandServer {
             const info: MockWindowInfo = {
                 handle,
                 clientId: op.clientId,
-                appid: clients.get(op.clientId)?.getAppid() ?? "",
+                appid: op.appid ?? clients.get(op.clientId)?.getAppid() ?? "",
                 decorated: op.decorated ?? false,
-                title: "",
+                title: op.title ?? "",
                 rect: { x: 0, y: 0, w: op.width ?? 0, h: op.height ?? 0 },
                 scale: output.scale,
                 states: { activated: false, maximized: false, minimized: false, fullscreen: false },
@@ -413,6 +438,18 @@ export function createMockServer(): MockWaylandServer {
                 info.appid = appid;
                 changed(info);
             }
+        },
+        setWindowAppid(handle, appid) {
+            const info = infos.get(handle);
+            if (!info || info.appid === appid) return;
+            info.appid = appid;
+            changed(info);
+        },
+        setWindowTitle(handle, title) {
+            const info = infos.get(handle);
+            if (!info || info.title === title) return;
+            info.title = title;
+            changed(info);
         },
         on(event, cb) {
             if (!listeners.has(event)) listeners.set(event, new Set());
@@ -506,8 +543,15 @@ export function createMockServer(): MockWaylandServer {
     return server;
 }
 
-export function createMockWindow(id: string): MockWaylandWindow {
-    const title = "";
+/** 窗口属性变化：mock 应用用它 fan-in 成 client 事件，再由 server 发 `window.changed` */
+export type MockWindowHooks = {
+    onAppidChanged?(appid: string): void;
+    onTitleChanged?(title: string): void;
+};
+
+export function createMockWindow(id: string, hooks?: MockWindowHooks): MockWaylandWindow {
+    let title = "";
+    let appid = "";
     let width = 0;
     let height = 0;
     let actived = false;
@@ -544,6 +588,19 @@ export function createMockWindow(id: string): MockWaylandWindow {
             actived = false;
         },
         close() {},
+        getAppid() {
+            return appid;
+        },
+        setAppid(next) {
+            if (appid === next) return;
+            appid = next;
+            hooks?.onAppidChanged?.(next);
+        },
+        setTitle(next) {
+            if (title === next) return;
+            title = next;
+            hooks?.onTitleChanged?.(next);
+        },
         point: {
             renderId() {
                 return renderId;
@@ -1273,6 +1330,12 @@ export class MockBlueDevice extends EventEmitter<BlueDeviceEvents> {
     async isTrusted() {
         return this.trusted;
     }
+    async isPaired() {
+        return this.trusted;
+    }
+    async isBonded() {
+        return this.trusted;
+    }
     async connect() {
         this.setConnected(true);
     }
@@ -1779,6 +1842,60 @@ export class MockVfsStore {
     }
 }
 
+/** 桌面私有目录：内存实现，够 perf 日志等只写文件的功能跑通 */
+function createMockNativeFs(verbose: boolean): MockType<DesktopApi["MSysApi"]["nativefs"]> {
+    const log = (method: string, ...args: unknown[]) => {
+        if (verbose) console.log(`[Mock:nativefs] ${method}`, ...args);
+    };
+    const files = new Map<string, string>();
+    const namespaces = new Map<string, NativeFsNamespace>();
+
+    const namespaceOf = (name: string): NativeFsNamespace => {
+        const existing = namespaces.get(name);
+        if (existing) return existing;
+        const root = `/tmp/mock-nativefs/${name}`;
+        const key = (file: string) => `${root}/${file}`;
+        const namespace: NativeFsNamespace = {
+            name,
+            root,
+            readText: async (file) => {
+                log("namespace.readText", name, file);
+                return files.get(key(file)) ?? null;
+            },
+            writeText: async (file, text) => {
+                log("namespace.writeText", name, file, text.length);
+                files.set(key(file), text);
+            },
+            appendText: async (file, text) => {
+                log("namespace.appendText", name, file, text.length);
+                files.set(key(file), (files.get(key(file)) ?? "") + text);
+            },
+            list: async (dir = "") => {
+                log("namespace.list", name, dir);
+                return { path: `${root}/${dir}`, entries: [] };
+            },
+            remove: async (file) => {
+                log("namespace.remove", name, file);
+                files.delete(key(file));
+            },
+        };
+        namespaces.set(name, namespace);
+        return namespace;
+    };
+
+    return {
+        list: async () => {
+            log("list");
+            return { path: "/", entries: [] };
+        },
+        readImage: async () => {
+            log("readImage");
+            return "data:image/png;base64,";
+        },
+        namespace: namespaceOf,
+    };
+}
+
 function createMockVfs(verbose: boolean, store?: MockVfsStore): MockType<DesktopApi["MSysApi"]["fs"]> {
     const log = (method: string, ...args: unknown[]) => {
         if (verbose) console.log(`[Mock:fs] ${method}`, ...args);
@@ -2079,6 +2196,7 @@ export function createMockMyde(config: MockConfig = {}): DesktopApi {
             } as any;
         },
         fs: createMockVfs(verbose, vfsStore),
+        nativefs: createMockNativeFs(verbose),
         login: (state: "suspend" | "hibernate" | "shutdown" | "restart") => {
             log("login", state);
         },

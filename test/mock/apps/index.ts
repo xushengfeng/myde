@@ -2,10 +2,12 @@ import type { renderTools } from "../../../src/wayland/render_tools";
 import type { MockWaylandClient } from "../myde-mock";
 import type { MockApp, MockAppConfig } from "./base";
 import { BouncingBallApp } from "./bouncing-ball";
+import { CustomMockApp } from "./custom";
 import { MouseTrailApp } from "./mouse-trail";
 import { RotatingShapeApp } from "./rotating-shape";
 
-export type { MockApp, MockAppConfig };
+export type { MockAppConfig, MockAppFrameScheduler } from "./base";
+export { MockApp, setMockAppFrameScheduler } from "./base";
 
 export const mockApps: Record<string, MockAppConfig> = {
     "bouncing-ball": {
@@ -29,31 +31,71 @@ export const mockApps: Record<string, MockAppConfig> = {
         width: 800,
         height: 600,
     },
+    custom: {
+        id: "custom",
+        name: "Custom Mock",
+        icon: "▦",
+        width: 640,
+        height: 480,
+    },
+};
+
+export type MockAppFactory = (config: MockAppConfig) => MockApp;
+
+const mockAppFactories: Record<string, MockAppFactory> = {
+    "bouncing-ball": (config) => new BouncingBallApp(config),
+    "mouse-trail": (config) => new MouseTrailApp(config),
+    "rotating-shape": (config) => new RotatingShapeApp(config),
+    custom: (config) => new CustomMockApp(config),
+};
+
+/** 注册自定义 mock 软件：配置进应用列表，factory 决定窗口内容/行为 */
+export function registerMockApp(config: MockAppConfig, factory: MockAppFactory): void {
+    mockApps[config.id] = config;
+    mockAppFactories[config.id] = factory;
+}
+
+/** 注册一个 custom 外观的自定义 mock 软件（纯色 + 标签） */
+export function registerCustomMockApp(config: MockAppConfig): void {
+    registerMockApp(config, (next) => new CustomMockApp(next));
+}
+
+export function unregisterMockApp(id: string): void {
+    delete mockApps[id];
+    delete mockAppFactories[id];
+}
+
+/** 单次启动覆盖：不修改注册表，只影响这次实例 */
+export type MockAppLaunchOptions = {
+    appid?: string;
+    title?: string;
+    width?: number;
+    height?: number;
+    /** custom mock 的内容颜色 / 标签 */
+    color?: string;
+    label?: string;
 };
 
 export function createMockApp(
     id: string,
     client: MockWaylandClient,
     renderTools: renderTools,
+    options: MockAppLaunchOptions = {},
 ): { app: MockApp; renderId: string } | null {
-    const config = mockApps[id];
-    if (!config) return null;
+    const base = mockApps[id];
+    const factory = mockAppFactories[id];
+    if (!base || !factory) return null;
+    const config: MockAppConfig = {
+        ...base,
+        ...(options.appid === undefined ? {} : { appid: options.appid }),
+        ...(options.title === undefined ? {} : { name: options.title }),
+        ...(options.width === undefined ? {} : { width: options.width }),
+        ...(options.height === undefined ? {} : { height: options.height }),
+        ...(options.color === undefined ? {} : { color: options.color }),
+        ...(options.label === undefined ? {} : { label: options.label }),
+    };
 
-    let app: MockApp;
-    switch (id) {
-        case "bouncing-ball":
-            app = new BouncingBallApp(config);
-            break;
-        case "mouse-trail":
-            app = new MouseTrailApp(config);
-            break;
-        case "rotating-shape":
-            app = new RotatingShapeApp(config);
-            break;
-        default:
-            return null;
-    }
-
+    const app = factory(config);
     app.setClient(client);
     app.setRenderTools(renderTools);
     const renderId = app.createWindow();

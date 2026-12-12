@@ -185,7 +185,12 @@ const debugGesture =
     (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.MYDE_DEBUG_GESTURE === "1";
 /** 测试实例默认不写真实用户的 72h 日志；需要验证日志时用 MYDE_PERF_LOG=1 显式打开 */
 const perfLogEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
-const perfLogEnabled = perfLogEnv?.testMode !== "on" || perfLogEnv?.MYDE_PERF_LOG === "1";
+/**
+ * 测试实例：Electron 测试进程用 `process.env.testMode`；浏览器 mock 页面用运行时开关，
+ * 因为构建时 Vite 会把 `process.env` 定死成空对象。
+ */
+const testMode = perfLogEnv?.testMode === "on" || (globalThis as { __mydeTestMode?: boolean }).__mydeTestMode === true;
+const perfLogEnabled = !testMode || perfLogEnv?.MYDE_PERF_LOG === "1";
 
 // ========== Registry ==========
 
@@ -3625,6 +3630,9 @@ const stateLock = new stateMachine({
     },
     out: { next: [] },
 });
+
+/** 测试/调试：关闭自动锁屏（合盖、挂起、锁屏后自动息屏）；手动 Super+L 仍可用 */
+let autoLockEnabled = true;
 
 /** 退出桌面的按键：Super+Shift+E 或 Ctrl+Alt+Delete。
  * 在输入聚合层判定，早于桌面 UI 和状态机，页面部分逻辑失效时仍能退出。 */
@@ -8179,7 +8187,7 @@ function initColors(): void {
     if (colorsStarted) return;
     colorsStarted = true;
     // 测试环境不去读宿主的 i2c/DDC
-    if (perfLogEnv?.testMode === "on") {
+    if (testMode) {
         colorsReady = true;
         notifyColors();
         return;
@@ -9104,7 +9112,7 @@ stateLock.on("xipin", ({ nextTrigger, leave }) => {
 
 const lock2xipinTimer = new Timer(30000);
 lock2xipinTimer.on(() => {
-    stateLock.setState("xipin");
+    if (autoLockEnabled) stateLock.setState("xipin");
 });
 stateLock.on("lock", ({ nextTrigger, leave }) => {
     requestLockFingerprint();
@@ -9146,7 +9154,7 @@ stateLock.setState("out");
 
 /** 合盖：未锁屏先锁屏，锁屏界面已显示时直接息屏（与电源键的两段操作一致） */
 function handleLidClosed() {
-    if (state.getState() === "normal") state.setState("lock");
+    if (autoLockEnabled && state.getState() === "normal") state.setState("lock");
     if (stateLock.getState() === "passwd") stateLock.setState("lock");
     if (stateLock.getState() === "lock") stateLock.setState("xipin");
 }
@@ -9230,7 +9238,7 @@ function setScreenOff(off: boolean): Promise<void> {
 
 /** 挂起前先锁屏并熄屏：等黑层上屏、DPMS 关闭后再交给 systemd */
 async function suspendDesktop() {
-    if (state.getState() === "normal") state.setState("lock");
+    if (autoLockEnabled && state.getState() === "normal") state.setState("lock");
     if (stateLock.getState() === "passwd") stateLock.setState("lock");
     await setScreenOff(true);
     MSysApi.login("suspend");
@@ -9971,8 +9979,7 @@ const fingerprintRegistry = installFingerprintRegistry({
     raw: rawRegistry,
     user: userRegistry,
     // 自动化测试注入指纹状态，不能连接宿主 fprintd（会占用真实设备）
-    testMode:
-        (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.testMode === "on",
+    testMode,
 });
 fingerprintRegistryReady = true;
 
@@ -16670,7 +16677,7 @@ document.documentElement.dataset.desktopReady = "1";
 // 测试入口：启动动画测试直接调用 launchApp，避免依赖启动器搜索和临时 .desktop。
 // touchpadFeed 把假触摸板的 evdev 原始事件接进真实的 evdev → TouchpadInput → ViewData 链路，
 // state 返回只读快照；只在 testMode 下挂到 globalThis，正常桌面不存在这个入口。
-if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.testMode === "on") {
+if (testMode) {
     type TestTouchpadEvent = { type: "abs" | "rel" | "key"; code: number; value: number } | { type: "sync" };
 
     /** 假触摸板：实现 useEvdevDevice/TouchpadInput 用到的设备接口，事件由测试逐帧喂入 */
@@ -16830,6 +16837,10 @@ if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).p
             reorderDelay = normalizeReorderDelay(ms);
         },
         setAnimationSpeed: (value: number) => setAnimationSpeed(value),
+        /** 关闭自动锁屏（合盖/挂起/锁屏后自动息屏）；手动 Super+L 不受影响 */
+        setAutoLock: (enabled: boolean) => {
+            autoLockEnabled = enabled;
+        },
         closeRequests: () => [...closeRequests],
         clearCloseRequests: () => {
             closeRequests.length = 0;

@@ -8,14 +8,31 @@ export interface MockAppConfig {
     icon: string;
     width: number;
     height: number;
+    /** 窗口 appid，默认同 id */
+    appid?: string;
+    /** custom mock 的内容颜色 / 标签 */
+    color?: string;
+    label?: string;
+}
+
+/** 帧调度器：默认真实 rAF；桌面 mock 可注入虚拟时钟（如 official 的 clock.nextFrame） */
+export type MockAppFrameScheduler = (cb: () => void) => void;
+
+let frameScheduler: MockAppFrameScheduler = (cb) => requestAnimationFrame(cb);
+
+/** 替换 mock 应用的帧调度器；传 undefined 恢复真实 rAF */
+export function setMockAppFrameScheduler(scheduler?: MockAppFrameScheduler): void {
+    frameScheduler = scheduler ?? ((cb) => requestAnimationFrame(cb));
 }
 
 const TITLE_BAR_HEIGHT = 32;
 
+let nextWindowSeq = 0;
+
 export abstract class MockApp {
     protected canvas: OffscreenCanvas;
     protected ctx: OffscreenCanvasRenderingContext2D;
-    protected animationId: number | null = null;
+    protected animationActive = false;
     protected width: number;
     protected height: number;
     protected client: MockWaylandClient | null = null;
@@ -51,13 +68,19 @@ export abstract class MockApp {
     createWindow(): string | null {
         if (!this.client) return null;
 
-        this.windowId = `win-${Date.now()}`;
-        this.window = createMockWindow(this.windowId);
+        this.windowId = `win-${++nextWindowSeq}`;
+        this.window = createMockWindow(this.windowId, {
+            onAppidChanged: (appid) => this.client?.emit("windowAppid", this.windowId, appid),
+            onTitleChanged: (title) => this.client?.emit("windowTitle", this.windowId, title),
+        });
 
         this.window.setWinBoxData({ width: this.width, height: this.height + TITLE_BAR_HEIGHT });
 
-        // 设置appid
-        this.client.setAppid(this.config.id);
+        // clientId 是连接，appid 是每个 xdg toplevel 自己的身份：两边都设，窗口值优先
+        const appid = this.config.appid ?? this.config.id;
+        this.client.setAppid(appid);
+        this.window.setAppid(appid);
+        this.window.setTitle(this.title);
 
         // 创建wayland surface
         if (this.renderTools) {
@@ -227,22 +250,23 @@ export abstract class MockApp {
     }
 
     startAnimation(): void {
+        if (this.animationActive) return;
+        this.animationActive = true;
         const animate = () => {
+            if (!this.animationActive) return;
             this.render();
             // 渲染到wayland surface
             if (this.renderTools && this.surfaceId) {
                 this.renderTools.renderCanvas(this.canvas, this.surfaceId);
             }
-            this.animationId = requestAnimationFrame(animate);
+            frameScheduler(animate);
         };
-        animate();
+        frameScheduler(animate);
     }
 
     stopAnimation(): void {
-        if (this.animationId) {
-            cancelAnimationFrame(this.animationId);
-            this.animationId = null;
-        }
+        // 调度器可能不支持取消（虚拟时钟只排队），用标志位停掉下一次续排
+        this.animationActive = false;
     }
 
     getCanvas(): OffscreenCanvas {

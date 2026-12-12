@@ -70,6 +70,9 @@ export class MockRenderTools implements renderTools {
         }
     }
 
+    /** popup 宿主：mock 应用没有 popup，宿主只做占位 */
+    setPopupHost(_id: string, _host: HTMLElement | undefined): void {}
+
     setCanvasAnchor(id: string, parentId: string): void {
         const parent = this.canvasMap.get(parentId);
         const child = this.canvasMap.get(id);

@@ -25,6 +25,97 @@ setupMydeMock({
 const { MSysApi, MInputMap, MSetting } = myde;
 ```
 
+## 时间驱动与启动 mock 软件
+
+mock 应用默认用真实 `requestAnimationFrame` 动画。桌面 mock 可以把 frame 测试用的虚拟时钟注入进来，让 mock 软件的窗口创建和逐帧渲染都走同一个时钟：
+
+```typescript
+import { setMockAppFrameScheduler } from "test/mock/apps";
+import { installVirtualClock, nextFrame } from "desktop/official/src/clock"; // 桌面实现自己的时钟
+
+const clock = installVirtualClock(0);
+setMockAppFrameScheduler(nextFrame);
+```
+
+之后 `clock.stepFrame()` 会驱动 mock 应用渲染；`runApp` 收到的 `MOCK_OPEN_DELAY_MS` 环境变量同样走 `clock.delay`，窗口创建时机由虚拟时间决定。
+
+官方桌面 mock 页面（`desktop/official/test/mock`，`pnpm test:mock`）已接好这套时钟，并暴露 `window.__desktopMock`：
+
+```typescript
+__desktopMock.clock.pause();
+__desktopMock.launch("bouncing-ball", { openDelayMs: 500 }); // 走真实启动路径，先只有启动面板
+__desktopMock.clock.step(1000); // 500ms 时创建窗口，随后逐帧执行启动/窗口/mock 软件动画
+```
+
+页面默认跟随真实 rAF 播放，`?clock=paused` 可让它一开始就停住。页面还会设置 `__mydeTestMode=1`，让桌面挂出 `__mydeTest` 入口（浏览器构建里 `process.env` 会被 Vite 定死，不能靠 `testMode=on`）。
+
+| `__desktopMock` | 说明 |
+|---|---|
+| `clock.now()` | 当前虚拟时刻 |
+| `clock.pause()` / `clock.resume()` | 暂停/恢复跟随真实 rAF |
+| `clock.step(ms)` | 按 120Hz 推进虚拟时间，执行到期延迟和帧回调 |
+| `clock.stepFrame(dt?)` | 只过一虚拟帧 |
+| `clock.advance(ms)` | 只推进世界时间（到期 delay），不执行帧回调 |
+| `defineApp(config)` | 注册 `custom` 外观的自定义 mock 软件并补进启动台 |
+| `launch(exec, options?)` | 走桌面真实启动路径启动 mock 软件；`openDelayMs` 控制窗口创建时机 |
+| `launchAt(exec, atMs, options?)` | 同上，窗口在虚拟时刻 `atMs` 创建 |
+| `apps()` / `state()` | 可启动的应用列表 / 桌面状态快照 |
+| `lid.setClosed(bool)` | 模拟合盖/开盖，配合 `setAutoLock` 验证锁屏 |
+| `setAutoLock(enabled)` | 关闭自动锁屏（合盖/挂起/锁屏后自动息屏）；手动 Super+L 不受影响 |
+
+`launch` 的 `options` 支持：
+
+| 选项 | 说明 |
+|---|---|
+| `clientId` | Wayland 连接 id；不传自动生成，不能和已有客户端重复 |
+| `appid` | 该窗口的 xdg app_id；和 `clientId` 分开 |
+| `openDelayMs` | 启动后过多少虚拟毫秒创建窗口 |
+| `name` / `title` | 启动面板和窗口标题 |
+| `width` / `height` | 窗口内容尺寸 |
+| `color` / `label` | `custom` mock 的背景色和标签 |
+| `env` / `sourceRect` | 额外启动环境 / 启动动画起点 |
+
+`clientId` 和 `appid` 会分别转成 `MOCK_CLIENT_ID` / `MOCK_APPID`，对应的窗口信息在 `__mydeTest.state()` 里可以分别看到。
+
+自带的 `custom` mock 适合临时验证窗口管理：
+
+```typescript
+__desktopMock.launch("custom", {
+    clientId: "my-client",
+    appid: "my.app",
+    name: "My App",
+    width: 900,
+    height: 600,
+    color: "#7a4fb5",
+    label: "Window A",
+});
+```
+
+也可以注册自己的 mock 软件：
+
+```typescript
+import { registerCustomMockApp, registerMockApp, MockApp } from "test/mock/apps";
+
+// 纯色 + 标签外观，之后 __desktopMock.launch("my-app") 或 __desktopMock.launch("custom", {...})
+registerCustomMockApp({ id: "my-app", name: "My App", icon: "▦", width: 900, height: 600 });
+
+// 完全自定义：继承 MockApp 实现 renderContent / handlePointerInContent / handleKey
+class MyApp extends MockApp {
+    init() {}
+    renderContent() {
+        this.ctx.fillStyle = "#222";
+        this.ctx.fillRect(0, 0, this.width, this.height);
+    }
+    handlePointerInContent() {}
+    handleKey() {}
+}
+registerMockApp({ id: "my-app-2", name: "My App 2", icon: "▦", width: 800, height: 600 }, (c) => new MyApp(c));
+```
+
+mock 页面里也可以直接 `__desktopMock.defineApp({ id, name, icon, width, height })`，会注册成 `custom` 外观并补进启动台。
+
+现在桌面没有空闲自动锁屏；只有 `Super+L`、电源键、合盖、挂起会进入锁屏。锁屏后 30 秒会自动息屏，`setAutoLock(false)` 同时关掉合盖/挂起/锁屏自动息屏这几条自动路径。
+
 ## 动态设备管理
 
 支持动态添加和删除蓝牙设备、网络设备、电源设备、通知、音乐播放器和屏幕亮度。
@@ -131,6 +222,13 @@ brightnessManager.setBrightness("backlight:eDP-1", 40);
 | `createMockClient` | 函数 | 创建mock Wayland客户端 |
 | `createMockServer` | 函数 | 创建mock Wayland服务端（与真实 server 同形） |
 | `createMockWindow` | 函数 | 创建mock窗口 |
+| `createMockApp` | 函数 | 按注册表创建 mock 软件实例，可覆盖 appid/标题/尺寸 |
+| `registerMockApp` | 函数 | 注册自定义 mock 软件（配置 + 工厂） |
+| `registerCustomMockApp` | 函数 | 注册 `custom` 外观的自定义 mock 软件 |
+| `unregisterMockApp` | 函数 | 移除注册的 mock 软件 |
+| `MockApp` | 类 | 自定义 mock 软件的基类 |
+| `setMockAppFrameScheduler` | 函数 | 替换 mock 软件的帧调度器（如虚拟时钟） |
+| `MockAppLaunchOptions` / `MockAppFactory` | 类型 | 单次启动覆盖 / 自定义工厂 |
 | `MockVfsStore` | 类 | 内存文件系统 |
 | `MockBlueManager` | 类 | 蓝牙设备管理器 |
 | `MockBlueDevice` | 类 | 蓝牙设备mock |
@@ -184,6 +282,7 @@ interface MockConfig {
 | `getEnv` | ✅ | 返回mock环境变量，可扩展 |
 | `server` | ✅ | 返回mock WaylandServer |
 | `fs` | ✅ | MockVfsStore内存文件系统 |
+| `nativefs` | ✅ | 内存命名空间，够 perf 日志等只写文件的功能跑通 |
 | `login` | ✅ | 空实现 |
 | `media` | ✅ | 支持动态添加/删除播放器 |
 | `notification` | ✅ | 支持动态发送通知 |
@@ -238,8 +337,9 @@ interface MockConfig {
 | `on/off/emit` | ✅ | `window.*` / `cursor.*` / `clipboard.*` / `client.*` 域事件 |
 | `notify` | ✅ | 窗口命令与输入注入（mock 不模拟客户端） |
 | `respond/request` | ✅ | `surfaceBounds.request`、`window.get`、`window.getBounds` |
-| `openWindow/closeWindow/touchAppid` | ✅ | mock 侧造窗口、关窗口、改 appid；`openWindow({ decorated })` 可模拟服务端装饰，`openWindow({ parent, modal })` 可造父子/模态窗口，`minSize/maxSize` 可模拟尺寸限制 |
+| `openWindow/closeWindow/touchAppid` | ✅ | mock 侧造窗口、关窗口、改 appid；`openWindow({ decorated })` 可模拟服务端装饰，`openWindow({ parent, modal })` 可造父子/模态窗口，`appid/title` 可按窗口设置，`minSize/maxSize` 可模拟尺寸限制 |
 | `setWindowParent` | ✅ | 改父子关系并补发 `window.changed` |
+| `setWindowAppid/setWindowTitle` | ✅ | 改单个窗口的 xdg app_id / 标题并补发 `window.changed` |
 | `startXwayland` | ✅ | 返回 `undefined`，不启动真实 Xwayland |
 | `clients` | ✅ | Map |
 | `destroy` | ✅ | 清理 |
@@ -251,10 +351,12 @@ interface MockConfig {
 | API | 状态 | 说明 |
 |-----|------|------|
 | `getWindows` | ✅ | 返回窗口Map |
-| `getAppid/setAppid` | ✅ | appid 变化会 fan-in 成 `window.changed` |
+| `getAppid/setAppid` | ✅ | 连接级 appid（剪贴板/拖拽出口用）；变化会 fan-in 成该客户端所有窗口的 `window.changed` |
 | `setLogConfig` | ✅ | 空实现 |
-| `on/emit` | ✅ | `windowCreated/windowClosed/windowStartMove/windowMaximized/windowUnMaximized/close` 会 fan-in 成 server 的域事件 |
+| `on/emit` | ✅ | `windowCreated/windowClosed/windowStartMove/windowMaximized/windowUnMaximized/close` 会 fan-in 成 server 的域事件；还有 `windowAppid/windowTitle` |
 | `close` | ✅ | 触发 `close` |
+
+每个 `MockWaylandWindow` 自带 `setAppid` / `setTitle`，和连接级 `clientId` 分开；`windowCreated` 时窗口值优先，之后变化也会发 `window.changed`。
 
 用法：
 
