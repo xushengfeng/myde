@@ -29,6 +29,8 @@ import type { CursorState, TextInputState, WaylandServer, WindowInfo } from "../
 export interface SharedWindowInfo {
     /** 源设备上的窗口 handle */
     id: string;
+    /** 源设备上该窗口所属的 wayland 客户端；接收方按它/appid 打自动拉取标记（老对端不发时为空） */
+    clientId: string;
     title: string;
     appid: string;
     /** 源设备是否为服务端装饰；接收方需要自己补顶栏 */
@@ -43,8 +45,9 @@ export interface SharedWindowInfo {
     maxSize: { width: number; height: number };
 }
 
-/** 源端窗口列表的直接输入；新增状态和 size hints 可以缺省，由 normalizeSharedWindowInfo 补默认值 */
-export type SharedWindowInfoInput = Omit<SharedWindowInfo, "states" | "minSize" | "maxSize"> & {
+/** 源端窗口列表的直接输入；新增字段和状态、size hints 可以缺省，由 normalizeSharedWindowInfo 补默认值 */
+export type SharedWindowInfoInput = Omit<SharedWindowInfo, "clientId" | "states" | "minSize" | "maxSize"> & {
+    clientId?: string;
     states?: Partial<SharedWindowInfo["states"]>;
     minSize?: Partial<SharedWindowInfo["minSize"]>;
     maxSize?: Partial<SharedWindowInfo["maxSize"]>;
@@ -54,6 +57,7 @@ export type SharedWindowInfoInput = Omit<SharedWindowInfo, "states" | "minSize" 
 function normalizeSharedWindowInfo(window: SharedWindowInfoInput): SharedWindowInfo {
     return {
         id: window.id,
+        clientId: window.clientId ?? "",
         title: window.title || "未命名窗口",
         appid: window.appid ?? "",
         decorated: window.decorated === true,
@@ -100,6 +104,24 @@ export interface RemoteWindow {
     deviceId: string;
     deviceName: string;
     window: SharedWindowInfo;
+}
+
+/** 自动拉取标记的匹配范围：源端 wayland 客户端或 xdg app_id，任一命中即算同一范围 */
+export interface AutoPullScope {
+    clientId?: string;
+    appId?: string;
+}
+
+/**
+ * 自动拉取标记：命中的新远端窗口直接拉取，不再走待拉取 mask。
+ * - `source: "pull"`：手动拉取某个窗口时按它的 clientId/appId 打上，锚定在该范围的
+ *   已拉取窗口上，最后一个拉取释放/关闭/被别的设备接管后自动失效；
+ * - `source: "launch"`：预留给远程图标启动器——启动应用那一刻按应用 app_id 打标记，
+ *   不参与上面的自动失效，失效时机由启动器自行管理（markAutoPull 返回取消函数）。
+ */
+export interface AutoPullMark extends AutoPullScope {
+    deviceId: string;
+    source: "pull" | "launch";
 }
 
 export interface RemoteWindowFrame {
@@ -494,6 +516,9 @@ export class WindowShareHub {
         (key: string, state: { maximized: boolean; fullscreen: boolean }) => void
     >();
     private readonly pulled = new Set<string>();
+    /** 自动拉取标记：命中的新窗口直接拉取 */
+    private readonly autoPullMarks = new Map<string, AutoPullMark>();
+    private readonly autoPullListeners = new Set<(key: string) => void>();
     /** 源端被远端占用的窗口 → 接收方要求的显示参数和原始状态 */
     private readonly remoteDisplays = new Map<string, RemoteDisplayEntry>();
     /** 源端窗口的视频订阅配置和接收方反馈，用于 mask 上的性能展示 */
@@ -704,11 +729,14 @@ export class WindowShareHub {
     addTestRemoteWindow(deviceId: string, window: SharedWindowInfoInput): void {
         const normalized = normalizeSharedWindowInfo(window);
         const key = `${deviceId}/${normalized.id}`;
-        this.windows.set(key, { key, deviceId, deviceName: this.deviceName(deviceId), window: normalized });
+        const entry = { key, deviceId, deviceName: this.deviceName(deviceId), window: normalized };
+        this.windows.set(key, entry);
         const keys = this.byDevice.get(deviceId) ?? new Set<string>();
         keys.add(key);
         this.byDevice.set(deviceId, keys);
+        this.emitAutoPull([entry]);
         this.emitChange();
+        this.pruneAutoPullMarks();
     }
 
     /** 测试用：清掉注入的远端窗口，模拟设备断开 */
@@ -756,14 +784,75 @@ export class WindowShareHub {
         return () => this.cursorListeners.delete(handler);
     }
 
+    /** 命中自动拉取标记的新窗口；在窗口列表变化通知之前触发，桌面直接拉取、不走待拉取 mask */
+    onAutoPull(handler: (key: string) => void): () => void {
+        this.autoPullListeners.add(handler);
+        return () => this.autoPullListeners.delete(handler);
+    }
+
+    /**
+     * 打自动拉取标记，返回取消函数。手动拉取走 `pull()` 里的自动标记；
+     * 这个入口预留给远程图标启动器：启动应用那一刻按应用 app_id 打 `source: "launch"` 的标记，
+     * 之后该应用的新窗口走同一套匹配和拉取路径。
+     */
+    markAutoPull(mark: AutoPullMark): () => void {
+        if (!mark.clientId && !mark.appId) return () => {};
+        const key = `${mark.deviceId}|${mark.source}|${mark.clientId ?? ""}|${mark.appId ?? ""}`;
+        this.autoPullMarks.set(key, { ...mark });
+        return () => {
+            if (this.autoPullMarks.get(key)?.source === mark.source) this.autoPullMarks.delete(key);
+        };
+    }
+
     pull(key: string, display?: RemoteDisplay): RemoteWindow | undefined {
         const window = this.windows.get(key);
         if (!window) return undefined;
         this.pulled.add(key);
+        this.markPulledClient(window);
         this.ensureStream(key);
         // 首条 move 标记为拉取：只有拉取才允许从别的设备手里接管窗口
         if (display) this.move(key, display, true);
         return window;
+    }
+
+    /** 手动拉取的窗口给它的客户端/app 打自动拉取标记：之后同一范围的新窗口直接拉取 */
+    private markPulledClient(remote: RemoteWindow): void {
+        const clientId = remote.window.clientId;
+        const appId = remote.window.appid;
+        if (!clientId && !appId) return;
+        this.markAutoPull({
+            deviceId: remote.deviceId,
+            ...(clientId ? { clientId } : {}),
+            ...(appId ? { appId } : {}),
+            source: "pull",
+        });
+    }
+
+    private markMatches(mark: AutoPullMark, remote: RemoteWindow): boolean {
+        if (mark.deviceId !== remote.deviceId) return false;
+        if (mark.clientId && mark.clientId === remote.window.clientId) return true;
+        if (mark.appId && mark.appId === remote.window.appid) return true;
+        return false;
+    }
+
+    /** 新窗口命中自动拉取标记：通知桌面直接拉取 */
+    private emitAutoPull(fresh: RemoteWindow[]): void {
+        for (const remote of fresh) {
+            if (![...this.autoPullMarks.values()].some((mark) => this.markMatches(mark, remote))) continue;
+            for (const handler of [...this.autoPullListeners]) handler(remote.key);
+        }
+    }
+
+    /** "pull" 标记锚定在已拉取窗口上：该范围最后一个拉取释放/关闭后标记失效 */
+    private pruneAutoPullMarks(): void {
+        for (const [key, mark] of [...this.autoPullMarks]) {
+            if (mark.source !== "pull") continue;
+            const alive = [...this.pulled].some((pulledKey) => {
+                const remote = this.windows.get(pulledKey);
+                return remote !== undefined && this.markMatches(mark, remote);
+            });
+            if (!alive) this.autoPullMarks.delete(key);
+        }
     }
 
     /** 接收方把窗口的"新显示器"尺寸/状态同步给源端 */
@@ -782,6 +871,7 @@ export class WindowShareHub {
     /** 接收方取消订阅：源窗口恢复原来的尺寸和状态，不关闭窗口 */
     release(key: string): void {
         if (!this.pulled.delete(key)) return;
+        this.pruneAutoPullMarks();
         this.closeStream(key);
         const window = this.windows.get(key);
         if (!window) return;
@@ -796,6 +886,7 @@ export class WindowShareHub {
      */
     abandon(key: string): void {
         if (!this.pulled.delete(key)) return;
+        this.pruneAutoPullMarks();
         this.closeStream(key);
         this.textInputCache.delete(key);
         this.textInputRequests.delete(key);
@@ -897,6 +988,8 @@ export class WindowShareHub {
         this.textInputCache.clear();
         this.textInputRequests.clear();
         this.pulled.clear();
+        this.autoPullMarks.clear();
+        this.autoPullListeners.clear();
     }
 
     // ── 源端：窗口列表 ─────────────────────────────────────────────────────────
@@ -933,6 +1026,7 @@ export class WindowShareHub {
             .map((window) =>
                 normalizeSharedWindowInfo({
                     id: window.handle,
+                    clientId: window.clientId,
                     title: window.title,
                     appid: window.appid,
                     decorated: window.decorated,
@@ -2144,6 +2238,7 @@ export class WindowShareHub {
 
         const previous = this.byDevice.get(deviceId) ?? new Set<string>();
         const current = new Set<string>();
+        const fresh: RemoteWindow[] = [];
         for (const [windowId, window] of next) {
             const key = `${deviceId}/${windowId}`;
             current.add(key);
@@ -2153,7 +2248,9 @@ export class WindowShareHub {
                 // 保持对象引用：桌面拉取窗口时闭包里拿到的 remote.window 要跟着尺寸变化
                 Object.assign(existing.window, window);
             } else {
-                this.windows.set(key, { key, deviceId, deviceName, window });
+                const entry = { key, deviceId, deviceName, window };
+                this.windows.set(key, entry);
+                fresh.push(entry);
             }
             if (this.pulled.has(key)) this.ensureStream(key);
         }
@@ -2167,13 +2264,21 @@ export class WindowShareHub {
             this.closeStream(key);
         }
         this.byDevice.set(deviceId, current);
+        // 先让新窗口按标记自动拉取（此时待拉取 mask 还没建，镜像直接开出来），
+        // 再发列表变化；同一批里"旧窗口关闭 + 同范围新窗口出现"时标记跟着新拉取继续存活
+        this.emitAutoPull(fresh);
         this.emitChange();
+        this.pruneAutoPullMarks();
     }
 
     private dropDevice(deviceId: string): void {
         // 远端设备断开：本机窗口如果还在对方显示器上，先恢复本地状态
         for (const [windowId, entry] of [...this.remoteDisplays]) {
             if (entry.deviceId === deviceId) this.restoreRemoteDisplay(windowId);
+        }
+        // 该设备的自动拉取标记一起失效
+        for (const [key, mark] of [...this.autoPullMarks]) {
+            if (mark.deviceId === deviceId) this.autoPullMarks.delete(key);
         }
         const keys = this.byDevice.get(deviceId);
         if (!keys) return;

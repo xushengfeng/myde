@@ -124,6 +124,57 @@ export function createRemoteMaskPanel(
     return { body, card, detail, video, perf };
 }
 
+/** 接收方拉取等待页：和待拉取 mask 同构的浅色信息卡，状态行替代拉取按钮 */
+export function createPullWaitingPanel(remote: { deviceName: string; window: { title: string } }): {
+    body: ElType<HTMLElement>;
+} {
+    const device = txt(remote.deviceName).style({
+        ...gTextStyle.micro,
+        color: gTextStyle.color.secondary,
+        maxWidth: "100%",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap",
+    });
+    const title = txt(remote.window.title).style({
+        ...gTextStyle.display,
+        color: gTextStyle.color.primary,
+        maxWidth: "100%",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap",
+    });
+    const status = txt("正在拉取窗口…").style({
+        ...gTextStyle.caption,
+        color: gTextStyle.color.muted,
+    });
+    const card = view("y")
+        .style({
+            width: "min(360px, 100%)",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            gap: px(sSize2.padding / 2),
+            textAlign: "center",
+            boxSizing: "border-box",
+        })
+        .add([device, title, status]);
+    const body = view()
+        .style({
+            position: "absolute",
+            inset: "0",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            boxSizing: "border-box",
+            padding: "24px",
+            overflow: "hidden",
+            background: gSurfaceStyle.solid.backgroundColor,
+        })
+        .add(card);
+    return { body };
+}
+
 export type PendingMaskPanel = {
     body: ElType<HTMLElement>;
     card: ElType<HTMLElement>;

@@ -48,11 +48,11 @@ class FakeServer {
     }
 }
 
-function windowInfo(handle: string, title: string): WindowInfo {
+function windowInfo(handle: string, title: string, clientId = "client-1", appid = "app"): WindowInfo {
     return {
         handle,
-        clientId: "client-1",
-        appid: "app",
+        clientId,
+        appid,
         title,
         decorated: true,
         rect: { x: 0, y: 0, w: 800, h: 600 },
@@ -537,6 +537,66 @@ describe("window share", () => {
         serverA.windowsInfo.delete("w1");
         serverA.emit("window.closed", "w1");
         await waitFor(() => hubB.list().length === 0);
+        hubA.dispose();
+        hubB.dispose();
+    });
+
+    it("手动拉取后同一客户端的新窗口自动拉取，最后一个拉取释放后标记失效", async () => {
+        const { serverA, hubA, hubB } = await createPair();
+        serverA.windowsInfo.set("w1", windowInfo("w1", "远端窗口"));
+        serverA.emit("window.created", windowInfo("w1", "远端窗口"));
+        await waitFor(() => hubB.list().length === 1);
+
+        const autoPulled: string[] = [];
+        hubB.onAutoPull((key) => autoPulled.push(key));
+        hubB.pull("A/w1");
+
+        // 同一客户端的新窗口直接拉取
+        serverA.windowsInfo.set("w2", windowInfo("w2", "新窗口"));
+        serverA.emit("window.created", windowInfo("w2", "新窗口"));
+        await waitFor(() => autoPulled.includes("A/w2"));
+
+        // appid 命中也算同一范围（xwayland 一个连接承载多个应用时按 app_id 归组）
+        serverA.windowsInfo.set("w3", windowInfo("w3", "同应用", "client-9", "app"));
+        serverA.emit("window.created", windowInfo("w3", "同应用", "client-9", "app"));
+        await waitFor(() => autoPulled.includes("A/w3"));
+
+        // 别的客户端、别的 app 不跟
+        serverA.windowsInfo.set("w4", windowInfo("w4", "别的应用", "client-2", "other"));
+        serverA.emit("window.created", windowInfo("w4", "别的应用", "client-2", "other"));
+        await waitFor(() => hubB.list().some((remote) => remote.key === "A/w4"));
+        expect(autoPulled).toEqual(["A/w2", "A/w3"]);
+
+        // 没有已拉取窗口后标记失效
+        hubB.release("A/w1");
+        serverA.windowsInfo.set("w5", windowInfo("w5", "再来一个"));
+        serverA.emit("window.created", windowInfo("w5", "再来一个"));
+        await waitFor(() => hubB.list().some((remote) => remote.key === "A/w5"));
+        await sleep(50);
+        expect(autoPulled).toEqual(["A/w2", "A/w3"]);
+
+        hubA.dispose();
+        hubB.dispose();
+    });
+
+    it("markAutoPull 预留给图标启动器：按 app_id 打标记，取消后不再自动拉取", async () => {
+        const { serverA, hubA, hubB } = await createPair();
+        const autoPulled: string[] = [];
+        hubB.onAutoPull((key) => autoPulled.push(key));
+
+        // 图标启动器在启动时打标记（尚未实现的入口）：该应用的新窗口走同一套自动拉取
+        const unmark = hubB.markAutoPull({ deviceId: "A", appId: "launcher-app", source: "launch" });
+        serverA.windowsInfo.set("w1", windowInfo("w1", "启动的窗口", "client-7", "launcher-app"));
+        serverA.emit("window.created", windowInfo("w1", "启动的窗口", "client-7", "launcher-app"));
+        await waitFor(() => autoPulled.includes("A/w1"));
+
+        unmark();
+        serverA.windowsInfo.set("w2", windowInfo("w2", "第二个窗口", "client-7", "launcher-app"));
+        serverA.emit("window.created", windowInfo("w2", "第二个窗口", "client-7", "launcher-app"));
+        await waitFor(() => hubB.list().some((remote) => remote.key === "A/w2"));
+        await sleep(50);
+        expect(autoPulled).toEqual(["A/w1"]);
+
         hubA.dispose();
         hubB.dispose();
     });

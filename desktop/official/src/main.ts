@@ -99,7 +99,13 @@ import { createLidPowerPolicy, UI_MIRROR_SCOPE } from "./policies";
 import { createPolkitDialog } from "./polkit_dialog";
 import { type BindingSource, Registry } from "./registry";
 import type { id, RegistrySchema } from "./registry_schema";
-import { createPendingMaskPanel, createRemoteMaskPanel, formatMaskPerf, formatMaskVideo } from "./remote_mask";
+import {
+    createPendingMaskPanel,
+    createPullWaitingPanel,
+    createRemoteMaskPanel,
+    formatMaskPerf,
+    formatMaskVideo,
+} from "./remote_mask";
 import { ScreenManager } from "./screen";
 import type { ScreenId, ScreenPort, ScreenTransform } from "./screen_port";
 import { automaticScreenCastSources, chooseShareSources, type SharePickerHost } from "./screencast_picker";
@@ -11365,7 +11371,7 @@ remoteImeTargetOf = (id) => {
     };
 };
 
-function pullRemoteWindow(key: string): void {
+function pullRemoteWindow(key: string, auto = false): void {
     const remote = windowShare.get(key);
     if (!remote) return;
     const id = `remote-window:${key}`;
@@ -11405,7 +11411,14 @@ function pullRemoteWindow(key: string): void {
               width: initialNormalSize.width,
               height: initialNormalSize.height,
           })
-        : undefined;
+        : auto
+          ? {
+                // 自动拉取没有 mask 给位置：和无来源直建窗口一样落在自动居中
+                ...windowCenterManager.centeredPosition(initialNormalSize.width, initialNormalSize.height),
+                width: initialNormalSize.width,
+                height: initialNormalSize.height,
+            }
+          : undefined;
 
     let offFrame = () => {};
     let canvas: HTMLCanvasElement | undefined;
@@ -11677,20 +11690,9 @@ function pullRemoteWindow(key: string): void {
         canvasEl.el.dataset.remoteCursor = key;
         canvasEl.addInto(body);
         canvas = canvasEl.el;
-        // 首帧前只保留加载占位；之后 body 不专门画背景，由 canvas 铺满。
-        const hint = txt("正在拉取窗口…")
-            .style({
-                position: "absolute",
-                inset: "0",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                background: "#1b2028",
-                color: "#ffffff",
-                fontSize: "13px",
-                pointerEvents: "none",
-            })
-            .addInto(body);
+        // 首帧前的拉取等待页：和待拉取 mask 同构的浅色信息卡，首帧到达瞬时替换；
+        // 之后 body 不专门画背景，由 canvas 铺满。
+        const hint = createPullWaitingPanel(remote).body.addInto(body);
 
         const remotePoint = (e: PointerEvent) => {
             const c = canvas;
@@ -12058,12 +12060,35 @@ function pullRemoteWindow(key: string): void {
     }
     // 等源端按请求重排，期间忽略在途的旧尺寸。
     metadataSuppressUntil = performance.now() + 600;
-    // 等居中完成后记住普通尺寸，最大化/全屏恢复时用；按源状态打开的窗口保留打开时的普通尺寸
-    requestAnimationFrame(() => {
-        if (!remoteMirrors.has(key)) return;
-        if (mirror.maximized || mirror.fullscreen) return;
-        saveLayout();
-    });
+    // 等居中完成后记住普通尺寸，最大化/全屏恢复时用；按源状态打开的窗口保留打开时的普通尺寸。
+    // 自动拉取在出场飞行里不能按半路的盒记账，restore 已经是 mask 的普通盒，不用补记。
+    if (!auto) {
+        requestAnimationFrame(() => {
+            if (!remoteMirrors.has(key)) return;
+            if (mirror.maximized || mirror.fullscreen) return;
+            saveLayout();
+        });
+    }
+
+    // 自动拉取没有过点击来源：镜像像无来源直建窗口那样从屏幕中心（可用中心 64×64）起飞，
+    // 落到最终盒。飞行期间内容就是拉取等待页，不用 launch 的白色空 mask；
+    // 盒动画是 launch 飞行每帧写盒用的同一台机器，写镜像自己的几何轴，不进 launch 飞行槽。
+    // 手动拉取是待拉取 mask 原地换内容，不播出场。
+    if (auto) {
+        const frame = internalWindowFrames.get(id);
+        const finalBox = mirrorBoxNow();
+        if (frame && finalBox) {
+            // 飞行归启动所有：这期间 uiScale 重排等路径不写镜像外框
+            frame.launching = true;
+            writeMirrorBox({ ...windowCenterManager.centeredPosition(64, 64), width: 64, height: 64 });
+            const flown = startWindowBoxTransition(mirrorBoxHost, mirror.box, finalBox, {
+                onFinish: () => {
+                    frame.launching = false;
+                },
+            });
+            if (!flown) frame.launching = false;
+        }
+    }
 
     // 取消订阅：源窗口恢复原来的尺寸/状态，本机原地退回待拉取 mask。
     // 全局预览里点击时，按“点击这张虚拟屏”的路径退出预览，动画和选屏一致。
@@ -12356,6 +12381,13 @@ windowShare.onRemoteState((key, state) => {
 windowShare.onCursor((key, remoteCursor) => {
     remoteCursorStates.set(key, remoteCursor);
     syncRemoteCursor();
+});
+// 自动拉取：命中客户端标记的新窗口不建待拉取 mask，镜像像无来源直建窗口那样开出来
+// （新屏 + 从屏幕中心起飞）；拉取失败时退回待拉取 mask 兜底。
+windowShare.onAutoPull((key) => {
+    const remote = windowShare.get(key);
+    pullRemoteWindow(key, true);
+    if (remote && !remoteMirrors.has(key)) createPendingRemoteMask(remote);
 });
 
 windowShare.onChange(() => {
