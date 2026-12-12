@@ -90,6 +90,43 @@ describe("全局预览", () => {
         );
     });
 
+    run("窗口左上角显示图标和标题角标，只在预览里出现", { timeout: 30000 }, async () => {
+        const win = await launchMock(desktop, { appid: "overview-badge", width: 640, height: 420 });
+        const badgeSelector = `[data-client-window='${win.handle}'] [data-desktop-ui='window-overview-badge']`;
+        const readBadge = () =>
+            desktop.evaluate<{ opacity: number; title: string; height: number }>(`
+                (() => {
+                    const el = document.querySelector("${badgeSelector}");
+                    const rect = el?.getBoundingClientRect();
+                    return {
+                        opacity: el ? Number(getComputedStyle(el).opacity) : -1,
+                        title: el?.getAttribute("title") ?? "",
+                        height: rect?.height ?? -1,
+                    };
+                })()
+            `);
+
+        // 常规模式角标已经挂在窗口上，但和关闭按钮一样完全透明
+        const normal = await readBadge();
+        expect(normal.title).toBe("Window Open Test");
+        expect(normal.opacity).toBe(0);
+
+        await enterOverview();
+        await desktop.waitFor(
+            `(() => {
+                const el = document.querySelector("${badgeSelector}");
+                return !!el && Number(getComputedStyle(el).opacity) > 0.95;
+            })()`,
+            5000,
+        );
+        const shown = await readBadge();
+        expect(shown.opacity).toBeGreaterThan(0.9);
+        expect(shown.title).toBe("Window Open Test");
+        // 卡片整体缩小后角标仍保持固定的 24px 视觉高度
+        expect(shown.height).toBeGreaterThan(20);
+        expect(shown.height).toBeLessThan(30);
+    });
+
     run("预览里 Esc 第一次只失焦，第二次退出", { timeout: 30000 }, async () => {
         await enterOverview();
         const focused = await waitState(desktop, (value) => value.launcher?.focused === true);

@@ -3810,6 +3810,97 @@ function createOverviewWindowUnsubscribeButton(onUnsubscribe: () => void) {
         .data({ "desktop-ui": "window-unsubscribe" });
 }
 
+/** 全局预览里每张卡片的图标 + 标题角标；只在该窗口存在时登记 */
+const overviewWindowBadges = new Map<MWinId, OverviewWindowBadge>();
+/** 角标固定视觉宽度上限，避免卡片较窄时压到右上角的窗口控制按钮 */
+const OVERVIEW_BADGE_MAX_WIDTH = 160;
+
+type OverviewWindowBadge = {
+    el: ElType<HTMLElement>;
+    setTitle(title: string): void;
+    /** 接管传入的节点；调用方需要给副本，避免把窗口标题栏里的图标搬走 */
+    setIconNode(node: HTMLElement | undefined): void;
+    setIconUrl(src: string | undefined, name?: string): void;
+};
+
+/**
+ * 全局预览中窗口卡片左上角的图标和标题。
+ * 和置顶/关闭按钮一样挂在窗口元素上，用 `--view-inv-scale` 抵消卡片缩放，
+ * 只随预览进度淡入淡出，卡片缩小时保持固定视觉大小。
+ */
+function createOverviewWindowBadge(op: { title: string; icon?: HTMLElement | { el: HTMLElement } }) {
+    const scaleFactor = "var(--desktop-ui-scale, 1) * var(--view-inv-scale, 1)";
+    const iconBox = view("x").style({
+        width: "16px",
+        height: "16px",
+        flexShrink: "0",
+        display: "none",
+        alignItems: "center",
+        justifyContent: "center",
+        overflow: "hidden",
+    });
+    const titleEl = txt("").style({
+        ...gTextStyle.captionStrong,
+        color: gTextStyle.color.primary,
+        lineHeight: "16px",
+        minWidth: "0",
+        flexShrink: "1",
+        whiteSpace: "nowrap",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+    });
+    const el = view("x")
+        .data({ "desktop-ui": "window-overview-badge" })
+        .style({
+            position: "absolute",
+            top: `calc(10px * ${scaleFactor})`,
+            left: `calc(10px * ${scaleFactor})`,
+            transformOrigin: "top left",
+            transform: `scale(calc(${scaleFactor}))`,
+            display: "flex",
+            alignItems: "center",
+            gap: "6px",
+            boxSizing: "border-box",
+            height: "24px",
+            maxWidth: `${OVERVIEW_BADGE_MAX_WIDTH}px`,
+            padding: "0 10px 0 6px",
+            borderRadius: "12px",
+            background: "rgba(255, 255, 255, 0.92)",
+            boxShadow: "0 1px 4px #00000055",
+            zIndex: "30",
+            pointerEvents: "none",
+        })
+        .add([iconBox, titleEl]);
+
+    function setTitle(title: string) {
+        const text = title || "窗口";
+        titleEl.sv(text);
+        el.el.title = text;
+    }
+    function setIconNode(node: HTMLElement | undefined) {
+        iconBox.clear();
+        iconBox.style({ display: node ? "flex" : "none" });
+        if (node) iconBox.add(node);
+    }
+    function setIconUrl(src: string | undefined, name?: string) {
+        if (!src) {
+            setIconNode(undefined);
+            return;
+        }
+        setIconNode(image(src, name || "").style({ width: "100%", height: "100%", objectFit: "contain" }).el);
+    }
+
+    setTitle(op.title);
+    if (op.icon) {
+        const source = op.icon instanceof HTMLElement ? op.icon : op.icon.el;
+        const clone = source.cloneNode(true) as HTMLElement;
+        // 内部窗口的图标通常是 20px 的盒子，角标里按 16px 显示
+        clone.style.zoom = "0.8";
+        setIconNode(clone);
+    }
+    return { el, setTitle, setIconNode, setIconUrl };
+}
+
 // ── 鼠标缩放窗口 ─────────────────────────────────────────────────────────────────────────────
 // 窗口四周铺一圈透明热区（8 个方向），按住后按鼠标位移改 DOM 尺寸；Wayland 客户端窗口再同步
 // window.setSize，让客户端按新尺寸重绘。窗口没有标题栏/边框，热区贴边覆盖在内容上。
@@ -3921,8 +4012,13 @@ addStyle({
         pointerEvents: "none",
         transition: "opacity 120ms ease-out",
     },
+    // 全局预览卡片的图标 + 标题角标跟窗口控制按钮一起淡入淡出
+    "[data-desktop-ui='window-overview-badge']": {
+        opacity: "var(--overview-close-opacity, 0)",
+        transition: "opacity 120ms ease-out",
+    },
     // 手势中直接跟 level，不再叠加过渡，避免和手指错拍
-    "[data-gesture] [data-desktop-ui='window-close'], [data-gesture] [data-desktop-ui='window-pin'], [data-gesture] [data-desktop-ui='window-unsubscribe']":
+    "[data-gesture] [data-desktop-ui='window-close'], [data-gesture] [data-desktop-ui='window-pin'], [data-gesture] [data-desktop-ui='window-unsubscribe'], [data-gesture] [data-desktop-ui='window-overview-badge']":
         {
             transition: "none",
         },
@@ -5289,12 +5385,20 @@ function setClientFramePosition(frame: ClientWindowFrame, left: number, top: num
 
 function updateClientFrameIcon(frame: ClientWindowFrame, appid: string) {
     frame.icon.clear();
-    if (!appid) return;
+    if (!appid) {
+        overviewWindowBadges.get(frame.handle)?.setIconNode(undefined);
+        return;
+    }
     void (async () => {
         const desk = await desktopApp(appid);
         const path = desk ? await MSysApi.getDesktopIcon(desk.icon || "", { theme: setting.get("icon.theme") }) : "";
         // await 期间 appid 可能又变了
-        if (!path || frame.appid !== appid) return;
+        if (frame.appid !== appid) return;
+        const badge = overviewWindowBadges.get(frame.handle);
+        if (!path) {
+            badge?.setIconNode(undefined);
+            return;
+        }
         frame.icon.add(
             image(path, desk?.name || appid).style({
                 width: "100%",
@@ -5302,11 +5406,14 @@ function updateClientFrameIcon(frame: ClientWindowFrame, appid: string) {
                 objectFit: "contain",
             }),
         );
+        badge?.setIconUrl(path, desk?.name || appid);
     })().catch(() => {});
 }
 
 function updateClientFrameInfo(frame: ClientWindowFrame, info: WindowInfo) {
-    frame.title.sv(info.title || info.appid || "窗口");
+    const title = info.title || info.appid || "窗口";
+    frame.title.sv(title);
+    overviewWindowBadges.get(frame.handle)?.setTitle(title);
     if (frame.appid !== info.appid) {
         frame.appid = info.appid;
         updateClientFrameIcon(frame, info.appid);
@@ -5719,6 +5826,7 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
             launchCtl.dropInternal(op.id);
         }
         internalWindows.delete(op.id);
+        overviewWindowBadges.delete(op.id);
         op.onClose?.();
         // closeWin 里要按父窗口恢复焦点，映射在它之后清
         viewData.closeWin(op.id);
@@ -5935,6 +6043,9 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
         if (parent === undefined) {
             createOverviewWindowCloseButton(op.onOverviewClose ?? closeWindow).addInto(root.el);
             createOverviewWindowPinButton(op.id).addInto(root.el);
+            const badge = createOverviewWindowBadge({ title: op.title, icon: op.icon });
+            overviewWindowBadges.set(op.id, badge);
+            badge.el.addInto(root.el);
         } else placeChildWindow(op.id, true);
     }
     if (op.pendingRemote !== true && op.focus !== false) viewData.focusWin(op.id);
@@ -8474,6 +8585,11 @@ server.server.on("window.created", (info) => {
     if (parent === undefined) {
         createOverviewWindowCloseButton(() => server.server.notify("window.close", wid)).addInto(frame.el);
         createOverviewWindowPinButton(wid).addInto(frame.el);
+        const badge = createOverviewWindowBadge({ title: info.title || info.appid || "窗口" });
+        overviewWindowBadges.set(wid, badge);
+        badge.el.addInto(frame.el);
+        // 角标在 frame 建好后才有；补一次图标加载，后续标题/图标变化走 window.changed
+        if (frame.appid) updateClientFrameIcon(frame, frame.appid);
     }
     // 子窗口让客户端自己决定尺寸（configure 0×0）：对话框有固有尺寸，
     // 给它塞 800×600 会把文件选择器这类对话框撑大。
@@ -8507,6 +8623,7 @@ server.server.on("window.closed", (wid) => {
     launchPlacedWindows.delete(wid);
     const frame = clientWindowFrames.get(wid);
     clientWindowFrames.delete(wid);
+    overviewWindowBadges.delete(wid);
     if (frame) clientFrameByRenderId.delete(frame.renderId);
     if (frame) closeClientFrameWithFade(wid, frame);
     else viewData.closeWin(wid);
@@ -8611,6 +8728,7 @@ server.server.on("window.changed", (info) => {
         const title = `${mask.deviceName} · ${info.title || "未命名窗口"}`;
         mask.title.sv(title);
         mask.detail.sv(title);
+        overviewWindowBadges.get(info.handle)?.setTitle(title);
         // 远端把窗口切到最大化/全屏时，先按切换前的尺寸记下恢复点，
         // 本地取回时 restoreClientFrame 才能回到原来的大小
         if (
@@ -12083,6 +12201,7 @@ function showSourceMask(state: SourceWindowMask): void {
         existing.deviceName = state.deviceName;
         existing.title.sv(title);
         existing.detail.sv(title);
+        overviewWindowBadges.get(state.windowId)?.setTitle(title);
         existing.video.sv(formatMaskVideo(state.video));
         existing.perf.sv(formatMaskPerf(state.perf));
         return;
@@ -12151,6 +12270,7 @@ function showSourceMask(state: SourceWindowMask): void {
     const title = `${state.deviceName} · ${state.title}`;
     entry.title.sv(title);
     entry.detail.sv(title);
+    overviewWindowBadges.get(state.windowId)?.setTitle(title);
     sourceMasks.set(state.windowId, entry);
     // mask 也是窗口：最大化/全屏/恢复走通用窗口状态命令，盒子由窗口管理计算
     windowStateAdapters.set(state.windowId, {
@@ -12195,6 +12315,8 @@ function hideSourceMask(windowId: string): void {
     frame.semantic.maximized = entry.maximized;
     frame.semantic.fullscreen = entry.fullscreen;
     setFrameContent(frame, entry.localContent);
+    const info = server.server.windows.get(windowId);
+    overviewWindowBadges.get(windowId)?.setTitle(info?.title || info?.appid || "窗口");
     frame.surfaceWidth = entry.surface.width;
     frame.surfaceHeight = entry.surface.height;
     frame.el.style({ maxWidth: "none", maxHeight: "none" });
