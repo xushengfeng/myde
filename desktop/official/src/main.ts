@@ -11431,6 +11431,7 @@ function pullRemoteWindow(key: string, auto = false): void {
     let canvas: HTMLCanvasElement | undefined;
     let imeFrame: () => ImeWindowFrame | undefined = () => undefined;
     let contentEl: ElType<HTMLElement> | undefined;
+    let titleEl: ElType<HTMLElement> | undefined;
     /** 远端 deco canvas 的内容体：挂到镜像 frame 的几何轴上跟随内容区 */
     let remoteBodyEl: HTMLElement | undefined;
     let handle: InternalWindowHandle | undefined;
@@ -11807,6 +11808,7 @@ function pullRemoteWindow(key: string, auto = false): void {
             onClose: requestClose,
         });
         contentEl = content.el;
+        titleEl = content.title;
         return { ...content, dispose: () => offFrame() };
     })();
 
@@ -11887,6 +11889,8 @@ function pullRemoteWindow(key: string, auto = false): void {
         },
         syncWindowInfo: () => {
             if (!mirror) return;
+            // 源窗口标题/设备名变化时，镜像标题栏跟着更新
+            titleEl?.sv(`${remote.deviceName} · ${remote.window.title}`);
             if (mirror.maximized || mirror.fullscreen) return;
             if (mirror.box.gear) return;
             if (performance.now() < metadataSuppressUntil) return;

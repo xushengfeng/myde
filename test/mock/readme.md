@@ -60,6 +60,7 @@ __desktopMock.clock.step(1000); // 500ms 时创建窗口，随后逐帧执行启
 | `launch(exec, options?)` | 走桌面真实启动路径启动 mock 软件；`openDelayMs` 控制窗口创建时机 |
 | `launchAt(exec, atMs, options?)` | 同上，窗口在虚拟时刻 `atMs` 创建 |
 | `apps()` / `state()` | 可启动的应用列表 / 桌面状态快照 |
+| `remote` | 假远端设备：`addWindow` / `updateWindow` / `removeWindow` / `inputs` |
 | `lid.setClosed(bool)` | 模拟合盖/开盖，配合 `setAutoLock` 验证锁屏 |
 | `setAutoLock(enabled)` | 关闭自动锁屏（合盖/挂起/锁屏后自动息屏）；手动 Super+L 不受影响 |
 
@@ -115,6 +116,56 @@ registerMockApp({ id: "my-app-2", name: "My App 2", icon: "▦", width: 800, hei
 mock 页面里也可以直接 `__desktopMock.defineApp({ id, name, icon, width, height })`，会注册成 `custom` 外观并补进启动台。
 
 现在桌面没有空闲自动锁屏；只有 `Super+L`、电源键、合盖、挂起会进入锁屏。锁屏后 30 秒会自动息屏，`setAutoLock(false)` 同时关掉合盖/挂起/锁屏自动息屏这几条自动路径。
+
+## 远程互联 mock
+
+官方桌面 mock 页面会在同进程建立一个假远端设备（`desktop/official/test/mock/remote.ts`）：
+
+- 桌面拿到的仍是普通 `Connect`（由 `MConnect` 返回），传输换成 loopback；
+- 对端跑真实 `AppClient` / `WindowShareHub`，window 列表、输入、拉取、遮罩和视频订阅都走真实协议；
+- 源窗口来自 mock Wayland server，帧由测试图案生成，不需要第二台机器或 WebRTC。
+
+页面启动后自带两个远端窗口。也可以用 `window.__desktopMock.remote` 动态控制：
+
+```typescript
+const remote = __desktopMock.remote;
+
+// 加一个源窗口（返回源端 handle）
+const handle = remote.addWindow({
+    clientId: "remote-notes",
+    appid: "mock.remote.notes",
+    title: "Remote Notes",
+    width: 500,
+    height: 360,
+    decorated: true,
+    color: "#6b4f8a",
+    label: "Notes",
+});
+
+remote.updateWindow(handle, { title: "Renamed", width: 900, height: 600 });
+remote.removeWindow(handle);
+
+remote.listWindows();
+remote.inputs; // 桌面发到源端的 pointer/key/text/close
+remote.clearInputs();
+```
+
+远端窗口会以“待拉取”卡片出现在桌面上；点击“拉取窗口”后由真实 `WindowShareHub` 订阅视频并显示镜像。
+
+自动化测试和 AI 可以直接把同一页面当内置桌面启动，通过 CDP 控制：
+
+```typescript
+import { startDesktopRunner } from "src/test_runner/desktop_runner";
+
+const desktop = await startDesktopRunner({ desktop: ":desktop-mock", showWindow: true });
+await desktop.waitFor("document.documentElement.dataset.desktopMockReady === '1'", 60000);
+
+await desktop.evaluate(`__desktopMock.remote.addWindow({ id: "w", title: "Remote", width: 800, height: 600 })`);
+await desktop.evaluate("__desktopMock.clock.step(2000)");
+await desktop.screenshot();
+```
+
+`:desktop-mock` 默认 `?clock=paused`，测试用 `__desktopMock.clock.step/advance` 推进；远端列表、输入和视频帧按真实时间工作。示例见 `desktop/official/test/mock_remote.test.ts`。
 
 ## 动态设备管理
 

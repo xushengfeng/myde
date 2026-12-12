@@ -37,6 +37,7 @@ import {
 import { MockRenderTools } from "../../../../test/mock/render-tools";
 import { delay, installVirtualClock, nextFrame } from "../../src/clock";
 import type { LaunchChild } from "../../src/launch_controller";
+import { createMockRemoteDevice, type MockRemoteDevice } from "./remote";
 
 // 浏览器 mock 页面按测试实例跑：启用 __mydeTest 入口，并关掉需要 node 文件系统的 perf 日志
 (globalThis as { __mydeTestMode?: boolean }).__mydeTestMode = true;
@@ -134,6 +135,7 @@ const volumeManager = new MockVolumeManager(console.log);
 
 let clientIdCounter = 0;
 let processCounter = 0;
+let remoteDevice: MockRemoteDevice | undefined;
 
 type MockLaunchOptions = {
     name?: string;
@@ -230,6 +232,10 @@ function defineMockApp(config: MockAppConfig): string {
     apps: getMockAppList,
     /** 合盖/开盖：`__desktopMock.lid.setClosed(true)` */
     lid: lidManager,
+    /** 假远端设备：addWindow/updateWindow/removeWindow/inputs */
+    get remote() {
+        return remoteDevice;
+    },
     state: () => (globalThis as { __mydeTest?: DesktopTestApi }).__mydeTest?.state?.(),
     /** 关闭自动锁屏（合盖/挂起/锁屏后自动息屏）；手动 Super+L 不受影响 */
     setAutoLock: (enabled: boolean) =>
@@ -673,14 +679,24 @@ async function init() {
     // 初始化示例数据
     initMockData();
 
-    // 通过fetch加载壁纸
-    const resp = await fetch(new URL("../../assets/wallpaper/1.svg", import.meta.url));
-    const wallpaper = await resp.arrayBuffer();
-    mockData.vfsStore.addBinaryFile("/assets/wallpaper/1.svg", wallpaper);
+    // 通过 fetch 加载壁纸；Electron 打包页面里 file:// 可能读不到，失败不影响 mock
+    try {
+        const resp = await fetch(new URL("../../assets/wallpaper/1.svg", import.meta.url));
+        if (resp.ok) {
+            const wallpaper = await resp.arrayBuffer();
+            mockData.vfsStore.addBinaryFile("/assets/wallpaper/1.svg", wallpaper);
+        }
+    } catch {
+        /* 没有壁纸也能跑 */
+    }
 
     // 创建renderTools（不需要container）
     const renderTools = new MockRenderTools();
     setGlobalRenderTools(renderTools);
+
+    // 假远端设备：桌面拿到的仍是普通 Connect，只是对端在同一个页面里的 loopback
+    const remote = await createMockRemoteDevice();
+    remoteDevice = remote;
 
     // 创建带自定义数据的mock配置
     const mockConfig: MockConfig = {
@@ -695,6 +711,7 @@ async function init() {
         mprisManager,
         trayManager,
         volumeManager,
+        connect: () => remote.connect,
         sysApi: {
             getDesktopEntries: async () => mockData.desktopEntries as any,
             getDesktopEntry: async (id: string) => {
@@ -839,6 +856,9 @@ async function init() {
 
     // 导入官方桌面实现
     await import("../../src/main");
+    // 桌面 main 已经调用过 connect.init()；这里把 loopback 对端接上
+    await remote.start();
+    document.documentElement.dataset.desktopMockReady = "1";
 }
 
 init();

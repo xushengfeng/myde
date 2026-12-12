@@ -57,6 +57,7 @@ export interface MockWaylandWindow {
     focus(): boolean;
     blur(): void;
     setWinBoxData(data: { width: number; height: number }): void;
+    getSize(): { width: number; height: number };
     setSize(w: number, h: number): void;
     maximize(width: number, height: number): void;
     unmaximize(width: number, height: number): void;
@@ -283,10 +284,13 @@ export function createMockClient(op?: string | { id?: string; server?: MockWayla
             switch (event) {
                 case "windowCreated": {
                     const win = winId === undefined ? undefined : windows.get(winId);
+                    const size = win?.getSize();
                     server.openWindow({
                         clientId: id,
                         winId,
                         renderId: args[1] as string,
+                        width: size?.width,
+                        height: size?.height,
                         // 窗口没有自己的 appid/标题时回退到连接级默认值
                         appid: win?.getAppid() || undefined,
                         title: win?.getTitle() || undefined,
@@ -570,6 +574,9 @@ export function createMockWindow(id: string, hooks?: MockWindowHooks): MockWayla
         setWinBoxData(data) {
             width = data.width;
             height = data.height;
+        },
+        getSize() {
+            return { width, height };
         },
         setSize(w, h) {
             width = w;
