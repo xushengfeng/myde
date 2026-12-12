@@ -8,6 +8,8 @@ const { scheduler } = require("node:timers/promises") as typeof import("node:tim
 
 import ini from "ini";
 
+import { getLanguages } from "./env";
+
 const appPaths = [
     "/usr/share/applications/",
     "/usr/local/share/applications/",
@@ -164,7 +166,7 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
     return results;
 }
 
-async function _getDesktopEntry(appId: string, dirs: string[], lans: string[] = []) {
+async function _getDesktopEntry(appId: string, dirs: string[], lans: string[] = getLanguages()) {
     const desktopFile = `${appId}.desktop`;
     for (const dir of dirs) {
         const filePath = path.join(dir, desktopFile);
@@ -199,7 +201,7 @@ async function _getDesktopEntry(appId: string, dirs: string[], lans: string[] = 
     return undefined;
 }
 
-async function _loadDesktopEntries(lans: string[] = []): Promise<DesktopEntry[]> {
+async function _loadDesktopEntries(lans: string[] = getLanguages()): Promise<DesktopEntry[]> {
     const jobs: { appId: string; dir: string }[] = [];
     for (const dir of appPaths) {
         let files: string[] = [];
@@ -241,7 +243,7 @@ function stopWatching() {
     isWatching = false;
 }
 
-async function getDesktopEntries(lans: string[] = []): Promise<DesktopEntry[]> {
+async function getDesktopEntries(lans: string[] = getLanguages()): Promise<DesktopEntry[]> {
     // 启动监听（首次调用时）
     startWatching();
 
@@ -272,13 +274,13 @@ async function getDesktopEntries(lans: string[] = []): Promise<DesktopEntry[]> {
 }
 
 // 强制刷新缓存
-async function refreshDesktopEntries(lans: string[] = []): Promise<DesktopEntry[]> {
+async function refreshDesktopEntries(lans: string[] = getLanguages()): Promise<DesktopEntry[]> {
     entriesCache = null;
     entriesPending = null;
     return getDesktopEntries(lans);
 }
 
-async function getDesktopEntry(appId: string, lans: string[] = []) {
+async function getDesktopEntry(appId: string, lans: string[] = getLanguages()) {
     return _getDesktopEntry(appId, appPaths, lans);
 }
 

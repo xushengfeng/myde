@@ -205,11 +205,13 @@ const fs = MSysApi.fs;
 /** 测试注入的应用列表；设置后替代真实 .desktop 扫描（`__mydeTest.setApps`） */
 let testApps: DesktopApp[] | undefined;
 
-function desktopApps(lans: string[] = []): Promise<DesktopApp[]> {
+/** `lans` 省略时由系统 api 按会话语言自动匹配本地化字段 */
+function desktopApps(lans?: string[]): Promise<DesktopApp[]> {
     return testApps ? Promise.resolve(testApps) : MSysApi.getDesktopEntries(lans);
 }
 
-function desktopApp(appid: string, lans: string[] = []): Promise<DesktopApp | undefined> {
+/** `lans` 省略时由系统 api 按会话语言自动匹配本地化字段 */
+function desktopApp(appid: string, lans?: string[]): Promise<DesktopApp | undefined> {
     return testApps
         ? Promise.resolve(testApps.find((app) => app.desktopFile === appid))
         : MSysApi.getDesktopEntry(appid, lans);

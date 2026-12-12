@@ -45,6 +45,8 @@ const { server, runApp } = MSysApi.server({ render });
 // 获取桌面应用列表（带缓存，自动监听目录变化）
 const apps = await MSysApi.getDesktopEntries();
 // [{ name, nameLocal, exec, icon, actions? }]
+// nameLocal 默认按会话语言（LANGUAGE / LC_ALL / LC_MESSAGES / LANG）匹配 Name[zh_CN] 等本地化字段，
+// 也可以显式传入语言列表覆盖：getDesktopEntries(["zh_CN", "zh"])
 
 // 强制刷新缓存
 const apps = await MSysApi.refreshDesktopEntries();
