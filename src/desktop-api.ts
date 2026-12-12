@@ -199,6 +199,7 @@ export type {
     InputEvent,
     InputManager,
     InputManagerEvents,
+    KeyboardLeds,
     Result,
     TouchInfo,
 } from "myde-input";

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use access::{AccessEvent, AccessMode, DeviceAccess};
 use hotplug::{HotplugAction, HotplugMonitor};
 use protocol::*;
-use reader::EventReader;
+use reader::{EventReader, LedState};
 
 /// 热插拔新增设备打开失败后的重试间隔与总时限
 const HOTPLUG_RETRY_INTERVAL: Duration = Duration::from_millis(200);
@@ -81,6 +81,8 @@ fn main() {
     let mut should_exit = false;
     // 已经发现但暂时打不开的设备（权限/设备节点尚未就绪）
     let mut pending: HashMap<String, PendingAdd> = HashMap::new();
+    // 最近一次设置的 LED 状态：新开始读取的设备、VT 切回后补上
+    let mut leds: Option<LedState> = None;
 
     while !should_exit {
         // 处理 logind 的 Pause/Resume/Gone（VT 切换、设备拔出）
@@ -90,7 +92,12 @@ fn main() {
                     event_reader.pause_device(&path.to_string_lossy());
                 }
                 AccessEvent::Resumed(path, fd) => {
-                    event_reader.resume_device(&mut access, &path.to_string_lossy(), fd);
+                    let path = path.to_string_lossy().into_owned();
+                    event_reader.resume_device(&mut access, &path, fd);
+                    // 暂停期间的锁定变化没有写进设备，恢复后补上
+                    if let Some(state) = leds {
+                        event_reader.set_leds(state, Some(&[path]));
+                    }
                 }
                 AccessEvent::Gone(path) => {
                     let path = path.to_string_lossy().into_owned();
@@ -162,6 +169,10 @@ fn main() {
                             errors.push(e);
                         }
                     }
+                    // 新开始读取的设备（热插拔/重启读取）按当前锁定状态点亮 LED
+                    if let Some(state) = leds {
+                        event_reader.set_leds(state, Some(&paths));
+                    }
                     if errors.is_empty() {
                         send_message(&mut stdout, &RustMessage::Ok);
                     } else {
@@ -180,6 +191,30 @@ fn main() {
                         event_reader.remove_device(&mut access, path);
                     }
                     send_message(&mut stdout, &RustMessage::Ok);
+                }
+                TsCommand::SetLeds {
+                    caps_lock,
+                    num_lock,
+                    paths,
+                } => {
+                    let state = LedState {
+                        caps_lock,
+                        num_lock,
+                    };
+                    leds = Some(state);
+                    let errors = event_reader.set_leds(state, paths.as_deref());
+                    if errors.is_empty() {
+                        send_message(&mut stdout, &RustMessage::Ok);
+                    } else {
+                        send_message(
+                            &mut stdout,
+                            &RustMessage::Error {
+                                code: "SET_LEDS_FAILED".to_string(),
+                                message: errors.join("; "),
+                                detail: None,
+                            },
+                        );
+                    }
                 }
                 TsCommand::Exit => {
                     should_exit = true;

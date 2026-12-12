@@ -237,10 +237,23 @@ fn open_direct(path: &Path) -> Result<(OwnedFd, u32, u32), String> {
     let dev = metadata.rdev();
     let major = nix::sys::stat::major(dev) as u32;
     let minor = nix::sys::stat::minor(dev) as u32;
+    // 优先可读写：键盘 LED 要通过写 EV_LED 事件设置；只有读权限时退回只读，
+    // 不因为 LED 写不了而放弃读事件。
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_RDONLY | libc::O_NONBLOCK)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
+        .or_else(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                    .open(path)
+            } else {
+                Err(e)
+            }
+        })
         .map_err(|e| format!("打开 {} 失败: {e}", path.display()))?;
     Ok((file.into(), major, minor))
 }

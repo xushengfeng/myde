@@ -82,6 +82,8 @@ export type TsCommand =
   | { type: "list_devices" }
   | { type: "start_reading"; paths: string[] }
   | { type: "stop_reading"; paths: string[] }
+  /** 设置键盘 LED；paths 缺省为所有正在读取的设备 */
+  | { type: "set_leds"; caps_lock: boolean; num_lock: boolean; paths?: string[] }
   | { type: "exit" };
 
 /** 将 Rust 设备信息转换为 TypeScript 设备信息 */

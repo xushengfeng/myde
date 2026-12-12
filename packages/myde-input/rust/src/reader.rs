@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 
@@ -15,6 +16,68 @@ pub struct RawInputEvent {
     pub value: i32,
     pub timestamp_sec: i64,
     pub timestamp_usec: i64,
+}
+
+/// 键盘 LED 状态
+#[derive(Debug, Clone, Copy)]
+pub struct LedState {
+    pub caps_lock: bool,
+    pub num_lock: bool,
+}
+
+// evdev 输出事件的常量（内核 uapi/linux/input-event-codes.h）
+const EV_SYN: u16 = 0x00;
+const EV_LED: u16 = 0x11;
+const SYN_REPORT: u16 = 0x00;
+const LED_NUML: u16 = 0x00;
+const LED_CAPSL: u16 = 0x01;
+
+/// 内核 `struct input_event`；给设备写 EV_LED 时按这个结构发
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InputEvent {
+    time: libc::timeval,
+    event_type: u16,
+    code: u16,
+    value: i32,
+}
+
+/// CapsLock/NumLock 的 EV_LED 事件；末尾补 SYN_REPORT 让内核立即应用
+fn led_events(leds: LedState) -> [InputEvent; 3] {
+    let time = unsafe { std::mem::zeroed::<libc::timeval>() };
+    let event = |event_type, code, value| InputEvent {
+        time,
+        event_type,
+        code,
+        value,
+    };
+    [
+        event(EV_LED, LED_CAPSL, i32::from(leds.caps_lock)),
+        event(EV_LED, LED_NUML, i32::from(leds.num_lock)),
+        event(EV_SYN, SYN_REPORT, 0),
+    ]
+}
+
+/// 写 EV_LED 事件设置设备灯；fd 必须是可写的 evdev fd
+fn write_leds(fd: RawFd, leds: LedState) -> io::Result<()> {
+    let events = led_events(leds);
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            events.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(&events),
+        )
+    };
+    let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+    if written < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if written as usize != bytes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "LED 事件没有写完",
+        ));
+    }
+    Ok(())
 }
 
 struct OpenDevice {
@@ -237,6 +300,40 @@ impl EventReader {
         Ok(outcome)
     }
 
+    /// 设置键盘 LED；`paths` 缺省表示所有正在读取的设备。
+    ///
+    /// 直接打开的设备可能只有读权限（只读 fd），logind 返回的 fd 可写；
+    /// 写不进去时静默跳过，不影响读事件。
+    pub fn set_leds(&mut self, leds: LedState, paths: Option<&[String]>) -> Vec<String> {
+        let fds: Vec<RawFd> = match paths {
+            Some(paths) => paths
+                .iter()
+                .filter_map(|path| self.by_path.get(path).copied())
+                .collect(),
+            None => self.devices.keys().copied().collect(),
+        };
+
+        let mut errors = Vec::new();
+        for fd in fds {
+            let Some(device) = self.devices.get(&fd) else {
+                continue;
+            };
+            // 暂停中的 fd 已被 logind 撤销，等 Resume 后再补
+            if device.paused {
+                continue;
+            }
+            match write_leds(fd, leds) {
+                Ok(()) => {}
+                // 只读 fd（设备没有写权限）或设备已被拔出：忽略
+                Err(e)
+                    if e.raw_os_error() == Some(libc::EBADF)
+                        || e.raw_os_error() == Some(libc::ENODEV) => {}
+                Err(e) => errors.push(format!("设置 {} LED 失败: {e}", device.path)),
+            }
+        }
+        errors
+    }
+
     /// 获取当前监听的设备列表
     #[allow(dead_code)]
     pub fn get_devices(&self) -> Vec<String> {
@@ -250,5 +347,35 @@ impl EventReader {
             access.release(device.major, device.minor);
         }
         self.by_path.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn led_events_match_evdev_layout() {
+        let events = led_events(LedState {
+            caps_lock: true,
+            num_lock: false,
+        });
+        // 与内核 struct input_event 一致：timeval + u16 type + u16 code + i32 value
+        assert_eq!(
+            std::mem::size_of::<InputEvent>(),
+            std::mem::size_of::<libc::timeval>() + 8
+        );
+        let summary: Vec<(u16, u16, i32)> = events
+            .iter()
+            .map(|e| (e.event_type, e.code, e.value))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (EV_LED, LED_CAPSL, 1),
+                (EV_LED, LED_NUML, 0),
+                (EV_SYN, SYN_REPORT, 0),
+            ]
+        );
     }
 }

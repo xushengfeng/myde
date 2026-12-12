@@ -58,6 +58,12 @@ export interface DeviceError {
 /** 设备打开方式 */
 export type DeviceAccess = "auto" | "logind" | "direct";
 
+/** 键盘 LED 状态（对应 CapsLock / NumLock 指示灯） */
+export interface KeyboardLeds {
+  capsLock: boolean;
+  numLock: boolean;
+}
+
 /** InputManager 构造选项 */
 export interface InputManagerOptions {
   /**

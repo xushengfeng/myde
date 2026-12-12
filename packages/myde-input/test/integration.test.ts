@@ -13,7 +13,7 @@ describe.skipIf(!isLinux)("Integration (Non-privileged)", () => {
   const fifoPath = path.join("/tmp", `test_input_fifo_${Date.now()}_${process.pid}`);
 
   beforeEach(() => {
-    bridge = new RustBridge();
+    bridge = new RustBridge("direct");
     try {
       fs.unlinkSync(fifoPath);
     } catch {
@@ -200,5 +200,52 @@ describe.skipIf(!isLinux)("Integration (Non-privileged)", () => {
       expect(e3.event_type).toBe(0);
       expect(e3.code).toBe(0);
     }
+  });
+
+  it("should write EV_LED events to the device for set_leds", async () => {
+    execSync(`mkfifo ${fifoPath}`);
+
+    const received: RustMessage[] = [];
+    let started = false;
+
+    await new Promise<void>((resolve, reject) => {
+      bridge.onMessage((msg) => {
+        if (msg.type === "device_list") {
+          bridge.send({
+            type: "start_reading",
+            paths: [fifoPath],
+          });
+        } else if (msg.type === "ok" && !started) {
+          started = true;
+          // FIFO 以可读写打开，写入的 EV_LED 事件会回到同一个读取器
+          bridge.send({
+            type: "set_leds",
+            caps_lock: true,
+            num_lock: false,
+            paths: [fifoPath],
+          });
+        } else if (msg.type === "input_event") {
+          received.push(msg);
+          if (received.length === 3) resolve();
+        } else if (msg.type === "error") {
+          reject(new Error(msg.message));
+        }
+      });
+
+      const res = bridge.spawn();
+      if (!res.ok) {
+        reject(new Error(res.error.message));
+      }
+    });
+
+    const events = received.map((msg) =>
+      msg.type === "input_event" ? [msg.event_type, msg.code, msg.value] : null,
+    );
+    // EV_LED: CapsLock 开、NumLock 关，末尾 SYN_REPORT
+    expect(events).toEqual([
+      [17, 1, 1],
+      [17, 0, 0],
+      [0, 0, 0],
+    ]);
   });
 });

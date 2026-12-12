@@ -14738,8 +14738,12 @@ tools.registerTool(
 // （它不是兼容鼠标事件）且派发在合成 click 之后，于是同一次物理点击会被处理两遍
 const inputSim = MSysApi.inputSim;
 const inputApi = MSysApi.input;
-// CapsLock/NumLock 是整机锁定状态：桌面输入层是唯一状态源，变化时同步给 Wayland 客户端
-inputSim.onLockChange((locks) => server.server.setKeyboardLocks(locks));
+// CapsLock/NumLock 是整机锁定状态：桌面输入层是唯一状态源，变化时同步给 Wayland 客户端，
+// 并点亮物理键盘的指示灯（只作用于正在读取的设备，window 模式下没有读取设备）
+inputSim.onLockChange((locks) => {
+    server.server.setKeyboardLocks(locks);
+    inputApi?.setLeds(locks);
+});
 
 const exitModifiers = { meta: false, shift: false, ctrl: false, alt: false };
 

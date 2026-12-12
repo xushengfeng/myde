@@ -156,7 +156,7 @@ Rust 子进程与 TypeScript 父进程之间通过 stdin/stdout 使用 **Message
 
 - **帧格式**：4 字节小端长度前缀 + MessagePack 消息体
 - **Rust -> TS 消息**：`RustMessage` 枚举（device_list, device_added, device_removed, input_event, error, ok）
-- **TS -> Rust 命令**：`TsCommand` 枚举（list_devices, start_reading, stop_reading, exit）
+- **TS -> Rust 命令**：`TsCommand` 枚举（list_devices, start_reading, stop_reading, set_leds, exit）
 
 ## 在 myde 仓库中的位置
 

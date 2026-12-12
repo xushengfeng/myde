@@ -125,6 +125,8 @@ struct RawTsCommand {
     #[serde(rename = "type")]
     cmd_type: String,
     paths: Option<Vec<String>>,
+    caps_lock: Option<bool>,
+    num_lock: Option<bool>,
 }
 
 /// TypeScript -> Rust 命令
@@ -133,6 +135,12 @@ pub enum TsCommand {
     ListDevices,
     StartReading { paths: Vec<String> },
     StopReading { paths: Vec<String> },
+    /// 设置键盘 LED；`paths` 缺省表示所有正在读取的设备
+    SetLeds {
+        caps_lock: bool,
+        num_lock: bool,
+        paths: Option<Vec<String>>,
+    },
     Exit,
 }
 
@@ -150,6 +158,11 @@ impl TryFrom<RawTsCommand> for TsCommand {
                 let paths = raw.paths.ok_or("missing 'paths' field")?;
                 Ok(TsCommand::StopReading { paths })
             }
+            "set_leds" => Ok(TsCommand::SetLeds {
+                caps_lock: raw.caps_lock.unwrap_or(false),
+                num_lock: raw.num_lock.unwrap_or(false),
+                paths: raw.paths,
+            }),
             "exit" => Ok(TsCommand::Exit),
             other => Err(format!("unknown command type: {}", other)),
         }

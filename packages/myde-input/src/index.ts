@@ -17,5 +17,6 @@ export type {
   InputEvent,
   InputManagerEvents,
   InputManagerOptions,
+  KeyboardLeds,
   TouchInfo,
 } from "./types.ts";

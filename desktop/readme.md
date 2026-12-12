@@ -675,6 +675,7 @@ if (input.isInitialized()) {
 - `input.getDevices()` / `input.getDevice(path)` / `input.isInitialized()` / `input.destroy()`
 - `input.getAccessMode()`（实际：`"logind"` / `"direct"` / `"none"`）/ `input.getAccessError()`（回退 direct 时 logind 的失败原因）
 - `dev.startReading()` / `dev.stopReading()` / `dev.isReading()`
+- `input.setLeds({ capsLock, numLock }, paths?)` 设置键盘指示灯：向设备写 evdev `EV_LED` 事件，只作用于已开始读取的设备（`paths` 缺省为全部；不支持 LED 的设备由内核忽略）
 - 方法返回 `Result`：`{ ok: true, value }` 或 `{ ok: false, error: { code, message, detail? } }`，不会抛出异常
 
 按键码为 Linux evdev 键码（如 30=KEY_A、272=BTN_LEFT），浏览器 `e.code` 可用 `MInputMap.mapKeyCode` 转换
@@ -713,6 +714,7 @@ inputSim.emit({ kind: "key", type: "up", code: 30, source: "evdev" });
 - 多指触摸按 `pointerId` 各自产生独立的 pointer 事件（第一根 `isPrimary`），按键状态也按指针分开维护，一根手指抬起不会清掉另一根的 buttons
 - 触摸的 `click` 只在单指接触（这一轮没有出现两指以上）且主指针抬起时合成，多指手势（长按、双指缩放等）由交互层自己根据 pointer 事件处理
 - 合成事件没有浏览器默认行为：按键派发后未被 `preventDefault` 时补齐文本输入（`input`/`textarea`/contenteditable 的插入、Backspace、Delete）；滚轮派发后未被 `preventDefault` 时滚动最近的可滚动祖先，原生 `overflow: auto/scroll` 容器也能滚动
+- CapsLock/NumLock 由 api 维护：按下翻转，`getLocks()` 读当前状态，`onLockChange()` 订阅变化，非 DOM 来源（虚拟键盘）用 `handleLockKey(code)` 只更新状态。官方桌面在变化时同步 `server.setKeyboardLocks()`（Wayland 客户端）和 `input.setLeds()`（物理键盘指示灯）
 - DOM 操作通过宿主接口 `InputSimHost`（`targetAt`/`activeTarget`/`focus`/`dispatch`）访问，默认实现 `domInputSimHost()` 操作真实 DOM，纯 node 环境可 `new inputSim(host)` 注入自定义宿主
 
 聚合层参考实现见 `desktop/official`：`main.ts` 的"输入聚合层"完成聚合/融合/分发——window capture 捕获真实 DOM 事件（只收 `isTrusted`，合成事件不回流防环）归一化，`useEvdevDevice` 解码 input api 事件（EV_SYN 帧合并、相对位移积分、绝对轴小数映射、滚轮换算、按键分流，判定/换算工具在 `input_evdev.ts`），统一传入本 api；来源只以 `source` 标记保留类型数据，不做去重。input api 热插拔按 `deviceAdded`/`deviceRemoved` 接入：新设备按 path 注册，移除时解除监听并清掉该设备的共享状态（同 `phys` 的伴随节点还在就保留），同时把该设备还按着的键盘键、鼠标键、触屏接触点和触摸板手势补成抬起/结束，避免模拟层和 Wayland 客户端卡在按下状态。

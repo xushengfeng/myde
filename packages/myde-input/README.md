@@ -13,6 +13,7 @@
 - **类型安全**：TypeScript strict 模式，完整的类型定义与泛型 Result 错误处理（无 throw）
 - **事件驱动**：基于 EventEmitter 的 API，支持 `keyDown`/`keyUp`/`relative`/`absolute`/`sync` 等语义事件
 - **设备能力检测**：通过 ioctl 读取设备的事件类型、按键、相对轴、绝对轴等能力信息
+- **键盘指示灯**：向 evdev 写 `EV_LED` 事件控制 CapsLock / NumLock 灯
 - **错误容错**：Rust 风格的 `Result<T, E>` 类型，设备操作失败不会抛出异常，错误信息结构化返回
 - **原生读取**：Rust 侧直接读 evdev，TypeScript 侧只做协议转换与事件分发
 
@@ -110,6 +111,7 @@ const manager = new InputManager();
 await manager.init(): Result<void>       // 初始化，启动子进程
 manager.getDevices(): DeviceInfo[]       // 获取所有已发现设备
 manager.getDevice(path): InputDevice     // 按路径获取单个设备
+manager.setLeds(leds, paths?): Result<void> // 设置键盘指示灯（缺省所有正在读取的设备）
 manager.isInitialized(): boolean         // 检查是否已初始化
 await manager.destroy(): void            // 销毁管理器，停止子进程
 
@@ -118,6 +120,11 @@ manager.on("deviceAdded", (info) => { ... })
 manager.on("deviceRemoved", (path) => { ... })
 manager.on("error", (error) => { ... })
 ```
+
+`setLeds({ capsLock: true, numLock: false })` 向正在读取的设备写 `EV_LED` 事件（末尾带
+`SYN_REPORT`），设置 CapsLock / NumLock 指示灯；`paths` 可限定设备。只对已经开始
+`startReading()` 的设备生效，不支持 LED 的设备（鼠标等）由内核忽略。Rust 侧会记住最近一次
+状态，新设备开始读取或 VT 切回时补上。直接打开但只有读权限的设备会静默跳过。
 
 热插拔由 Rust 侧的 udev monitor 推送：新设备发 `device_added`（暂时没权限时会在 2 秒内重试），拔出由 udev 或读取时的 `ENODEV` 发现并发 `device_removed`；`device_list` 是完整快照，缺省的设备会被当作已移除。
 

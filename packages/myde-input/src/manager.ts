@@ -7,7 +7,13 @@ import { InputDevice } from "./device.ts";
 import { convertDeviceInfo, type RustMessage } from "./protocol.ts";
 import { type ErrorCode, err, okVoid, type Result } from "./result.ts";
 import { RustBridge } from "./subprocess.ts";
-import type { DeviceAccess, DeviceInfo, InputManagerEvents, InputManagerOptions } from "./types.ts";
+import type {
+  DeviceAccess,
+  DeviceInfo,
+  InputManagerEvents,
+  InputManagerOptions,
+  KeyboardLeds,
+} from "./types.ts";
 
 /** 输入设备管理器 */
 export class InputManager extends EventEmitter {
@@ -164,6 +170,20 @@ export class InputManager extends EventEmitter {
       this.devices.delete(path);
       this.emit("deviceRemoved", path);
     }
+  }
+
+  /**
+   * 设置物理键盘的 CapsLock / NumLock 指示灯。
+   *
+   * 只对正在读取的设备生效；`paths` 缺省为全部设备（不支持 LED 的设备会被内核忽略）。
+   */
+  setLeds(leds: KeyboardLeds, paths?: string[]): Result<void> {
+    return this.bridge.send({
+      type: "set_leds",
+      caps_lock: leds.capsLock,
+      num_lock: leds.numLock,
+      ...(paths ? { paths } : {}),
+    });
   }
 
   /**
