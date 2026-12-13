@@ -164,6 +164,7 @@ MSysApi.fuse.checkEnvironment(); // { available, reason?, fusermount3? }
 - 回调在 FUSE 请求上下文执行，不能同步访问同一个挂载点，否则会阻塞事件循环导致挂载卡死；一律使用异步 API。
 - 回调可以返回 Promise，适合访问网络、数据库等慢资源：FUSE 请求会等待 Promise，多个请求可并行；网络调用应自带超时，避免应用一直卡在 read/stat 上。
 - 默认只有当前用户可访问；`allowOther`/`allowRoot` 需要 `/etc/fuse.conf` 允许，跨用户权限检查可开 `defaultPermissions` 或实现 `access`。
+- `autoUnmount: true` 让进程异常退出时由 `fusermount3` 自动卸载；默认关闭，因为挂载点突然变空可能让备份/镜像工具误判文件被删除。
 - 只支持 Linux，需要 `/dev/fuse` 和 `fusermount3`（不依赖 libfuse 运行库）。`checkEnvironment()` 返回不可用原因。
 
 ### login

@@ -31,6 +31,7 @@ struct MountConfig {
     uid: Option<u32>,
     gid: Option<u32>,
     custom_options: Option<String>,
+    auto_unmount: bool,
     max_write: u32,
     attr_ttl_ms: f64,
     entry_ttl_ms: f64,
@@ -42,6 +43,7 @@ impl MountConfig {
         let allow_root = opt_bool(cx, obj, "allowRoot")?.unwrap_or(false);
         let default_permissions = opt_bool(cx, obj, "defaultPermissions")?.unwrap_or(false);
         let read_only = opt_bool(cx, obj, "readOnly")?.unwrap_or(false);
+        let auto_unmount = opt_bool(cx, obj, "autoUnmount")?.unwrap_or(false);
         let uid = opt_number(cx, obj, "uid")?.map(|v| v.max(0.0) as u32);
         let gid = opt_number(cx, obj, "gid")?.map(|v| v.max(0.0) as u32);
         let max_write = opt_number(cx, obj, "maxWrite")?
@@ -62,6 +64,7 @@ impl MountConfig {
             uid,
             gid,
             custom_options: opt_string(cx, obj, "customOptions")?,
+            auto_unmount,
             max_write,
             attr_ttl_ms,
             entry_ttl_ms,
@@ -79,7 +82,13 @@ impl MountConfig {
         if let Some(gid) = self.gid {
             options.gid(gid);
         }
-        if let Some(custom) = &self.custom_options {
+        let custom_options = match (&self.custom_options, self.auto_unmount) {
+            (Some(custom), true) => Some(format!("{custom},auto_unmount")),
+            (Some(custom), false) => Some(custom.clone()),
+            (None, true) => Some("auto_unmount".to_string()),
+            (None, false) => None,
+        };
+        if let Some(custom) = custom_options {
             options.custom_options(custom);
         }
         options

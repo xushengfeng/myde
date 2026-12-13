@@ -59,6 +59,7 @@ export interface NativeMountOptions {
     uid?: number;
     gid?: number;
     customOptions?: string;
+    autoUnmount?: boolean;
     maxWrite?: number;
     attrTimeoutMs?: number;
     entryTimeoutMs?: number;

@@ -175,6 +175,12 @@ export interface FuseMountOptions {
     gid?: number;
     /** 直接追加给 fusermount3 的挂载选项，例如 `noexec,nodev`。 */
     customOptions?: string;
+    /**
+     * 进程异常退出时由 fusermount3 自动卸载。
+     *
+     * 风险：挂载点会突然变成空目录，备份/镜像工具可能误以为文件被删除。默认关闭。
+     */
+    autoUnmount?: boolean;
     /** FUSE 单次写上限，默认 128 KiB。 */
     maxWrite?: number;
     attrTimeoutMs?: number;
