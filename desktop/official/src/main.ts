@@ -5150,7 +5150,7 @@ function applyWindowParent(winid: MWinId, parent: MWinId | undefined): void {
     slot.add(frame.el.el);
     frame.el.style({ position: "absolute" });
     viewData.renderWindowSlots();
-    // 已经按 800×600 映射过的窗口重发一次 configure 0×0，让客户端回到自己的固有尺寸
+    // 已经映射过的窗口重发一次 configure 0×0，让客户端按子窗口语义重新选自己的固有尺寸
     const applied = appliedState.get(winid);
     server.server.notify(
         applied !== undefined && applied.w > 0 && applied.h > 0 ? "window.setSize" : "window.setBox",
@@ -8815,13 +8815,10 @@ server.server.on("window.created", (info) => {
         // 角标在 frame 建好后才有；补一次图标加载，后续标题/图标变化走 window.changed
         if (frame.appid) updateClientFrameIcon(frame, frame.appid);
     }
-    // 子窗口让客户端自己决定尺寸（configure 0×0）：对话框有固有尺寸，
-    // 给它塞 800×600 会把文件选择器这类对话框撑大。
-    server.server.notify(
-        "window.setBox",
-        wid,
-        parent === undefined ? { width: DEFAULT_WINDOW_WIDTH, height: DEFAULT_WINDOW_HEIGHT } : { width: 0, height: 0 },
-    );
+    // 初始 configure 给 0×0，尺寸由客户端自己决定（协议允许 0 表示客户端自选）。
+    // 启动动画的目标仍是默认 800×600，客户端首帧带真实尺寸后会打断并 retarget，
+    // 所以启动中途可能多几次 resize 动画，这是预期行为。
+    server.server.notify("window.setBox", wid, { width: 0, height: 0 });
     // 启动中的窗口等启动收尾时再聚焦：创建时客户端还没初始化完，激活会被丢掉
     if (screen && !pending && !inLaunchFlow(wid)) viewData.focusWin(wid);
     if (parent !== undefined) {

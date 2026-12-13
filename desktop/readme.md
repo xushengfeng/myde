@@ -1031,9 +1031,13 @@ interface WindowInfo {
 `rect` 的 `w`/`h` 是客户端 `set_window_geometry` 声明的 **surface 逻辑尺寸**；客户端不声明时按协议退化为 surface 尺寸
 （xwayland-satellite 就属于这种，靠 size 变化补发 `window.changed`）。`x`/`y` 是 surface 局部的几何偏移，
 **不是屏幕位置**（摆放由桌面负责，渲染时几何原点即窗口元素左上角）。
+
 桌面显示尺寸是 `rect × scale`：渲染侧会按 scale 放大窗口 DOM，桌面输入转发前要除回 scale。
 命中检测用 `server.windows.hitTest(handle, p)`（窗口元素的局部坐标）：它包含 popup 树、subsurface
 与 input region，popup 超出顶层窗口范围时也能命中；只比较 `rect` 会漏掉超出的 popup。
+
+窗口创建时还没有 buffer，`rect` 是 0×0；初始 configure 的宽高由桌面用 `window.setBox` 决定，
+0 表示让客户端自己选尺寸。客户端选完尺寸提交首帧后才从 `window.changed` 拿到真实 `rect`。
 
 ### 事件
 
@@ -1159,7 +1163,8 @@ enter/leave、剪贴板 selection 归属都跟它走。指针 hover **不**自�
 
 - 子窗口**不占虚拟屏**：它叠在父窗口所在屏的上面，初始居中覆盖父窗口并夹在舞台内；
   客户端没有声明几何时桌面用 `configure(0×0)` 让客户端自己选尺寸（对话框通常有固有尺寸）。
-- 顶层窗口仍按 800×600 起步；子窗口出现时视图切到父窗口所在的屏。
+- 顶层窗口的初始 configure 同样是 `0×0`，尺寸由客户端自己决定；800×600 只是启动动画的默认目标，
+  客户端首帧带真实尺寸后按真实尺寸 retarget。子窗口出现时视图切到父窗口所在的屏。
 - 指针/滚动按「子窗口先」命中；`modal` 子窗口存在时，父窗口的指针、滚动、键盘都被挡住，
   点父窗口只会把焦点收回对话框并闪一下边框。焦点入口（`focusWin`）也会自动落到最内层模态子窗口。
 - 子窗口跟随父窗口拖动；用户手动拖过子窗口后不再自动居中。父窗口关闭时，挂在它上面的

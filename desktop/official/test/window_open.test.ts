@@ -368,6 +368,13 @@ describe("official desktop window open animation", () => {
                 );
             }
             const events = readEvents(eventsFile);
+            if (openCase.create !== "never") {
+                const initialConfigure = events.find((e) => e.event === "configure");
+                expect(initialConfigure?.extra, "顶层窗口初始 configure 是 0×0，尺寸由客户端自己决定").toEqual({
+                    width: 0,
+                    height: 0,
+                });
+            }
             const snapshot = await frameSnapshot();
             const counts = await takeScreenCounts();
             const luma = await shotLuma(snapshot.frameRect);
