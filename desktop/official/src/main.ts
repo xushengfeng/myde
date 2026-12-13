@@ -14599,6 +14599,10 @@ tools.registerTool(
                     .getAndSubscribe((value) => {
                         const isFirstValue = firstValue;
                         firstValue = false;
+                        if (!value) {
+                            removeToastNote(key);
+                            return;
+                        }
                         if (value.closed) {
                             removeToastNote(key);
                             return;
@@ -14758,12 +14762,15 @@ function createBrightnessDisplays() {
 
             const itemKey = userRegistry.buildVarId("brightness.displays[]", [key]);
             const unsubItem = userRegistry.get(itemKey).getAndSubscribe((v) => {
+                // 列表先移除、item 后删除等顺序下会收到 undefined
+                if (!v) return;
                 slider.el.style({
                     opacity: v.writable ? "1" : "0.5",
                     pointerEvents: v.writable ? "auto" : "none",
                 });
             });
             const unsubBrightness = brightnessSource.getAndSubscribe((v) => {
+                if (typeof v !== "number") return;
                 slider.sv(v / 100);
             });
             sliders.set(mapKey, {
@@ -14813,6 +14820,7 @@ tools.registerTool(
                 let lastValue: number | undefined;
                 const brightness = userRegistry.get(userRegistry.buildVarId("brightness.displays[].brightness", [key]));
                 const unsub = brightness.getAndSubscribe((value) => {
+                    if (typeof value !== "number") return;
                     const changed = lastValue !== undefined && lastValue !== value;
                     lastValue = value;
                     if (!changed) return;

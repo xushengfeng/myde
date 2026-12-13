@@ -304,6 +304,50 @@ describe("interconnect bridge", () => {
         });
     });
 
+    it("UI 订阅者收到 undefined 抛错不妨碍断开清理", async () => {
+        const { rawA, userB, connectB } = await createPair();
+        const displayId = "d1";
+        const itemKey = `brightness.displays.remote:A/${displayId}`;
+        const brightnessKey = `${itemKey}.brightness`;
+        const devicePath = "/org/freedesktop/UPower/devices/headset";
+        const powerKey = `power.devices.remote:A/${encodeURIComponent(devicePath)}`;
+
+        rawA.setData(`brightness.displays.${displayId}` as "brightness.displays[]", {
+            name: "eDP",
+            kind: "internal",
+            writable: true,
+        });
+        rawA.setData(`brightness.displays.${displayId}.brightness` as "brightness.displays[].brightness", 50);
+        rawA.setData("brightness.displays", [displayId] as never);
+        rawA.setData(`power.devices.${devicePath}` as "power.devices[]", {
+            name: "Headset",
+            percentage: 60,
+            status: "Discharging" as const,
+            type: "Headset",
+            path: devicePath,
+            primary: false,
+            deviceId: "A",
+        });
+        rawA.setData("power.devices", [`power.devices.${devicePath}`] as never);
+
+        await waitFor(() => userB.has(brightnessKey) && userB.has(powerKey));
+
+        // 模拟仍有 UI 直接读取 item：收到 undefined 会抛错
+        const unsubscribe = userB.get(itemKey as "brightness.displays[]").getAndSubscribe((value) => {
+            if (!value) throw new Error("item removed");
+        });
+
+        await connectB.disconnect("A");
+        await waitFor(
+            () =>
+                !userB.has(itemKey) &&
+                !userB.has(brightnessKey) &&
+                !userB.has(powerKey) &&
+                !(userB.peek("power.devices") as string[] | undefined)?.includes(powerKey),
+        );
+        unsubscribe();
+    });
+
     it("建立桥之前已有的通知也能快照到新节点", async () => {
         const existing = { ...notification, title: "before bridge" };
         const { userB } = await createPair(actions, actions, (rawA) => {

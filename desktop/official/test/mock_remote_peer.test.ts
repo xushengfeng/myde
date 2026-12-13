@@ -136,6 +136,11 @@ describe("远程桌面 mock", () => {
     });
 
     it("dispose 移除 iframe、断开连接并清掉待拉取窗口", { timeout: 20000 }, async () => {
+        // 远端桌面的电源设备通过互联桥同步到本机 user registry
+        await desktop.waitFor(
+            `(__mydeTest.userRegistry.peek("power.devices") ?? []).some((key) => key.includes("remote:"))`,
+            10000,
+        );
         await desktop.evaluate("__desktopMock.remoteDesktop.dispose()");
         await desktop.waitFor("!document.querySelector('iframe[data-desktop-mock-peer]')", 5000);
         expect(await desktop.evaluate("__desktopMock.remoteDesktop.ready")).toBe(false);
@@ -145,6 +150,12 @@ describe("远程桌面 mock", () => {
         );
         await desktop.waitFor(
             `document.querySelectorAll("[data-internal-window^='remote-window:']").length === 0`,
+            5000,
+        );
+        // 断开后远端条目不残留（含电源设备）
+        await desktop.waitFor(
+            `!(__mydeTest.userRegistry.peek("power.devices") ?? []).some((key) => key.includes("remote:")) &&
+             !__mydeTest.userRegistry.keys().some((key) => key.includes("remote:"))`,
             5000,
         );
         // 幂等：页面 pagehide 还会再调一次

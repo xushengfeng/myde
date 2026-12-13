@@ -1355,6 +1355,8 @@ export function mMedia(op: {
             op.map(k).then((x) => {
                 player = x;
                 x.data.getAndSubscribe((data) => {
+                    // 媒体列表移除时 item 会先被删掉，订阅者会收到 undefined
+                    if (!data) return;
                     duration = data.duration;
                     cover.clear();
                     if (data.cover) {

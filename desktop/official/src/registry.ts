@@ -1,3 +1,16 @@
+/**
+ * 订阅者是 UI 或派生视图，单个回调出错不能让写入方和其他订阅者停摆：
+ * 例如桥在断连清理时删 item，若某个 UI 仍未处理 undefined 而抛错，
+ * 清理循环会被中断，留下远端残影。
+ */
+function notify<Args extends unknown[]>(callback: (...args: Args) => void, ...args: Args) {
+    try {
+        callback(...args);
+    } catch (error) {
+        console.error("registry: subscriber failed", error);
+    }
+}
+
 export interface BindingSource<T> {
     get: () => Promise<T>;
     subscribe: (cb: (value: T) => void) => () => void;
@@ -23,20 +36,20 @@ export class Registry<T = object> {
         const subs = this.subscribers.get(id);
         if (subs) {
             for (const cb of subs) {
-                cb(data);
+                notify(cb, data);
             }
         }
 
         // 通知不区分 key 的观察者
         for (const cb of this.anySubscribers) {
-            cb(id, data);
+            notify(cb, id, data);
         }
 
         // 解决 pending 的 get 请求
         const pending = this.pendingBinds.get(id);
         if (pending) {
             for (const cb of pending) {
-                cb(data);
+                notify(cb, data);
             }
             this.pendingBinds.delete(id);
         }
@@ -70,11 +83,11 @@ export class Registry<T = object> {
         const subs = this.subscribers.get(id);
         if (subs) {
             for (const cb of subs) {
-                cb(undefined);
+                notify(cb, undefined);
             }
         }
         for (const cb of this.anySubscribers) {
-            cb(id, undefined);
+            notify(cb, id, undefined);
         }
         return true;
     }
