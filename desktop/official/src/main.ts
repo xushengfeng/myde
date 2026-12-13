@@ -10717,6 +10717,22 @@ MSysApi.lid
     })
     .catch((e) => console.warn("[lid] init error", e));
 
+/** 打开 Wi-Fi 弹窗时请求一次扫描；Wi-Fi 关闭或距上次扫描太近时跳过 */
+const WIFI_SCAN_MIN_INTERVAL = 5000;
+let lastWifiScanAt = 0;
+async function requestWifiScan() {
+    if (Date.now() - lastWifiScanAt < WIFI_SCAN_MIN_INTERVAL) return;
+    if (!(await userRegistry.get("wifi.enabled").get())) return;
+    const device = MSysApi.network.getWifiDevices()[0];
+    if (!device) return;
+    lastWifiScanAt = Date.now();
+    try {
+        await device.requestScan();
+    } catch (error) {
+        console.warn("wifi: request scan failed", error);
+    }
+}
+
 MSysApi.network
     .init()
     .then(async () => {
@@ -15121,7 +15137,10 @@ tools.registerTool(
             },
         });
         panel.el.addInto(tipEl);
-        onTipVisibleChange(panel.setVisible);
+        onTipVisibleChange((visible) => {
+            panel.setVisible(visible);
+            if (visible) void requestWifiScan();
+        });
 
         watchConnectedItems({
             list: userRegistry.get("wifi.accessPoints"),
