@@ -328,6 +328,12 @@ type InternalWindowEntry = {
 /** 桌面自己创建的 DOM 窗口（不是 Wayland 客户端），与客户端窗口共用虚拟桌面、聚焦和关闭逻辑 */
 const internalWindows = new Map<string, InternalWindowEntry>();
 
+/** 内部窗口标题变化：搜索、虚拟屏标题等读的是窗口表里的 title，改这里才会跟着变 */
+function setInternalWindowTitle(id: MWinId, title: string): void {
+    const entry = internalWindows.get(id);
+    if (entry) entry.title = title;
+}
+
 function isInternalWindow(id: MWinId | undefined): id is string {
     return id !== undefined && internalWindows.has(id);
 }
@@ -3108,6 +3114,7 @@ class ViewData {
                     screen: screen.id,
                     clientId: info?.clientId ?? "",
                     appid: clientFrame?.appid ?? info?.appid ?? "",
+                    title: this.windowTitle(handle),
                     rect: rect ? { ...rect } : undefined,
                     maximized: info?.states.maximized ?? (frame?.internal ? frame.semantic.maximized : false),
                     fullscreen: info?.states.fullscreen ?? false,
@@ -11353,6 +11360,9 @@ type PendingRemoteMask = {
     el: ElType<HTMLDivElement>;
     contentEl: ElType<HTMLElement>;
     titlebar: ElType<HTMLElement>;
+    /** 桌面标题栏上的标题（含设备名） */
+    frameTitleEl: ElType<HTMLElement>;
+    /** 信息卡里的源窗口标题 */
     titleEl: ElType<HTMLElement>;
     deviceEl: ElType<HTMLElement>;
     sizeEl: ElType<HTMLElement>;
@@ -11438,10 +11448,12 @@ function syncPendingMaskLayout(mask: PendingRemoteMask, initial?: WindowBox) {
     mask.contentEl.el.toggleAttribute("data-maximized", mode === "maximized");
     mask.titlebar.style({ display: mode === "fullscreen" ? "none" : "flex" });
 
-    mask.titleEl.sv(mask.remote.window.title || "未命名窗口");
-    overviewWindowBadges
-        .get(mask.id)
-        ?.setTitle(`${mask.remote.deviceName} · ${mask.remote.window.title || "未命名窗口"}`);
+    const title = mask.remote.window.title || "未命名窗口";
+    const windowTitle = `${mask.remote.deviceName} · ${title}`;
+    mask.frameTitleEl.sv(windowTitle);
+    mask.titleEl.sv(title);
+    overviewWindowBadges.get(mask.id)?.setTitle(windowTitle);
+    setInternalWindowTitle(mask.id, windowTitle);
     mask.deviceEl.sv(mask.remote.deviceName);
     mask.sizeEl.sv(
         mask.launch
@@ -11529,6 +11541,7 @@ function createPendingRemoteMask(
         el: handle.el as ElType<HTMLDivElement>,
         contentEl: contentEl.el,
         titlebar: contentEl.header,
+        frameTitleEl: contentEl.title,
         titleEl: panel.title,
         deviceEl: panel.device,
         sizeEl: panel.size,
@@ -12440,9 +12453,11 @@ function pullRemoteWindow(key: string, auto = false, from?: LaunchRect): void {
         },
         syncWindowInfo: () => {
             if (!mirror) return;
-            // 镜像标题栏用源窗口原始标题；预览角标仍带设备名
+            // 镜像标题栏用源窗口原始标题；预览角标、搜索等仍带设备名
+            const windowTitle = `${remote.deviceName} · ${remote.window.title}`;
             titleEl?.sv(remote.window.title);
-            overviewWindowBadges.get(id)?.setTitle(`${remote.deviceName} · ${remote.window.title}`);
+            overviewWindowBadges.get(id)?.setTitle(windowTitle);
+            setInternalWindowTitle(id, windowTitle);
             if (mirror.maximized || mirror.fullscreen) return;
             if (mirror.box.gear) return;
             if (performance.now() < metadataSuppressUntil) return;

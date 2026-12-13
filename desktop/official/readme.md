@@ -471,7 +471,7 @@ canvas（渲染进程），两者都通过 `myde-screencast` 创建节点。窗�
 
 已连接设备之间共享顶层窗口，不复用远程桌面的 render 重写。
 
-- 源设备把顶层窗口列表（handle、标题、appid、是否服务端装饰、内容尺寸）通过 `window` 协议广播；窗口创建、标题/尺寸/装饰变化和关闭时增量更新
+- 源设备把顶层窗口列表（handle、标题、appid、是否服务端装饰、内容尺寸）通过 `window` 协议广播；窗口创建、标题/尺寸/装饰变化和关闭时增量更新。标题变化会同步到镜像标题栏（源窗口原始标题）、待拉取 mask 的桌面标题栏和信息卡、全局预览角标，以及搜索和虚拟屏标题用的内部窗口标题
 - 接收方不在 raw/user registry 里合并远端窗口，列表和订阅状态由 `window_share.ts` 的窗口共享 hub 维护
 - 接收方为每个未拉取的远端窗口各建一张虚拟屏，窗口内容显示为待拉取 mask：整块内容是纯白背景，和设备名/标题/尺寸信息一起作为窗口内容，和源端的远端 mask 一致。尺寸和最大化/全屏状态直接读源窗口元数据（不读源窗口在本机的位置），位置由接收方摆；maximized/fullscreen 也跟随源状态。待拉取 mask 是桌面自己的占位窗口，标题栏装饰固定用桌面的，不跟随源窗口是否服务端装饰。待拉取屏固定排在最旧一端，不参与最近使用排序；不需要实时预览，拉取后才建立视频流
 - 拉取窗口的预览直接取 `server.windows.preview()`（`contentOnly` + `popups`，菜单/提示等 xdg popup 和窗口内容一起合成），按两端 WebCodecs 硬件编解码能力从 VP8/VP9/H.264/HEVC/AV1 中选择共同 codec；接收方在订阅时发送按硬件优先排序的解码列表，源端探测编码列表后求交。H.264/HEVC 同时探测 Annex B 和需要 decoder description 的 AVC/HEVC 格式。编码不可用时回退到 raw 帧。源端只在 `window.frame`（窗口真正提交并合成新像素）或关键帧请求时编码，静态窗口不持续推送；软件编码按帧 flush 立即出帧，码流按序异步写流。Chromium 在 Linux 上默认只开 VA-API 解码，WebCodecs 硬件编码未默认开放，所以很多机器原本会落到软件编码；主进程默认强制打开 VAAPI 解码/编码（`VaapiVideoDecoder`、`AcceleratedVideoEncoder`、`VaapiIgnoreDriverChecks`）并忽略 GPU 黑名单，运行期编码/解码失败会自动回退软件。`MYDE_VAAPI=0` 关闭整组开关，`MYDE_GPU_BLOCKLIST=0` 只关闭忽略黑名单。部分驱动只把 H.264 硬件编码暴露到 30fps，且要求偶数尺寸；源端会先对齐偶数尺寸，60fps 探不到硬件时再按 30fps 探测。WebCodecs 的 `isConfigSupported` 只检查平台有没有登记硬件编码器，Linux Chromium 上实际编码 canvas 帧仍可能因无法创建可映射共享图像而失败；源端第一次订阅时用一帧 I420 真正试编一次，失败就本次运行都用软件编码，不再每次订阅都白试。硬件编码运行期失败会切到软件 codec，并恢复接收方请求的帧率上限，不会把 30fps 硬编探测的上限带进软件编码

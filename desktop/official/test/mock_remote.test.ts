@@ -385,6 +385,22 @@ describe("远程互联 mock", () => {
             5000,
         );
 
+        // 待拉取窗口的标题栏、信息卡和角标都要跟着源窗口标题更新
+        await desktop.evaluate(
+            `__desktopMock.remote.updateWindow(${JSON.stringify(handle)}, { title: "Badge Renamed" })`,
+        );
+        await desktop.waitFor(
+            `(document.querySelector("[data-internal-window='${pendingId}'] [data-client-titlebar]")?.textContent ?? "").includes("Badge Renamed")`,
+            5000,
+        );
+        expect((await desktop.evaluate<{ text: string }>(badgeOf(pendingId)))?.text).toContain("Badge Renamed");
+        expect(
+            await desktop.evaluate<string>(
+                `__mydeTest.state().windows.find((w) => w.handle === "${pendingId}")?.title ?? ""`,
+            ),
+            "搜索/虚拟屏用的内部标题也要更新",
+        ).toContain("Badge Renamed");
+
         // 拉取后的镜像同样有「窗口图标 + 连接图标」角标
         await desktop.evaluate(`(() => {
             const el = [...document.querySelectorAll("button")].find(
@@ -400,7 +416,7 @@ describe("远程互联 mock", () => {
             5000,
         );
         const mirrorBadge = await desktop.evaluate<{ text: string; svgs: number; images: number }>(badgeOf(mirrorId));
-        expect(mirrorBadge.text).toContain("Badge Window");
+        expect(mirrorBadge.text).toContain("Badge Renamed");
         expect(mirrorBadge.svgs, "连接图标").toBeGreaterThanOrEqual(1);
         expect(mirrorBadge.images, "窗口图标").toBeGreaterThanOrEqual(1);
 
@@ -412,8 +428,23 @@ describe("远程互联 mock", () => {
         const titlebarText = await desktop.evaluate<string>(
             `document.querySelector("[data-internal-window='${mirrorId}'] [data-client-titlebar]")?.textContent ?? ""`,
         );
-        expect(titlebarText).toContain("Badge Window");
+        expect(titlebarText).toContain("Badge Renamed");
         expect(titlebarText).not.toContain("模拟远程设备");
+
+        // 拉取后源窗口再改标题：标题栏、角标、内部标题都跟着更新
+        await desktop.evaluate(
+            `__desktopMock.remote.updateWindow(${JSON.stringify(handle)}, { title: "Badge Final" })`,
+        );
+        await desktop.waitFor(
+            `(document.querySelector("[data-internal-window='${mirrorId}'] [data-client-titlebar]")?.textContent ?? "").includes("Badge Final")`,
+            5000,
+        );
+        expect((await desktop.evaluate<{ text: string }>(badgeOf(mirrorId)))?.text).toContain("Badge Final");
+        expect(
+            await desktop.evaluate<string>(
+                `__mydeTest.state().windows.find((w) => w.handle === "${mirrorId}")?.title ?? ""`,
+            ),
+        ).toContain("Badge Final");
 
         await desktop.evaluate(`__desktopMock.remote.removeWindow(${JSON.stringify(handle)})`);
         await desktop.evaluate(`__mydeTest.userRegistry.deleteData("app.list.remote:remote/${uid}")`);
