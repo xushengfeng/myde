@@ -121,8 +121,14 @@ describe("远程互联 mock", () => {
         );
     });
 
-    it("自动拉取的镜像从屏幕中心起飞，飞行期间槽归 launch 所有", async () => {
+    it("自动拉取的镜像开在后台屏：不切屏、不飞出，排在待拉取和常规之间", async () => {
         // 前置依赖上一个拉取测试：w1（clientId remote-editor）被手动拉取，自动拉取标记已打上
+        const before = await desktop.evaluate<{ current: string; focus?: string }>(`
+            (() => {
+                const state = __mydeTest.state();
+                return { current: state.current, focus: state.focus };
+            })()
+        `);
         const handle = await desktop.evaluate<string>(`
             __desktopMock.remote.addWindow({
                 id: "fly",
@@ -141,36 +147,49 @@ describe("远程互联 mock", () => {
         );
         expect(pending).not.toContain(`remote-pending:remote/${handle}`);
 
-        const probe = () =>
-            desktop.evaluate<{ width: number; z: string | null; transform: string | null }>(`
-                (() => {
-                    const root = document.querySelector("[data-internal-window='${id}']");
-                    const slot = root?.parentElement;
-                    return {
-                        width: root ? parseFloat(root.style.width) : 0,
-                        z: slot ? getComputedStyle(slot).zIndex : null,
-                        transform: slot ? getComputedStyle(slot).transform : null,
-                    };
-                })()
-            `);
+        // 等一次重排：后台屏按「待拉取 → 后台 → 常规」定位
+        await desktop.evaluate("__desktopMock.clock.step(10000)");
+        const state = await desktop.evaluate<{
+            current: string;
+            focus?: string;
+            screens: { id: string; pendingRemote: boolean; background: boolean; used: number; windows: string[] }[];
+            windows: { handle: string; screen: string }[];
+        }>("__mydeTest.state()");
+        // 不切屏、不抢焦点：用户当前在做的事不被打断
+        expect(state.current, "自动拉取不切屏").toBe(before.current);
+        expect(state.focus, "自动拉取不抢焦点").not.toBe(id);
 
-        // 起飞前：屏幕中心 64×64 小盒，槽留在飞行层（z=5000）、不跟虚拟屏 transform
-        const start = await probe();
-        expect(start.width).toBeLessThan(150);
-        expect(start.z).toBe("5000");
-        expect(start.transform).toBe("none");
+        // 屏是后台屏：排在所有待拉取之后、常规屏之前，不占最近使用
+        const screenId = state.windows.find((win) => win.handle === id)?.screen;
+        const index = state.screens.findIndex((screen) => screen.id === screenId);
+        expect(index).toBeGreaterThanOrEqual(0);
+        expect(state.screens[index].background, "自动拉取占后台屏").toBe(true);
+        expect(state.screens[index].pendingRemote).toBe(false);
+        expect(
+            state.screens.slice(0, index).every((screen) => screen.pendingRemote || screen.background),
+            "后台屏排在待拉取之后",
+        ).toBe(true);
+        expect(
+            state.screens.slice(index + 1).every((screen) => !screen.pendingRemote),
+            "后台屏排在常规屏之前",
+        ).toBe(true);
 
-        // 飞行中：盒子放大但槽仍归 launch 所有——不能被虚拟屏提前接管
-        await desktop.evaluate("__desktopMock.clock.step(300)");
-        const flying = await probe();
-        expect(flying.width).toBeGreaterThan(600);
-        expect(flying.z).toBe("5000");
-        expect(flying.transform).toBe("none");
-
-        // 落定并等屏停稳后才交还虚拟屏层叠
-        await desktop.evaluate("__desktopMock.clock.step(2000)");
-        const settled = await probe();
-        expect(settled.z).not.toBe("5000");
+        // 直接出现在最终盒子：没有 64×64 起飞，也不在 launch 飞行层
+        const uiScale = await desktop.evaluate<number>(
+            `Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--desktop-ui-scale")) || 1`,
+        );
+        const probe = await desktop.evaluate<{ width: number; z: string | null }>(`
+            (() => {
+                const root = document.querySelector("[data-internal-window='${id}']");
+                const slot = root?.parentElement;
+                return {
+                    width: root ? parseFloat(root.style.width) : 0,
+                    z: slot ? getComputedStyle(slot).zIndex : null,
+                };
+            })()
+        `);
+        expect(probe.width, "直接落到源窗口尺寸").toBeCloseTo(700 * uiScale, 0);
+        expect(probe.z, "不走 launch 飞行层").not.toBe("5000");
     }, 30000);
 
     it("远程图标启动：占位卡从图标起飞，首窗到达原地替换成镜像", async () => {

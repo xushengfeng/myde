@@ -876,6 +876,8 @@ type ViewScreen = {
     pinned?: boolean;
     /** 待拉取远端窗口的屏：始终排在最旧一端，拉取后才进入最近使用排序 */
     pendingRemote?: boolean;
+    /** 自动拉取的远端窗口屏：排在待拉取之后、常规屏之前，用户停留到这张屏后再回到常规排序 */
+    background?: boolean;
     /** 最近一次停留满缓冲期、成为当前屏的顺序，重排时从小到大（旧的到新的） */
     used: number;
     el: ElType<HTMLElement>;
@@ -1084,7 +1086,7 @@ class ViewData {
 
     private usedSeq = 0;
     private nextId = 1;
-    private reorderTimer: number | undefined;
+    private reorderTimer: Cancel | undefined;
     /** 启动槽的屏投影：启动控制器创建后接入；构造期首次渲染先用空表 */
     private launchSlotViews: () => LaunchSlotView[] = () => [];
     private launchHeld: (winid: MWinId) => boolean = () => false;
@@ -1479,10 +1481,45 @@ class ViewData {
         return screen;
     }
 
+    /**
+     * 自动拉取的远端窗口占一张后台屏：排在待拉取屏之后、常规屏之前，
+     * 不切屏、不聚焦、不动画，也不进最近使用排序；用户真正停留在它上面后才转成常规屏。
+     */
+    addBackgroundWindowScreen(winid: MWinId) {
+        this.cancelGesture();
+        const screen = this.createScreen("app");
+        const anchor = this.currentId;
+        screen.background = true;
+        screen.used = ++this.usedSeq;
+        screen.winIds.push(winid);
+        this.win2Screen.set(winid, screen);
+        // 屏序不变量：[待拉取…][后台…][常规…][置顶][空桌面][启动台]。
+        // 待拉取屏可能刚被提升、还没重排到位，所以按最后一个待拉取屏定位。
+        let index = -1;
+        for (let i = this.screens.length - 1; i >= 0; i--) {
+            if (this.screens[i].pendingRemote) {
+                index = i + 1;
+                break;
+            }
+        }
+        if (index < 0) {
+            index = this.screens.findIndex(
+                (s) => !s.pendingRemote && !s.background && !s.pinned && !s.empty && !s.launchpad,
+            );
+        }
+        if (index < 0) index = this.specialScreenIndex();
+        this.screens.splice(index, 0, screen);
+        this.setFocusById(anchor, false);
+        this.render(false);
+        this.scheduleReorder();
+        return screen;
+    }
+
     /** 待拉取屏拉取后转为普通屏：进入最近使用排序 */
     promotePendingScreen(screen: ViewScreen) {
         if (!screen.pendingRemote) return;
         screen.pendingRemote = false;
+        screen.background = false;
         screen.used = ++this.usedSeq;
         this.scheduleReorder();
     }
@@ -1491,6 +1528,7 @@ class ViewData {
     demotePendingScreen(screen: ViewScreen) {
         if (screen.pendingRemote) return;
         screen.pendingRemote = true;
+        screen.background = false;
         screen.used = 0;
         if (this.currentId === screen.id) this.blurAll();
         this.scheduleReorder();
@@ -1505,16 +1543,21 @@ class ViewData {
     /**
      * 新窗口占用右侧的空桌面；空桌面自动补到最右。
      * 有父窗口时子窗口不占屏，直接挂到父窗口所在的屏上。
+     * `focus: false` 用于后台屏上的子窗口：不切屏、不关预览。
      */
-    addWindowScreen(winid: MWinId, parent?: MWinId) {
+    addWindowScreen(winid: MWinId, parent?: MWinId, options: { focus?: boolean } = {}) {
         this.cancelGesture();
         const parentScreen = parent === undefined ? undefined : this.win2Screen.get(parent);
         if (parentScreen) {
             this.win2Screen.set(winid, parentScreen);
-            // 子窗口出现时把视图切到父窗口所在屏（它可能在其他虚拟屏上）
-            this.setOverview(false, false);
-            this.setFocusById(parentScreen.id, true);
-            this.render(true);
+            if (options.focus !== false) {
+                // 子窗口出现时把视图切到父窗口所在屏（它可能在其他虚拟屏上）
+                this.setOverview(false, false);
+                this.setFocusById(parentScreen.id, true);
+                this.render(true);
+            } else {
+                this.render(false);
+            }
             return parentScreen;
         }
         let empty = this.screens.find((s) => s.empty);
@@ -2432,15 +2475,15 @@ class ViewData {
 
     private scheduleReorder() {
         this.cancelReorder();
-        this.reorderTimer = window.setTimeout(() => {
+        this.reorderTimer = delay(reorderDelay, () => {
             this.reorderTimer = undefined;
             this.reorder();
-        }, reorderDelay);
+        });
     }
 
     private cancelReorder() {
         if (this.reorderTimer !== undefined) {
-            clearTimeout(this.reorderTimer);
+            this.reorderTimer();
             this.reorderTimer = undefined;
         }
     }
@@ -2463,13 +2506,18 @@ class ViewData {
         const current = this.currentScreen();
         const anchor = this.currentId;
         // 待拉取屏不算一次使用：没拉取的远端窗口始终停在最旧一端
-        if (current && !current.pendingRemote) current.used = ++this.usedSeq;
+        if (current && !current.pendingRemote) {
+            current.used = ++this.usedSeq;
+            // 用户真正停留到自动拉取的屏：转成常规屏，进入最近使用排序
+            current.background = false;
+        }
         const empty = this.screens.find((s) => s.empty);
         const pinned = this.screens.find((s) => s.pinned);
         const launchpad = this.screens.find((s) => s.launchpad);
+        const rank = (screen: ViewScreen) => (screen.pendingRemote ? 0 : screen.background ? 1 : 2);
         const ordered = this.screens
             .filter((s) => !s.empty && !s.launchpad && !s.pinned)
-            .toSorted((a, b) => a.used - b.used);
+            .toSorted((a, b) => rank(a) - rank(b) || a.used - b.used);
         // 置顶屏固定在空桌面左边，不参与最近使用重排
         if (pinned) ordered.push(pinned);
         if (empty) ordered.push(empty);
@@ -3059,6 +3107,7 @@ class ViewData {
                 launchpad: screen.launchpad,
                 pinned: screen.pinned === true,
                 pendingRemote: screen.pendingRemote === true,
+                background: screen.background === true,
                 used: screen.used,
                 current: screen.id === this.currentId,
                 visual: { ...screen.visual },
@@ -5851,6 +5900,11 @@ type InternalWindowOptions = {
     focus?: boolean;
     /** 是否交给自动居中，默认 true；待拉取 mask 自己按源尺寸摆位 */
     center?: boolean;
+    /**
+     * 自动拉取的远端镜像：占后台屏（待拉取之后、常规屏之前），
+     * 不切屏、不聚焦、不关预览、不动画。
+     */
+    background?: boolean;
 };
 
 /** 内部窗口由桌面绘制的标题栏高度（逻辑 px；视觉高度再乘 desktop-ui-scale） */
@@ -5859,7 +5913,7 @@ const INTERNAL_WINDOW_HEADER_HEIGHT = 48;
 const INTERNAL_WINDOW_MARGIN = 12;
 
 function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | undefined {
-    if (!op.pendingRemote && viewData.overview) viewData.setOverview(false);
+    if (!op.pendingRemote && !op.background && viewData.overview) viewData.setOverview(false);
     if (internalWindows.has(op.id)) {
         jump2Win(op.id);
         const existing = internalWindows.get(op.id);
@@ -5872,13 +5926,13 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
 
     const screen = op.screen
         ? viewData.attachWindowToScreen(op.id, op.screen, {
-              focus: !op.pendingRemote && op.focus !== false,
-              used: !op.pendingRemote,
-              keepOverview: op.pendingRemote === true,
+              focus: !op.pendingRemote && op.background !== true && op.focus !== false,
+              used: !op.pendingRemote && op.background !== true,
+              keepOverview: op.pendingRemote === true || op.background === true,
           })
         : op.pendingRemote
           ? viewData.addPendingWindowScreen(op.id)
-          : viewData.addWindowScreen(op.id, parent);
+          : viewData.addWindowScreen(op.id, parent, { focus: op.background !== true });
     if (parent !== undefined) {
         windowParents.set(op.id, parent);
         if (op.modal) modalWindows.add(op.id);
@@ -6181,7 +6235,7 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
                 .catch(() => {});
         }
     }
-    if (op.pendingRemote !== true && op.focus !== false) viewData.focusWin(op.id);
+    if (op.pendingRemote !== true && op.background !== true && op.focus !== false) viewData.focusWin(op.id);
     return { el: root, close: closeWindow, setMaximized };
 }
 
@@ -11909,7 +11963,7 @@ remoteImeTargetOf = (id) => {
     };
 };
 
-function pullRemoteWindow(key: string, auto = false, from?: LaunchRect): void {
+function pullRemoteWindow(key: string, auto = false): void {
     const remote = windowShare.get(key);
     if (!remote) return;
     const id = `remote-window:${key}`;
@@ -11929,6 +11983,8 @@ function pullRemoteWindow(key: string, auto = false, from?: LaunchRect): void {
         pullChildAfterParentSettled(key, childOf);
         return;
     }
+    // 自动拉取（以及后台屏上的子窗口）不上前台：占后台屏、不切屏、不聚焦、不播出场动画
+    const background = childOf === undefined ? auto : viewData.screenOf(childOf)?.background === true;
 
     // 源窗口按接收方的窗口管理重排：内容尺寸来自源窗口，可用区/最大化/全屏限制由 windowManager 统一给出。
     const layoutSpec = (content: WindowSize, nextScale = uiScale > 0 ? uiScale : 1): WindowLayoutSpec =>
@@ -12365,6 +12421,9 @@ function pullRemoteWindow(key: string, auto = false, from?: LaunchRect): void {
         return { ...content, dispose: () => offFrame() };
     })();
 
+    // 自动拉取的顶层窗口先占一张后台屏：不打断当前屏，也不播出场动画
+    const backgroundScreen = background && childOf === undefined ? viewData.addBackgroundWindowScreen(id) : undefined;
+
     handle = openInternalWindow({
         id,
         title: `${remote.deviceName} · ${remote.window.title}`,
@@ -12378,7 +12437,8 @@ function pullRemoteWindow(key: string, auto = false, from?: LaunchRect): void {
         clientTitlebar: remote.window.decorated,
         // 子镜像挂父镜像：不占屏、摆位/起飞跟本地对话框同一套
         ...(childOf ? { parent: childOf, modal: remote.window.modal } : {}),
-        screen: pendingScreen,
+        screen: backgroundScreen ?? pendingScreen,
+        ...(background ? { background: true, focus: false } : {}),
         overviewBadge: {
             remote: true,
             icon: () => remoteWindowIcon(remote.deviceId, remote.window.appid),
@@ -12639,12 +12699,9 @@ function pullRemoteWindow(key: string, auto = false, from?: LaunchRect): void {
         });
     }
 
-    // 子镜像和本地对话框一样从父窗中心起飞（bare：内容一开始就完整，不盖 launch 白 mask）。
-    // 自动拉取没有启动占位接手的顶层窗口：和无来源直建窗口走同一条起飞路径（beginTopLevelLaunch）——
-    // launch 飞行槽把镜像带向最终盒，飞行期间屏在后面滑，落定才交还给虚拟屏。
-    // 起点：launch 标记带的图标位（远程图标启动的兜底路径），缺省可用中心 64×64。
     // 手动拉取是待拉取 mask 原地换内容，不播出场。
-    if (childOf) {
+    // 自动拉取（后台屏）不播出场：直接出现在最终盒子，不切屏、不飞行。
+    if (childOf && !background) {
         const screen = viewData.screenOf(id);
         if (screen) {
             beginChildLaunch(mirrorFrame, childOf, {
@@ -12652,20 +12709,6 @@ function pullRemoteWindow(key: string, auto = false, from?: LaunchRect): void {
                 appid: undefined,
                 content: initialContent,
                 screen,
-                bare: true,
-            });
-        }
-    } else if (auto) {
-        const finalBox = mirrorBoxNow();
-        const screen = viewData.screenOf(id);
-        if (finalBox && screen) {
-            beginTopLevelLaunch(mirrorFrame, {
-                name: `${remote.deviceName} · ${remote.window.title}`,
-                appid: undefined,
-                content: initialContent,
-                screen,
-                to: finalBox,
-                ...(from ? { from } : {}),
                 bare: true,
             });
         }
@@ -13000,10 +13043,10 @@ windowShare.onCursor((key, remoteCursor) => {
     remoteCursorStates.set(key, remoteCursor);
     syncRemoteCursor();
 });
-// 自动拉取：命中客户端标记的新窗口不建待拉取 mask，镜像像无来源直建窗口那样开出来
-// （新屏 + 从屏幕中心起飞，launch 标记带起飞点时从图标位起飞）；拉取失败时退回待拉取
-// mask 兜底。命中远程图标启动的占位卡时例外：占位卡原地替换成镜像，不再播出场。
-windowShare.onAutoPull((key, mark) => {
+// 自动拉取：命中客户端标记的新窗口不建待拉取 mask，镜像直接开在后台屏
+// （待在拉取屏之后、常规屏之前，不切屏、不聚焦、不播出场动画）；拉取失败时退回
+// 待拉取 mask 兜底。命中远程图标启动的占位卡时例外：占位卡原地替换成镜像，不再播出场。
+windowShare.onAutoPull((key) => {
     const remote = windowShare.get(key);
     if (!remote) return;
     // 子窗口跟父镜像走（syncPendingRemoteMasks/子树拉取负责）：不走标记、不消费启动占位
@@ -13014,7 +13057,7 @@ windowShare.onAutoPull((key, mark) => {
         whenLaunchSettled(placeholder.id, () => pullRemoteWindow(key));
         return;
     }
-    pullRemoteWindow(key, true, mark.source === "launch" ? mark.origin : undefined);
+    pullRemoteWindow(key, true);
     if (!remoteMirrors.has(key)) createPendingRemoteMask(remote);
 });
 
