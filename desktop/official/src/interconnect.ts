@@ -7,7 +7,7 @@
  * - 每个 collection 的 id 约定集中在 adapter 里，桥不再判断具体列表。
  */
 
-import { type AppClient, createAppClient, type StreamRequest } from "../../../src/connect/app";
+import { type AppClient, createAppClient, ok, type StreamRequest } from "../../../src/connect/app";
 import { AnyTarget, type Connect } from "../../../src/connect/connect";
 import type { Hub } from "./hub";
 import type { Registry } from "./registry";
@@ -18,7 +18,8 @@ export type SharedListKey =
     | "media.list"
     | "clipboard.list"
     | "brightness.displays"
-    | "power.devices";
+    | "power.devices"
+    | "app.list";
 
 export const SHARED_LISTS: SharedListKey[] = [
     "notification.list",
@@ -26,12 +27,14 @@ export const SHARED_LISTS: SharedListKey[] = [
     "clipboard.list",
     "brightness.displays",
     "power.devices",
+    "app.list",
 ];
 
 const REMOTE_PREFIX = "remote:";
 const CLIPBOARD_CHUNK = 256 * 1024;
 
-const SHARED_KEY = /^raw\.(notification\.list|media\.list|clipboard\.list|brightness\.displays|power\.devices)(\..*)?$/;
+const SHARED_KEY =
+    /^raw\.(notification\.list|media\.list|clipboard\.list|brightness\.displays|power\.devices|app\.list)(\..*)?$/;
 const USER_WRITE = /^user\./;
 
 export function isRemoteId(id: string): boolean {
@@ -157,6 +160,11 @@ export const ADAPTERS: Record<SharedListKey, CollectionAdapter> = {
         key: "power.devices",
         fullEntry: true,
     }),
+    // 远程图标启动：本地应用列表同步给对端，`.launch` 动作路由回属主设备启动
+    "app.list": createAdapter({
+        key: "app.list",
+        actions: [".launch"],
+    }),
 };
 
 export interface InterconnectActions {
@@ -173,6 +181,11 @@ export interface InterconnectActions {
     clipboardCopy(uid: string): void;
     clipboardRemove(uid: string): void;
     clipboardOrigin(uid: string): string | undefined;
+
+    /** 远端点图标启动本机应用（uid = desktopFile） */
+    appLaunch(uid: string): void | Promise<void>;
+    /** 本机应用图标的可传输形式（data URL）；解析不到返回 undefined */
+    appIcon(uid: string, size: number): Promise<string | undefined>;
 }
 
 type WireOp =
@@ -236,6 +249,9 @@ export class InterconnectBridge {
     private readonly announced = new Map<SharedListKey, Set<string>>();
     private readonly updateTimers = new Map<string, ReturnType<typeof setTimeout>>();
     private readonly remoteClipboardLocal = new Map<string, string>();
+    /** 远端应用图标缓存：`设备|uid|尺寸` → data URL；空串表示对端也没有 */
+    private readonly appIconCache = new Map<string, string>();
+    private readonly appIconPending = new Map<string, Promise<string | undefined>>();
     private readonly materializing = new Map<string, Promise<void>>();
     private readonly synced = new Set<string>();
     private readonly syncing = new Set<string>();
@@ -293,6 +309,15 @@ export class InterconnectBridge {
             }),
         );
         this.cleanups.push(this.app.streams.onRequest("clipboard", (rq) => this.handleClipboardRequest(rq)));
+        // 远程图标按需拉取：把本机应用图标换成可传输的 data URL 给对端
+        this.cleanups.push(
+            this.app.onRequest<{ id?: string; size?: number }>("reg", "appIcon", async (rq) => {
+                const uid = typeof rq.data?.id === "string" ? rq.data.id : "";
+                const size = Number(rq.data?.size) || 48;
+                const icon = uid ? await this.op.actions.appIcon(uid, size).catch(() => undefined) : undefined;
+                return ok({ icon: icon ?? "" });
+            }),
+        );
         this.cleanups.push(
             op.connect.on("connected", (targetId) => {
                 void this.syncTo(targetId);
@@ -317,6 +342,39 @@ export class InterconnectBridge {
     /** 收到来自任意互联设备的临时文本消息。 */
     onMessage(handler: (message: { from: string; text: string; time: number }) => void): () => void {
         return this.app.msg.onText(handler);
+    }
+
+    /**
+     * 向属主设备要应用图标（data URL）；本地缓存命中不发请求。
+     * 对端没有该图标（或太老不响应）时返回 undefined，调用方退回本地解析/兜底。
+     */
+    fetchAppIcon(deviceId: string, uid: string, size = 48): Promise<string | undefined> {
+        const cacheKey = `${deviceId}|${uid}|${size}`;
+        const cached = this.appIconCache.get(cacheKey);
+        if (cached !== undefined) return Promise.resolve(cached || undefined);
+        const pending = this.appIconPending.get(cacheKey);
+        if (pending) return pending;
+        const task = (async () => {
+            try {
+                const result = await this.app.request<{ icon?: string }>(
+                    deviceId,
+                    "reg",
+                    "appIcon",
+                    { id: uid, size },
+                    { timeout: 5000 },
+                );
+                const icon = result.data?.icon;
+                // 只缓存成功结果：失败（离线/超时）下次再试
+                if (icon) this.appIconCache.set(cacheKey, icon);
+                return icon || undefined;
+            } catch {
+                return undefined;
+            } finally {
+                this.appIconPending.delete(cacheKey);
+            }
+        })();
+        this.appIconPending.set(cacheKey, task);
+        return task;
     }
 
     dispose(): void {
@@ -676,6 +734,11 @@ export class InterconnectBridge {
             if (action === "delete") this.op.actions.clipboardRemove(uid);
             return;
         }
+        if (list === "app.list") {
+            // 远端点图标：本机照常启动（本机也播自己的启动动画）
+            if (action === "launch") await this.op.actions.appLaunch(uid);
+            return;
+        }
         if (list === "media.list") {
             if (action === "play" || action === "next" || action === "previous" || action === "currentTime") {
                 this.op.actions.media(uid, action, value);
@@ -725,6 +788,10 @@ export class InterconnectBridge {
             this.op.user.setSetCallback(`clipboard.list.${id}.delete` as "clipboard.list[].delete", () =>
                 send("delete"),
             );
+            return;
+        }
+        if (adapter.key === "app.list") {
+            this.op.user.setSetCallback(`app.list.${id}.launch` as "app.list[].launch", () => send("launch"));
             return;
         }
         if (adapter.key === "media.list") {

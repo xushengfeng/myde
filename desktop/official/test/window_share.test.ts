@@ -579,12 +579,12 @@ describe("window share", () => {
         hubB.dispose();
     });
 
-    it("markAutoPull 预留给图标启动器：按 app_id 打标记，取消后不再自动拉取", async () => {
+    it("markAutoPull 图标启动器入口：按 app_id 打标记，取消后不再自动拉取", async () => {
         const { serverA, hubA, hubB } = await createPair();
         const autoPulled: string[] = [];
         hubB.onAutoPull((key) => autoPulled.push(key));
 
-        // 图标启动器在启动时打标记（尚未实现的入口）：该应用的新窗口走同一套自动拉取
+        // 图标启动器在启动时打标记：该应用的新窗口走同一套自动拉取
         const unmark = hubB.markAutoPull({ deviceId: "A", appId: "launcher-app", source: "launch" });
         serverA.windowsInfo.set("w1", windowInfo("w1", "启动的窗口", "client-7", "launcher-app"));
         serverA.emit("window.created", windowInfo("w1", "启动的窗口", "client-7", "launcher-app"));
@@ -596,6 +596,25 @@ describe("window share", () => {
         await waitFor(() => hubB.list().some((remote) => remote.key === "A/w2"));
         await sleep(50);
         expect(autoPulled).toEqual(["A/w1"]);
+
+        hubA.dispose();
+        hubB.dispose();
+    });
+
+    it("launch 标记按 desktopFile 归一化匹配，命中标记带着起飞点", async () => {
+        const { serverA, hubA, hubB } = await createPair();
+        const marks: { source: string; origin?: unknown }[] = [];
+        hubB.onAutoPull((_key, mark) => marks.push({ source: mark.source, origin: mark.origin }));
+
+        const origin = { left: 10, top: 20, width: 48, height: 48 };
+        hubB.markAutoPull({ deviceId: "A", appId: "org.example.app.desktop", source: "launch", origin });
+
+        // 窗口 app_id 不带 .desktop 后缀：照样命中，起飞点原样交给拉取方
+        serverA.windowsInfo.set("w1", windowInfo("w1", "启动的窗口", "client-3", "org.example.app"));
+        serverA.emit("window.created", windowInfo("w1", "启动的窗口", "client-3", "org.example.app"));
+        await waitFor(() => marks.length === 1);
+        expect(marks[0].source).toBe("launch");
+        expect(marks[0].origin).toEqual(origin);
 
         hubA.dispose();
         hubB.dispose();

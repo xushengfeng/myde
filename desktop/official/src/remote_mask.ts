@@ -183,10 +183,11 @@ export type PendingMaskPanel = {
     size: ElType<HTMLElement>;
 };
 
-/** 接收方未拉取的远端窗口：纯白整块 + 设备/标题/尺寸信息和拉取按钮 */
+/** 接收方未拉取的远端窗口：纯白整块 + 设备/标题/尺寸信息和操作按钮（拉取 / 取消启动） */
 export function createPendingMaskPanel(
     remote: { deviceName: string; window: { title: string; width: number; height: number } },
-    onPull: () => void,
+    onAction: () => void,
+    actionLabel = "拉取窗口",
 ): PendingMaskPanel {
     const device = txt(remote.deviceName).style({
         ...gTextStyle.micro,
@@ -209,7 +210,7 @@ export function createPendingMaskPanel(
         fontFamily: gTextStyle.monoFamily,
         color: gTextStyle.color.secondary,
     });
-    const pull = button("拉取窗口")
+    const pull = button(actionLabel)
         .data({ "desktop-ui": "pending-pull" })
         .style({
             marginTop: px(sSize2.padding),
@@ -224,7 +225,7 @@ export function createPendingMaskPanel(
         });
     pull.on("click", (e) => {
         e.stopPropagation();
-        onPull();
+        onAction();
     });
     const card = view("y")
         .style({

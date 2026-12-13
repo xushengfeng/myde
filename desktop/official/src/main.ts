@@ -87,7 +87,7 @@ import {
     WHEEL_SEQUENCE_DELAY,
     WHEEL_STEP,
 } from "./input_evdev";
-import { createInterconnectBridge } from "./interconnect";
+import { createInterconnectBridge, isRemoteId, parseRemoteId } from "./interconnect";
 import { latinVariants } from "./latin";
 import { type LaunchPositioning, type LaunchRect, resolveLaunchStart, screenRectOf } from "./launch_animation";
 import {
@@ -181,6 +181,7 @@ import {
 import {
     createWindowShareHub,
     fitSize,
+    normAppId,
     type RemoteDisplay,
     type RemoteWindow,
     type RemoteWindowFrame,
@@ -289,6 +290,23 @@ async function launchRegisteredApp(id: string) {
         appid: app.desktopFile,
         icon: searchIcon(app.icon),
     });
+}
+
+/** 图标源（blob:/data: URL）→ 可跨设备传输的 data URL */
+async function transferableIcon(src: string): Promise<string | undefined> {
+    if (src.startsWith("data:")) return src;
+    try {
+        const res = await fetch(src);
+        const buf = new Uint8Array(await res.arrayBuffer());
+        const mime = res.headers.get("content-type") || "image/png";
+        let binary = "";
+        for (let i = 0; i < buf.length; i += 0x8000) {
+            binary += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+        }
+        return `data:${mime};base64,${btoa(binary)}`;
+    } catch {
+        return undefined;
+    }
 }
 
 type InternalWindowEntry = {
@@ -11217,18 +11235,31 @@ const interconnectBridge = createInterconnectBridge({
         clipboardOrigin(uid) {
             return clipboard?.items.find((item) => item.id === uid)?.origin;
         },
+        appLaunch(uid) {
+            // 远端点图标启动本机应用：照常本地启动（本机也播自己的启动动画）
+            void launchRegisteredApp(uid);
+        },
+        async appIcon(uid, size) {
+            const app = await desktopApp(uid).catch(() => undefined);
+            if (!app?.icon) return undefined;
+            const src = await MSysApi.getDesktopIcon(app.icon, { size, theme: setting.get("icon.theme") });
+            return src ? await transferableIcon(src) : undefined;
+        },
     },
 });
 
 // ── 窗口共享 ─────────────────────────────────────────────────────────────────────────────────
+/** 设备显示名：连接信息里的名字，拿不到时用 id 前缀 */
+function deviceNameOf(deviceId: string): string {
+    const name = connect.getConnection(deviceId)?.remoteDeviceName;
+    return name && name !== "unknown" ? name : deviceId.slice(0, 8);
+}
+
 const windowShare = createWindowShareHub({
     app: interconnectBridge.app,
     connect,
     server: server.server,
-    deviceName: (deviceId) => {
-        const name = connect.getConnection(deviceId)?.remoteDeviceName;
-        return name && name !== "unknown" ? name : deviceId.slice(0, 8);
-    },
+    deviceName: (deviceId) => deviceNameOf(deviceId),
     setWindowFrameRate: (handle, fps) => viewData.setStreamingFrameRate(handle, fps),
     driveWindow: (handle) => viewData.remoteDriveWin(handle),
     releaseWindow: (handle) => viewData.remoteReleaseWin(handle),
@@ -11279,6 +11310,11 @@ type PendingRemoteMask = {
     titleEl: ElType<HTMLElement>;
     deviceEl: ElType<HTMLElement>;
     sizeEl: ElType<HTMLElement>;
+    /**
+     * 远程图标启动的占位卡（合成 key、还没对应真实窗口）：
+     * 文案是"正在启动应用…"，不随窗口列表回收，被首窗到达的原地替换接手。
+     */
+    launch?: boolean;
     /** 普通状态外框；最大化/全屏回来后回到这里 */
     normalBox: WindowBox;
     mode: MirrorMode;
@@ -11358,7 +11394,11 @@ function syncPendingMaskLayout(mask: PendingRemoteMask, initial?: WindowBox) {
 
     mask.titleEl.sv(mask.remote.window.title || "未命名窗口");
     mask.deviceEl.sv(mask.remote.deviceName);
-    mask.sizeEl.sv(`${Math.max(1, mask.remote.window.width)} × ${Math.max(1, mask.remote.window.height)} · 待拉取`);
+    mask.sizeEl.sv(
+        mask.launch
+            ? "正在启动应用…"
+            : `${Math.max(1, mask.remote.window.width)} × ${Math.max(1, mask.remote.window.height)} · 待拉取`,
+    );
     if (mode !== "normal" || initial) syncFullscreenChrome(false);
 }
 
@@ -11366,6 +11406,7 @@ function createPendingRemoteMask(
     remote: RemoteWindow,
     screen?: ViewScreen,
     initialBox?: WindowBox,
+    op?: { launch?: boolean; onCancel?: () => void },
 ): PendingRemoteMask | undefined {
     const id = pendingRemoteWindowId(remote.key);
     const existing = pendingRemoteMasks.get(remote.key);
@@ -11387,7 +11428,11 @@ function createPendingRemoteMask(
         height: normalSize.height,
     });
 
-    const panel = createPendingMaskPanel(remote, () => pullRemoteWindow(remote.key));
+    const panel = createPendingMaskPanel(
+        remote,
+        op?.launch ? () => op.onCancel?.() : () => pullRemoteWindow(remote.key),
+        op?.launch ? "取消启动" : undefined,
+    );
 
     const icon = view()
         .style({ width: "18px", height: "18px", flexShrink: "0", display: "flex", alignItems: "center" })
@@ -11404,6 +11449,7 @@ function createPendingRemoteMask(
         onClose: () => {},
     });
 
+    const launch = op?.launch === true;
     const handle = openInternalWindow({
         id,
         title: `${remote.deviceName} · ${remote.window.title}`,
@@ -11412,11 +11458,13 @@ function createPendingRemoteMask(
         height: content.height + windowManager.titlebarLogical(spec),
         header: false,
         closeButton: false,
-        pendingRemote: true,
+        // 启动占位卡和自动拉取镜像一样占新应用屏（新屏 + 聚焦，出场动画跟着它飞入）；
+        // 普通待拉取 mask 占待拉取屏组，不切屏
+        pendingRemote: !launch,
         screen,
         content: contentEl,
         center: false,
-        focus: false,
+        ...(launch ? {} : { focus: false }),
     });
     if (!handle) return undefined;
 
@@ -11431,6 +11479,7 @@ function createPendingRemoteMask(
         titleEl: panel.title,
         deviceEl: panel.device,
         sizeEl: panel.size,
+        ...(op?.launch ? { launch: true } : {}),
         normalBox,
         mode: "normal",
         sync: () => syncPendingMaskLayout(mask),
@@ -11457,6 +11506,9 @@ function syncPendingRemoteMasks(): void {
         remoteMirror.handle.close();
     }
     for (const key of [...pendingRemoteMasks.keys()]) {
+        // 启动占位卡（合成 key）还没对应真实窗口，不随窗口列表回收；被首窗替换后回到普通规则
+        const mask = pendingRemoteMasks.get(key);
+        if (mask?.launch && !remotes.has(key)) continue;
         if (!remotes.has(key) || remoteMirrors.has(key)) removePendingRemoteMask(key);
     }
     for (const remote of remotes.values()) {
@@ -11469,6 +11521,215 @@ function syncPendingRemoteMasks(): void {
             createPendingRemoteMask(remote);
         }
     }
+}
+
+// ── 远程图标启动 ─────────────────────────────────────────────────────────────────────────────
+// 启动台/开始菜单/搜索里的远端应用（互联桥同步的 app.list 条目）：点击后打 launch 自动拉取
+// 标记、启动占位卡从图标位起飞（和本地图标启动同一套 launch 动画），并通知属主设备启动。
+// 首个匹配窗口到达时占位卡原地替换成镜像（走待拉取 mask 的替换路径），后续窗口由 pull
+// 标记接力自动拉取。
+
+/** 互联桥同步来的远端应用条目 */
+type RemoteAppEntry = {
+    /** user registry 里的完整 id（`remote:设备/桌面文件`） */
+    id: string;
+    deviceId: string;
+    /** 属主设备上的 desktopFile */
+    uid: string;
+    item: RegistrySchema["app.list[]"];
+};
+
+/** 远端应用条目：排在本地应用之后、按名称混排（不做设备区分） */
+function listRemoteApps(): RemoteAppEntry[] {
+    const out: RemoteAppEntry[] = [];
+    // 直接扫 item key：列表键由互联桥维护顺序，条目本身才是真相（离线条目也会留下）
+    for (const key of userRegistry.keys()) {
+        if (!key.startsWith("app.list.")) continue;
+        const entryId = key.slice("app.list.".length);
+        if (!isRemoteId(entryId)) continue;
+        const parsed = parseRemoteId(entryId);
+        const item = userRegistry.peek(key as "app.list[]");
+        if (!parsed || !item) continue;
+        out.push({ id: entryId, deviceId: parsed.deviceId, uid: parsed.uid, item });
+    }
+    out.sort((a, b) => (a.item.nameLocal || a.item.name).localeCompare(b.item.nameLocal || b.item.name));
+    return out;
+}
+
+/** 远端应用图标：本地主题解析不到时向属主设备要原图（互联桥里缓存） */
+async function remoteAppIconSource(entry: RemoteAppEntry, size = 64): Promise<string | undefined> {
+    try {
+        return await interconnectBridge.fetchAppIcon(entry.deviceId, entry.uid, size);
+    } catch {
+        return undefined;
+    }
+}
+
+/** 远端条目 → 应用格子数据；desktopFile 用完整 remote id，保证格子标识唯一 */
+function remoteAppTileEntry(entry: RemoteAppEntry): AppTileEntry {
+    return {
+        desktopFile: entry.id,
+        name: entry.item.name,
+        nameLocal: entry.item.nameLocal || entry.item.name,
+        icon: entry.item.icon,
+        remote: entry,
+    };
+}
+
+/** 启动占位卡：等首窗到达后原地替换成镜像；超时（启动失败/太慢）随标记一起回收 */
+type LaunchPlaceholder = {
+    /** 占位卡在 pendingRemoteMasks 里的合成 key */
+    key: string;
+    /** 占位卡窗口 id */
+    id: string;
+    mask: PendingRemoteMask;
+    cancelMark: () => void;
+    timer: ReturnType<typeof setTimeout>;
+};
+
+const LAUNCH_PLACEHOLDER_TIMEOUT = 60_000;
+const launchPlaceholders = new Map<string, LaunchPlaceholder>();
+let launchPlaceholderSeq = 0;
+
+function launchPlaceholderKey(deviceId: string, appId: string): string {
+    return `${deviceId}|${normAppId(appId)}`;
+}
+
+function closeLaunchPlaceholder(pkey: string): void {
+    const placeholder = launchPlaceholders.get(pkey);
+    if (!placeholder) return;
+    launchPlaceholders.delete(pkey);
+    clearTimeout(placeholder.timer);
+    placeholder.cancelMark();
+    placeholder.mask.handle.close();
+}
+
+/** 首个匹配窗口到达：消费占位（标记、计时一并收掉），交给原地替换 */
+function takeLaunchPlaceholder(remote: RemoteWindow): LaunchPlaceholder | undefined {
+    const pkey = launchPlaceholderKey(remote.deviceId, remote.window.appid);
+    const placeholder = launchPlaceholders.get(pkey);
+    if (!placeholder) return undefined;
+    launchPlaceholders.delete(pkey);
+    clearTimeout(placeholder.timer);
+    placeholder.cancelMark();
+    return placeholder;
+}
+
+/**
+ * 占位卡顶替真实窗口的待拉取身份：pullRemoteWindow 的原地替换路径直接接手
+ * （保留占位所在屏和视觉中心，只把尺寸换成源窗口尺寸）。
+ */
+function adoptLaunchPlaceholder(placeholder: LaunchPlaceholder, remote: RemoteWindow): void {
+    const mask = placeholder.mask;
+    pendingRemoteMasks.delete(mask.key);
+    mask.key = remote.key;
+    mask.remote = remote;
+    mask.launch = undefined;
+    pendingRemoteMasks.set(remote.key, mask);
+    const center = {
+        x: mask.normalBox.left + mask.normalBox.width / 2,
+        y: mask.normalBox.top + mask.normalBox.height / 2,
+    };
+    const spec = pendingRemoteLayoutSpec(remote);
+    const content = windowManager.clampContent(spec);
+    const normalSize = windowManager.outerSize("normal", { ...spec, content });
+    syncPendingMaskLayout(
+        mask,
+        windowManager.clampPosition({
+            left: center.x - normalSize.width / 2,
+            top: center.y - normalSize.height / 2,
+            width: normalSize.width,
+            height: normalSize.height,
+        }),
+    );
+}
+
+/** launch 飞行归启动槽所有，中途换内容会掐断飞行：落定后再收尾 */
+function whenLaunchSettled(winid: MWinId, cb: () => void): void {
+    const frame = internalWindowFrames.get(winid);
+    if (!frame) return;
+    if (!frame.launching) {
+        cb();
+        return;
+    }
+    const timer = setInterval(() => {
+        const current = internalWindowFrames.get(winid);
+        // 占位卡被关掉：放弃替换
+        if (!current) {
+            clearInterval(timer);
+            return;
+        }
+        if (current.launching) return;
+        clearInterval(timer);
+        cb();
+    }, 60);
+}
+
+/**
+ * 远程图标启动：打 launch 自动拉取标记 → 启动占位卡从图标位起飞 → 通知属主设备启动。
+ * 窗口到达后占位卡原地替换成镜像（见 onAutoPull），失败/超时占位卡随标记回收。
+ */
+function launchRemoteApp(entry: RemoteAppEntry, source?: { rect?: LaunchRect; iconSrc?: string }): void {
+    const pkey = launchPlaceholderKey(entry.deviceId, entry.uid);
+    // 重复点击：旧占位换新（第二次点击表达"再启动一次"）
+    closeLaunchPlaceholder(pkey);
+    const rect = source?.rect;
+    const cancelMark = windowShare.markAutoPull({
+        deviceId: entry.deviceId,
+        appId: entry.uid,
+        source: "launch",
+        ...(rect ? { origin: rect } : {}),
+    });
+    const name = entry.item.nameLocal || entry.item.name;
+    const remote: RemoteWindow = {
+        key: `${entry.deviceId}/launch:${++launchPlaceholderSeq}`,
+        deviceId: entry.deviceId,
+        deviceName: deviceNameOf(entry.deviceId),
+        window: {
+            id: `launch:${launchPlaceholderSeq}`,
+            clientId: "",
+            title: name,
+            appid: entry.uid,
+            decorated: true,
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+            states: { maximized: false, fullscreen: false },
+            minSize: { width: 0, height: 0 },
+            maxSize: { width: 0, height: 0 },
+        },
+    };
+    const mask = createPendingRemoteMask(remote, undefined, undefined, {
+        launch: true,
+        onCancel: () => closeLaunchPlaceholder(pkey),
+    });
+    if (!mask) {
+        cancelMark();
+        return;
+    }
+    // 出场和本地图标启动同一套 launch 动画：从图标位起飞、落点=占位卡的居中盒；
+    // 内容（启动卡）一开始就完整，不盖 launch 白 mask
+    const frame = internalWindowFrames.get(mask.id);
+    const screen = viewData.screenOf(mask.id);
+    if (frame && screen) {
+        beginTopLevelLaunch(frame, {
+            name,
+            appid: entry.uid,
+            content: { width: mask.normalBox.width, height: mask.normalBox.height },
+            screen,
+            to: mask.normalBox,
+            ...(rect ? { from: rect } : {}),
+            bare: true,
+        });
+    }
+    launchPlaceholders.set(pkey, {
+        key: remote.key,
+        id: mask.id,
+        mask,
+        cancelMark,
+        timer: setTimeout(() => closeLaunchPlaceholder(pkey), LAUNCH_PLACEHOLDER_TIMEOUT),
+    });
+    // 通知属主设备启动该应用；窗口到达后由 launch 标记接走
+    void userRegistry.get(userRegistry.buildVarId("app.list[].launch", [entry.id])).set?.(true);
 }
 
 /** 拉取后的远端窗口：本地镜像 + "新显示器"尺寸同步 */
@@ -11542,7 +11803,7 @@ remoteImeTargetOf = (id) => {
     };
 };
 
-function pullRemoteWindow(key: string, auto = false): void {
+function pullRemoteWindow(key: string, auto = false, from?: LaunchRect): void {
     const remote = windowShare.get(key);
     if (!remote) return;
     const id = `remote-window:${key}`;
@@ -12230,9 +12491,10 @@ function pullRemoteWindow(key: string, auto = false): void {
         });
     }
 
-    // 自动拉取没有过点击来源：和无来源直建窗口走同一条起飞路径（beginTopLevelLaunch）——
-    // launch 飞行槽把镜像从屏幕中心（可用中心 64×64）带向最终盒，飞行期间屏在后面滑，
-    // 落定才交还给虚拟屏。内容（拉取等待页）一开始就完整（bare：不盖 launch 白 mask）。
+    // 自动拉取没有启动占位接手：和无来源直建窗口走同一条起飞路径（beginTopLevelLaunch）——
+    // launch 飞行槽把镜像带向最终盒，飞行期间屏在后面滑，落定才交还给虚拟屏。
+    // 起点：launch 标记带的图标位（远程图标启动的兜底路径），缺省可用中心 64×64。
+    // 内容（拉取等待页）一开始就完整（bare：不盖 launch 白 mask）。
     // 手动拉取是待拉取 mask 原地换内容，不播出场。
     if (auto) {
         const finalBox = mirrorBoxNow();
@@ -12244,6 +12506,7 @@ function pullRemoteWindow(key: string, auto = false): void {
                 content: initialContent,
                 screen,
                 to: finalBox,
+                ...(from ? { from } : {}),
                 bare: true,
             });
         }
@@ -12542,11 +12805,19 @@ windowShare.onCursor((key, remoteCursor) => {
     syncRemoteCursor();
 });
 // 自动拉取：命中客户端标记的新窗口不建待拉取 mask，镜像像无来源直建窗口那样开出来
-// （新屏 + 从屏幕中心起飞）；拉取失败时退回待拉取 mask 兜底。
-windowShare.onAutoPull((key) => {
+// （新屏 + 从屏幕中心起飞，launch 标记带起飞点时从图标位起飞）；拉取失败时退回待拉取
+// mask 兜底。命中远程图标启动的占位卡时例外：占位卡原地替换成镜像，不再播出场。
+windowShare.onAutoPull((key, mark) => {
     const remote = windowShare.get(key);
-    pullRemoteWindow(key, true);
-    if (remote && !remoteMirrors.has(key)) createPendingRemoteMask(remote);
+    if (!remote) return;
+    const placeholder = takeLaunchPlaceholder(remote);
+    if (placeholder) {
+        adoptLaunchPlaceholder(placeholder, remote);
+        whenLaunchSettled(placeholder.id, () => pullRemoteWindow(key));
+        return;
+    }
+    pullRemoteWindow(key, true, mark.source === "launch" ? mark.origin : undefined);
+    if (!remoteMirrors.has(key)) createPendingRemoteMask(remote);
 });
 
 windowShare.onChange(() => {
@@ -12733,6 +13004,32 @@ function createAppSearchProvider(): SearchProvider {
                         },
                     });
                 }
+            }
+            // 远端应用（互联同步）：和本地应用一样可搜索，点击走远程图标启动
+            for (const entry of listRemoteApps()) {
+                const remoteScore = scoreLatin(query, latinVariants(entry.item.name, entry.item.nameLocal));
+                if (remoteScore === -Infinity) continue;
+                const remoteEntry = entry;
+                scored.push({
+                    score: remoteScore,
+                    result: {
+                        id: `remote-app:${entry.id}`,
+                        score: remoteScore,
+                        title: entry.item.nameLocal || entry.item.name,
+                        subtitle:
+                            entry.item.nameLocal && entry.item.nameLocal !== entry.item.name
+                                ? entry.item.name
+                                : undefined,
+                        badge: "远程应用",
+                        icon: async () =>
+                            (await MSysApi.getDesktopIcon(entry.item.icon, {
+                                theme: setting.get("icon.theme"),
+                            }).catch(() => undefined)) || remoteAppIconSource(remoteEntry),
+                        run: () => {
+                            launchRemoteApp(remoteEntry, pendingSearchLaunchSource);
+                        },
+                    },
+                });
             }
             const settingsScore = scoreLatin(query, searchSettingsVariants);
             if (settingsScore !== -Infinity) {
@@ -12997,6 +13294,14 @@ type AppTileFactoryOptions = {
     onAppLaunch?: () => void;
 };
 
+/** 启动台/开始菜单的应用格子：本地 DesktopApp 或互联同步来的远端条目 */
+type AppTileEntry = Pick<DesktopApp, "desktopFile" | "name" | "nameLocal" | "icon"> & {
+    exec?: string;
+    env?: Record<string, string>;
+    actions?: DesktopApp["actions"];
+    remote?: RemoteAppEntry;
+};
+
 function createAppTileFactory(op: AppTileFactoryOptions) {
     // 图标查找是异步文件 IO，限制并发避免一次可见几十个图标时产生 IO 峰值
     const iconQueue: (() => Promise<void>)[] = [];
@@ -13038,7 +13343,7 @@ function createAppTileFactory(op: AppTileFactoryOptions) {
         );
     }
 
-    function createAppTile(app: DesktopApp) {
+    function createAppTile(app: AppTileEntry) {
         const appEl = view("y")
             .data({ "app-tile": app.desktopFile })
             .style({
@@ -13051,9 +13356,18 @@ function createAppTileFactory(op: AppTileFactoryOptions) {
                 contentVisibility: "auto",
                 containIntrinsicSize: `${op.tileWidth}px ${op.tileHeight}px`,
             });
-        const iconPath = async () => (await MSysApi.getDesktopIcon(app.icon, op.iconConfig)) || "";
+        // 图标链：本地主题解析 → 远端原图（远端独有应用）→ 兜底
+        const iconPath = async () => {
+            const local = await MSysApi.getDesktopIcon(app.icon, op.iconConfig);
+            if (local) return local;
+            if (app.remote) {
+                const remoteIcon = await remoteAppIconSource(app.remote);
+                if (remoteIcon) return remoteIcon;
+            }
+            return "";
+        };
         const iconView = view().addInto(appEl);
-        const iconEl = appIconEl(app.exec, app.env, {
+        const iconEl = appIconEl(app.remote ? undefined : app.exec, app.env, {
             name: app.nameLocal || app.name,
             appid: app.desktopFile,
             icon: iconPath,
@@ -13063,6 +13377,35 @@ function createAppTileFactory(op: AppTileFactoryOptions) {
             height: `${op.iconSize}px`,
         });
         iconView.add(iconEl);
+        if (app.remote) {
+            const remote = app.remote;
+            // 远端条目没有本地 exec：点击走远程图标启动
+            iconEl.on("click", () => {
+                op.onAppLaunch?.();
+                launchRemoteApp(remote, { rect: elementRect(iconEl.el) });
+            });
+            // 右上角远程徽标：不做设备区分，统一"连接"图标
+            const badgeSize = Math.max(16, Math.round(op.iconSize * 0.3));
+            const glyphSize = Math.round(badgeSize * 0.62);
+            iconView.style({ position: "relative" });
+            iconView.add(
+                view()
+                    .style({
+                        position: "absolute",
+                        top: "-3px",
+                        right: "-3px",
+                        width: `${badgeSize}px`,
+                        height: `${badgeSize}px`,
+                        borderRadius: "50%",
+                        background: "#fff",
+                        boxShadow: "0 1px 3px rgba(0, 0, 0, 0.3)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                    })
+                    .add(getIconXEl("connect", { size: glyphSize, width: glyphSize, height: glyphSize })),
+            );
+        }
         appEl.add(
             txt(app.nameLocal).style({
                 fontSize: `${op.labelSize}px`,
@@ -13072,9 +13415,18 @@ function createAppTileFactory(op: AppTileFactoryOptions) {
                 ...op.labelStyle,
             }),
         );
-        attachAppActionMenu(appEl, app, { sourceEl: iconEl.el, onLaunch: op.onAppLaunch });
+        if (!app.remote) attachAppActionMenu(appEl, app, { sourceEl: iconEl.el, onLaunch: op.onAppLaunch });
 
-        const load = () => loadAppIcon(iconEl, iconPath, app.name, { rasterSize: op.iconSize });
+        const load = () =>
+            loadAppIcon(iconEl, iconPath, app.name, { rasterSize: op.iconSize }).then(() => {
+                // 远端应用本地和对端都解析不到图标：连接图标兜底，不留空白格子
+                if (app.remote && !iconEl.el.querySelector("img")) {
+                    const fallbackSize = Math.max(16, Math.round(op.iconSize * 0.5));
+                    iconEl.add(
+                        getIconXEl("connect", { size: fallbackSize, width: fallbackSize, height: fallbackSize }),
+                    );
+                }
+            });
         if (observer) {
             iconLoaders.set(appEl.el, load);
             observer.observe(appEl.el);
@@ -13123,6 +13475,46 @@ function createAppTileFactory(op: AppTileFactoryOptions) {
     }
 
     return { createAppTile, createSettingsTile };
+}
+
+/** 远端应用格子的增删刷新（启动台/开始菜单各挂一份），registry 变化合并成一次刷新 */
+const remoteAppTileRefreshers = new Set<() => void>();
+let remoteAppTileRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+
+userRegistry.onAny((key) => {
+    if (key !== "app.list" && !key.startsWith("app.list.")) return;
+    if (remoteAppTileRefreshTimer) return;
+    remoteAppTileRefreshTimer = setTimeout(() => {
+        remoteAppTileRefreshTimer = undefined;
+        for (const refresh of [...remoteAppTileRefreshers]) refresh();
+    }, 100);
+});
+
+/** 远端应用格子：跟在本地应用之后，互联条目变化时增删 */
+function mountRemoteAppTiles(grid: ElType<HTMLElement>, factory: ReturnType<typeof createAppTileFactory>): void {
+    const tiles = new Map<string, ElType<HTMLElement>>();
+    const refresh = () => {
+        // 容器已销毁（测试换应用列表重建启动台）：自清理
+        if (!grid.el.isConnected) {
+            remoteAppTileRefreshers.delete(refresh);
+            return;
+        }
+        const entries = listRemoteApps();
+        const alive = new Set(entries.map((entry) => entry.id));
+        for (const [id, tile] of [...tiles]) {
+            if (alive.has(id)) continue;
+            tile.remove();
+            tiles.delete(id);
+        }
+        for (const entry of entries) {
+            if (tiles.has(entry.id)) continue;
+            const tile = factory.createAppTile(remoteAppTileEntry(entry));
+            tiles.set(entry.id, tile);
+            grid.add(tile);
+        }
+    };
+    remoteAppTileRefreshers.add(refresh);
+    refresh();
 }
 
 /** 顶部搜索栏：默认藏在工作区上方，可跟手下拉/上推；结果由 SearchEngine 异步汇总 */
@@ -13669,7 +14061,7 @@ function createLaunchpadContent() {
         .then(async (apps) => {
             loadingEl.remove();
             grid.add(tileFactory.createSettingsTile());
-            if (apps.length === 0) {
+            if (apps.length === 0 && listRemoteApps().length === 0) {
                 txt("未找到应用")
                     .style({ padding: "8px", opacity: "0.6", ...labelStyle })
                     .addInto(grid);
@@ -13680,6 +14072,8 @@ function createLaunchpadContent() {
                 grid.add(apps.slice(i, i + batchSize).map((app) => tileFactory.createAppTile(app)));
                 if (i + batchSize < apps.length) await scheduler.yield();
             }
+            // 远端应用跟在本地之后，互联条目变化实时增删
+            mountRemoteAppTiles(grid, tileFactory);
         });
     return root;
 }
@@ -13733,7 +14127,7 @@ function createStartMenu(
             const apps = testApps ? await desktopApps().catch(() => [] as DesktopApp[]) : await prefetchedApps;
             loadingEl.remove();
             menu.add(tileFactory.createSettingsTile());
-            if (apps.length === 0) {
+            if (apps.length === 0 && listRemoteApps().length === 0) {
                 txt("未找到应用").style({ padding: "8px", opacity: "0.6" }).addInto(menu);
                 return;
             }
@@ -13744,6 +14138,8 @@ function createStartMenu(
                 menu.add(batch);
                 if (i + batchSize < apps.length) await scheduler.yield();
             }
+            // 远端应用跟在本地之后，互联条目变化实时增删
+            mountRemoteAppTiles(menu, tileFactory);
         })();
         return buildPromise;
     }
@@ -16991,6 +17387,10 @@ if (testMode) {
         rawRegistry,
         userRegistry,
         launchApp: (req: AppLaunchRequest) => launchApp(req),
+        launchRemoteApp: (id: string, source?: { rect?: LaunchRect; iconSrc?: string }) => {
+            const entry = listRemoteApps().find((item) => item.id === id);
+            if (entry) launchRemoteApp(entry, source);
+        },
         openSettings: (source?: { rect?: LaunchRect; iconSrc?: string }) => openSettingsWindow(source),
         closeWindows: () => {
             for (const frame of [...clientWindowFrames.values()]) {

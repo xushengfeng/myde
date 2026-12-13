@@ -116,12 +116,19 @@ export interface AutoPullScope {
  * 自动拉取标记：命中的新远端窗口直接拉取，不再走待拉取 mask。
  * - `source: "pull"`：手动拉取某个窗口时按它的 clientId/appId 打上，锚定在该范围的
  *   已拉取窗口上，最后一个拉取释放/关闭/被别的设备接管后自动失效；
- * - `source: "launch"`：预留给远程图标启动器——启动应用那一刻按应用 app_id 打标记，
+ * - `source: "launch"`：远程图标启动器在启动应用那一刻按应用 app_id 打标记，
  *   不参与上面的自动失效，失效时机由启动器自行管理（markAutoPull 返回取消函数）。
  */
 export interface AutoPullMark extends AutoPullScope {
     deviceId: string;
     source: "pull" | "launch";
+    /** 启动标记的起飞点（视口矩形，点击的图标位）；拉取方按它播出场动画 */
+    origin?: { left: number; top: number; width: number; height: number };
+}
+
+/** appid 归一化：desktopFile 带 .desktop 后缀、wayland app_id 不带，比较时统一剥掉 */
+export function normAppId(appId: string): string {
+    return appId.toLowerCase().replace(/\.desktop$/, "");
 }
 
 export interface RemoteWindowFrame {
@@ -518,7 +525,7 @@ export class WindowShareHub {
     private readonly pulled = new Set<string>();
     /** 自动拉取标记：命中的新窗口直接拉取 */
     private readonly autoPullMarks = new Map<string, AutoPullMark>();
-    private readonly autoPullListeners = new Set<(key: string) => void>();
+    private readonly autoPullListeners = new Set<(key: string, mark: AutoPullMark) => void>();
     /** 源端被远端占用的窗口 → 接收方要求的显示参数和原始状态 */
     private readonly remoteDisplays = new Map<string, RemoteDisplayEntry>();
     /** 源端窗口的视频订阅配置和接收方反馈，用于 mask 上的性能展示 */
@@ -785,15 +792,15 @@ export class WindowShareHub {
     }
 
     /** 命中自动拉取标记的新窗口；在窗口列表变化通知之前触发，桌面直接拉取、不走待拉取 mask */
-    onAutoPull(handler: (key: string) => void): () => void {
+    onAutoPull(handler: (key: string, mark: AutoPullMark) => void): () => void {
         this.autoPullListeners.add(handler);
         return () => this.autoPullListeners.delete(handler);
     }
 
     /**
      * 打自动拉取标记，返回取消函数。手动拉取走 `pull()` 里的自动标记；
-     * 这个入口预留给远程图标启动器：启动应用那一刻按应用 app_id 打 `source: "launch"` 的标记，
-     * 之后该应用的新窗口走同一套匹配和拉取路径。
+     * 远程图标启动器在启动应用那一刻按应用 app_id 打 `source: "launch"` 的标记
+     * （可带起飞点 `origin`），之后该应用的新窗口走同一套匹配和拉取路径。
      */
     markAutoPull(mark: AutoPullMark): () => void {
         if (!mark.clientId && !mark.appId) return () => {};
@@ -831,15 +838,17 @@ export class WindowShareHub {
     private markMatches(mark: AutoPullMark, remote: RemoteWindow): boolean {
         if (mark.deviceId !== remote.deviceId) return false;
         if (mark.clientId && mark.clientId === remote.window.clientId) return true;
-        if (mark.appId && mark.appId === remote.window.appid) return true;
+        if (mark.appId && remote.window.appid && normAppId(mark.appId) === normAppId(remote.window.appid)) return true;
         return false;
     }
 
-    /** 新窗口命中自动拉取标记：通知桌面直接拉取 */
+    /** 新窗口命中自动拉取标记：通知桌面直接拉取；多个标记命中时优先 launch（带起飞点） */
     private emitAutoPull(fresh: RemoteWindow[]): void {
         for (const remote of fresh) {
-            if (![...this.autoPullMarks.values()].some((mark) => this.markMatches(mark, remote))) continue;
-            for (const handler of [...this.autoPullListeners]) handler(remote.key);
+            const marks = [...this.autoPullMarks.values()].filter((mark) => this.markMatches(mark, remote));
+            if (marks.length === 0) continue;
+            const mark = marks.find((item) => item.source === "launch") ?? marks[0];
+            for (const handler of [...this.autoPullListeners]) handler(remote.key, mark);
         }
     }
 

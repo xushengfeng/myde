@@ -170,4 +170,87 @@ describe("远程互联 mock", () => {
         const settled = await probe();
         expect(settled.z).not.toBe("5000");
     }, 30000);
+
+    it("远程图标启动：占位卡从图标起飞，首窗到达原地替换成镜像", async () => {
+        // 注入互联同步形态的远端应用条目：启动台格子（右上角远程徽标）渲染出来
+        await desktop.evaluate(
+            `__mydeTest.userRegistry.setData("app.list.remote:remote/remote-editor.desktop", {
+                id: "remote-editor.desktop",
+                desktopFile: "remote-editor.desktop",
+                name: "Mock Remote App",
+                nameLocal: "Mock Remote App",
+                comment: "",
+                commentLocal: "",
+                icon: "",
+                exec: "",
+            })`,
+        );
+        const tileSelector = "[data-app-tile='remote:remote/remote-editor.desktop']";
+        await desktop.waitFor(`!!document.querySelector("${tileSelector}")`, 5000);
+        const tile = await desktop.evaluate<{ label: string; badge: boolean }>(`
+            (() => {
+                const tile = document.querySelector("${tileSelector}");
+                return {
+                    label: tile?.textContent?.trim() ?? "",
+                    // 图标位里除了图标还有一个右上角远程徽标
+                    badge: (tile?.firstElementChild?.childElementCount ?? 0) >= 2,
+                };
+            })()
+        `);
+        expect(tile.label).toContain("Mock Remote App");
+        expect(tile.badge).toBe(true);
+
+        // 点图标启动：占位卡从图标位起飞（和本地图标启动同一套 launch 动画）
+        await desktop.evaluate(
+            `(() => {
+                const tile = document.querySelector("${tileSelector}");
+                tile?.firstElementChild?.firstElementChild?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+            })()`,
+        );
+        const placeholderSelector = "[data-internal-window^='remote-pending:']";
+        await desktop.waitFor(
+            `[...document.querySelectorAll("${placeholderSelector}")].some((el) => el.textContent?.includes("正在启动应用"))`,
+            5000,
+        );
+        const startBox = await desktop.evaluate<number>(`
+            (() => {
+                const el = [...document.querySelectorAll("${placeholderSelector}")].find((item) =>
+                    item.textContent?.includes("正在启动应用"),
+                );
+                return el ? parseFloat(el.style.width) : 0;
+            })()
+        `);
+        // 起飞盒是图标位大小的小盒
+        expect(startBox).toBeLessThan(150);
+
+        // 首窗在飞行途中就到达：占位卡等飞行落定后原地替换成镜像
+        const handle = await desktop.evaluate<string>(
+            `__desktopMock.remote.addWindow({
+                id: "w-launch",
+                clientId: "client-launch",
+                appid: "remote-editor",
+                title: "Launched",
+                width: 700,
+                height: 500,
+            })`,
+        );
+        await desktop.evaluate("__desktopMock.clock.step(3000)");
+        const id = `remote-window:remote/${handle}`;
+        await desktop.waitFor(`!!document.querySelector("[data-internal-window='${id}']")`, 10000);
+
+        const pending = await desktop.evaluate<string[]>(
+            `[...document.querySelectorAll("${placeholderSelector}")].map((el) => el.getAttribute("data-internal-window") ?? "")`,
+        );
+        // 不建待拉取 mask；启动占位卡收掉
+        expect(pending).not.toContain(`remote-pending:remote/${handle}`);
+        expect(pending.some((item) => item.includes("launch"))).toBe(false);
+        // 原地替换不播出场：镜像一出来就是最终尺寸（不是从图标位再飞一次）
+        const width = await desktop.evaluate<number>(`
+            (() => {
+                const root = document.querySelector("[data-internal-window='${id}']");
+                return root ? parseFloat(root.style.width) : 0;
+            })()
+        `);
+        expect(width).toBeGreaterThan(600);
+    }, 30000);
 });
