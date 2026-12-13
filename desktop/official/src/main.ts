@@ -5618,6 +5618,7 @@ function createRemoteMaskContent(
     frame: ClientWindowFrame,
     state: SourceWindowMask,
     onTakeBack: () => void,
+    op?: { child?: boolean },
 ): {
     content: ClientFrameContent;
     title: ElType<HTMLElement>;
@@ -5625,6 +5626,8 @@ function createRemoteMaskContent(
     video: ElType<HTMLElement>;
     perf: ElType<HTMLElement>;
 } {
+    // 子窗口的遮罩没有最大化：子窗口不参与最大化/全屏，只保留关闭（接管）按钮
+    const child = op?.child === true;
     const icon = view()
         .style({ width: "18px", height: "18px", flexShrink: "0", display: "flex", alignItems: "center" })
         .add(getIconXEl("connect", { size: 18, width: 20, height: 20 }));
@@ -5635,7 +5638,10 @@ function createRemoteMaskContent(
         body: panel.body.el,
         layout: "overlay",
         decorated: true,
-        onToggleMaximize: () => toggleMaskMode(state.windowId),
+        maximizeControl: !child,
+        onToggleMaximize: () => {
+            if (!child) toggleMaskMode(state.windowId);
+        },
         onClose: onTakeBack,
         onTitlebarPointerDown: (e) => {
             if (e.button !== 0) return;
@@ -5644,7 +5650,7 @@ function createRemoteMaskContent(
             if ((e.target as HTMLElement).closest("button, input, select, textarea")) return;
             e.stopPropagation();
             if (doubleClick) {
-                toggleMaskMode(state.windowId);
+                if (!child) toggleMaskMode(state.windowId);
                 return;
             }
             beginClientFrameMove(
@@ -12876,7 +12882,9 @@ function showSourceMask(state: SourceWindowMask): void {
     const fullscreen = frame.semantic.fullscreen;
     const wasPaused = windowCenterManager.isPaused(state.windowId);
     windowCenterManager.pauseCentering(state.windowId);
-    const mask = createRemoteMaskContent(frame, state, () => windowShare.takeBackSource(state.windowId));
+    const mask = createRemoteMaskContent(frame, state, () => windowShare.takeBackSource(state.windowId), {
+        child: windowParents.has(state.windowId),
+    });
     const entry: SourceMaskEntry = {
         frame,
         localContent,
@@ -12974,6 +12982,12 @@ windowShare.onMask((state) => {
 windowShare.onTakeback((key) => {
     // 别的设备把窗口抢过去了：本机镜像退出，原位回到待拉取 mask
     windowShare.abandon(key);
+    const remote = windowShare.get(key);
+    if (remote?.window.parent) {
+        // 子窗口没有自己的待拉取屏：只收掉子镜像，源端对话框保留
+        remoteMirrors.get(key)?.handle.close();
+        return;
+    }
     revertRemoteMirrorToPending(key);
 });
 windowShare.onRemoteMove((key) => {

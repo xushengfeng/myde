@@ -312,8 +312,44 @@ describe("远程互联 mock", () => {
         );
         expect(afterPull).not.toContain(`remote-pending:remote/${childHandle}`);
 
-        // 子镜像没有自己的屏：槽归属和父镜像同一张屏（screen id 存在槽的 data-window-screen 上）
+        // 子镜像也有实时画面：子窗口不会因为 parent 被源端/接收端拒掉
+        const childId = `remote-window:remote/${childHandle}`;
+        await desktop.waitFor(
+            `(() => {
+                const canvas = document.querySelector("[data-internal-window='${childId}'] canvas");
+                if (!canvas || canvas.width < 2) return false;
+                const ctx = canvas.getContext("2d");
+                if (!ctx) return false;
+                const d = ctx.getImageData(0, 0, 4, 4).data;
+                return d.some((value) => value > 0);
+            })()`,
+            15000,
+        );
+
+        // 子镜像的指针输入也转发到源端子窗口
         await desktop.evaluate("__desktopMock.clock.step(3000)");
+        const childPoint = await desktop.evaluate<{ x: number; y: number } | null>(`
+            (() => {
+                const canvas = document.querySelector("[data-internal-window='${childId}'] canvas");
+                if (!canvas) return null;
+                const rect = canvas.getBoundingClientRect();
+                return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+            })()
+        `);
+        expect(childPoint).toBeTruthy();
+        if (childPoint) {
+            await desktop.evaluate("__desktopMock.remote.clearInputs()");
+            await desktop.mouse({ type: "move", x: childPoint.x, y: childPoint.y });
+            await desktop.mouse({ type: "down", x: childPoint.x, y: childPoint.y });
+            await desktop.mouse({ type: "up", x: childPoint.x, y: childPoint.y });
+            await desktop.waitFor(
+                `__desktopMock.remote.inputs.some((item) =>
+                    item.key === "input.pointer" && item.args[0] === ${JSON.stringify(childHandle)})`,
+                5000,
+            );
+        }
+
+        // 子镜像没有自己的屏：槽归属和父镜像同一张屏（screen id 存在槽的 data-window-screen 上）
         const sameScreen = await desktop.evaluate<boolean>(`
             (() => {
                 const parent = document.querySelector("[data-internal-window='remote-window:remote/${parentHandle}']");
@@ -334,6 +370,80 @@ describe("远程互联 mock", () => {
             `!document.querySelector("[data-internal-window='remote-window:remote/${childHandle}']")`,
             10000,
         );
+    }, 30000);
+
+    it("子窗口也按接收方显示器重排：超出可用区的对话框被夹住并同步给源端", async () => {
+        const parentHandle = await desktop.evaluate<string>(`
+            __desktopMock.remote.addWindow({
+                id: "w-scale-parent",
+                clientId: "client-scale",
+                appid: "mock.remote.scale",
+                title: "Scale Parent",
+                width: 640,
+                height: 480,
+            })
+        `);
+        const childHandle = await desktop.evaluate<string>(`
+            __desktopMock.remote.addWindow({
+                id: "w-scale-child",
+                clientId: "client-scale",
+                appid: "mock.remote.scale",
+                title: "Scale Dialog",
+                width: 2400,
+                height: 1800,
+                parent: "w-scale-parent",
+            })
+        `);
+        await desktop.waitFor(
+            `!!document.querySelector("[data-internal-window='remote-pending:remote/${parentHandle}']")`,
+            10000,
+        );
+        await desktop.evaluate(`(() => {
+            const el = [...document.querySelectorAll("button")].find(
+                (item) => item.textContent?.trim() === "拉取窗口" &&
+                    item.closest("[data-internal-window='remote-pending:remote/${parentHandle}']"),
+            );
+            el?.click();
+        })()`);
+        await desktop.waitFor(
+            `!!document.querySelector("[data-internal-window='remote-window:remote/${childHandle}']")`,
+            10000,
+        );
+
+        const uiScale = await desktop.evaluate<number>(
+            `Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--desktop-ui-scale")) || 1`,
+        );
+        const available = await desktop.evaluate<{ width: number; height: number }>("__mydeTest.state().available");
+        const expected = {
+            width: Math.round(available.width / uiScale),
+            height: Math.round(available.height / uiScale),
+        };
+        // 源端子窗口收到 window.move：尺寸被接收方窗口管理夹到可用区
+        await desktop.waitFor(
+            `(() => {
+                const win = __desktopMock.remote.listWindows().find(
+                    (item) => item.handle === ${JSON.stringify(childHandle)},
+                );
+                return !!win && win.width === ${expected.width} && win.height === ${expected.height};
+            })()`,
+            10000,
+        );
+
+        // 子镜像跟着源端提交后的尺寸
+        await desktop.evaluate("__desktopMock.clock.step(3000)");
+        const mirrorRect = await desktop.evaluate<{ width: number; height: number }>(`
+            (() => {
+                const rect = document.querySelector(
+                    "[data-internal-window='remote-window:remote/${childHandle}']",
+                )?.getBoundingClientRect();
+                return { width: rect?.width ?? 0, height: rect?.height ?? 0 };
+            })()
+        `);
+        expect(mirrorRect.width).toBeCloseTo(expected.width * uiScale, 0);
+        expect(mirrorRect.height).toBeCloseTo(expected.height * uiScale, 0);
+
+        await desktop.evaluate(`__desktopMock.remote.removeWindow(${JSON.stringify(childHandle)})`);
+        await desktop.evaluate(`__desktopMock.remote.removeWindow(${JSON.stringify(parentHandle)})`);
     }, 30000);
 
     it("远端窗口都有预览角标：窗口图标 + 连接图标", async () => {

@@ -1053,7 +1053,7 @@ export class WindowShareHub {
      */
     private async localTextInput(windowId: string): Promise<TextInputState> {
         const info = windowId ? this.op.server.windows.get(windowId) : undefined;
-        if (!info || info.parent !== null) return EMPTY_TEXT_INPUT;
+        if (!info) return EMPTY_TEXT_INPUT;
         let state: TextInputState;
         try {
             state = await this.op.server.request("textInput.get", info.handle);
@@ -1127,7 +1127,7 @@ export class WindowShareHub {
     private applyRemoteDisplay(deviceId: string, message: WindowMoveMessage): void {
         if (this.disposed || typeof message.window !== "string") return;
         const info = this.op.server.windows.get(message.window);
-        if (!info || info.parent !== null) return;
+        if (!info) return;
         const display = normalizeDisplay(message.display);
         let entry = this.remoteDisplays.get(info.handle);
         if (!entry) {
@@ -1324,7 +1324,7 @@ export class WindowShareHub {
 
     private acceptVideo(from: string, options: VideoOptions): VideoSource | undefined {
         const info = this.op.server.windows.get(options.windowId);
-        if (!info || info.parent !== null) return undefined;
+        if (!info) return undefined;
 
         let maxFps = clamp(options.maxFps || 60, 1, 60);
         let maxWidth = options.maxWidth ?? 1280;
@@ -2222,7 +2222,7 @@ export class WindowShareHub {
 
     private applyInput(from: string, message: WindowInputMessage): void {
         const info = this.op.server.windows.get(message.window);
-        if (!info || info.parent !== null) return;
+        if (!info) return;
         // 窗口已经被别的设备接管：旧设备迟到的输入/关闭不能作用到源窗口
         const owner = this.remoteDisplays.get(info.handle);
         if (owner && owner.deviceId !== from) return;

@@ -124,6 +124,8 @@ export function createClientTitlebar(op: {
     onClose(): void;
     /** 是否绘制最大化/关闭按钮；待拉取 mask 只显示标题 */
     controls?: boolean;
+    /** 是否绘制最大化按钮；子窗口的远程遮罩只保留关闭（接管） */
+    maximizeControl?: boolean;
 }): ClientTitlebarParts {
     const title = txt(op.title).style(op.titleStyle);
     const close = createTitlebarControl(getIconXEl("cross", { size: 12 }), op.onClose).data({
@@ -143,7 +145,7 @@ export function createClientTitlebar(op: {
         .data({ "client-titlebar": "" })
         .style({ alignItems: "center", gap: "6px", boxSizing: "border-box", cursor: "default", ...op.headerStyle })
         .add([...(op.icon ? [op.icon] : []), title]);
-    if (op.controls !== false) header.add([maximize, close]);
+    if (op.controls !== false) header.add([...(op.maximizeControl === false ? [] : [maximize]), close]);
     return {
         header,
         title,
@@ -190,6 +192,8 @@ export function createClientFrameContent(op: {
     popups?: boolean;
     /** 是否绘制最大化和关闭按钮，默认是 */
     controls?: boolean;
+    /** 是否绘制最大化按钮；子窗口的远程遮罩只保留关闭（接管） */
+    maximizeControl?: boolean;
     onToggleMaximize(): void;
     onClose(): void;
     onTitlebarPointerDown?(e: PointerEvent): void;
@@ -225,6 +229,7 @@ export function createClientFrameContent(op: {
         onToggleMaximize: op.onToggleMaximize,
         onClose: op.onClose,
         controls: op.controls,
+        maximizeControl: op.maximizeControl,
     });
     bar.header.data({ "desktop-ui": "client-titlebar" });
     op.onTitlebarPointerDown && bar.header.on("pointerdown", op.onTitlebarPointerDown);
