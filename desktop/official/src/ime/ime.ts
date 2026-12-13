@@ -70,6 +70,15 @@ const EMPTY_TEXT_INPUT: TextInputState = { supported: false, enabled: false, cur
 const STATE_SYNC_INTERVAL = 1000;
 
 /**
+ * 焦点后等客户端把 text-input 启用起来的上限。
+ *
+ * 客户端的 enable 要等它处理完 `zwp_text_input_v3.enter` 才到，窗口刚获得焦点时
+ * 查询到的还是 `enabled: false`；这期间把按键当普通按键转发，输入法就会漏掉第一个字母。
+ */
+const TEXT_INPUT_ENABLE_TIMEOUT = 150;
+const TEXT_INPUT_ENABLE_POLL = 8;
+
+/**
  * 决定预编辑显示在哪：
  * - `inline` 只有在 fcitx 确实发了客户端预编辑时才下发；
  * - `panel` 在 `auto` 下避免和内联重复，fcitx 没发内联时作为兜底。
@@ -115,6 +124,8 @@ export class ImeController {
     private textInput: TextInputState = EMPTY_TEXT_INPUT;
     private textInputHandle: WinHandle | undefined;
     private textInputAt = 0;
+    /** 刚聚焦、客户端还没启用 text-input 的窗口：第一个按键先等它启用 */
+    private awaitTextInputEnable: WinHandle | undefined;
 
     /** 本次按下交给谁，抬起时按它决定吞掉还是转发 */
     private readonly pressKinds = new Map<string, KeyKind>();
@@ -152,21 +163,25 @@ export class ImeController {
             this.emitStatus();
             return false;
         }
-        try {
-            await this.openContext();
-            this.available = true;
-            await this.refresh();
-            this.emitStatus();
-            // 初始化期间可能已经有窗口获得焦点，补一次 FocusIn
-            const handle = this.deps.getFocus();
-            if (handle !== undefined) await this.focus(handle);
-            return true;
-        } catch (e) {
-            this.error = e instanceof Error ? e.message : String(e);
-            this.available = false;
-            this.emitStatus();
-            return false;
-        }
+        let ok = false;
+        // 和按键串行：初始化里的 FocusIn 完成前不能把按键送进 fcitx
+        await this.enqueue(async () => {
+            try {
+                await this.openContext();
+                this.available = true;
+                await this.refresh();
+                this.emitStatus();
+                // 初始化期间可能已经有窗口获得焦点，补一次 FocusIn
+                const handle = this.deps.getFocus();
+                if (handle !== undefined) await this.doFocus(handle);
+                ok = true;
+            } catch (e) {
+                this.error = e instanceof Error ? e.message : String(e);
+                this.available = false;
+                this.emitStatus();
+            }
+        });
+        return ok;
     }
 
     /** 新建一个 fcitx 输入上下文（初始化、以及输入法重启后重建时使用） */
@@ -284,10 +299,29 @@ export class ImeController {
 
     // ───────────── 焦点与生命周期 ─────────────
 
+    /**
+     * 焦点切换、reset、按键都必须按事件顺序作用于 fcitx。
+     *
+     * 之前 focus 不在这条队列里：新窗口获得焦点后的第一个按键可能排在 FocusIn 之前送到 fcitx，
+     * 输入法要么忽略它、要么在随后的 FocusIn 里丢掉刚组好的第一个字母。
+     */
+    private enqueue(task: () => Promise<void>): Promise<void> {
+        const run = this.queue.then(task).catch((e) => {
+            console.warn("[ime] 输入法操作失败:", e);
+        });
+        this.queue = run;
+        return run;
+    }
+
+    /** 窗口获得焦点；和按键串行，返回时 fcitx 已经切好焦点 */
     async focus(handle: WinHandle) {
+        await this.enqueue(() => this.doFocus(handle));
+    }
+
+    private async doFocus(handle: WinHandle) {
         if (!this.available) return;
         if (!this.deps.isNormal()) {
-            await this.blur();
+            await this.doBlur();
             return;
         }
         if (this.focusHandle === handle && this.ctx) {
@@ -303,16 +337,21 @@ export class ImeController {
         this.candidate.hide();
         this.setCompose(undefined);
         this.invalidateTextInput();
+        this.awaitTextInputEnable = undefined;
         try {
             await this.ctx?.reset();
             await this.ctx?.focus();
         } catch (e) {
-            if (!(await this.recreateContext())) this.setError(e);
-            else await this.queryTextInput(handle);
+            if (!(await this.recreateContext())) {
+                this.setError(e);
+                await this.refresh();
+                return;
+            }
+            await this.queryFocusTextInput(handle);
             await this.refresh();
             return;
         }
-        await this.queryTextInput(handle);
+        await this.queryFocusTextInput(handle);
         await this.refresh();
     }
 
@@ -336,6 +375,10 @@ export class ImeController {
     }
 
     async blur() {
+        await this.enqueue(() => this.doBlur());
+    }
+
+    private async doBlur() {
         this.clearPreedit();
         this.focusHandle = undefined;
         this.pressKinds.clear();
@@ -343,6 +386,7 @@ export class ImeController {
         this.candidate.hide();
         this.setCompose(undefined);
         this.invalidateTextInput();
+        this.awaitTextInputEnable = undefined;
         try {
             await this.ctx?.reset();
             await this.ctx?.blur();
@@ -354,6 +398,10 @@ export class ImeController {
 
     /** 锁屏结束等场景：窗口焦点没有变，但上下文被 blur 过 */
     async resume() {
+        await this.enqueue(() => this.doResume());
+    }
+
+    private async doResume() {
         if (!this.available) return;
         const handle = this.deps.getFocus();
         if (handle === undefined) return;
@@ -388,13 +436,16 @@ export class ImeController {
 
     /** 窗口里点了鼠标：光标位置和文本焦点都可能变了，下一次按键重新查询 */
     pointerDown() {
-        this.clearPreedit();
-        this.invalidateTextInput();
-        this.candidate.hide();
-        this.setCompose(undefined);
-        this.pressKinds.clear();
-        this.resetModifierChord();
-        void this.ctx?.reset().catch(() => {});
+        // reset 也要和按键排队：点击后紧接的按键不能被它把刚组好的第一个字母清掉
+        void this.enqueue(async () => {
+            this.clearPreedit();
+            this.invalidateTextInput();
+            this.candidate.hide();
+            this.setCompose(undefined);
+            this.pressKinds.clear();
+            this.resetModifierChord();
+            await this.ctx?.reset().catch(() => {});
+        });
     }
 
     /** 主动清掉客户端里的内联预编辑；切换焦点/失焦/点击时不能留下半截拼音 */
@@ -424,12 +475,6 @@ export class ImeController {
         if (handle === undefined) return false;
         this.enqueue(() => this.onKeyUp(e, handle));
         return true;
-    }
-
-    private enqueue(task: () => Promise<void>) {
-        this.queue = this.queue.then(task).catch((e) => {
-            console.warn("[ime] 按键处理失败:", e);
-        });
     }
 
     private async onKeyDown(e: KeyboardEvent, handle: WinHandle) {
@@ -829,8 +874,29 @@ export class ImeController {
 
     private async ensureTextInput(handle: WinHandle): Promise<TextInputState> {
         const now = performance.now();
-        if (this.textInputHandle === handle && this.textInput && now - this.textInputAt < 250) return this.textInput;
-        return this.queryTextInput(handle);
+        let state: TextInputState;
+        if (this.textInputHandle === handle && this.textInput && now - this.textInputAt < 250) state = this.textInput;
+        else state = await this.queryTextInput(handle);
+        // 刚聚焦时客户端还没处理完 enter/enable，先等一小会再判定，否则第一个字母会被当普通按键转发。
+        // 只有输入法正在合成才值得等：英文直通本来就不经过 fcitx。
+        if (this.awaitTextInputEnable === handle) {
+            if (state.enabled) this.awaitTextInputEnable = undefined;
+            else if (await this.composingActive()) state = await this.waitTextInputEnabled(handle);
+            else this.awaitTextInputEnable = undefined;
+        }
+        return state;
+    }
+
+    /** 轮询到客户端启用 text-input，或窗口本来就没有文本框（超时后按普通按键处理） */
+    private async waitTextInputEnabled(handle: WinHandle): Promise<TextInputState> {
+        const deadline = performance.now() + TEXT_INPUT_ENABLE_TIMEOUT;
+        let state = this.textInput;
+        while (state.supported && !state.enabled && performance.now() < deadline) {
+            await new Promise((r) => setTimeout(r, TEXT_INPUT_ENABLE_POLL));
+            state = await this.queryTextInput(handle);
+        }
+        this.awaitTextInputEnable = undefined;
+        return state;
     }
 
     private async queryTextInput(handle: WinHandle): Promise<TextInputState> {
@@ -842,6 +908,12 @@ export class ImeController {
         this.textInputHandle = handle;
         this.textInputAt = performance.now();
         return this.textInput;
+    }
+
+    /** 聚焦后查一次文本焦点；客户端还没启用 text-input 时记下来，等第一个按键来再等它 */
+    private async queryFocusTextInput(handle: WinHandle) {
+        const { supported, enabled } = await this.queryTextInput(handle);
+        if (supported && !enabled) this.awaitTextInputEnable = handle;
     }
 
     // ───────────── 状态输出 ─────────────
