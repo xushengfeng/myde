@@ -335,4 +335,87 @@ describe("远程互联 mock", () => {
             10000,
         );
     }, 30000);
+
+    it("远端窗口都有预览角标：窗口图标 + 连接图标", async () => {
+        const uid = "mock.remote.badge";
+        // 注入远端应用条目：窗口 appid 能解析出窗口图标（mock getDesktopIcon 返回 data URL）
+        await desktop.evaluate(`
+            __mydeTest.userRegistry.setData("app.list.remote:remote/${uid}", {
+                id: "${uid}",
+                desktopFile: "${uid}",
+                name: "Badge App",
+                nameLocal: "Badge App",
+                comment: "",
+                commentLocal: "",
+                icon: "badge-icon",
+                exec: "",
+            });
+        `);
+        const handle = await desktop.evaluate<string>(`
+            __desktopMock.remote.addWindow({
+                id: "badge-window",
+                clientId: "badge-client",
+                appid: "${uid}",
+                title: "Badge Window",
+                width: 600,
+                height: 400,
+            })
+        `);
+        const pendingId = `remote-pending:remote/${handle}`;
+        const badgeOf = (windowId: string) => `
+            (() => {
+                const el = document.querySelector("[data-internal-window='${windowId}'] [data-desktop-ui='window-overview-badge']");
+                if (!el) return null;
+                return {
+                    text: el.textContent ?? "",
+                    svgs: el.querySelectorAll("svg").length,
+                    images: el.querySelectorAll("img").length,
+                };
+            })()
+        `;
+        await desktop.waitFor(`!!document.querySelector("[data-internal-window='${pendingId}']")`, 10000);
+        const pendingBadge = await desktop.evaluate<{ text: string; svgs: number; images: number } | null>(
+            badgeOf(pendingId),
+        );
+        expect(pendingBadge, "待拉取窗口也应该有角标").toBeTruthy();
+        expect(pendingBadge?.text).toContain("Badge Window");
+        expect(pendingBadge?.svgs, "连接图标").toBeGreaterThanOrEqual(1);
+        await desktop.waitFor(
+            `document.querySelector("[data-internal-window='${pendingId}'] [data-desktop-ui='window-overview-badge'] img") !== null`,
+            5000,
+        );
+
+        // 拉取后的镜像同样有「窗口图标 + 连接图标」角标
+        await desktop.evaluate(`(() => {
+            const el = [...document.querySelectorAll("button")].find(
+                (item) => item.textContent?.trim() === "拉取窗口" &&
+                    item.closest("[data-internal-window='${pendingId}']"),
+            );
+            el?.click();
+        })()`);
+        const mirrorId = `remote-window:remote/${handle}`;
+        await desktop.waitFor(`!!document.querySelector("[data-internal-window='${mirrorId}']")`, 10000);
+        await desktop.waitFor(
+            `document.querySelector("[data-internal-window='${mirrorId}'] [data-desktop-ui='window-overview-badge'] img") !== null`,
+            5000,
+        );
+        const mirrorBadge = await desktop.evaluate<{ text: string; svgs: number; images: number }>(badgeOf(mirrorId));
+        expect(mirrorBadge.text).toContain("Badge Window");
+        expect(mirrorBadge.svgs, "连接图标").toBeGreaterThanOrEqual(1);
+        expect(mirrorBadge.images, "窗口图标").toBeGreaterThanOrEqual(1);
+
+        // 服务端装饰的镜像标题栏：应用图标 + 原始标题（不带设备名）
+        await desktop.waitFor(
+            `document.querySelector("[data-internal-window='${mirrorId}'] [data-client-titlebar] img") !== null`,
+            5000,
+        );
+        const titlebarText = await desktop.evaluate<string>(
+            `document.querySelector("[data-internal-window='${mirrorId}'] [data-client-titlebar]")?.textContent ?? ""`,
+        );
+        expect(titlebarText).toContain("Badge Window");
+        expect(titlebarText).not.toContain("模拟远程设备");
+
+        await desktop.evaluate(`__desktopMock.remote.removeWindow(${JSON.stringify(handle)})`);
+        await desktop.evaluate(`__mydeTest.userRegistry.deleteData("app.list.remote:remote/${uid}")`);
+    }, 30000);
 });

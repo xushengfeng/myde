@@ -3913,7 +3913,12 @@ type OverviewWindowBadge = {
  * 和置顶/关闭按钮一样挂在窗口元素上，用 `--view-inv-scale` 抵消卡片缩放，
  * 只随预览进度淡入淡出，卡片缩小时保持固定视觉大小。
  */
-function createOverviewWindowBadge(op: { title: string; icon?: HTMLElement | { el: HTMLElement } }) {
+function createOverviewWindowBadge(op: {
+    title: string;
+    icon?: HTMLElement | { el: HTMLElement };
+    /** 远端窗口：窗口图标后面再跟一个连接图标 */
+    remote?: boolean;
+}) {
     const scaleFactor = "var(--desktop-ui-scale, 1) * var(--view-inv-scale, 1)";
     const iconBox = view("x").style({
         width: "16px",
@@ -3924,6 +3929,15 @@ function createOverviewWindowBadge(op: { title: string; icon?: HTMLElement | { e
         justifyContent: "center",
         overflow: "hidden",
     });
+    const remoteBox = view("x").style({
+        width: "16px",
+        height: "16px",
+        flexShrink: "0",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+    });
+    remoteBox.add(getIconXEl("connect", { size: 14, width: 16, height: 16 }));
     const titleEl = txt("").style({
         ...gTextStyle.captionStrong,
         color: gTextStyle.color.primary,
@@ -3955,7 +3969,7 @@ function createOverviewWindowBadge(op: { title: string; icon?: HTMLElement | { e
             zIndex: "30",
             pointerEvents: "none",
         })
-        .add([iconBox, titleEl]);
+        .add(op.remote ? [iconBox, remoteBox, titleEl] : [iconBox, titleEl]);
 
     function setTitle(title: string) {
         const text = title || "窗口";
@@ -5799,6 +5813,11 @@ type InternalWindowOptions = {
     onOverviewClose?: () => void;
     /** 已有内容（远端窗口镜像）：标题栏和主体都已经拼好，内部窗口只提供外壳 */
     content?: ClientFrameContent;
+    /**
+     * 全局预览角标。远端窗口显示「窗口图标 + 连接图标」：窗口图标异步解析，
+     * 拿不到时只显示连接图标；`pendingRemote` 也走这一支加角标。
+     */
+    overviewBadge?: { remote?: boolean; icon?: () => Promise<string | undefined> };
     /** 自带出场动画（远程镜像等）：不走统一 frame 启动 */
     launch?: false;
     /** 启动起飞点（视口矩形，如点击的图标位）；缺省可用中心 64×64 */
@@ -6128,10 +6147,26 @@ function openInternalWindow(op: InternalWindowOptions): InternalWindowHandle | u
         if (parent === undefined) {
             createOverviewWindowCloseButton(op.onOverviewClose ?? closeWindow).addInto(root.el);
             createOverviewWindowPinButton(op.id).addInto(root.el);
-            const badge = createOverviewWindowBadge({ title: op.title, icon: op.icon });
-            overviewWindowBadges.set(op.id, badge);
-            badge.el.addInto(root.el);
         } else placeChildWindow(op.id, true);
+    }
+    // 顶层内部窗口都有预览角标；待拉取远端窗口不能操作，但也有图标和标题
+    if (parent === undefined) {
+        const badge = createOverviewWindowBadge({
+            title: op.title,
+            // 远端角标的第一个图标由 overviewBadge.icon 异步解析，不用内容里的连接图标
+            icon: op.overviewBadge ? undefined : op.icon,
+            remote: op.overviewBadge?.remote === true,
+        });
+        overviewWindowBadges.set(op.id, badge);
+        badge.el.addInto(root.el);
+        if (op.overviewBadge?.icon) {
+            const load = op.overviewBadge.icon;
+            void load()
+                .then((src) => {
+                    if (src && overviewWindowBadges.get(op.id) === badge) badge.setIconUrl(src, op.title);
+                })
+                .catch(() => {});
+        }
     }
     if (op.pendingRemote !== true && op.focus !== false) viewData.focusWin(op.id);
     return { el: root, close: closeWindow, setMaximized };
@@ -11404,6 +11439,9 @@ function syncPendingMaskLayout(mask: PendingRemoteMask, initial?: WindowBox) {
     mask.titlebar.style({ display: mode === "fullscreen" ? "none" : "flex" });
 
     mask.titleEl.sv(mask.remote.window.title || "未命名窗口");
+    overviewWindowBadges
+        .get(mask.id)
+        ?.setTitle(`${mask.remote.deviceName} · ${mask.remote.window.title || "未命名窗口"}`);
     mask.deviceEl.sv(mask.remote.deviceName);
     mask.sizeEl.sv(
         mask.launch
@@ -11475,6 +11513,10 @@ function createPendingRemoteMask(
         screen,
         content: contentEl,
         center: false,
+        overviewBadge: {
+            remote: true,
+            icon: () => remoteWindowIcon(remote.deviceId, remote.window.appid),
+        },
         ...(launch ? {} : { focus: false }),
     });
     if (!handle) return undefined;
@@ -11580,6 +11622,26 @@ async function remoteAppIconSource(entry: RemoteAppEntry, size = 64): Promise<st
     } catch {
         return undefined;
     }
+}
+
+/**
+ * 远端窗口的窗口图标：先按设备 + appid 找同步过来的远端应用条目（和启动台格子同一套解析），
+ * 找不到再退回本机安装的同名应用。都拿不到时角标只显示连接图标。
+ */
+async function remoteWindowIcon(deviceId: string, appid: string): Promise<string | undefined> {
+    if (!appid) return undefined;
+    const theme = setting.get("icon.theme");
+    const entry = listRemoteApps().find(
+        (item) => item.deviceId === deviceId && normAppId(item.uid) === normAppId(appid),
+    );
+    if (entry) {
+        const local = await MSysApi.getDesktopIcon(entry.item.icon, { theme }).catch(() => undefined);
+        if (local) return local;
+        return remoteAppIconSource(entry);
+    }
+    const app = await desktopApp(appid).catch(() => undefined);
+    if (!app?.icon) return undefined;
+    return (await MSysApi.getDesktopIcon(app.icon, { theme }).catch(() => undefined)) || undefined;
 }
 
 /** 远端条目 → 应用格子数据；desktopFile 用完整 remote id，保证格子标识唯一 */
@@ -12249,11 +12311,32 @@ function pullRemoteWindow(key: string, auto = false, from?: LaunchRect): void {
             };
         };
 
+        // 服务端装饰的镜像由桌面画标题栏：先用连接图标兜底，应用图标解析到后替换
         const icon = view()
-            .style({ width: "18px", height: "18px", flexShrink: "0", display: "flex", alignItems: "center" })
+            .style({
+                width: "18px",
+                height: "18px",
+                flexShrink: "0",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                overflow: "hidden",
+            })
             .add(getIconXEl("connect", { size: 18, width: 20, height: 20 }));
+        void remoteWindowIcon(remote.deviceId, remote.window.appid)
+            .then((src) => {
+                if (!src) return;
+                icon.clear().add(
+                    image(src, remote.window.title).style({
+                        width: "100%",
+                        height: "100%",
+                        objectFit: "contain",
+                    }),
+                );
+            })
+            .catch(() => {});
         const content = createClientFrameContent({
-            title: `${remote.deviceName} · ${remote.window.title}`,
+            title: remote.window.title,
             icon,
             body: body.el,
             layout: "column",
@@ -12280,6 +12363,10 @@ function pullRemoteWindow(key: string, auto = false, from?: LaunchRect): void {
         // 子镜像挂父镜像：不占屏、摆位/起飞跟本地对话框同一套
         ...(childOf ? { parent: childOf, modal: remote.window.modal } : {}),
         screen: pendingScreen,
+        overviewBadge: {
+            remote: true,
+            icon: () => remoteWindowIcon(remote.deviceId, remote.window.appid),
+        },
         onToggleMaximize: toggleMaximize,
         onRequestClose: requestClose,
         onOverviewClose: requestClose,
@@ -12353,8 +12440,9 @@ function pullRemoteWindow(key: string, auto = false, from?: LaunchRect): void {
         },
         syncWindowInfo: () => {
             if (!mirror) return;
-            // 源窗口标题/设备名变化时，镜像标题栏跟着更新
-            titleEl?.sv(`${remote.deviceName} · ${remote.window.title}`);
+            // 镜像标题栏用源窗口原始标题；预览角标仍带设备名
+            titleEl?.sv(remote.window.title);
+            overviewWindowBadges.get(id)?.setTitle(`${remote.deviceName} · ${remote.window.title}`);
             if (mirror.maximized || mirror.fullscreen) return;
             if (mirror.box.gear) return;
             if (performance.now() < metadataSuppressUntil) return;
