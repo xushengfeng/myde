@@ -10451,18 +10451,33 @@ function watchConnectedItems<K extends string, V extends { connected: boolean }>
     };
 }
 
+/**
+ * 自动连接只由一侧发起：比较两端设备 ID，较小的一侧拨号，另一侧只保持注册等待连入。
+ * 两端同时拨号时 PeerJS 适配器同一时刻只保留一条数据连接，会互相把对方的连接关掉。
+ */
+function autoConnectInitiator(targetId: string): boolean {
+    return connect.getId() < targetId;
+}
+
 function autoConnectSavedDevices(): void {
     for (const device of connect.getSavedConnections()) {
         const label = connectLabel(device.targetId);
+        if (!autoConnectInitiator(device.targetId)) {
+            pushConnectLog({ level: "info", targetId: device.targetId, message: `等待 ${label} 连入` });
+            continue;
+        }
         pushConnectLog({ level: "info", targetId: device.targetId, message: `自动连接 ${label}` });
-        void connect.connect(device.targetId).catch((error) => {
+        try {
+            // 自动连接由 Connect 维护：注册/拨号失败或断开后按退避重试，手动断开或关闭互联时停止
+            connect.setAutoConnect(device.targetId, true);
+        } catch (error) {
             pushConnectLog({
                 level: "error",
                 targetId: device.targetId,
                 message: `自动连接 ${label} 失败：${connectErrorMessage(error)}`,
             });
             console.warn("connect: auto connect failed", device.targetId, error);
-        });
+        }
     }
 }
 

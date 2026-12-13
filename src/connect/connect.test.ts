@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { SConnect } from "myde-remote-connect";
 import { LoopbackAdapterManager, UntrustedLoopbackAdapterManager } from "myde-remote-connect/loopback_adapter_manager";
+import type { SignalingAdapter } from "myde-remote-connect/types";
 import { describe, expect, it, vi } from "vitest";
 import { AnyTarget, buildMessage, Connect, ConnectMap, type PairResult, parseMessage } from "./connect";
 import { FileConnectStorage } from "./file_storage";
@@ -456,6 +457,136 @@ describe("整体开关", () => {
         await sleep(100);
         expect(a.isConnected("B")).toBe(false);
         a.release("B");
+    });
+});
+
+describe("注册与自动连接", () => {
+    function setLink(
+        connect: Connect,
+        op: { targetId: string; from: string; to: string; remoteDeviceName?: string },
+    ): void {
+        connect.setConnectionConfig({
+            targetId: Connect.pointDeviceId(op.targetId),
+            from: Connect.pointId(op.from),
+            to: Connect.pointId(op.to),
+            remoteDeviceName: op.remoteDeviceName ?? op.targetId,
+            cert: "",
+        });
+    }
+
+    it("注册失败后销毁适配器，不在后台继续抢占同一个 Peer ID", async () => {
+        const records: Array<{ inits: number; destroyed: boolean; timer?: ReturnType<typeof setTimeout> }> = [];
+        const connect = new Connect({
+            id: "A",
+            retry: { baseDelayMs: 10, maxDelayMs: 20 },
+            adapter: () => {
+                const record: { inits: number; destroyed: boolean; timer?: ReturnType<typeof setTimeout> } = {
+                    inits: 0,
+                    destroyed: false,
+                };
+                records.push(record);
+                const adapter: SignalingAdapter = {
+                    trustIdentity: true,
+                    supportNativeEncryption: false,
+                    init: async () => {
+                        record.inits += 1;
+                        // 模拟 PeerjsAdapter：init 失败后自己继续在后台重试注册同一个 ID
+                        record.timer = setTimeout(() => {
+                            if (!record.destroyed) void adapter.init("A-B").catch(() => {});
+                        }, 5);
+                        record.timer.unref?.();
+                        throw Object.assign(new Error("ID is taken"), { type: "unavailable-id" });
+                    },
+                    connect: async () => {},
+                    send: async () => {},
+                    close: () => {},
+                    destroy: () => {
+                        record.destroyed = true;
+                        if (record.timer) clearTimeout(record.timer);
+                        record.timer = undefined;
+                    },
+                    onMessage: () => {},
+                    onClose: () => {},
+                    onError: () => {},
+                };
+                return adapter;
+            },
+        });
+        setLink(connect, { targetId: "B", from: "A-B", to: "B-A" });
+
+        await expect(connect.connect("B")).rejects.toMatchObject({ code: "ID_TAKEN" });
+        expect(records).toHaveLength(1);
+        expect(records[0]?.destroyed).toBe(true);
+        await sleep(30);
+        expect(records[0]?.inits, "失败后适配器已被销毁，不应该继续注册").toBe(1);
+    });
+
+    it("并发 connect 只创建一次被动端，不重复注册同一个 Peer ID", async () => {
+        const manager = new LoopbackAdapterManager();
+        let inits = 0;
+        const a = new Connect({
+            id: "A",
+            adapter: () => {
+                const adapter = manager.newAdapter();
+                const init = adapter.init.bind(adapter);
+                adapter.init = (myId: string) => {
+                    inits += 1;
+                    return init(myId);
+                };
+                return adapter;
+            },
+        });
+        const b = new Connect({ id: "B", adapter: () => manager.newAdapter() });
+        setLink(a, { targetId: "B", from: "A-B", to: "B-A" });
+        setLink(b, { targetId: "A", from: "B-A", to: "A-B" });
+        await a.init();
+        await b.init();
+
+        const results = await Promise.allSettled([a.connect("B"), a.connect("B")]);
+        expect(inits, "同一个 targetId 的注册必须单飞").toBe(1);
+        expect(results.some((result) => result.status === "fulfilled")).toBe(true);
+    });
+
+    it("自动连接在失败后按退避重试，对端上线后连上", async () => {
+        const manager = new LoopbackAdapterManager();
+        const a = new Connect({
+            id: "A",
+            adapter: () => manager.newAdapter(),
+            retry: { baseDelayMs: 10, maxDelayMs: 20 },
+        });
+        setLink(a, { targetId: "B", from: "A-B", to: "B-A" });
+        await a.init();
+        a.setAutoConnect("B", true);
+        // B 还没有注册，第一次拨号会失败
+        await sleep(30);
+        expect(a.isConnected("B")).toBe(false);
+
+        const b = new Connect({ id: "B", adapter: () => manager.newAdapter() });
+        setLink(b, { targetId: "A", from: "B-A", to: "A-B" });
+        await b.init();
+
+        await waitFor(() => a.isConnected("B") && b.isConnected("A"));
+    });
+
+    it("手动断开停止自动重连", async () => {
+        const manager = new LoopbackAdapterManager();
+        const a = new Connect({
+            id: "A",
+            adapter: () => manager.newAdapter(),
+            retry: { baseDelayMs: 10, maxDelayMs: 20 },
+        });
+        const b = new Connect({ id: "B", adapter: () => manager.newAdapter() });
+        setLink(a, { targetId: "B", from: "A-B", to: "B-A" });
+        setLink(b, { targetId: "A", from: "B-A", to: "A-B" });
+        await a.init();
+        await b.init();
+        a.setAutoConnect("B", true);
+        await waitFor(() => a.isConnected("B") && b.isConnected("A"));
+
+        await a.disconnect("B");
+        await sleep(60);
+        expect(a.isConnected("B")).toBe(false);
+        expect(b.isConnected("A")).toBe(false);
     });
 });
 

@@ -969,6 +969,9 @@ connect.setEnabled(true);
 
 // 单个设备
 await connect.connect("peer-device-id");
+// 自动维持连接：注册/拨号失败或断开后按退避重试；断开或关闭互联时停止
+connect.setAutoConnect("peer-device-id", true);
+connect.setAutoConnect("peer-device-id", false);
 await connect.disconnect("peer-device-id");
 connect.removeConnection("peer-device-id");
 
@@ -986,6 +989,8 @@ const localStats = await connect.getTransportStats("peer-device-id");
 ```
 
 `remember: false` 创建临时连接，不写入存储。事件：`connection-added`、`connection-removed`、`connection-changed`、`connected`、`disconnected`、`id-changed`、`error`。
+
+官方桌面的自动连接只让一侧拨号：比较 `connect.getId()` 和 `device.targetId`，较小的一侧调用 `setAutoConnect`，另一侧只保持注册等待对方连入。两端同时拨号会互相把对方的连接当成重复连接关掉。
 
 ## Wayland 服务器
 

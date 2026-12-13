@@ -265,6 +265,13 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
     });
 }
 
+export type ConnectRetryOptions = {
+    /** 首次重试延迟，之后按指数增长；默认 1000ms */
+    baseDelayMs?: number;
+    /** 单次重试最大延迟；默认 30000ms */
+    maxDelayMs?: number;
+};
+
 export class Connect extends EventEmitter<ConnectEvents> {
     private adapter: () => SignalingAdapter;
     private storage: ConnectStorage;
@@ -284,6 +291,18 @@ export class Connect extends EventEmitter<ConnectEvents> {
     private myId: PointDeviceId;
     private initialized = false;
     private runtimeActive = false;
+    /** 同一目标被动端的创建/注册进行中任务；单飞，避免同一个 Peer ID 并发注册 */
+    private registering = new Map<PointDeviceId, Promise<SConnect>>();
+    private registerTimers = new Map<PointDeviceId, ReturnType<typeof setTimeout>>();
+    private registerAttempts = new Map<PointDeviceId, number>();
+    /** 需要自动维持连接的目标；注册失败、拨号失败或断开后按退避重试 */
+    private autoTargets = new Set<PointDeviceId>();
+    private dialTimers = new Map<PointDeviceId, ReturnType<typeof setTimeout>>();
+    private dialAttempts = new Map<PointDeviceId, number>();
+    private dialing = new Set<PointDeviceId>();
+    /** 每次 teardownRuntime 自增；异步注册返回后用它判断是否已经过期 */
+    private runtimeGeneration = 0;
+    private retryOptions: Required<ConnectRetryOptions>;
     private initializedConnect = new WeakSet<SConnect>();
     private activePairings = new Set<SConnect>();
     /** SConnect 对应的底层适配器；诊断时用来读取 PeerConnection 统计 */
@@ -307,12 +326,18 @@ export class Connect extends EventEmitter<ConnectEvents> {
         environment?: () => Partial<ConnectEnvironment>;
         /** 心跳参数；默认空闲 2 秒发心跳、8 秒无任何数据判定断开 */
         heartbeat?: HeartbeatOptions;
+        /** 注册/自动连接失败的退避参数 */
+        retry?: ConnectRetryOptions;
     }) {
         super();
         this.adapter = op.adapter;
         this.storage = op.storage ?? new MemoryConnectStorage();
         this.environmentProvider = op.environment;
         this.heartbeatOptions = op.heartbeat ?? {};
+        this.retryOptions = {
+            baseDelayMs: op.retry?.baseDelayMs ?? 1000,
+            maxDelayMs: op.retry?.maxDelayMs ?? 30000,
+        };
         this.myId = (op.id ?? crypto.randomUUID()) as PointDeviceId;
         this.loadState(op.id);
     }
@@ -347,32 +372,170 @@ export class Connect extends EventEmitter<ConnectEvents> {
         await this.startRuntime();
     }
 
-    /** 按已保存配置创建被动连接并注册 Peer；可重复调用，用于重新开启互联 */
+    /**
+     * 按已保存配置创建被动连接并注册 Peer；可重复调用，用于重新开启互联。
+     * 等第一轮注册结束后返回：之后即使某条链路注册失败，也会在后台继续退避重试，
+     * 互联开启期间始终尝试保持每条链路可被对方连入。
+     */
     private async startRuntime(): Promise<void> {
         if (!this.initialized || !this.enabled || this.runtimeActive) return;
         this.runtimeActive = true;
-        for (const [targetId, config] of this.connectionConfig) {
-            try {
-                const { connect, trusted } = await this.createConnect(config.from, config.to);
-                if (!this.enabled) {
-                    connect.destroy();
-                    return;
-                }
-                this.connection.set(targetId, {
-                    connect,
-                    ready: false,
-                });
-                this.connectInit(connect, trusted);
-            } catch (error) {
-                // 单个连接的 ID 被占用不应阻止其它已保存连接初始化
-                this.emit("error", error instanceof Error ? error : new Error(String(error)));
-            }
+        const generation = this.runtimeGeneration;
+        await Promise.all(
+            [...this.connectionConfig.keys()].map((targetId) =>
+                this.ensureRegistered(targetId).catch((error) => {
+                    // 单个连接的 ID 被占用不应阻止其它已保存连接初始化；退避重试在后台继续
+                    if (generation !== this.runtimeGeneration || !this.enabled) return;
+                    this.emit("error", error instanceof Error ? error : new Error(String(error)));
+                }),
+            ),
+        );
+    }
+
+    /**
+     * 创建/注册这条连接的被动端。同一个 targetId 单飞，避免并发注册同一个 Peer ID；
+     * 失败时销毁这次创建的通道（库内部不会再无限重试），并在运行时已开启时安排退避重试。
+     */
+    private ensureRegistered(targetId: PointDeviceId): Promise<SConnect> {
+        const existing = this.connection.get(targetId);
+        if (existing) return Promise.resolve(existing.connect);
+        const inflight = this.registering.get(targetId);
+        if (inflight) return inflight;
+        const generation = this.runtimeGeneration;
+        const promise = this.registerOnce(targetId, generation);
+        this.registering.set(targetId, promise);
+        const settle = () => {
+            if (this.registering.get(targetId) === promise) this.registering.delete(targetId);
+        };
+        void promise.then(settle, () => {
+            settle();
+            if (generation === this.runtimeGeneration && this.enabled) this.scheduleRegisterRetry(targetId);
+        });
+        return promise;
+    }
+
+    private async registerOnce(targetId: PointDeviceId, generation: number): Promise<SConnect> {
+        const config = this.connectionConfig.get(targetId);
+        if (!config) throw new Error(`No connection config for targetId: ${targetId}`);
+        const { connect, trusted } = await this.createConnect(config.from, config.to);
+        // 注册期间可能已经关闭互联、移除设备或重建运行时；过期的通道直接销毁，不能留在后台
+        if (generation !== this.runtimeGeneration || !this.enabled || !this.connectionConfig.has(targetId)) {
+            connect.destroy();
+            throw new Error("连接注册已取消");
+        }
+        this.clearRegisterRetry(targetId);
+        this.registerAttempts.delete(targetId);
+        this.connection.set(targetId, {
+            connect,
+            ready: false,
+        });
+        this.connectInit(connect, trusted);
+        return connect;
+    }
+
+    private retryDelay(attempt: number): number {
+        const { baseDelayMs, maxDelayMs } = this.retryOptions;
+        return Math.min(baseDelayMs * 2 ** Math.min(attempt, 10), maxDelayMs);
+    }
+
+    private clearRegisterRetry(targetId: PointDeviceId): void {
+        const timer = this.registerTimers.get(targetId);
+        if (timer) clearTimeout(timer);
+        this.registerTimers.delete(targetId);
+    }
+
+    private scheduleRegisterRetry(targetId: PointDeviceId): void {
+        if (!this.runtimeActive || !this.enabled || !this.connectionConfig.has(targetId)) return;
+        // 自动连接目标由拨号循环负责重新注册，避免两套退避同时跑
+        if (this.autoTargets.has(targetId)) return;
+        if (this.connection.has(targetId) || this.registerTimers.has(targetId)) return;
+        const attempt = this.registerAttempts.get(targetId) ?? 0;
+        this.registerAttempts.set(targetId, attempt + 1);
+        const timer = setTimeout(() => {
+            this.registerTimers.delete(targetId);
+            if (!this.enabled || !this.connectionConfig.has(targetId) || this.connection.has(targetId)) return;
+            void this.ensureRegistered(targetId).catch(() => {});
+        }, this.retryDelay(attempt));
+        timer.unref?.();
+        this.registerTimers.set(targetId, timer);
+    }
+
+    private clearDialRetry(targetId: PointDeviceId): void {
+        const timer = this.dialTimers.get(targetId);
+        if (timer) clearTimeout(timer);
+        this.dialTimers.delete(targetId);
+    }
+
+    private scheduleDialRetry(targetId: PointDeviceId): void {
+        if (!this.runtimeActive || !this.enabled || !this.autoTargets.has(targetId)) return;
+        if (this.connection.get(targetId)?.ready || this.dialTimers.has(targetId)) return;
+        const attempt = this.dialAttempts.get(targetId) ?? 0;
+        this.dialAttempts.set(targetId, attempt + 1);
+        const timer = setTimeout(() => {
+            this.dialTimers.delete(targetId);
+            void this.runAutoConnect(targetId);
+        }, this.retryDelay(attempt));
+        timer.unref?.();
+        this.dialTimers.set(targetId, timer);
+    }
+
+    /**
+     * 自动维持与目标的连接。启动自动连接、注册/拨号失败和断开后都会走到这里；
+     * 成功后停止，手动 disconnect/removeConnection 或关闭互联时取消。
+     */
+    setAutoConnect(targetId: string, enabled: boolean): void {
+        const id = targetId as PointDeviceId;
+        if (enabled) {
+            if (!this.enabled) throw new Error("Interconnect is disabled");
+            if (!this.connectionConfig.has(id)) throw new Error(`No connection config for targetId: ${targetId}`);
+            this.autoTargets.add(id);
+            // 自动连接循环会负责重新注册，接管之前排队的被动注册重试
+            this.clearRegisterRetry(id);
+            this.registerAttempts.delete(id);
+            this.clearDialRetry(id);
+            this.dialAttempts.delete(id);
+            void this.runAutoConnect(id);
+            return;
+        }
+        this.autoTargets.delete(id);
+        this.clearDialRetry(id);
+        this.dialAttempts.delete(id);
+    }
+
+    private async runAutoConnect(targetId: PointDeviceId): Promise<void> {
+        if (!this.enabled || !this.autoTargets.has(targetId) || this.dialing.has(targetId)) return;
+        if (this.connection.get(targetId)?.ready) {
+            this.clearDialRetry(targetId);
+            this.dialAttempts.delete(targetId);
+            return;
+        }
+        const generation = this.runtimeGeneration;
+        this.dialing.add(targetId);
+        try {
+            await this.connect({ targetId });
+            if (generation === this.runtimeGeneration) this.dialAttempts.delete(targetId);
+        } catch (error) {
+            if (generation !== this.runtimeGeneration || !this.enabled || !this.autoTargets.has(targetId)) return;
+            this.emit("error", error instanceof Error ? error : new Error(String(error)));
+            this.scheduleDialRetry(targetId);
+        } finally {
+            this.dialing.delete(targetId);
         }
     }
 
     /** 销毁所有运行时 Peer、信令、配对会话和连接图；不删除配置与凭据 */
     private teardownRuntime(): void {
         this.runtimeActive = false;
+        this.runtimeGeneration += 1;
+        for (const timer of this.registerTimers.values()) clearTimeout(timer);
+        this.registerTimers.clear();
+        this.registerAttempts.clear();
+        this.registering.clear();
+        for (const timer of this.dialTimers.values()) clearTimeout(timer);
+        this.dialTimers.clear();
+        this.dialAttempts.clear();
+        this.dialing.clear();
+        this.autoTargets.clear();
         this.rejectAllDiagnostics("互联已关闭");
         for (const [targetId, connection] of this.connection) {
             const wasReady = connection.ready;
@@ -393,6 +556,11 @@ export class Connect extends EventEmitter<ConnectEvents> {
      */
     release(targetId: string): void {
         const id = targetId as PointDeviceId;
+        this.autoTargets.delete(id);
+        this.clearDialRetry(id);
+        this.dialAttempts.delete(id);
+        this.clearRegisterRetry(id);
+        this.registerAttempts.delete(id);
         const entry = this.connection.get(id);
         if (!entry) return;
         this.rejectDiagnostics(id, "连接已释放");
@@ -887,7 +1055,14 @@ export class Connect extends EventEmitter<ConnectEvents> {
         const adapter = this.adapter();
         const connect = new SConnect(adapter);
         this.adapterByConnect.set(connect, adapter);
-        await connect.init(from, to);
+        try {
+            await connect.init(from, to);
+        } catch (error) {
+            // 适配器在 init 失败后会自己在后台无限重试注册同一个 Peer ID。
+            // 不销毁的话，这个已经没人持有的通道会一直抢占 ID，之后同 ID 的连接永远注册不上。
+            connect.destroy();
+            throw error;
+        }
         return { connect, trusted: adapter.trustIdentity };
     }
 
@@ -987,6 +1162,9 @@ export class Connect extends EventEmitter<ConnectEvents> {
         let initError: Error | undefined;
         const ready = connect.init(Connect.pointId(connectId)).catch((error) => {
             initError = error instanceof Error ? error : new Error(String(error));
+            // 配对会话的端点 ID 注册失败后不会被复用，销毁它以免适配器在后台持续重试
+            connect.destroy();
+            this.activePairings.delete(connect);
             this.emit("error", initError);
         });
 
@@ -1098,17 +1276,11 @@ export class Connect extends EventEmitter<ConnectEvents> {
             throw new Error(`No connection config for targetId: ${targetId}`);
         }
 
-        let connection = this.connection.get(targetId);
-        if (!connection) {
-            // 断开后连接实例会保留并复用；只有首次连接或设备被移除后才需要新建
-            const created = await this.createConnect(config.from, config.to);
-            connection = { connect: created.connect, ready: false };
-            this.connection.set(targetId, connection);
-            this.connectInit(created.connect, created.trusted);
-        }
+        // 断开后连接实例会保留并复用；首次连接或设备被移除后建立，注册中和后台重试共用同一份任务
+        const connect = await this.ensureRegistered(targetId);
 
         const credential = config.credentialId ? this.cert.get(config.credentialId) : undefined;
-        const result = await connection.connect.tryConnect(
+        const result = await connect.tryConnect(
             credential
                 ? {
                       myPrivateKey: credential.myPrivateKey,
@@ -1126,7 +1298,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
         if (config?.credentialId && result.credential.myPrivateKey.length > 0) {
             this.updateCredential(config.credentialId, result.credential);
         }
-        this.afterConnect({ targetId, connect: connection.connect });
+        this.afterConnect({ targetId, connect });
     }
 
     private afterConnect(op: { targetId: PointDeviceId; connect: SConnect }) {
@@ -1241,6 +1413,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
         });
         connect.on("disconnect", () => {
             // 保留 SConnect 和信令连接：重连复用同一个 Peer ID，避免新建 Peer 时被服务器判定 ID 已占用
+            if (this.autoTargets.has(targetId)) this.scheduleDialRetry(targetId);
             this.stopHeartbeat(connect);
             this.rejectDiagnostics(targetId, "连接已断开");
             const current = this.connection.get(targetId);
@@ -1480,6 +1653,10 @@ export class Connect extends EventEmitter<ConnectEvents> {
 
     async disconnect(op: { targetId: string } | string) {
         const targetId = (typeof op === "string" ? op : op.targetId) as PointDeviceId;
+        // 用户主动断开：停止自动重连，但保留注册，之后仍可被对方连入或手动重连
+        this.autoTargets.delete(targetId);
+        this.clearDialRetry(targetId);
+        this.dialAttempts.delete(targetId);
         this.rejectDiagnostics(targetId, "连接已断开");
         const connect = this.connection.get(targetId)?.connect;
         if (!connect) return;

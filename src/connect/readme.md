@@ -42,6 +42,13 @@ interface ConnectStorage {
 
 断开单个设备时保留同一条 `SConnect` 和信令连接，重连复用同一个 Peer ID，不会重新申请 ID。信令服务器返回 `unavailable-id` 时，`SConnect.init()` 会给出 `ID_TAKEN` 错误和可操作提示；通常是另一个实例还占用同一个配对连接，关闭旧实例后重试，或在互联设置里移除该设备并重新配对。
 
+每条连接的被动端（用 `config.from` 作为 Peer ID 注册）由 `Connect` 统一管理：
+
+- 同一个 `targetId` 的注册单飞，`init()`、`connect()` 和后台重试共用同一个进行中的注册任务，不会为同一条连接并发注册两个 Peer ID；
+- 注册失败时立即销毁这次创建的 `SConnect`/适配器。PeerJS 适配器在 `init` 失败后会自己继续重试注册，不销毁会让一个没人持有的通道长期占住 ID；
+- 注册失败后按指数退避重试（`new Connect({ retry: { baseDelayMs, maxDelayMs } })`，默认 1s 起、上限 30s），关闭互联或忘记设备时取消；
+- 启动时只建立被动注册，不主动拨号；自动连接（`setAutoConnect`）才拨号，并在注册/拨号失败或连接断开后继续退避重试。
+
 互联开启期间，PeerJS 适配器每 15 秒检查一次注册状态；信令连接被服务器断开或网络中断后自动重连，保持 Peer ID 注册和对端可连接。重连失败按指数退避继续重试。
 
 网络切换、离线恢复和 VPN/漫游变化由 `SConnect`/PeerJS 适配器处理：适配器监听 `online`/`offline`，必要时重建 Peer 并重新注册。网络变化发生在握手/配对期间时，SConnect 会中止该次握手并断开，桌面只负责后续连接；不会在旧网络上继续未完成的安全握手。
@@ -86,7 +93,11 @@ await connect.setEnabled(true);
 
 // 单个设备
 await connect.connect("peer-device-id");
-// 只断数据，保留 PeerJS 注册，便于快速重连/被对方连入
+// 自动维持连接：注册/拨号失败或断开后按退避重试，直到成功、手动 disconnect 或关闭互联。
+// 桌面自动连接使用它；只有一侧负责拨号，见下方说明
+connect.setAutoConnect("peer-device-id", true);
+connect.setAutoConnect("peer-device-id", false);
+// 只断数据，保留 PeerJS 注册，便于快速重连/被对方连入；同时停止自动重连
 await connect.disconnect("peer-device-id");
 // 彻底释放 PeerJS/信令；配置和凭据保留，下次 connect 重新注册
 connect.release("peer-device-id");
@@ -121,6 +132,8 @@ const stats = await connect.getTransportStats("peer-device-id");
 事件通过 `EventEmitter` 提供：`connection-added`、`connection-removed`、`connection-changed`、`connected`、`disconnected`、`id-changed`、`error`。
 
 桌面侧使用 `Connect` 而不是内部的 `SConnect`：`SConnect` 只代表一条连接的安全通道。整体开关用 `connect.setEnabled()`；单设备 `disconnect()` 只断数据，`release()` 才释放 PeerJS 注册。
+
+自动连接只由一侧拨号：官方桌面在启动时比较本机设备 id 和 `targetId`，较小的一侧调用 `setAutoConnect`，另一侧只保持注册等待入站。PeerJS 适配器同一时刻只保留一条数据连接，两端同时拨号会互相把对方的连接当成重复连接关掉；一侧拨号、另一侧被动接受可以避免这种冲突。
 
 ## 应用层
 
