@@ -11638,6 +11638,9 @@ function adoptLaunchPlaceholder(placeholder: LaunchPlaceholder, remote: RemoteWi
     mask.remote = remote;
     mask.launch = undefined;
     pendingRemoteMasks.set(remote.key, mask);
+    // 占位被首窗接手时 launch 标记已经取消；先登记 pull 跟踪，首窗在拉取落定前
+    // 就被应用换掉（splash → 主窗）时，后续窗口仍能自动拉取
+    windowShare.trackPulledWindow(remote.key);
     const center = {
         x: mask.normalBox.left + mask.normalBox.width / 2,
         y: mask.normalBox.top + mask.normalBox.height / 2,

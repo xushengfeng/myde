@@ -99,6 +99,8 @@ async function createPair() {
         setWindowFrameRate: (handle, fps) => frameRates.push({ handle, fps }),
         driveWindow,
         releaseWindow: (handle) => released.push(handle),
+        // 测试里把宽限期缩短；真实值见 AUTO_PULL_GRACE_MS
+        autoPullGraceMs: 800,
     });
     const hubB = createWindowShareHub({
         app: appB,
@@ -107,6 +109,7 @@ async function createPair() {
         deviceName: (id) => b.getConnection(id)?.remoteDeviceName,
         driveWindow,
         releaseWindow: (handle) => released.push(handle),
+        autoPullGraceMs: 800,
     });
     await sleep(100);
     return { a, b, appA, appB, serverA, serverB, hubA, hubB, frameRates, driven, released, drive };
@@ -581,6 +584,56 @@ describe("window share", () => {
         await waitFor(() => hubB.list().some((remote) => remote.key === "A/w5"));
         await sleep(50);
         expect(autoPulled).toEqual(["A/w2", "A/w3"]);
+
+        hubA.dispose();
+        hubB.dispose();
+    });
+
+    it("镜像关闭后应用自己重开窗口：宽限期内仍自动拉取", async () => {
+        const { serverA, hubA, hubB } = await createPair();
+        serverA.windowsInfo.set("w1", windowInfo("w1", "远端窗口"));
+        serverA.emit("window.created", windowInfo("w1", "远端窗口"));
+        await waitFor(() => hubB.list().length === 1);
+
+        const autoPulled: string[] = [];
+        hubB.onAutoPull((key) => autoPulled.push(key));
+        hubB.pull("A/w1");
+
+        // 应用自己关掉旧窗口（不是本机取消订阅）
+        serverA.windowsInfo.delete("w1");
+        serverA.emit("window.closed", "w1");
+        await waitFor(() => hubB.list().length === 0);
+
+        // 宽限期内同一应用自己开出新窗口：直接自动拉取，不掉回待拉取
+        serverA.windowsInfo.set("w2", windowInfo("w2", "重开的窗口"));
+        serverA.emit("window.created", windowInfo("w2", "重开的窗口"));
+        await waitFor(() => autoPulled.includes("A/w2"));
+
+        hubA.dispose();
+        hubB.dispose();
+    });
+
+    it("宽限期过后应用再开窗口回到待拉取", async () => {
+        const { serverA, hubA, hubB } = await createPair();
+        serverA.windowsInfo.set("w1", windowInfo("w1", "远端窗口"));
+        serverA.emit("window.created", windowInfo("w1", "远端窗口"));
+        await waitFor(() => hubB.list().length === 1);
+
+        const autoPulled: string[] = [];
+        hubB.onAutoPull((key) => autoPulled.push(key));
+        hubB.pull("A/w1");
+
+        serverA.windowsInfo.delete("w1");
+        serverA.emit("window.closed", "w1");
+        await waitFor(() => hubB.list().length === 0);
+        // 等测试用宽限期（800ms）过去
+        await sleep(1200);
+
+        serverA.windowsInfo.set("w2", windowInfo("w2", "迟到的窗口"));
+        serverA.emit("window.created", windowInfo("w2", "迟到的窗口"));
+        await waitFor(() => hubB.list().some((remote) => remote.key === "A/w2"));
+        await sleep(50);
+        expect(autoPulled).toEqual([]);
 
         hubA.dispose();
         hubB.dispose();

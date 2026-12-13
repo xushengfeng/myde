@@ -126,7 +126,8 @@ export interface AutoPullScope {
 /**
  * 自动拉取标记：命中的新远端窗口直接拉取，不再走待拉取 mask。
  * - `source: "pull"`：手动拉取某个窗口时按它的 clientId/appId 打上，锚定在该范围的
- *   已拉取窗口上，最后一个拉取释放/关闭/被别的设备接管后自动失效；
+ *   已拉取窗口上；该范围最后一个镜像取消订阅或被别的设备接管后立即失效，普通关闭
+ *   后保留一段宽限期，应用自己换/重开窗口仍自动拉取；
  * - `source: "launch"`：远程图标启动器在启动应用那一刻按应用 app_id 打标记，
  *   不参与上面的自动失效，失效时机由启动器自行管理（markAutoPull 返回取消函数）。
  */
@@ -311,6 +312,12 @@ const MIN_TARGET_BITRATE = 1_000_000;
 const INITIAL_ENCODE_FPS = 10;
 /** 估算内容帧率时允许的最低帧率，避免长时间静止后算出 0.1fps 这类极端值。 */
 const MIN_ENCODE_FPS = 1;
+/**
+ * 镜像从窗口列表消失后 "pull" 自动拉取标记的保留时间。应用自己换窗口（splash → 主窗、
+ * 关闭后重开）时没有新的 launch，留一段宽限期让新窗口仍按同一应用自动拉取。
+ * 取消订阅和被其它设备接管不走宽限期，立即失效。
+ */
+const AUTO_PULL_GRACE_MS = 60_000;
 
 export function codecFamilyOf(codec: string): VideoCodecFamily | undefined {
     if (codec.startsWith("vp09")) return "vp9";
@@ -537,6 +544,9 @@ export class WindowShareHub {
     /** 自动拉取标记：命中的新窗口直接拉取 */
     private readonly autoPullMarks = new Map<string, AutoPullMark>();
     private readonly autoPullListeners = new Set<(key: string, mark: AutoPullMark) => void>();
+    /** 窗口消失后延迟 prune "pull" 标记，见 AUTO_PULL_GRACE_MS */
+    private pullMarkPruneTimer: ReturnType<typeof setTimeout> | undefined;
+    private readonly autoPullGraceMs: number;
     /** 源端被远端占用的窗口 → 接收方要求的显示参数和原始状态 */
     private readonly remoteDisplays = new Map<string, RemoteDisplayEntry>();
     /** 源端窗口的视频订阅配置和接收方反馈，用于 mask 上的性能展示 */
@@ -571,9 +581,12 @@ export class WindowShareHub {
             driveWindow: (handle: string) => boolean;
             /** 远端释放目标窗口（镜像失焦）：源端窗口失焦，本地保持空焦点 */
             releaseWindow: (handle: string) => void;
+            /** 镜像窗口消失后自动拉取标记的宽限期，默认为 AUTO_PULL_GRACE_MS；测试用 */
+            autoPullGraceMs?: number;
         },
     ) {
         const { app, connect, server } = op;
+        this.autoPullGraceMs = op.autoPullGraceMs ?? AUTO_PULL_GRACE_MS;
 
         this.cleanups.push(
             app.on<WindowListMessage>("window", "list", (event) => {
@@ -833,6 +846,15 @@ export class WindowShareHub {
         return window;
     }
 
+    /**
+     * 窗口已经接手启动占位、还没建立镜像前先登记 pull 跟踪。占位消费会取消 launch 标记，
+     * 首窗若在拉取落定前就被应用换掉（splash → 主窗），没有这一步后续窗口会掉回待拉取。
+     */
+    trackPulledWindow(key: string): void {
+        const remote = this.windows.get(key);
+        if (remote) this.markPulledClient(remote);
+    }
+
     /** 手动拉取的窗口给它的客户端/app 打自动拉取标记：之后同一范围的新窗口直接拉取 */
     private markPulledClient(remote: RemoteWindow): void {
         const clientId = remote.window.clientId;
@@ -873,6 +895,16 @@ export class WindowShareHub {
             });
             if (!alive) this.autoPullMarks.delete(key);
         }
+    }
+
+    /** 窗口消失后延迟 prune：宽限期内应用的后续窗口仍自动拉取 */
+    private schedulePullMarkPrune(): void {
+        if (this.disposed) return;
+        if (this.pullMarkPruneTimer) clearTimeout(this.pullMarkPruneTimer);
+        this.pullMarkPruneTimer = setTimeout(() => {
+            this.pullMarkPruneTimer = undefined;
+            this.pruneAutoPullMarks();
+        }, this.autoPullGraceMs);
     }
 
     /** 接收方把窗口的"新显示器"尺寸/状态同步给源端 */
@@ -990,6 +1022,7 @@ export class WindowShareHub {
         if (this.disposed) return;
         this.disposed = true;
         if (this.pushTimer) clearTimeout(this.pushTimer);
+        if (this.pullMarkPruneTimer) clearTimeout(this.pullMarkPruneTimer);
         for (const cleanup of this.cleanups.splice(0)) cleanup();
         for (const key of [...this.streams.keys()]) this.closeStream(key);
         for (const handle of [...this.streamFrameCounts.keys()]) this.op.setWindowFrameRate?.(handle, null);
@@ -2274,8 +2307,10 @@ export class WindowShareHub {
             if (this.pulled.has(key)) this.ensureStream(key);
         }
 
+        let removed = false;
         for (const key of previous) {
             if (current.has(key)) continue;
+            removed = true;
             this.windows.delete(key);
             this.textInputCache.delete(key);
             this.textInputRequests.delete(key);
@@ -2287,7 +2322,9 @@ export class WindowShareHub {
         // 再发列表变化；同一批里"旧窗口关闭 + 同范围新窗口出现"时标记跟着新拉取继续存活
         this.emitAutoPull(fresh);
         this.emitChange();
-        this.pruneAutoPullMarks();
+        // 窗口消失不立刻 prune：应用自己换窗口（splash → 主窗、关闭后重开）在宽限期内
+        // 仍按同一应用自动拉取；期间有新窗口接手标记时，到期检查会看到它仍然存活
+        if (removed && this.autoPullMarks.size > 0) this.schedulePullMarkPrune();
     }
 
     private dropDevice(deviceId: string): void {
@@ -2670,6 +2707,8 @@ export function createWindowShareHub(op: {
     driveWindow: (handle: string) => boolean;
     /** 远端释放目标窗口（镜像失焦）：源端窗口失焦，本地保持空焦点 */
     releaseWindow: (handle: string) => void;
+    /** 镜像窗口消失后自动拉取标记的宽限期，默认为 AUTO_PULL_GRACE_MS；测试用 */
+    autoPullGraceMs?: number;
 }): WindowShareHub {
     return new WindowShareHub(op);
 }
