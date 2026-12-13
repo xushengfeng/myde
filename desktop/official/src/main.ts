@@ -7193,7 +7193,13 @@ function beginTopLevelLaunch(frame: WindowFrame, opts: FrameLaunchOptions) {
  * 尺寸晚到时按新尺寸重算落点（retargetLanding）。mask 同顶层：空 mask 白面板。
  */
 function beginChildLaunch(frame: WindowFrame, parent: MWinId, opts: FrameLaunchOptions) {
-    attachLaunchMask(frame);
+    if (opts.bare) {
+        // 没有白 mask 要替换（远端子镜像）：内容一开始就完整，落定后由替换线直接收尾
+        frame.launching = true;
+        frame.pending = false;
+    } else {
+        attachLaunchMask(frame);
+    }
     const outer = setLaunchTarget(frame, opts.content);
     const start = childStartRect(parent);
     const landing = childLandingRect(parent, outer.width, outer.height);
@@ -11513,6 +11519,12 @@ function syncPendingRemoteMasks(): void {
     }
     for (const remote of remotes.values()) {
         if (remoteMirrors.has(remote.key)) continue;
+        // 子窗口不建待拉取 mask/不占屏：父镜像存在时开成子镜像，否则等父拉取时整棵带出
+        if (remote.window.parent) {
+            const parentKey = `${remote.deviceId}/${remote.window.parent}`;
+            if (remoteMirrors.has(parentKey)) pullRemoteWindow(remote.key);
+            continue;
+        }
         const mask = pendingRemoteMasks.get(remote.key);
         if (mask) {
             mask.remote = remote;
@@ -11688,6 +11700,8 @@ function launchRemoteApp(entry: RemoteAppEntry, source?: { rect?: LaunchRect; ic
         window: {
             id: `launch:${launchPlaceholderSeq}`,
             clientId: "",
+            parent: "",
+            modal: false,
             title: name,
             appid: entry.uid,
             decorated: true,
@@ -11813,6 +11827,16 @@ function pullRemoteWindow(key: string, auto = false, from?: LaunchRect): void {
     }
     const pendingMask = pendingRemoteMasks.get(key);
     const pendingScreen = pendingMask ? viewData.screenOf(pendingMask.id) : undefined;
+    // 子窗口（对话框）：不建待拉取 mask/不占屏，挂到父镜像上；父拉取时整棵子树一起开
+    const parentMirrorWinId = remote.window.parent
+        ? `remote-window:${remote.deviceId}/${remote.window.parent}`
+        : undefined;
+    const childOf = parentMirrorWinId && internalWindows.has(parentMirrorWinId) ? parentMirrorWinId : undefined;
+    // 父镜像还在出场飞行：等落定再挂子镜像（摆位/起飞都按父窗中心算，中途会跟着飞歪）
+    if (childOf && internalWindowFrames.get(childOf)?.launching) {
+        pullChildAfterParentSettled(key, childOf);
+        return;
+    }
 
     // 源窗口按接收方的窗口管理重排：内容尺寸来自源窗口，可用区/最大化/全屏限制由 windowManager 统一给出。
     const layoutSpec = (content: WindowSize, nextScale = uiScale > 0 ? uiScale : 1): WindowLayoutSpec =>
@@ -12239,12 +12263,16 @@ function pullRemoteWindow(key: string, auto = false, from?: LaunchRect): void {
         // 远程镜像自带出场（待拉取 mask 原地替换），不走统一 frame 启动
         launch: false,
         clientTitlebar: remote.window.decorated,
+        // 子镜像挂父镜像：不占屏、摆位/起飞跟本地对话框同一套
+        ...(childOf ? { parent: childOf, modal: remote.window.modal } : {}),
         screen: pendingScreen,
         onToggleMaximize: toggleMaximize,
         onRequestClose: requestClose,
         onOverviewClose: requestClose,
         content: remoteContent,
         onClose: () => {
+            // 父镜像收掉：子镜像跟着收（关闭/退订/被接管同一口径）
+            closeChildMirrors(id);
             cancelDisplayRequest();
             windowResizeAdapters.delete(id);
             windowStateAdapters.delete(id);
@@ -12491,12 +12519,23 @@ function pullRemoteWindow(key: string, auto = false, from?: LaunchRect): void {
         });
     }
 
-    // 自动拉取没有启动占位接手：和无来源直建窗口走同一条起飞路径（beginTopLevelLaunch）——
+    // 子镜像和本地对话框一样从父窗中心起飞（bare：内容一开始就完整，不盖 launch 白 mask）。
+    // 自动拉取没有启动占位接手的顶层窗口：和无来源直建窗口走同一条起飞路径（beginTopLevelLaunch）——
     // launch 飞行槽把镜像带向最终盒，飞行期间屏在后面滑，落定才交还给虚拟屏。
     // 起点：launch 标记带的图标位（远程图标启动的兜底路径），缺省可用中心 64×64。
-    // 内容（拉取等待页）一开始就完整（bare：不盖 launch 白 mask）。
     // 手动拉取是待拉取 mask 原地换内容，不播出场。
-    if (auto) {
+    if (childOf) {
+        const screen = viewData.screenOf(id);
+        if (screen) {
+            beginChildLaunch(mirrorFrame, childOf, {
+                name: `${remote.deviceName} · ${remote.window.title}`,
+                appid: undefined,
+                content: initialContent,
+                screen,
+                bare: true,
+            });
+        }
+    } else if (auto) {
         const finalBox = mirrorBoxNow();
         const screen = viewData.screenOf(id);
         if (finalBox && screen) {
@@ -12512,6 +12551,14 @@ function pullRemoteWindow(key: string, auto = false, from?: LaunchRect): void {
         }
     }
 
+    // 父拉取带出整棵子树：已列出的子窗口开成子镜像（递归带出孙窗口）
+    for (const child of windowShare.list()) {
+        if (child.deviceId !== remote.deviceId) continue;
+        if (child.window.parent !== remote.window.id) continue;
+        if (remoteMirrors.has(child.key)) continue;
+        pullRemoteWindow(child.key);
+    }
+
     // 取消订阅：源窗口恢复原来的尺寸/状态，本机原地退回待拉取 mask。
     // 全局预览里点击时，按“点击这张虚拟屏”的路径退出预览，动画和选屏一致。
     createOverviewWindowUnsubscribeButton(() => {
@@ -12520,6 +12567,27 @@ function pullRemoteWindow(key: string, auto = false, from?: LaunchRect): void {
         const screen = revertRemoteMirrorToPending(key);
         if (wasOverview && screen) viewData.switchScreen(screen.id);
     }).addInto(handle.el);
+}
+
+/** 某个窗口收掉时它的子窗口跟着收：子镜像关闭并退订，源端的对话框保留 */
+function closeChildMirrors(parentWinId: MWinId): void {
+    for (const [childId, parent] of [...windowParents]) {
+        if (parent !== parentWinId) continue;
+        const mirror = remoteMirrorByWindowId.get(childId);
+        if (mirror) windowShare.release(mirror.key);
+        internalWindows.get(childId)?.close();
+    }
+}
+
+/** 父镜像还在出场飞行：等落定再挂子镜像（摆位/起飞都按父窗中心算），同一子窗口只等一次 */
+const deferredChildPulls = new Set<string>();
+function pullChildAfterParentSettled(key: string, parentWinId: MWinId): void {
+    if (deferredChildPulls.has(key)) return;
+    deferredChildPulls.add(key);
+    whenLaunchSettled(parentWinId, () => {
+        deferredChildPulls.delete(key);
+        if (!remoteMirrors.has(key)) pullRemoteWindow(key);
+    });
 }
 
 /**
@@ -12810,6 +12878,8 @@ windowShare.onCursor((key, remoteCursor) => {
 windowShare.onAutoPull((key, mark) => {
     const remote = windowShare.get(key);
     if (!remote) return;
+    // 子窗口跟父镜像走（syncPendingRemoteMasks/子树拉取负责）：不走标记、不消费启动占位
+    if (remote.window.parent) return;
     const placeholder = takeLaunchPlaceholder(remote);
     if (placeholder) {
         adoptLaunchPlaceholder(placeholder, remote);

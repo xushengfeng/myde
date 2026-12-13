@@ -8,6 +8,8 @@ const pendingIds = () =>
         `[...document.querySelectorAll("[data-internal-window^='remote-pending:']")].map((el) => el.getAttribute("data-internal-window") ?? "")`,
     );
 
+const placeholderSelector = "[data-internal-window^='remote-pending:']";
+
 const mirrorCanvas = (id: string) =>
     desktop.evaluate<{ width: number; height: number; nonBlank: boolean } | null>(`
         (() => {
@@ -252,5 +254,85 @@ describe("远程互联 mock", () => {
             })()
         `);
         expect(width).toBeGreaterThan(600);
+    }, 30000);
+
+    it("子窗口（对话框）挂父镜像：不建 mask 不占屏，父关子随关", async () => {
+        // 顶层窗口 w-child-parent + 它的对话框 w-child
+        const parentHandle = await desktop.evaluate<string>(`
+            __desktopMock.remote.addWindow({
+                id: "w-child-parent",
+                clientId: "client-fam",
+                appid: "mock.remote.fam",
+                title: "Parent",
+                width: 640,
+                height: 480,
+            })
+        `);
+        const childHandle = await desktop.evaluate<string>(`
+            __desktopMock.remote.addWindow({
+                id: "w-child",
+                clientId: "client-fam",
+                appid: "mock.remote.fam",
+                title: "Save As",
+                width: 360,
+                height: 240,
+                parent: "w-child-parent",
+                modal: true,
+            })
+        `);
+
+        // 子窗口不进待拉取 mask
+        await desktop.waitFor(
+            `!!document.querySelector("[data-internal-window='remote-pending:remote/${parentHandle}']")`,
+            10000,
+        );
+        const beforePull = await desktop.evaluate<string[]>(
+            `[...document.querySelectorAll("${placeholderSelector}")].map((el) => el.getAttribute("data-internal-window") ?? "")`,
+        );
+        expect(beforePull).not.toContain(`remote-pending:remote/${childHandle}`);
+
+        // 手动拉取父窗口：子窗口整棵带出，开成挂父的子镜像
+        await desktop.evaluate(`(() => {
+            const el = [...document.querySelectorAll("button")].find(
+                (item) => item.textContent?.trim() === "拉取窗口" &&
+                    item.closest("[data-internal-window='remote-pending:remote/${parentHandle}']"),
+            );
+            el?.click();
+        })()`);
+        await desktop.waitFor(
+            `!!document.querySelector("[data-internal-window='remote-window:remote/${parentHandle}']")`,
+            10000,
+        );
+        await desktop.waitFor(
+            `!!document.querySelector("[data-internal-window='remote-window:remote/${childHandle}']")`,
+            10000,
+        );
+        const afterPull = await desktop.evaluate<string[]>(
+            `[...document.querySelectorAll("${placeholderSelector}")].map((el) => el.getAttribute("data-internal-window") ?? "")`,
+        );
+        expect(afterPull).not.toContain(`remote-pending:remote/${childHandle}`);
+
+        // 子镜像没有自己的屏：槽归属和父镜像同一张屏（screen id 存在槽的 data-window-screen 上）
+        await desktop.evaluate("__desktopMock.clock.step(3000)");
+        const sameScreen = await desktop.evaluate<boolean>(`
+            (() => {
+                const parent = document.querySelector("[data-internal-window='remote-window:remote/${parentHandle}']");
+                const child = document.querySelector("[data-internal-window='remote-window:remote/${childHandle}']");
+                const screenOf = (el) => el?.parentElement?.dataset?.windowScreen ?? null;
+                return !!parent && !!child && screenOf(parent) === screenOf(child);
+            })()
+        `);
+        expect(sameScreen).toBe(true);
+
+        // 父镜像关闭：子镜像跟着收（关标题栏的关闭按钮，和用户操作同一条路）
+        await desktop.evaluate(`(() => {
+            const root = document.querySelector("[data-internal-window='remote-window:remote/${parentHandle}']");
+            const btn = root?.querySelector("[data-client-control='close']");
+            btn?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        })()`);
+        await desktop.waitFor(
+            `!document.querySelector("[data-internal-window='remote-window:remote/${childHandle}']")`,
+            10000,
+        );
     }, 30000);
 });

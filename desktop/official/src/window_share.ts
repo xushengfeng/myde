@@ -31,6 +31,10 @@ export interface SharedWindowInfo {
     id: string;
     /** 源设备上该窗口所属的 wayland 客户端；接收方按它/appid 打自动拉取标记（老对端不发时为空） */
     clientId: string;
+    /** 源设备上的父窗口 handle（`xdg_toplevel.set_parent`）；顶层窗口为空，接收方按它把子窗口挂到父镜像上 */
+    parent: string;
+    /** 源窗口是否模态（配合 parent 阻塞父窗口输入） */
+    modal: boolean;
     title: string;
     appid: string;
     /** 源设备是否为服务端装饰；接收方需要自己补顶栏 */
@@ -46,8 +50,13 @@ export interface SharedWindowInfo {
 }
 
 /** 源端窗口列表的直接输入；新增字段和状态、size hints 可以缺省，由 normalizeSharedWindowInfo 补默认值 */
-export type SharedWindowInfoInput = Omit<SharedWindowInfo, "clientId" | "states" | "minSize" | "maxSize"> & {
+export type SharedWindowInfoInput = Omit<
+    SharedWindowInfo,
+    "clientId" | "parent" | "modal" | "states" | "minSize" | "maxSize"
+> & {
     clientId?: string;
+    parent?: string;
+    modal?: boolean;
     states?: Partial<SharedWindowInfo["states"]>;
     minSize?: Partial<SharedWindowInfo["minSize"]>;
     maxSize?: Partial<SharedWindowInfo["maxSize"]>;
@@ -58,6 +67,8 @@ function normalizeSharedWindowInfo(window: SharedWindowInfoInput): SharedWindowI
     return {
         id: window.id,
         clientId: window.clientId ?? "",
+        parent: window.parent ?? "",
+        modal: window.modal === true,
         title: window.title || "未命名窗口",
         appid: window.appid ?? "",
         decorated: window.decorated === true,
@@ -1029,23 +1040,22 @@ export class WindowShareHub {
     }
 
     private localWindows(): SharedWindowInfo[] {
-        return this.op.server.windows
-            .list()
-            .filter((window) => window.parent === null)
-            .map((window) =>
-                normalizeSharedWindowInfo({
-                    id: window.handle,
-                    clientId: window.clientId,
-                    title: window.title,
-                    appid: window.appid,
-                    decorated: window.decorated,
-                    width: window.rect.w,
-                    height: window.rect.h,
-                    states: window.states,
-                    minSize: window.minSize,
-                    maxSize: window.maxSize,
-                }),
-            );
+        return this.op.server.windows.list().map((window) =>
+            normalizeSharedWindowInfo({
+                id: window.handle,
+                clientId: window.clientId,
+                parent: window.parent ?? undefined,
+                modal: window.modal,
+                title: window.title,
+                appid: window.appid,
+                decorated: window.decorated,
+                width: window.rect.w,
+                height: window.rect.h,
+                states: window.states,
+                minSize: window.minSize,
+                maxSize: window.maxSize,
+            }),
+        );
     }
 
     private schedulePush(): void {

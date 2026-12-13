@@ -48,7 +48,14 @@ class FakeServer {
     }
 }
 
-function windowInfo(handle: string, title: string, clientId = "client-1", appid = "app"): WindowInfo {
+function windowInfo(
+    handle: string,
+    title: string,
+    clientId = "client-1",
+    appid = "app",
+    parent: string | null = null,
+    modal = false,
+): WindowInfo {
     return {
         handle,
         clientId,
@@ -58,8 +65,8 @@ function windowInfo(handle: string, title: string, clientId = "client-1", appid 
         rect: { x: 0, y: 0, w: 800, h: 600 },
         scale: 1,
         states: { activated: false, maximized: false, minimized: false, fullscreen: false },
-        parent: null,
-        modal: false,
+        parent,
+        modal,
         minSize: { width: 0, height: 0 },
         maxSize: { width: 0, height: 0 },
         renderId: `render-${handle}`,
@@ -615,6 +622,28 @@ describe("window share", () => {
         await waitFor(() => marks.length === 1);
         expect(marks[0].source).toBe("launch");
         expect(marks[0].origin).toEqual(origin);
+
+        hubA.dispose();
+        hubB.dispose();
+    });
+
+    it("子窗口进列表带 parent/modal，顶层窗口 parent 为空", async () => {
+        const { serverA, hubA, hubB } = await createPair();
+        serverA.windowsInfo.set("w1", windowInfo("w1", "主窗口"));
+        serverA.emit("window.created", windowInfo("w1", "主窗口"));
+        await waitFor(() => hubB.list().length === 1);
+
+        // 对话框（子窗口）不再被顶层过滤掉：parent 指向父窗口，modal 一并同步
+        serverA.windowsInfo.set("w2", windowInfo("w2", "另存为", "client-1", "app", "w1", true));
+        serverA.emit("window.created", windowInfo("w2", "另存为", "client-1", "app", "w1", true));
+        await waitFor(() => hubB.list().length === 2);
+
+        const parent = hubB.list().find((remote) => remote.key === "A/w1");
+        const child = hubB.list().find((remote) => remote.key === "A/w2");
+        expect(parent?.window.parent).toBe("");
+        expect(parent?.window.modal).toBe(false);
+        expect(child?.window.parent).toBe("w1");
+        expect(child?.window.modal).toBe(true);
 
         hubA.dispose();
         hubB.dispose();

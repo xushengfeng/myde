@@ -28,6 +28,10 @@ export type MockRemoteWindowOptions = {
     width?: number;
     height?: number;
     decorated?: boolean;
+    /** 父窗口的源窗口 id：造对话框等子窗口 */
+    parent?: string;
+    /** 模态（配合 parent） */
+    modal?: boolean;
     color?: string;
     label?: string;
 };
@@ -185,7 +189,13 @@ export async function createMockRemoteDevice(
         const info = server.windows.get(handle);
         if (info) {
             info.decorated = opts.decorated === true;
+            if (opts.modal) info.modal = true;
             server.emit("window.changed", info);
+        }
+        // 子窗口（对话框）：挂到同 client 的父窗口上
+        if (opts.parent !== undefined) {
+            const parentHandle = server.handleOf(clientId, opts.parent);
+            if (parentHandle) server.setWindowParent(handle, parentHandle);
         }
         sourceWindows.set(handle, {
             handle,
