@@ -119,6 +119,53 @@ const files = await store.list("perf");
 await store.remove("perf/2026-11-30.jsonl");
 ```
 
+### fuse
+
+通用 FUSE 宿主。桌面注册 `getattr`、`readdir`、`read`、`write` 等异步回调，由它挂载成普通目录，应用的路径访问会转到这些回调：
+
+```typescript
+const hello = Buffer.from("hello world\n");
+
+const volume = await MSysApi.fuse.mount({
+    name: "demo",
+    fs: {
+        async getattr(ctx, path) {
+            if (path === "/") return { mode: 0o040755, nlink: 2 }; // 目录
+            if (path === "/hello.txt") return { mode: 0o100644, size: hello.length }; // 文件
+            return null; // ENOENT
+        },
+        async readdir(ctx, path) {
+            if (path !== "/") return [];
+            return ["hello.txt"];
+        },
+        async read(ctx, path, fh, offset, size) {
+            if (path !== "/hello.txt") throw new Error("ENOENT");
+            return hello.subarray(offset, offset + size);
+        },
+        async create(ctx, path, mode, flags) {
+            return { stat: { mode: 0o100644, size: 0 } };
+        },
+    },
+});
+
+console.log(volume.mountpoint); // 省略 mountpoint 时在 $XDG_RUNTIME_DIR/myde/fuse/<name>
+await volume.unmount();
+
+MSysApi.fuse.list();
+MSysApi.fuse.checkEnvironment(); // { available, reason?, fusermount3? }
+```
+
+- `mode` 是完整的 POSIX mode（含 `S_IFDIR`/`S_IFREG` 类型位）；省略类型位按普通文件处理。属主/时间等可省略，取当前用户和当前时间。
+- 不传 `mountpoint` 时挂载点自动创建，卸载后会删除；传了则要求目录已存在且为空。
+- `readdir` 返回名称数组时会对每个名字调用 `getattr` 得到类型/属性；返回 `{ name, kind, stat }` 可跳过这次查询。
+- `open`/`opendir` 不实现时按无状态 IO 处理；`O_TRUNC`、`O_APPEND` 等打开语义由文件系统自己在 `open` 里处理。
+- 未实现的写操作返回 `ENOSYS`；`create` 不实现时内核会回退到 `mknod` + `open`。
+- 回调出错时抛 `MSysApi.fuse.error(MSysApi.fuse.errno.ENOENT)`，或抛带 `code` 的普通错误；其他异常映射为 `EIO`。
+- 回调在 FUSE 请求上下文执行，不能同步访问同一个挂载点，否则会阻塞事件循环导致挂载卡死；一律使用异步 API。
+- 回调可以返回 Promise，适合访问网络、数据库等慢资源：FUSE 请求会等待 Promise，多个请求可并行；网络调用应自带超时，避免应用一直卡在 read/stat 上。
+- 默认只有当前用户可访问；`allowOther`/`allowRoot` 需要 `/etc/fuse.conf` 允许，跨用户权限检查可开 `defaultPermissions` 或实现 `access`。
+- 只支持 Linux，需要 `/dev/fuse` 和 `fusermount3`（不依赖 libfuse 运行库）。`checkEnvironment()` 返回不可用原因。
+
 ### login
 
 设置系统关机、挂起等，锁屏自己实现

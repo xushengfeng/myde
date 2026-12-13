@@ -1,0 +1,19 @@
+[package]
+name = "myde-fuse"
+version = "0.1.0"
+description = "FUSE virtual filesystem host for Node.js"
+license = "AGPL-3.0-only"
+edition = "2021"
+exclude = ["index.node", "dist", "target", "prebuilds"]
+
+[lib]
+name = "myde_fuse"
+crate-type = ["cdylib"]
+
+[dependencies]
+neon = { version = "1.1", features = ["napi-6"] }
+fuse3 = { version = "0.10", features = ["unprivileged", "tokio-runtime"] }
+tokio = { version = "1", features = ["rt", "time", "net", "sync"] }
+futures-util = "0.3"
+bytes = "1"
+libc = "0.2"

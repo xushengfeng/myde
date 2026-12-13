@@ -105,6 +105,7 @@ myde is built on Node.js and the Electron framework, using Node.js native module
 - PAM module
 - `myde-input`: non-blocking input reading
 - `myde-drm`: reads DRM formats Electron does not support and converts SHM formats (RGB ordering, avoiding per-pixel conversion in JS)
+- `myde-fuse`: a generic FUSE host that mounts JS callbacks as an ordinary filesystem directory
 
 ## Limitations
 

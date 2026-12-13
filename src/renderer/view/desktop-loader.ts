@@ -17,6 +17,7 @@ import { display } from "../../sys_api/display";
 import { getEnv } from "../../sys_api/env";
 import { fingerprint } from "../../sys_api/fingerprint";
 import { vfs } from "../../sys_api/fs";
+import { fuse } from "../../sys_api/fuse";
 import { inputMethod } from "../../sys_api/input_method";
 import { inputSim } from "../../sys_api/input_sim";
 import { lid } from "../../sys_api/lid";
@@ -93,6 +94,10 @@ async function loadDesktop(p: string) {
     }
     myde.MSysApi.fs = new vfs(dirPath);
     myde.MSysApi.nativefs = new nativefs(getEnv());
+    myde.MSysApi.fuse = new fuse(getEnv());
+    window.addEventListener("beforeunload", () => {
+        void myde.MSysApi.fuse.destroy();
+    });
     myde.MSysApi.screenshot = new screenshot();
     myde.MSysApi.screencast = new screencast();
     myde.MSysApi.verifyUserPassword = async (password: string) => {

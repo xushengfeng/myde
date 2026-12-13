@@ -23,6 +23,7 @@ import type { display } from "./sys_api/display";
 import { getEnv } from "./sys_api/env";
 import type { fingerprint } from "./sys_api/fingerprint";
 import { vfs } from "./sys_api/fs";
+import type { fuse } from "./sys_api/fuse";
 import type { inputMethod } from "./sys_api/input_method";
 import type { inputSim } from "./sys_api/input_sim";
 import type { lid } from "./sys_api/lid";
@@ -79,6 +80,7 @@ export const _myde = {
         volume: undefined as unknown as volumeControl,
         portal: undefined as unknown as xdgDesktopPortal,
         nativefs: undefined as unknown as nativefs,
+        fuse: undefined as unknown as fuse,
         screenshot: undefined as unknown as screenshot,
         screencast: undefined as unknown as screencast,
         temperature: undefined as unknown as temperature,
@@ -188,6 +190,20 @@ declare global {
 }
 
 export type {
+    FuseContext,
+    FuseCreateResult,
+    FuseDirEntry,
+    FuseFileSystem,
+    FuseFileType,
+    FuseMountOptions,
+    FuseOpenResult,
+    FuseSetAttr,
+    FuseStat,
+    FuseStatfs,
+    FuseTime,
+    FuseVolume,
+} from "myde-fuse";
+export type {
     AppError,
     AxisInfo,
     DeviceCapabilities,
@@ -204,6 +220,7 @@ export type {
     TouchInfo,
 } from "myde-input";
 export type { AbsRatioMapping } from "./input_map/abs";
+export type { FuseEnvironment, FuseMountInfo, FuseMountRequest } from "./sys_api/fuse";
 export type {
     InputSimHost,
     InputSource,

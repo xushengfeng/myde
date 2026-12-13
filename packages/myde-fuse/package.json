@@ -1,0 +1,62 @@
+{
+    "name": "myde-fuse",
+    "version": "0.1.0",
+    "description": "FUSE virtual filesystem host for Node.js and Electron",
+    "type": "module",
+    "private": true,
+    "packageManager": "pnpm@12.14.0",
+    "os": [
+        "linux"
+    ],
+    "engines": {
+        "node": ">=20"
+    },
+    "main": "./dist/index.cjs",
+    "module": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+        ".": {
+            "types": "./dist/index.d.ts",
+            "import": "./dist/index.js",
+            "require": "./dist/index.cjs"
+        }
+    },
+    "files": [
+        "dist",
+        "prebuilds",
+        "README.md"
+    ],
+    "scripts": {
+        "build": "pnpm build:native && pnpm build:ts",
+        "build:native": "cargo build --release && node script/copy-native.mjs",
+        "build:ts": "vite build",
+        "dev": "vite build --watch",
+        "test": "pnpm build:native && vitest run",
+        "typecheck": "tsc --noEmit",
+        "lint": "biome check .",
+        "lint:fix": "biome check --write .",
+        "format": "biome format --write ."
+    },
+    "keywords": [
+        "fuse",
+        "filesystem",
+        "virtual-filesystem",
+        "electron"
+    ],
+    "author": {
+        "name": "xsf",
+        "email": "xushengfeng_zg@163.com"
+    },
+    "repository": {
+        "url": "https://github.com/xushengfeng/myde"
+    },
+    "license": "AGPL-3.0-only",
+    "devDependencies": {
+        "@biomejs/biome": "^2.2.4",
+        "@types/node": "^24.12.0",
+        "typescript": "^6.0.2",
+        "vite": "^7.1.7",
+        "vite-plugin-dts": "^4.3.0",
+        "vitest": "^4.1.0"
+    }
+}

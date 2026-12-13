@@ -23,6 +23,9 @@ importers:
       myde-drm:
         specifier: workspace:*
         version: link:packages/myde-drm
+      myde-fuse:
+        specifier: workspace:*
+        version: link:packages/myde-fuse
       myde-input:
         specifier: workspace:*
         version: link:packages/myde-input
@@ -99,6 +102,27 @@ importers:
       vite-plugin-dts:
         specifier: ^4.3.0
         version: 4.5.4(@types/node@24.12.0)(rollup@4.59.0)(supports-color@7.2.0)(typescript@5.9.3)(vite@7.3.5(@types/node@24.12.0)(tsx@4.23.15))
+      vitest:
+        specifier: ^4.1.0
+        version: 4.1.0(@types/node@24.12.0)(happy-dom@21.0.4)(vite@7.3.5(@types/node@24.12.0)(tsx@4.23.15))
+
+  packages/myde-fuse:
+    devDependencies:
+      '@biomejs/biome':
+        specifier: ^2.2.4
+        version: 2.5.1
+      '@types/node':
+        specifier: ^24.12.0
+        version: 24.12.0
+      typescript:
+        specifier: ^6.0.2
+        version: 6.0.3
+      vite:
+        specifier: ^7.1.7
+        version: 7.3.5(@types/node@24.12.0)(tsx@4.23.15)
+      vite-plugin-dts:
+        specifier: ^4.3.0
+        version: 4.5.4(@types/node@24.12.0)(rollup@4.59.0)(supports-color@7.2.0)(typescript@6.0.3)(vite@7.3.5(@types/node@24.12.0)(tsx@4.23.15))
       vitest:
         specifier: ^4.1.0
         version: 4.1.0(@types/node@24.12.0)(happy-dom@21.0.4)(vite@7.3.5(@types/node@24.12.0)(tsx@4.23.15))
@@ -3841,6 +3865,15 @@ snapshots:
     optionalDependencies:
       typescript: 5.9.3
 
+  '@volar/language-service@2.4.31(typescript@6.0.3)':
+    dependencies:
+      '@volar/language-core': 2.4.31
+      vscode-languageserver-protocol: 3.18.5
+      vscode-languageserver-textdocument: 1.0.16
+      vscode-uri: 3.2.0
+    optionalDependencies:
+      typescript: 6.0.3
+
   '@volar/source-map@2.4.31': {}
 
   '@volar/typescript@2.4.31(typescript@5.9.3)':
@@ -3851,6 +3884,15 @@ snapshots:
       vscode-uri: 3.2.0
     optionalDependencies:
       typescript: 5.9.3
+
+  '@volar/typescript@2.4.31(typescript@6.0.3)':
+    dependencies:
+      '@volar/language-core': 2.4.31
+      '@volar/language-service': 2.4.31(typescript@6.0.3)
+      path-browserify: 1.0.1
+      vscode-uri: 3.2.0
+    optionalDependencies:
+      typescript: 6.0.3
 
   '@vue/compiler-core@3.5.45':
     dependencies:
@@ -3882,6 +3924,19 @@ snapshots:
       path-browserify: 1.0.1
     optionalDependencies:
       typescript: 5.9.3
+
+  '@vue/language-core@2.2.0(typescript@6.0.3)':
+    dependencies:
+      '@volar/language-core': 2.4.31
+      '@vue/compiler-dom': 3.5.45
+      '@vue/compiler-vue2': 2.7.16
+      '@vue/shared': 3.5.45
+      alien-signals: 0.4.14
+      minimatch: 9.0.9
+      muggle-string: 0.4.1
+      path-browserify: 1.0.1
+    optionalDependencies:
+      typescript: 6.0.3
 
   '@vue/shared@3.5.45': {}
 
@@ -5441,6 +5496,25 @@ snapshots:
       local-pkg: 1.2.1
       magic-string: 0.30.21
       typescript: 5.9.3
+    optionalDependencies:
+      vite: 7.3.5(@types/node@24.12.0)(tsx@4.23.15)
+    transitivePeerDependencies:
+      - '@types/node'
+      - rollup
+      - supports-color
+
+  vite-plugin-dts@4.5.4(@types/node@24.12.0)(rollup@4.59.0)(supports-color@7.2.0)(typescript@6.0.3)(vite@7.3.5(@types/node@24.12.0)(tsx@4.23.15)):
+    dependencies:
+      '@microsoft/api-extractor': 7.60.1(@types/node@24.12.0)
+      '@rollup/pluginutils': 5.5.1(rollup@4.59.0)
+      '@volar/typescript': 2.4.31(typescript@6.0.3)
+      '@vue/language-core': 2.2.0(typescript@6.0.3)
+      compare-versions: 6.1.1
+      debug: 4.4.3(supports-color@7.2.0)
+      kolorist: 1.8.0
+      local-pkg: 1.2.1
+      magic-string: 0.30.21
+      typescript: 6.0.3
     optionalDependencies:
       vite: 7.3.5(@types/node@24.12.0)(tsx@4.23.15)
     transitivePeerDependencies:

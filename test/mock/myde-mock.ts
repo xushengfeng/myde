@@ -1949,6 +1949,30 @@ function createMockNativeFs(verbose: boolean): MockType<DesktopApi["MSysApi"]["n
     };
 }
 
+function createMockFuse(log: (...args: any[]) => void): MockType<DesktopApi["MSysApi"]["fuse"]> {
+    return {
+        errno: {},
+        error: (errno: unknown, message?: string) => {
+            log("fuse.error", errno, message);
+            return Object.assign(new Error(message ?? String(errno)), {
+                code: typeof errno === "string" ? errno : undefined,
+            });
+        },
+        checkEnvironment: () => ({ available: false, reason: "mock 环境没有 FUSE" }),
+        mount: async () => {
+            log("fuse.mount");
+            throw new Error("mock 环境没有 FUSE");
+        },
+        unmount: async (mountpoint: string, force?: boolean) => {
+            log("fuse.unmount", mountpoint, force);
+        },
+        list: () => [],
+        destroy: async () => {
+            log("fuse.destroy");
+        },
+    } as any;
+}
+
 function createMockVfs(verbose: boolean, store?: MockVfsStore): MockType<DesktopApi["MSysApi"]["fs"]> {
     const log = (method: string, ...args: unknown[]) => {
         if (verbose) console.log(`[Mock:fs] ${method}`, ...args);
@@ -2250,6 +2274,7 @@ export function createMockMyde(config: MockConfig = {}): DesktopApi {
         },
         fs: createMockVfs(verbose, vfsStore),
         nativefs: createMockNativeFs(verbose),
+        fuse: createMockFuse(log),
         login: (state: "suspend" | "hibernate" | "shutdown" | "restart") => {
             log("login", state);
         },

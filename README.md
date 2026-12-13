@@ -105,6 +105,7 @@ myde 基于 Node.js 与 Electron 框架，利用 Node.js 原生模块与系统�
 - PAM 模块
 - `myde-input`：无阻塞读取输入
 - `myde-drm`：读取 Electron 不支持的 DRM 格式，并做 SHM 格式转换（RGB 顺序调整，避免在 JS 中逐像素转换）
+- `myde-fuse`：通用 FUSE 宿主，把 JS 回调挂载成普通文件系统目录
 
 ## 局限
 
