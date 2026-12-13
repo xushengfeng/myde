@@ -256,9 +256,11 @@ function publishApps(apps: DesktopApp[]) {
             icon: app.icon,
             exec: app.exec,
             env: app.env,
+            ...(app.actions?.length ? { actions: app.actions } : {}),
         });
         userRegistry.setSetCallback(userRegistry.buildVarId("app.list[].launch", [itemId]), async (value) => {
-            if (value) await launchRegisteredApp(itemId);
+            if (value === true) await launchRegisteredApp(itemId);
+            else if (typeof value === "string") await launchRegisteredApp(itemId, value);
         });
         ids.push(itemId as id<"app.list[]">);
     }
@@ -276,19 +278,22 @@ function refreshAppList() {
         .catch((error) => console.warn("[app] 读取应用列表失败", error));
 }
 
-async function launchRegisteredApp(id: string) {
+async function launchRegisteredApp(id: string, actionId?: string) {
     let app = rawRegistry.peek(`app.list.${id}` as "app.list[]");
     if (!app) {
         await refreshAppList();
         app = rawRegistry.peek(`app.list.${id}` as "app.list[]");
     }
     if (!app) return;
+    // 远端请求启动某个 Action：exec/env/名字都取动作自己的
+    const action = actionId ? app.actions?.find((item) => item.id === actionId) : undefined;
+    if (actionId && !action) return;
     launchApp({
-        exec: app.exec,
-        env: app.env,
-        name: app.nameLocal || app.name,
+        exec: action?.exec ?? app.exec,
+        env: action?.env ?? app.env,
+        name: action?.nameLocal || action?.name || app.nameLocal || app.name,
         appid: app.desktopFile,
-        icon: searchIcon(app.icon),
+        icon: searchIcon(action?.icon || app.icon),
     });
 }
 
@@ -11241,9 +11246,9 @@ const interconnectBridge = createInterconnectBridge({
         clipboardOrigin(uid) {
             return clipboard?.items.find((item) => item.id === uid)?.origin;
         },
-        appLaunch(uid) {
+        appLaunch(uid, actionId) {
             // 远端点图标启动本机应用：照常本地启动（本机也播自己的启动动画）
-            void launchRegisteredApp(uid);
+            void launchRegisteredApp(uid, actionId);
         },
         async appIcon(uid, size) {
             const app = await desktopApp(uid).catch(() => undefined);
@@ -11584,6 +11589,7 @@ function remoteAppTileEntry(entry: RemoteAppEntry): AppTileEntry {
         name: entry.item.name,
         nameLocal: entry.item.nameLocal || entry.item.name,
         icon: entry.item.icon,
+        ...(entry.item.actions?.length ? { actions: entry.item.actions } : {}),
         remote: entry,
     };
 }
@@ -11683,8 +11689,13 @@ function whenLaunchSettled(winid: MWinId, cb: () => void): void {
 /**
  * 远程图标启动：打 launch 自动拉取标记 → 启动占位卡从图标位起飞 → 通知属主设备启动。
  * 窗口到达后占位卡原地替换成镜像（见 onAutoPull），失败/超时占位卡随标记回收。
+ * `actionId` 是 `.desktop` 快捷动作：属主设备执行对应 Exec，占位和自动拉取仍按应用算。
  */
-function launchRemoteApp(entry: RemoteAppEntry, source?: { rect?: LaunchRect; iconSrc?: string }): void {
+function launchRemoteApp(
+    entry: RemoteAppEntry,
+    source?: { rect?: LaunchRect; iconSrc?: string },
+    actionId?: string,
+): void {
     const pkey = launchPlaceholderKey(entry.deviceId, entry.uid);
     // 重复点击：旧占位换新（第二次点击表达"再启动一次"）
     closeLaunchPlaceholder(pkey);
@@ -11745,8 +11756,8 @@ function launchRemoteApp(entry: RemoteAppEntry, source?: { rect?: LaunchRect; ic
         cancelMark,
         timer: setTimeout(() => closeLaunchPlaceholder(pkey), LAUNCH_PLACEHOLDER_TIMEOUT),
     });
-    // 通知属主设备启动该应用；窗口到达后由 launch 标记接走
-    void userRegistry.get(userRegistry.buildVarId("app.list[].launch", [entry.id])).set?.(true);
+    // 通知属主设备启动该应用（或它的某个快捷动作）；窗口到达后由 launch 标记接走
+    void userRegistry.get(userRegistry.buildVarId("app.list[].launch", [entry.id])).set?.(actionId ?? true);
 }
 
 /** 拉取后的远端窗口：本地镜像 + "新显示器"尺寸同步 */
@@ -13081,28 +13092,52 @@ function createAppSearchProvider(): SearchProvider {
             // 远端应用（互联同步）：和本地应用一样可搜索，点击走远程图标启动
             for (const entry of listRemoteApps()) {
                 const remoteScore = scoreLatin(query, latinVariants(entry.item.name, entry.item.nameLocal));
-                if (remoteScore === -Infinity) continue;
                 const remoteEntry = entry;
-                scored.push({
-                    score: remoteScore,
-                    result: {
-                        id: `remote-app:${entry.id}`,
+                const icon = async () =>
+                    (await MSysApi.getDesktopIcon(entry.item.icon, {
+                        theme: setting.get("icon.theme"),
+                    }).catch(() => undefined)) || remoteAppIconSource(remoteEntry);
+                if (remoteScore !== -Infinity) {
+                    scored.push({
                         score: remoteScore,
-                        title: entry.item.nameLocal || entry.item.name,
-                        subtitle:
-                            entry.item.nameLocal && entry.item.nameLocal !== entry.item.name
-                                ? entry.item.name
-                                : undefined,
-                        badge: "远程应用",
-                        icon: async () =>
-                            (await MSysApi.getDesktopIcon(entry.item.icon, {
-                                theme: setting.get("icon.theme"),
-                            }).catch(() => undefined)) || remoteAppIconSource(remoteEntry),
-                        run: () => {
-                            launchRemoteApp(remoteEntry, pendingSearchLaunchSource);
+                        result: {
+                            id: `remote-app:${entry.id}`,
+                            score: remoteScore,
+                            title: entry.item.nameLocal || entry.item.name,
+                            subtitle:
+                                entry.item.nameLocal && entry.item.nameLocal !== entry.item.name
+                                    ? entry.item.name
+                                    : undefined,
+                            badge: "远程应用",
+                            icon,
+                            run: () => {
+                                launchRemoteApp(remoteEntry, pendingSearchLaunchSource);
+                            },
                         },
-                    },
-                });
+                    });
+                }
+                // 远端动作和本地动作一样各自成为搜索项，执行时把动作 id 带回属主设备
+                for (const action of entry.item.actions ?? []) {
+                    const actionScore = scoreLatin(query, actionSearchVariants(action));
+                    if (actionScore === -Infinity) continue;
+                    scored.push({
+                        score: actionScore,
+                        result: {
+                            id: `remote-action:${entry.id}:${action.id}`,
+                            score: actionScore,
+                            title: action.nameLocal || action.name || action.id,
+                            subtitle: entry.item.nameLocal || entry.item.name,
+                            badge: "远程动作",
+                            icon: async () =>
+                                (await MSysApi.getDesktopIcon(action.icon || entry.item.icon, {
+                                    theme: setting.get("icon.theme"),
+                                }).catch(() => undefined)) || remoteAppIconSource(remoteEntry),
+                            run: () => {
+                                launchRemoteApp(remoteEntry, pendingSearchLaunchSource, action.id);
+                            },
+                        },
+                    });
+                }
             }
             const settingsScore = scoreLatin(query, searchSettingsVariants);
             if (settingsScore !== -Infinity) {
@@ -13195,6 +13230,9 @@ let appActionMenu: { close: () => void } | undefined;
 /** 快捷动作菜单需要的应用信息：应用格子、注入的测试应用都能提供 */
 type AppActionTarget = Pick<DesktopApp, "desktopFile" | "name" | "nameLocal" | "icon" | "actions">;
 
+/** 菜单项执行：本地应用默认 launchApp；远端应用换成远程启动对应 Action */
+type AppActionRunner = (action: DesktopAction, source: { rect?: LaunchRect }) => void;
+
 function closeAppActionMenu() {
     appActionMenu?.close();
     appActionMenu = undefined;
@@ -13228,7 +13266,7 @@ function openAppActionMenu(
     app: AppActionTarget,
     x: number,
     y: number,
-    op?: { sourceEl?: HTMLElement; onLaunch?: () => void },
+    op?: { sourceEl?: HTMLElement; onLaunch?: () => void; runAction?: AppActionRunner },
 ) {
     const actions = app.actions ?? [];
     if (actions.length === 0) return;
@@ -13264,6 +13302,10 @@ function openAppActionMenu(
                 const sourceRect = op?.sourceEl ? elementRect(op.sourceEl) : undefined;
                 closeAppActionMenu();
                 op?.onLaunch?.();
+                if (op?.runAction) {
+                    op.runAction(action, { rect: sourceRect });
+                    return;
+                }
                 launchApp({
                     exec: action.exec,
                     env: action.env,
@@ -13315,7 +13357,7 @@ function openAppActionMenu(
 function attachAppActionMenu(
     el: ElType<HTMLElement>,
     app: AppActionTarget,
-    op?: { sourceEl?: HTMLElement; onLaunch?: () => void },
+    op?: { sourceEl?: HTMLElement; onLaunch?: () => void; runAction?: AppActionRunner },
 ) {
     if (!app.actions?.length) return;
     let timer: number | undefined;
@@ -13450,12 +13492,12 @@ function createAppTileFactory(op: AppTileFactoryOptions) {
             height: `${op.iconSize}px`,
         });
         iconView.add(iconEl);
-        if (app.remote) {
-            const remote = app.remote;
+        const remoteEntry = app.remote;
+        if (remoteEntry) {
             // 远端条目没有本地 exec：点击走远程图标启动
             iconEl.on("click", () => {
                 op.onAppLaunch?.();
-                launchRemoteApp(remote, { rect: elementRect(iconEl.el) });
+                launchRemoteApp(remoteEntry, { rect: elementRect(iconEl.el) });
             });
             // 右上角远程徽标：不做设备区分，统一"连接"图标
             const badgeSize = Math.max(16, Math.round(op.iconSize * 0.3));
@@ -13488,7 +13530,17 @@ function createAppTileFactory(op: AppTileFactoryOptions) {
                 ...op.labelStyle,
             }),
         );
-        if (!app.remote) attachAppActionMenu(appEl, app, { sourceEl: iconEl.el, onLaunch: op.onAppLaunch });
+        attachAppActionMenu(appEl, app, {
+            sourceEl: iconEl.el,
+            onLaunch: op.onAppLaunch,
+            // 远端应用的快捷动作：还是走远程图标启动，只把动作 id 带到属主设备
+            ...(remoteEntry
+                ? {
+                      runAction: (action: DesktopAction, source: { rect?: LaunchRect }) =>
+                          launchRemoteApp(remoteEntry, { rect: source.rect }, action.id),
+                  }
+                : {}),
+        });
 
         const load = () =>
             loadAppIcon(iconEl, iconPath, app.name, { rasterSize: op.iconSize }).then(() => {

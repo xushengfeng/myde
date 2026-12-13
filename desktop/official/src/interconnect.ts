@@ -182,8 +182,8 @@ export interface InterconnectActions {
     clipboardRemove(uid: string): void;
     clipboardOrigin(uid: string): string | undefined;
 
-    /** 远端点图标启动本机应用（uid = desktopFile） */
-    appLaunch(uid: string): void | Promise<void>;
+    /** 远端点图标启动本机应用（uid = desktopFile）；`actionId` 是 `.desktop` 的快捷动作 */
+    appLaunch(uid: string, actionId?: string): void | Promise<void>;
     /** 本机应用图标的可传输形式（data URL）；解析不到返回 undefined */
     appIcon(uid: string, size: number): Promise<string | undefined>;
 }
@@ -735,8 +735,10 @@ export class InterconnectBridge {
             return;
         }
         if (list === "app.list") {
-            // 远端点图标：本机照常启动（本机也播自己的启动动画）
-            if (action === "launch") await this.op.actions.appLaunch(uid);
+            // 远端点图标：本机照常启动（本机也播自己的启动动画）；字符串值是快捷动作 id
+            if (action === "launch") {
+                await this.op.actions.appLaunch(uid, typeof value === "string" ? value : undefined);
+            }
             return;
         }
         if (list === "media.list") {
@@ -791,7 +793,10 @@ export class InterconnectBridge {
             return;
         }
         if (adapter.key === "app.list") {
-            this.op.user.setSetCallback(`app.list.${id}.launch` as "app.list[].launch", () => send("launch"));
+            // true 启动应用；字符串是快捷动作 id，一起路由回属主设备
+            this.op.user.setSetCallback(`app.list.${id}.launch` as "app.list[].launch", (value) =>
+                send("launch", value),
+            );
             return;
         }
         if (adapter.key === "media.list") {

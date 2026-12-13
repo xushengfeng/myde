@@ -20,6 +20,10 @@ const actions: InterconnectActions = {
     clipboardOrigin() {
         return undefined;
     },
+    appLaunch() {},
+    appIcon() {
+        return Promise.resolve(undefined);
+    },
 };
 
 async function createPair(
@@ -184,6 +188,44 @@ describe("interconnect bridge", () => {
         await waitFor(() => calls.length > 0);
         expect(calls[0]).toEqual({ uid: "spotify", action: "play", value: false });
         unsub();
+    });
+
+    it("app.list 应用和快捷动作同步，启动动作路由回属主设备", async () => {
+        const launched: Array<{ uid: string; actionId?: string }> = [];
+        const actionsA: InterconnectActions = {
+            ...actions,
+            appLaunch(uid, actionId) {
+                launched.push({ uid, actionId });
+            },
+        };
+        const { rawA, userB } = await createPair(actionsA);
+        const uid = "foo.desktop";
+        const remoteId = `remote:A/${uid}`;
+        rawA.setData(`app.list.${uid}` as "app.list[]", {
+            id: uid,
+            desktopFile: uid,
+            name: "Foo",
+            nameLocal: "Foo",
+            comment: "",
+            commentLocal: "",
+            icon: "",
+            exec: "foo",
+            actions: [{ id: "new-window", name: "New Window", nameLocal: "新窗口", icon: "", exec: "foo --new" }],
+        });
+        rawA.setData("app.list", [uid] as never);
+
+        await waitFor(() => (userB.peek("app.list") as string[] | undefined)?.includes(remoteId) ?? false);
+        expect(userB.peek(`app.list.${remoteId}` as "app.list[]")?.actions?.[0]?.id).toBe("new-window");
+
+        // 点图标：true 启动应用；点快捷动作：字符串是动作 id
+        const launch = userB.get(`app.list.${remoteId}.launch` as "app.list[].launch");
+        await launch.set?.(true);
+        await launch.set?.("new-window");
+        await waitFor(() => launched.length === 2);
+        expect(launched).toEqual([
+            { uid, actionId: undefined },
+            { uid, actionId: "new-window" },
+        ]);
     });
 
     it("亮度 item、亮度和远端控制同步到 user", async () => {

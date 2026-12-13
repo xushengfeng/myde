@@ -156,9 +156,18 @@ export interface RegistrySchema {
         icon: string;
         exec: string;
         env?: Record<string, string>;
+        /** `.desktop` 的 Actions；远端应用右键菜单和搜索共用 */
+        actions?: {
+            id: string;
+            name: string;
+            nameLocal: string;
+            icon: string;
+            exec: string;
+            env?: Record<string, string>;
+        }[];
     };
-    /** user 动作 */
-    "app.list[].launch": boolean;
+    /** user 动作：true 启动应用，字符串启动对应 Action id */
+    "app.list[].launch": boolean | string;
     /** user 动作：重新扫描 .desktop */
     "app.refresh": boolean;
     "display.screens": id<"display.screens[]">[];

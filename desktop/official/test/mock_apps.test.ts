@@ -260,4 +260,136 @@ describe("mock 应用", () => {
             await desktop.waitFor("__mydeTest.state().screens.length === 2", 3000);
         }
     });
+
+    run("远端应用快捷动作：搜索结果和右键菜单都走远程启动", { timeout: 60000 }, async () => {
+        const remoteId = "remote:dev/remote-editor.desktop";
+        await desktop.evaluate(
+            `__mydeTest.userRegistry.setData("app.list.${remoteId}", ${JSON.stringify({
+                id: "remote-editor.desktop",
+                desktopFile: "remote-editor.desktop",
+                name: "Mock Remote App",
+                nameLocal: "Mock Remote App",
+                comment: "",
+                commentLocal: "",
+                icon: "",
+                exec: "",
+                actions: [
+                    {
+                        id: "new-window",
+                        name: "New Window",
+                        nameLocal: "新建远程窗口",
+                        icon: "",
+                        exec: "",
+                    },
+                ],
+            })})`,
+        );
+        await desktop.waitFor(
+            `document.querySelector("[data-app-tile='${remoteId}']") !== null`,
+            10000,
+            "远端应用格子应该出现在启动台",
+        );
+        // 动作点击后由 launchRemoteApp 写回属主设备的拉取 id：测试里直接观察写入值
+        await desktop.evaluate(`
+            window.__remoteLaunchValues = [];
+            __mydeTest.userRegistry.setSetCallback("app.list.${remoteId}.launch", async (value) => {
+                window.__remoteLaunchValues.push(value);
+            });
+        `);
+
+        // 搜索：远端动作名作为独立搜索结果
+        await desktop.key("Space", { modifiers: 1 });
+        await desktop.waitFor("__mydeTest.state().launcher?.focused === true", 10000);
+        await desktop.text("new window");
+        const resultSelector = `[data-search-result='remote-action:${remoteId}:new-window']`;
+        await desktop.waitFor(
+            `document.querySelector("${resultSelector}") !== null`,
+            10000,
+            "远端动作名应作为搜索结果出现",
+        );
+        const rowText = await desktop.evaluate<string>(
+            `document.querySelector("${resultSelector}")?.textContent ?? ""`,
+        );
+        expect(rowText).toContain("新建远程窗口");
+        expect(rowText).toContain("Mock Remote App");
+        expect(rowText).toContain("远程动作");
+
+        // 执行搜索结果：动作 id 带回属主设备（点这一行，避免回车选中排在前面的本地动作）
+        const resultPoint = await desktop.evaluate<{ x: number; y: number } | null>(`
+            (() => {
+                const el = document.querySelector("${resultSelector}");
+                if (!el) return null;
+                const rect = el.getBoundingClientRect();
+                return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+            })()
+        `);
+        expect(resultPoint).toBeTruthy();
+        if (!resultPoint) return;
+        await desktop.click(resultPoint.x, resultPoint.y);
+        await desktop.waitFor(
+            `window.__remoteLaunchValues?.includes("new-window") === true`,
+            10000,
+            "搜索执行动作应写回动作 id",
+        );
+        await desktop.evaluate(`
+            [...document.querySelectorAll("button")].find((el) => el.textContent?.trim() === "取消启动")?.click();
+        `);
+        await desktop.waitFor(
+            `document.querySelectorAll("[data-internal-window^='remote-pending:']").length === 0`,
+            10000,
+        );
+
+        // 右键启动台里的远端图标：动作菜单可用
+        await desktop.key("Space", { modifiers: 1 });
+        await desktop.waitFor("__mydeTest.state().launcher?.focused === true", 10000);
+        await desktop.text("launchpad");
+        await desktop.waitFor(`document.querySelector("[data-launcher-input]")?.textContent.includes("启动台")`, 10000);
+        await desktop.key("Enter");
+        await desktop.waitFor("__mydeTest.state().screens.some((screen) => screen.launchpad && screen.current)", 10000);
+        await sleep(800);
+        const point = await desktop.evaluate<{ x: number; y: number } | null>(`
+            (() => {
+                const el = document.querySelector("[data-app-tile='${remoteId}']");
+                if (!el) return null;
+                const rect = el.getBoundingClientRect();
+                return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+            })()
+        `);
+        expect(point).toBeTruthy();
+        if (!point) return;
+        await desktop.click(point.x, point.y, "right");
+        await desktop.waitFor(
+            `document.querySelector("[data-desktop-ui='app-menu']")?.textContent.includes("新建远程窗口") === true`,
+            5000,
+            "远端图标右键应打开快捷动作菜单",
+        );
+        const rowPoint = await desktop.evaluate<{ x: number; y: number } | null>(`
+            (() => {
+                const row = Array.from(document.querySelectorAll("[data-desktop-ui='app-menu'] *")).find(
+                    (el) => el.textContent === "新建远程窗口",
+                );
+                if (!row) return null;
+                const rect = row.getBoundingClientRect();
+                return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+            })()
+        `);
+        expect(rowPoint).toBeTruthy();
+        if (!rowPoint) return;
+        await desktop.click(rowPoint.x, rowPoint.y);
+        await desktop.waitFor(
+            `window.__remoteLaunchValues?.length === 2`,
+            10000,
+            "菜单执行动作也应该把 id 写回属主设备",
+        );
+        expect(await desktop.evaluate(`window.__remoteLaunchValues`)).toEqual(["new-window", "new-window"]);
+        // 收掉远程启动占位卡，避免影响后续用例
+        await desktop.evaluate(`
+            [...document.querySelectorAll("button")].find((el) => el.textContent?.trim() === "取消启动")?.click();
+        `);
+        await desktop.waitFor(
+            `document.querySelectorAll("[data-internal-window^='remote-pending:']").length === 0`,
+            10000,
+        );
+        await desktop.evaluate(`__mydeTest.userRegistry.deleteData("app.list.${remoteId}")`);
+    });
 });
