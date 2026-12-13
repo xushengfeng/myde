@@ -244,6 +244,43 @@ describe("远端窗口 content", () => {
         await desktop.waitFor(`!document.querySelector("[data-internal-window='${id}']")`, 5000);
     });
 
+    it("源窗口全屏时按全屏状态打开，铺满整块输出", async () => {
+        await desktop.evaluate(`
+            __mydeTest.addRemoteTestWindow({
+                id: "w9",
+                title: "源全屏",
+                appid: "remote-fullscreen",
+                decorated: true,
+                width: 800,
+                height: 600,
+                states: { fullscreen: true },
+            })
+        `);
+        const id = "remote-window:test-device/w9";
+        const stage = (await state(desktop)).stage;
+        await desktop.waitFor(
+            `(() => {
+                const root = document.querySelector("[data-internal-window='${id}']");
+                const rect = root?.getBoundingClientRect();
+                return !!root && root.hasAttribute("data-fullscreen") &&
+                    Math.abs((rect?.width ?? 0) - ${stage.width}) < 2 &&
+                    Math.abs((rect?.height ?? 0) - ${stage.height}) < 2;
+            })()`,
+            5000,
+        );
+        const fullscreen = await desktop.evaluate<{ header: string }>(`
+            (() => {
+                const root = document.querySelector("[data-internal-window='${id}']");
+                const header = root?.querySelector("[data-internal-window-header]");
+                return { header: header ? getComputedStyle(header).display : "missing" };
+            })()
+        `);
+        expect(fullscreen.header, "全屏时标题栏应隐藏").toBe("none");
+
+        await desktop.evaluate(`__mydeTest.closeInternalWindow(${JSON.stringify(id)})`);
+        await desktop.waitFor(`!document.querySelector("[data-internal-window='${id}']")`, 5000);
+    });
+
     it("源窗口超过可用区时由窗口管理夹取镜像尺寸", async () => {
         await desktop.evaluate(`
             __mydeTest.addRemoteTestWindow({
@@ -376,6 +413,21 @@ describe("远端窗口 content", () => {
         );
         await desktop.waitFor(`!!document.querySelector("[data-internal-window='${mirrorId}']")`, 5000);
         await desktop.waitFor(`!document.querySelector("[data-internal-window='${pendingId}']")`, 5000);
+        // 普通状态拉取后沿用源窗口当前尺寸，视觉尺寸乘接收方界面缩放
+        const mirrorBox = await desktop.evaluate<{ width: number; height: number; titlebar: number }>(`
+            (() => {
+                const root = document.querySelector("[data-internal-window='${mirrorId}']");
+                const rect = root?.getBoundingClientRect();
+                const bar = root?.querySelector("[data-client-titlebar]");
+                return {
+                    width: rect?.width ?? 0,
+                    height: rect?.height ?? 0,
+                    titlebar: bar?.getBoundingClientRect().height ?? 0,
+                };
+            })()
+        `);
+        expect(mirrorBox.width, "镜像宽度按源窗口内容尺寸").toBeCloseTo(900 * uiScale, 0);
+        expect(mirrorBox.height, "镜像高度按源窗口内容尺寸加标题栏").toBeCloseTo(600 * uiScale + mirrorBox.titlebar, 0);
         const after = await state(desktop);
         const mirrorScreen = after.screens.find((screen) => screen.windows.includes(mirrorId));
         expect(mirrorScreen?.id, "拉取后沿用待拉取窗口所在的屏").toBe(pendingScreen?.id);
