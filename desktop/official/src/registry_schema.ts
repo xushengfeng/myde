@@ -67,6 +67,7 @@ export interface RegistrySchema {
         content: string;
         id: number;
         appName: string;
+        /** 官方桌面写 registry 前转成可直接显示的 data URL */
         appIcon: string;
         actions: string[];
         hints: Record<string, unknown>;
@@ -82,6 +83,7 @@ export interface RegistrySchema {
     "media.list": id<"media.list[]">[];
     "media.list[]": {
         title: string;
+        /** 官方桌面转成 data URL（超过 512 KiB 会压缩）；http(s) 封面保持 URL */
         cover: string;
         artist: string[];
         duration: number;
@@ -92,6 +94,7 @@ export interface RegistrySchema {
     "media.list[].currentTime": number;
     "tray.list": id<"tray.list[]">[];
     "tray.list[]": {
+        /** 官方桌面写 registry 前转成可直接显示的 data URL */
         icon: string;
         title: string;
         itemIsMenu: boolean;

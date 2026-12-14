@@ -108,6 +108,7 @@ import {
 import { createPerfLog, type PerfLog } from "./perf_log";
 import { createLidPowerPolicy, UI_MIRROR_SCOPE } from "./policies";
 import { createPolkitDialog } from "./polkit_dialog";
+import { fetchAsDataUrl, MAX_IMAGE_BYTES, portableImage } from "./portable_image";
 import { type BindingSource, Registry } from "./registry";
 import type { id, RegistrySchema } from "./registry_schema";
 import {
@@ -311,21 +312,55 @@ async function launchRegisteredApp(id: string, actionId?: string) {
     });
 }
 
-/** 图标源（blob:/data: URL）→ 可跨设备传输的 data URL */
-async function transferableIcon(src: string): Promise<string | undefined> {
-    if (src.startsWith("data:")) return src;
+/** registry 里的图标转成对端可直接显示的 data URL。 */
+const portableImageDeps = {
+    resolveIcon: (src: string, size: number) => MSysApi.getDesktopIcon(src, { size, theme: setting.get("icon.theme") }),
+    readImage: (path: string) => MSysApi.nativefs.readImage(path, { maxBytes: MAX_IMAGE_BYTES }),
+    fetchImage: (src: string) => fetchAsDataUrl(src),
+};
+
+/** 封面原图可能很大，先放宽读取上限，再压到单条消息能承受的大小。 */
+const portableCoverDeps = {
+    ...portableImageDeps,
+    readImage: (path: string) => MSysApi.nativefs.readImage(path, { maxBytes: 4 * 1024 * 1024 }),
+    fetchImage: (src: string) => fetchAsDataUrl(src, 4 * 1024 * 1024),
+    maxLength: MAX_IMAGE_BYTES,
+    fitImage: fitCoverImage,
+};
+
+/** 把过大的封面对齐到 640px 并重编码成 JPEG；失败时退回原值。 */
+async function fitCoverImage(src: string, maxLength: number): Promise<string | undefined> {
     try {
-        const res = await fetch(src);
-        const buf = new Uint8Array(await res.arrayBuffer());
-        const mime = res.headers.get("content-type") || "image/png";
-        let binary = "";
-        for (let i = 0; i < buf.length; i += 0x8000) {
-            binary += String.fromCharCode(...buf.subarray(i, i + 0x8000));
-        }
-        return `data:${mime};base64,${btoa(binary)}`;
+        const img = new Image();
+        img.decoding = "async";
+        img.src = src;
+        await img.decode();
+        const maxSide = 640;
+        const width = img.naturalWidth || maxSide;
+        const height = img.naturalHeight || maxSide;
+        const scale = Math.min(1, maxSide / Math.max(width, height));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(width * scale));
+        canvas.height = Math.max(1, Math.round(height * scale));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return undefined;
+        // 封面通常不透明，统一铺黑再画，避免透明区域在 JPEG 里变色
+        ctx.fillStyle = "#000";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const out = canvas.toDataURL("image/jpeg", 0.85);
+        return out.length <= maxLength ? out : undefined;
     } catch {
         return undefined;
     }
+}
+
+function transferableImage(src: string | undefined, size: number): Promise<string | undefined> {
+    return portableImage(src, size, portableImageDeps);
+}
+
+function transferableCover(src: string | undefined): Promise<string | undefined> {
+    return portableImage(src, 640, portableCoverDeps);
 }
 
 type InternalWindowEntry = {
@@ -11071,13 +11106,16 @@ MSysApi.notification
             registry.setData("notification.list", Array.from(notifications.keys()) as id<"notification.list[]">[]);
         };
 
-        const setItem = (entry: NotificationEntry) => {
+        const setItem = async (entry: NotificationEntry) => {
+            const appIcon = await transferableImage(entry.app_icon, 64);
+            // 同一 id 可能被 replaces_id 换成新条目；旧条目的异步结果不再写入
+            if (notifications.get(String(entry.id)) !== entry) return;
             registry.setData(`notification.list.${entry.id}` as "notification.list[]", {
                 title: entry.summary,
                 content: entry.body,
                 id: entry.id,
                 appName: entry.app_name,
-                appIcon: entry.app_icon,
+                appIcon: appIcon ?? "",
                 actions: entry.actions,
                 hints: entry.hints,
                 expireTimeout: entry.expire_timeout,
@@ -11109,7 +11147,7 @@ MSysApi.notification
             const entry: NotificationEntry = { ...n, closed: false, reason: 0, time: Date.now() };
             notifications.set(key, entry);
             setList();
-            setItem(entry);
+            void setItem(entry);
             userRegistry.setSetCallback(`notification.list.${key}.delete` as "notification.list[].delete", async () => {
                 await deleteNotificationLocal?.(key);
             });
@@ -11121,7 +11159,7 @@ MSysApi.notification
             if (!entry) return;
             entry.closed = true;
             entry.reason = reason;
-            setItem(entry);
+            void setItem(entry);
         });
     })
     .catch((e) => console.error("notification init error", e));
@@ -11167,12 +11205,23 @@ MSysApi.media
 
             mediaControl.add(serverName);
             registry.setData("media.list", Array.from(mediaControl.keys()) as id<"media.list[]">[]);
+            let dataVersion = 0;
             async function setData() {
+                const version = ++dataVersion;
+                const [artist, cover, duration, title] = await Promise.all([
+                    p.artist(),
+                    p.artCover(),
+                    p.duration(),
+                    p.title(),
+                ]);
+                const portableCover = await transferableCover(cover);
+                // 元数据读取较慢时可能已经被更新的曲目覆盖，旧结果直接丢弃
+                if (version !== dataVersion) return;
                 registry.setData(itemKey, {
-                    artist: await p.artist(),
-                    cover: await p.artCover(),
-                    duration: await p.duration(),
-                    title: await p.title(),
+                    artist,
+                    cover: portableCover ?? "",
+                    duration,
+                    title,
                 });
             }
             setData();
@@ -11223,14 +11272,23 @@ MSysApi.tray.init().then(async () => {
     async function bindData(k: string) {
         const item = tray.tarysService.get(k);
         if (!item) return;
+        let dataVersion = 0;
         const updateData = async () => {
+            const version = ++dataVersion;
+            const icon = await transferableImage(
+                (await item.getIcon({
+                    theme: setting.get("icon.theme"),
+                })) || "",
+                32,
+            );
+            const title = await item.title();
+            const itemIsMenu = await item.itemIsMenu();
+            // 图标解析和 DBus 读取较慢时可能已经有更新的状态，旧结果不再写入
+            if (version !== dataVersion) return;
             rawRegistry.setData(rawRegistry.buildVarId("tray.list[]", [k]), {
-                icon:
-                    (await item.getIcon({
-                        theme: setting.get("icon.theme"),
-                    })) || "",
-                title: await item.title(),
-                itemIsMenu: await item.itemIsMenu(),
+                icon: icon ?? "",
+                title,
+                itemIsMenu,
             });
         };
         await updateData();
@@ -11555,7 +11613,7 @@ const interconnectBridge = createInterconnectBridge({
             const app = await desktopApp(uid).catch(() => undefined);
             if (!app?.icon) return undefined;
             const src = await MSysApi.getDesktopIcon(app.icon, { size, theme: setting.get("icon.theme") });
-            return src ? await transferableIcon(src) : undefined;
+            return src ? await transferableImage(src, size) : undefined;
         },
     },
 });

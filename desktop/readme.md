@@ -238,7 +238,7 @@ if (MSysApi.display.supports("screen-mode")) {
 
 mpris，获取正在播放的媒体相关信息，并控制播放暂停等
 
-播放器出现/退出会发出 `new-player` / `remove-player`；单个播放器的元数据和播放状态变化可通过 `onMetaChange` / `onStatusChange` 订阅
+播放器出现/退出会发出 `new-player` / `remove-player`；单个播放器的元数据和播放状态变化可通过 `onMetaChange` / `onStatusChange` 订阅。官方桌面写 `media.list[].cover` 前会把本地封面路径读成 data URL，`http(s)` 封面保持 URL。
 
 ### notification
 
@@ -248,7 +248,7 @@ mpris，获取正在播放的媒体相关信息，并控制播放暂停等
 
 `Notify` 的 `expire_timeout` 由 API 自动处理：`>0` 使用该毫秒数，`0` 不自动过期，`-1` 使用默认值；默认值可在 `init({ defaultTimeout })` 时设置，也可用 `setDefaultTimeout(ms)` 修改。超时关闭会发出 `closed(id, 1)`，并发送 D-Bus `NotificationClosed` 信号；用户关闭是 `2`，`CloseNotification` 是 `3`。`replaces_id` 指向不存在的通知时会分配新 id。
 
-官方桌面的 `notification.list[]` 已导出 `appName`、`appIcon`、`actions`、`hints`、`expireTimeout`、`replacesId`、`closed`、`reason`；当前面板只显示 `title`/`content`，不区分活动与历史。关闭后的通知留在列表里作为历史；面板项的删除对活动通知先 `close(id, 2)` 再移除，对历史项直接移除；清空按钮逐项执行同样的删除逻辑。
+官方桌面的 `notification.list[]` 已导出 `appName`、`appIcon`、`actions`、`hints`、`expireTimeout`、`replacesId`、`closed`、`reason`；`appIcon` 已转成可直接显示的 data URL。当前面板只显示 `title`/`content`，不区分活动与历史。关闭后的通知留在列表里作为历史；面板项的删除对活动通知先 `close(id, 2)` 再移除，对历史项直接移除；清空按钮逐项执行同样的删除逻辑。
 
 ### portal
 
@@ -517,7 +517,7 @@ fprintd 没有设备热插拔信号，插入指纹仪后调用 `refreshDevices()
 
 拖盘
 
-托盘项新增/移除发出 `new` / `remove`，菜单变化发出 `menuUpdate`，图标、标题等属性变化发出 `changed`
+托盘项新增/移除发出 `new` / `remove`，菜单变化发出 `menuUpdate`，图标、标题等属性变化发出 `changed`。官方桌面写 `tray.list[].icon` 前会把图标转成 data URL；托盘项列表暂不参与互联。
 
 `init()` 会在当前会话总线上提供 `org.kde.StatusNotifierWatcher`（内部总线模式下由 MyDE 自己承担 watcher；外部已有 watcher 时排队并使用已有的那个），应用通过 `RegisterStatusNotifierItem` 注册托盘项；项所属连接断开后自动移除。
 
