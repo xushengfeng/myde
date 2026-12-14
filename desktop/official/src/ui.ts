@@ -6,6 +6,7 @@ import { getIconXEl } from "./icon";
 import type { BindingSource } from "./registry";
 import type { TrayMenuEntry } from "./registry_schema";
 import { carousel, dynamicScrollList, type ScrollListSize } from "./scroll-list";
+import { userIdLocal } from "./user_registry_keys";
 
 export function sSize(s: 1 | 1.5 | 2 | 2.5 | 3 | 3.5 | 4 | 4.5 | 5 | 5.5 | 6 | 6.5 | 7 | 7.7 | 8 | 9 | 10 | 11 | 12) {
     const baseSize = 12;
@@ -1669,7 +1670,7 @@ export function mMedia(op: {
     let activeTabIndex = 0;
 
     function createTab(id: string) {
-        const name = id.replace("org.mpris.MediaPlayer2.", "").split(".")[0];
+        const name = (userIdLocal(id) ?? id).replace("org.mpris.MediaPlayer2.", "").split(".")[0];
         const tab = view("x").style({
             width: "100%",
             height: "100%",

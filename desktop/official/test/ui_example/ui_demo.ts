@@ -1238,12 +1238,12 @@ const mediaMock = mMedia({
     }),
 });
 let mediaMockHasItem = true;
-mediaMock.setList(["org.mpris.MediaPlayer2.mock"]);
+mediaMock.setList(["demo/org.mpris.MediaPlayer2.mock"]);
 const mediaColumn = popupColumn("媒体", mediaMock.el);
 mediaColumn.add(
     button("空 / 有").on("click", () => {
         mediaMockHasItem = !mediaMockHasItem;
-        mediaMock.setList(mediaMockHasItem ? ["org.mpris.MediaPlayer2.mock"] : []);
+        mediaMock.setList(mediaMockHasItem ? ["demo/org.mpris.MediaPlayer2.mock"] : []);
     }),
 );
 popupRow.add(mediaColumn);

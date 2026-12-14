@@ -3,7 +3,7 @@ import { createHub } from "../../src/hub";
 import { createLidPowerPolicy } from "../../src/policies";
 import { Registry } from "../../src/registry";
 import type { RegistrySchema, UserRegistrySchema } from "../../src/registry_schema";
-import { createUserKeyMapper, makeUserId, parseUserId } from "../../src/user_registry_keys";
+import { createUserKeyMapper, makeUserId, parseUserId, userIdLocal } from "../../src/user_registry_keys";
 
 describe("user registry id 规则", () => {
     it("共享集合 id 是全网唯一 <deviceId>/<localId>", () => {
@@ -15,6 +15,7 @@ describe("user registry id 规则", () => {
         });
         expect(makeUserId("devA", "42")).toBe("devA/42");
         expect(parseUserId("devA/42")).toEqual({ deviceId: "devA", localId: "42" });
+        expect(userIdLocal("devA/org.mpris.MediaPlayer2.spotify")).toBe("org.mpris.MediaPlayer2.spotify");
     });
 
     it("旧本地 key 与 user key 双向对应", () => {
