@@ -910,7 +910,7 @@ function mockItem<K extends keyof UserRegistrySchema & string>(
 const wifiAccessPointKey = (id: string) => demoKey("wifi[].accessPoints[]", DEMO_DEVICE, id);
 const blueDeviceKey = (id: string) => demoKey("blue[].devices[]", DEMO_DEVICE, id);
 const connectDeviceKey = (id: string) => demoKey("connect[].devices[]", DEMO_DEVICE, id);
-const powerDeviceKey = (id: string) => demoKey("power.devices[]", id);
+const powerDeviceKey = (id: string) => demoKey("power[].devices[]", DEMO_DEVICE, id);
 let wifiAccessPointIds = ["home", "office", "guest"];
 mockItem("wifi[].accessPoints[]", [DEMO_DEVICE, "home"], { ssid: "Home-5G", connected: true });
 mockItem("wifi[].accessPoints[]", [DEMO_DEVICE, "office"], { ssid: "Office", connected: false });
@@ -960,12 +960,15 @@ demoRegistry.setData(demoKey("connect[].enabled", DEMO_DEVICE), true);
 demoRegistry.setData(demoKey("connect[].id", DEMO_DEVICE), "7f3a-92c1");
 demoRegistry.setData(demoKey("connect[].devices", DEMO_DEVICE), connectDeviceIds as never);
 
-let powerDeviceIds = ["mouse", "keyboard", "pad", "headset"];
-mockItem("power.devices[]", ["demo/mouse"], { name: "鼠标", percentage: 64, status: "Discharging" as const });
-mockItem("power.devices[]", ["demo/keyboard"], { name: "键盘", percentage: 92, status: "Discharging" as const });
-mockItem("power.devices[]", ["demo/pad"], { name: "手柄", percentage: 30, status: "Discharging" as const });
-mockItem("power.devices[]", ["demo/headset"], { name: "耳机", percentage: 55, status: "Discharging" as const });
-powerDeviceIds = ["demo/mouse", "demo/keyboard", "demo/pad", "demo/headset"];
+let powerDeviceIds = ["demo/mouse", "demo/keyboard", "demo/pad", "demo/headset"];
+for (const [id, name, percentage] of [
+    ["demo/mouse", "鼠标", 64],
+    ["demo/keyboard", "键盘", 92],
+    ["demo/pad", "手柄", 30],
+    ["demo/headset", "耳机", 55],
+] as const) {
+    mockItem("power[].devices[]", [DEMO_DEVICE, id], { name, percentage, status: "Discharging" });
+}
 let batteryPercentage = 70;
 let batteryCharging = false;
 let batteryPresent = true;
@@ -978,7 +981,7 @@ demoRegistry.setData(demoKey("power.profile[]", DEMO_DEVICE), "balanced");
 demoRegistry.setData(demoKey("power.battery[]", DEMO_DEVICE), batteryPercentage);
 demoRegistry.setData(demoKey("power.battery.charging[]", DEMO_DEVICE), batteryCharging);
 demoRegistry.setData(demoKey("power.battery.present[]", DEMO_DEVICE), batteryPresent);
-demoRegistry.setData("power.devices", powerDeviceIds as never);
+demoRegistry.setData(demoKey("power[].devices", DEMO_DEVICE), powerDeviceIds as never);
 
 function syncDemoTime() {
     const now = new Date();
@@ -1167,7 +1170,7 @@ popupRow.add(
                 status: "Discharging",
             });
             powerDeviceIds = [...powerDeviceIds, id];
-            demoRegistry.setData("power.devices", powerDeviceIds as never);
+            demoRegistry.setData(demoKey("power[].devices", DEMO_DEVICE), powerDeviceIds as never);
         }),
     ]),
 );

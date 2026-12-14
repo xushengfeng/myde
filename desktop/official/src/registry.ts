@@ -11,6 +11,14 @@ function notify<Args extends unknown[]>(callback: (...args: Args) => void, ...ar
     }
 }
 
+function patternToRegExp(pattern: string) {
+    const escaped = pattern
+        .split("*")
+        .map((part) => part.replace(/[.+^${}()|[\]\\]/g, "\\$&"))
+        .join(".*");
+    return new RegExp(`^${escaped}$`);
+}
+
 export interface BindingSource<T> {
     get: () => Promise<T>;
     subscribe: (cb: (value: T) => void) => () => void;
@@ -28,8 +36,69 @@ export class Registry<T = object> {
     private setCallbacks = new Map<string, (value: unknown) => Promise<void>>();
     private pendingBinds = new Map<string, Set<(value: unknown) => void>>();
     private anySubscribers = new Set<(id: string, value: unknown) => void>();
+    /** 带 `*` 的只读聚合/匹配 key 的订阅者 */
+    private patternSubscribers = new Map<string, Set<(value: unknown) => void>>();
+    private patternWaiters = new Map<string, Set<(value: unknown) => void>>();
+    private patternRegex = new Map<string, RegExp>();
+
+    private matchesPattern(pattern: string, key: string) {
+        if (!pattern.includes("*")) return pattern === key;
+        let regex = this.patternRegex.get(pattern);
+        if (!regex) {
+            regex = patternToRegExp(pattern);
+            this.patternRegex.set(pattern, regex);
+        }
+        return regex.test(key);
+    }
+
+    private wildcardValue(pattern: string): unknown {
+        let found = false;
+        let first: unknown;
+        const arrays: unknown[][] = [];
+        let allArrays = true;
+        for (const [key, value] of this.data) {
+            if (!this.matchesPattern(pattern, key) || value === undefined) continue;
+            if (!found) {
+                first = value;
+                found = true;
+            }
+            if (Array.isArray(value)) arrays.push(value);
+            else allArrays = false;
+        }
+        if (!found) return undefined;
+        if (allArrays) return arrays.length === 1 ? arrays[0] : arrays.flat();
+        return first;
+    }
+
+    private resolvePatternWaiters(pattern: string) {
+        const waiters = this.patternWaiters.get(pattern);
+        if (!waiters) return;
+        const value = this.wildcardValue(pattern);
+        if (value === undefined) return;
+        this.patternWaiters.delete(pattern);
+        for (const resolve of waiters) resolve(value);
+    }
+
+    private notifyPatterns(changedKey: string) {
+        for (const [pattern, subs] of [...this.patternSubscribers]) {
+            if (!this.matchesPattern(pattern, changedKey)) continue;
+            const value = this.wildcardValue(pattern);
+            for (const cb of [...subs]) notify(cb, value);
+        }
+        for (const pattern of [...this.patternWaiters.keys()]) {
+            if (this.matchesPattern(pattern, changedKey)) this.resolvePatternWaiters(pattern);
+        }
+    }
+
+    private wildcardCallback(pattern: string) {
+        for (const [key, cb] of this.setCallbacks) {
+            if (this.matchesPattern(pattern, key)) return cb;
+        }
+        return undefined;
+    }
 
     setData<K extends keyof T & string>(id: K, data: T[K]) {
+        if (String(id).includes("*")) throw new Error(`registry: wildcard key is read-only: ${String(id)}`);
         this.data.set(id, data);
 
         // 通知所有订阅者
@@ -53,6 +122,8 @@ export class Registry<T = object> {
             }
             this.pendingBinds.delete(id);
         }
+
+        this.notifyPatterns(id);
     }
 
     /** 观察所有写入，供 hub 之类需要按 key 分发的层使用 */
@@ -65,10 +136,17 @@ export class Registry<T = object> {
 
     /** 同步读取当前值；不存在时返回 undefined，不创建 pending 绑定 */
     peek<K extends keyof T & string>(id: K): T[K] | undefined {
+        if (String(id).includes("*")) return this.wildcardValue(String(id)) as T[K] | undefined;
         return this.data.get(id) as T[K] | undefined;
     }
 
     has(id: string) {
+        if (id.includes("*")) {
+            for (const key of this.data.keys()) {
+                if (this.matchesPattern(id, key)) return true;
+            }
+            return false;
+        }
         return this.data.has(id);
     }
 
@@ -78,6 +156,7 @@ export class Registry<T = object> {
 
     /** 删除一个键；订阅者会收到 undefined，调用方需要能处理 */
     deleteData(id: string) {
+        if (id.includes("*")) throw new Error(`registry: wildcard key is read-only: ${id}`);
         if (!this.data.has(id)) return false;
         this.data.delete(id);
         const subs = this.subscribers.get(id);
@@ -89,6 +168,7 @@ export class Registry<T = object> {
         for (const cb of this.anySubscribers) {
             notify(cb, id, undefined);
         }
+        this.notifyPatterns(id);
         return true;
     }
 
@@ -96,7 +176,57 @@ export class Registry<T = object> {
         this.setCallbacks.set(id, callback as (value: unknown) => Promise<void>);
     }
 
+    private getWildcard<T>(pattern: string): BindingSource<T> {
+        const subscribePattern = (cb: (value: T, isFirst: boolean) => void, first: boolean) => {
+            let pendingFirst = first;
+            const wrapped = (value: unknown) => {
+                if (pendingFirst) {
+                    pendingFirst = false;
+                    cb(value as T, true);
+                    return;
+                }
+                cb(value as T, false);
+            };
+            const subs = this.patternSubscribers.get(pattern) ?? new Set();
+            subs.add(wrapped);
+            this.patternSubscribers.set(pattern, subs);
+            return () => {
+                subs.delete(wrapped);
+                if (subs.size === 0) this.patternSubscribers.delete(pattern);
+            };
+        };
+        const set = (value: T) => Promise.resolve(this.wildcardCallback(pattern)?.(value));
+        const get = () => {
+            const current = this.wildcardValue(pattern);
+            if (current !== undefined) return Promise.resolve(current as T);
+            const promise = Promise.withResolvers<T>();
+            const waiters = this.patternWaiters.get(pattern) ?? new Set();
+            waiters.add((value) => promise.resolve(value as T));
+            this.patternWaiters.set(pattern, waiters);
+            return promise.promise;
+        };
+        const currentValue = this.wildcardValue(pattern) as T | undefined;
+        if (currentValue !== undefined) {
+            return {
+                get,
+                subscribe: (cb) => subscribePattern((value) => cb(value), false),
+                getAndSubscribe: (cb) => {
+                    cb(currentValue, true);
+                    return subscribePattern(cb, false);
+                },
+                set,
+            };
+        }
+        return {
+            get,
+            subscribe: (cb) => subscribePattern((value) => cb(value), false),
+            getAndSubscribe: (cb) => subscribePattern(cb, true),
+            set,
+        };
+    }
+
     get<K extends keyof T & string>(id: K): BindingSource<T[K]> {
+        if (String(id).includes("*")) return this.getWildcard<T[K]>(String(id));
         const currentValue = this.data.get(id) as T[K] | undefined;
 
         // 如果数据已经存在，直接返回

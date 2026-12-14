@@ -264,7 +264,7 @@ describe("mock 应用", () => {
     run("远端应用快捷动作：搜索结果和右键菜单都走远程启动", { timeout: 60000 }, async () => {
         const remoteId = "dev/remote-editor.desktop";
         await desktop.evaluate(
-            `__mydeTest.userRegistry.setData("app.list.${remoteId}", ${JSON.stringify({
+            `__mydeTest.userRegistry.setData("app.dev.set.${remoteId}", ${JSON.stringify({
                 id: "remote-editor.desktop",
                 desktopFile: "remote-editor.desktop",
                 name: "Mock Remote App",
@@ -292,7 +292,7 @@ describe("mock 应用", () => {
         // 动作点击后由 launchRemoteApp 写回属主设备的拉取 id：测试里直接观察写入值
         await desktop.evaluate(`
             window.__remoteLaunchValues = [];
-            __mydeTest.userRegistry.setSetCallback("app.list.${remoteId}.launch", async (value) => {
+            __mydeTest.userRegistry.setSetCallback("app.dev.set.${remoteId}.launch", async (value) => {
                 window.__remoteLaunchValues.push(value);
             });
         `);
@@ -390,6 +390,6 @@ describe("mock 应用", () => {
             `document.querySelectorAll("[data-internal-window^='remote-pending:']").length === 0`,
             10000,
         );
-        await desktop.evaluate(`__mydeTest.userRegistry.deleteData("app.list.${remoteId}")`);
+        await desktop.evaluate(`__mydeTest.userRegistry.deleteData("app.dev.set.${remoteId}")`);
     });
 });

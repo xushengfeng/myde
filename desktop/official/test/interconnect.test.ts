@@ -2,8 +2,16 @@ import { describe, expect, it } from "vitest";
 import { createConnectPair, sleep, waitFor } from "../../../src/connect/test_utils";
 import { createHub, type Hub } from "../src/hub";
 import { createInterconnectBridge, type InterconnectActions } from "../src/interconnect";
-import { Registry } from "../src/registry";
+import { type BindingSource, Registry } from "../src/registry";
 import type { RegistrySchema, UserRegistrySchema } from "../src/registry_schema";
+
+function userPeek<T = any>(user: Registry<UserRegistrySchema>, key: string): T | undefined {
+    return (user.peek as (id: string) => unknown)(key) as T | undefined;
+}
+
+function userGet<T = any>(user: Registry<UserRegistrySchema>, key: string): BindingSource<T> {
+    return (user.get as (id: string) => BindingSource<T>)(key);
+}
 
 const actions: InterconnectActions = {
     notificationDelete() {},
@@ -84,28 +92,29 @@ describe("interconnect bridge", () => {
         const expected = { ...notification, id: remoteId, sourceId: 1 };
 
         // 本地：raw → user，raw 仍只有本地 id；user 里本地和远端用同一个全局 id
-        await waitFor(() => userA.peek("notification.list")?.includes(remoteId) ?? false);
+        await waitFor(() => userPeek(userA, "notification.*.set")?.includes(remoteId) ?? false);
         expect(rawA.peek("notification.list")).toEqual(["1"]);
-        expect(userA.peek(`notification.list.${remoteId}` as "notification.list[]")).toEqual(expected);
+        expect(userPeek(userA, "notification.A.set")).toEqual([remoteId]);
+        expect(userPeek(userA, `notification.A.set.${remoteId}` as "notification[].set[]")).toEqual(expected);
 
         // 远端：只进 user
-        await waitFor(() => userB.peek("notification.list")?.includes(remoteId) ?? false);
-        expect(userB.peek(`notification.list.${remoteId}` as "notification.list[]")).toEqual(expected);
+        await waitFor(() => userPeek(userB, "notification.*.set")?.includes(remoteId) ?? false);
+        expect(userPeek(userB, `notification.A.set.${remoteId}` as "notification[].set[]")).toEqual(expected);
         expect(rawB.peek("notification.list")).toBeUndefined();
-        expect(rawB.has(`notification.list.${remoteId}`)).toBe(false);
+        expect(rawB.has(`notification.A.set.${remoteId}`)).toBe(false);
 
         rawA.setData("notification.list.1" as "notification.list[]", { ...notification, title: "updated" });
         await waitFor(() => {
-            const item = userB.peek(`notification.list.${remoteId}` as "notification.list[]");
+            const item = userPeek(userB, `notification.A.set.${remoteId}` as "notification[].set[]");
             return item?.title === "updated";
         });
 
         rawA.setData("notification.list", [] as never);
         await waitFor(() => {
-            const ids = userB.peek("notification.list") as string[] | undefined;
-            return ids?.length === 0 && !userB.has(`notification.list.${remoteId}`);
+            const ids = userPeek(userB, "notification.*.set") as string[] | undefined;
+            return ids?.length === 0 && !userB.has(`notification.A.set.${remoteId}`);
         });
-        expect(userB.has(`notification.list.${remoteId}`)).toBe(false);
+        expect(userB.has(`notification.A.set.${remoteId}`)).toBe(false);
     });
 
     it("本地 publisher 写 raw 列表不会冲掉 user 里的远端项", async () => {
@@ -114,19 +123,19 @@ describe("interconnect bridge", () => {
 
         rawA.setData("notification.list.1" as "notification.list[]", notification);
         rawA.setData("notification.list", ["1"] as never);
-        await waitFor(() => userB.peek("notification.list")?.includes(remoteId) ?? false);
+        await waitFor(() => userPeek(userB, "notification.*.set")?.includes(remoteId) ?? false);
 
         rawB.setData("notification.list.2" as "notification.list[]", { ...notification, id: 2 });
         rawB.setData("notification.list", ["2"] as never);
         await waitFor(() => {
-            const ids = userB.peek("notification.list") as string[] | undefined;
+            const ids = userPeek(userB, "notification.*.set") as string[] | undefined;
             return ids?.length === 2 && ids[0] === "B/2" && ids[1] === remoteId;
         });
 
         rawB.setData("notification.list.3" as "notification.list[]", { ...notification, id: 3 });
         rawB.setData("notification.list", ["2", "3"] as never);
         await waitFor(() => {
-            const ids = userB.peek("notification.list") as string[] | undefined;
+            const ids = userPeek(userB, "notification.*.set") as string[] | undefined;
             return ids?.join(",") === `B/2,B/3,${remoteId}`;
         });
         expect(rawB.peek("notification.list")).toEqual(["2", "3"]);
@@ -146,14 +155,14 @@ describe("interconnect bridge", () => {
         rawA.setData("media.list", [uid] as never);
 
         await waitFor(() => {
-            const ids = userB.peek("media.list") as string[] | undefined;
+            const ids = userPeek(userB, "media.*.set") as string[] | undefined;
             return ids?.includes(remoteId) ?? false;
         });
-        expect(userB.peek(`media.list.${remoteId}.play` as "media.list[].play")).toBe(true);
+        expect(userPeek(userB, `media.A.set.${remoteId}.play` as "media[].set[].play")).toBe(true);
 
         rawA.setData("media.list.spotify.currentTime" as "media.list[].currentTime", 42);
         await waitFor(
-            () => userB.peek(`media.list.${remoteId}.currentTime` as "media.list[].currentTime") === 42,
+            () => userPeek(userB, `media.A.set.${remoteId}.currentTime` as "media[].set[].currentTime") === 42,
             4000,
         );
     });
@@ -170,11 +179,11 @@ describe("interconnect bridge", () => {
         let remoteId = "";
         let play: { set?: (value: boolean) => Promise<void> } | undefined;
         // 模拟媒体面板：list 一变就同步取 play 绑定
-        const unsub = userB.get("media.list").subscribe((ids) => {
+        const unsub = userGet(userB, "media.*.set").subscribe((ids) => {
             const id = ids.find((item) => item.startsWith("A/"));
             if (!id) return;
             remoteId = id;
-            play = userB.get(`media.list.${id}.play` as "media.list[].play");
+            play = userGet(userB, `media.*.set.${id}.play` as "media[].set[].play");
         });
 
         rawA.setData("media.list.spotify" as "media.list[]", {
@@ -218,11 +227,11 @@ describe("interconnect bridge", () => {
         });
         rawA.setData("app.list", [uid] as never);
 
-        await waitFor(() => (userB.peek("app.list") as string[] | undefined)?.includes(remoteId) ?? false);
-        expect(userB.peek(`app.list.${remoteId}` as "app.list[]")?.actions?.[0]?.id).toBe("new-window");
+        await waitFor(() => (userPeek(userB, "app.*.set") as string[] | undefined)?.includes(remoteId) ?? false);
+        expect(userPeek(userB, `app.A.set.${remoteId}` as "app.list[]")?.actions?.[0]?.id).toBe("new-window");
 
         // 点图标：true 启动应用；点快捷动作：字符串是动作 id
-        const launch = userB.get(`app.list.${remoteId}.launch` as "app.list[].launch");
+        const launch = userGet(userB, `app.*.set.${remoteId}.launch` as "app[].set[].launch");
         await launch.set?.(true);
         await launch.set?.("new-window");
         await waitFor(() => launched.length === 2);
@@ -283,19 +292,19 @@ describe("interconnect bridge", () => {
         ]);
         rawA.setData("tray.list", [uid] as never);
 
-        await waitFor(() => (userB.peek("tray.list") as string[] | undefined)?.includes(remoteId) ?? false);
-        expect(userB.peek(`tray.list.${remoteId}` as "tray.list[]")).toMatchObject({
+        await waitFor(() => (userPeek(userB, "tray.*.set") as string[] | undefined)?.includes(remoteId) ?? false);
+        expect(userPeek(userB, `tray.A.set.${remoteId}` as "tray.list[]")).toMatchObject({
             title: "Test Tray",
             itemIsMenu: false,
         });
-        const menu = userB.peek(`tray.list.${remoteId}.menu` as "tray.list[].menu");
+        const menu = userPeek(userB, `tray.A.set.${remoteId}.menu` as "tray.list[].menu");
         expect(menu?.[0]?.icon).toBe("data:image/png;base64,BB");
         expect(menu?.[0]?.click).toBeUndefined();
         expect(menu?.[0]?.iconUrl).toBeUndefined();
         expect(menu?.[1]?.children?.[0]?.id).toBe(3);
 
-        await userB.get(`tray.list.${remoteId}.active` as "tray.list[].active").set?.(true);
-        await userB.get(`tray.list.${remoteId}.menuClick` as "tray.list[].menuClick").set?.(3);
+        await userGet(userB, `tray.*.set.${remoteId}.active` as "tray[].set[].active").set?.(true);
+        await userGet(userB, `tray.A.set.${remoteId}.menuClick` as "tray.list[].menuClick").set?.(3);
         await waitFor(() => calls.length === 2);
         expect(calls).toEqual([
             { kind: "activate", uid },
@@ -325,9 +334,9 @@ describe("interconnect bridge", () => {
         ]);
         rawA.setData("tray.list", [uid] as never);
 
-        await waitFor(() => (userB.peek("tray.list") as string[] | undefined)?.includes(remoteId) ?? false);
-        expect(userB.peek(`tray.list.${remoteId}` as "tray.list[]")?.icon).toBe("");
-        expect(userB.peek(`tray.list.${remoteId}.menu` as "tray.list[].menu")?.[0]?.icon).toBe("");
+        await waitFor(() => (userPeek(userB, "tray.*.set") as string[] | undefined)?.includes(remoteId) ?? false);
+        expect(userPeek(userB, `tray.A.set.${remoteId}` as "tray.list[]")?.icon).toBe("");
+        expect(userPeek(userB, `tray.A.set.${remoteId}.menu` as "tray.list[].menu")?.[0]?.icon).toBe("");
     });
 
     it("大托盘图标走 icon 流分块拉取，更新图标后重新拉取", async () => {
@@ -370,16 +379,16 @@ describe("interconnect bridge", () => {
         rawA.setData("tray.list", [uid] as never);
 
         await waitFor(() => {
-            const icon = userB.peek(`tray.list.${remoteId}` as "tray.list[]")?.icon;
+            const icon = userPeek(userB, `tray.A.set.${remoteId}` as "tray.list[]")?.icon;
             return typeof icon === "string" && icon.startsWith("blob:");
         });
-        const firstUrl = userB.peek(`tray.list.${remoteId}` as "tray.list[]")?.icon ?? "";
+        const firstUrl = userPeek(userB, `tray.A.set.${remoteId}` as "tray.list[]")?.icon ?? "";
         const pulled = new Uint8Array(await (await fetch(firstUrl)).arrayBuffer());
         expect(Buffer.from(pulled).equals(Buffer.from(bytes))).toBe(true);
         expect(readOffsets.length).toBeGreaterThan(1);
 
         await waitFor(() => {
-            const icon = userB.peek(`tray.list.${remoteId}.menu` as "tray.list[].menu")?.[0]?.icon;
+            const icon = userPeek(userB, `tray.A.set.${remoteId}.menu` as "tray.list[].menu")?.[0]?.icon;
             return typeof icon === "string" && icon.startsWith("blob:");
         });
         expect(resolvedIds.some((id) => id.startsWith("tray-icon:"))).toBe(true);
@@ -392,7 +401,7 @@ describe("interconnect bridge", () => {
             itemIsMenu: false,
         });
         await waitFor(() => {
-            const icon = userB.peek(`tray.list.${remoteId}` as "tray.list[]")?.icon;
+            const icon = userPeek(userB, `tray.A.set.${remoteId}` as "tray.list[]")?.icon;
             return typeof icon === "string" && icon.startsWith("blob:") && icon !== firstUrl;
         });
     });
@@ -426,8 +435,8 @@ describe("interconnect bridge", () => {
         rawA.setData("media.list", ["spotify"] as never);
 
         await waitFor(() => {
-            const note = userB.peek("notification.list.A/1" as "notification.list[]");
-            const media = userB.peek("media.list.A/spotify" as "media.list[]");
+            const note = userPeek(userB, "notification.A.set.A/1" as "notification.list[]");
+            const media = userPeek(userB, "media.A.set.A/spotify" as "media.list[]");
             return !!(
                 note?.appIcon.startsWith("blob:") &&
                 note?.image?.startsWith("blob:") &&
@@ -457,7 +466,7 @@ describe("interconnect bridge", () => {
         const uid = "d1";
         const remoteId = `A/${uid}`;
         const localBrightness = "brightness.displays.d1.brightness" as "brightness.displays[].brightness";
-        const remoteBrightness = `brightness.displays.${remoteId}.brightness` as "brightness.displays[].brightness";
+        const remoteBrightness = `brightness.A.displays.${remoteId}.brightness`;
 
         rawA.setData("brightness.displays.d1" as "brightness.displays[]", {
             name: "eDP",
@@ -467,16 +476,17 @@ describe("interconnect bridge", () => {
         rawA.setData(localBrightness, 50);
         rawA.setData("brightness.displays", [uid] as never);
 
-        await waitFor(() => userB.peek(remoteBrightness) === 50);
-        expect(userB.peek(`brightness.displays.${remoteId}` as "brightness.displays[]")).toMatchObject({
+        await waitFor(() => userPeek(userB, remoteBrightness) === 50);
+        expect(userPeek(userB, `brightness.A.displays.${remoteId}` as "brightness.displays[]")).toMatchObject({
             name: "eDP",
             brightness: 50,
         });
 
-        const binding = userB.get(remoteBrightness);
+        const wildcardBrightness = `brightness.*.displays.${remoteId}.brightness`;
+        const binding = userGet(userB, wildcardBrightness);
         expect(binding.set).toBeTypeOf("function");
         rawA.setData(localBrightness, 70);
-        await waitFor(() => userB.peek(remoteBrightness) === 70);
+        await waitFor(() => userPeek(userB, remoteBrightness) === 70);
 
         await binding.set?.(80);
         await waitFor(() => calls.length > 0);
@@ -502,10 +512,10 @@ describe("interconnect bridge", () => {
         rawA.setData("power.devices", [localKey] as never);
 
         await waitFor(() => {
-            const ids = userB.peek("power.devices") as string[] | undefined;
+            const ids = userPeek(userB, "power.*.devices") as string[] | undefined;
             return ids?.includes(remoteKey) ?? false;
         });
-        expect(userB.peek(`power.devices.${remoteKey}` as "power.devices[]")).toEqual(device);
+        expect(userPeek(userB, `power.A.devices.${remoteKey}` as "power.devices[]")).toEqual(device);
         expect(rawB.peek("power.devices")).toBeUndefined();
     });
 
@@ -527,14 +537,14 @@ describe("interconnect bridge", () => {
         rawA.setData(localKey as "power.devices[]", device);
         rawA.setData("power.devices", [localKey] as never);
         await waitFor(() => {
-            const ids = userB.peek("power.devices") as string[] | undefined;
+            const ids = userPeek(userB, "power.*.devices") as string[] | undefined;
             return ids?.includes(remoteKey) ?? false;
         });
 
         rawA.setData("power.devices", [] as never);
         await waitFor(() => {
-            const ids = userB.peek("power.devices") as string[] | undefined;
-            return !(ids?.includes(remoteKey) ?? false) && !userB.has(`power.devices.${remoteKey}`);
+            const ids = userPeek(userB, "power.*.devices") as string[] | undefined;
+            return !(ids?.includes(remoteKey) ?? false) && !userB.has(`power.A.devices.${remoteKey}`);
         });
     });
 
@@ -554,11 +564,11 @@ describe("interconnect bridge", () => {
             deviceId: "A",
         });
         rawA.setData("power.devices", [localKey] as never);
-        await waitFor(() => userB.peek("power.devices")?.includes(remoteKey) ?? false);
+        await waitFor(() => userPeek(userB, "power.*.devices")?.includes(remoteKey) ?? false);
 
         await connectB.disconnect("A");
         await waitFor(() => {
-            const ids = userB.peek("power.devices") as string[] | undefined;
+            const ids = userPeek(userB, "power.*.devices") as string[] | undefined;
             return !(ids?.includes(remoteKey) ?? false) && !userB.has(remoteKey);
         });
     });
@@ -566,11 +576,11 @@ describe("interconnect bridge", () => {
     it("UI 订阅者收到 undefined 抛错不妨碍断开清理", async () => {
         const { rawA, userB, connectB } = await createPair();
         const displayId = "d1";
-        const itemKey = `brightness.displays.A/${displayId}`;
+        const itemKey = `brightness.A.displays.A/${displayId}`;
         const brightnessKey = `${itemKey}.brightness`;
         const devicePath = "/org/freedesktop/UPower/devices/headset";
         const powerId = `A/${encodeURIComponent(devicePath)}`;
-        const powerKey = `power.devices.${powerId}`;
+        const powerKey = `power.A.devices.${powerId}`;
 
         rawA.setData(`brightness.displays.${displayId}` as "brightness.displays[]", {
             name: "eDP",
@@ -591,9 +601,11 @@ describe("interconnect bridge", () => {
         rawA.setData("power.devices", [`power.devices.${devicePath}`] as never);
 
         await waitFor(() => userB.has(brightnessKey) && userB.has(powerKey));
+        expect(userB.has("brightness.A.displays")).toBe(true);
+        expect(userB.has("power.A.devices")).toBe(true);
 
         // 模拟仍有 UI 直接读取 item：收到 undefined 会抛错
-        const unsubscribe = userB.get(itemKey as "brightness.displays[]").getAndSubscribe((value) => {
+        const unsubscribe = userGet(userB, itemKey as "brightness.displays[]").getAndSubscribe((value) => {
             if (!value) throw new Error("item removed");
         });
 
@@ -603,7 +615,9 @@ describe("interconnect bridge", () => {
                 !userB.has(itemKey) &&
                 !userB.has(brightnessKey) &&
                 !userB.has(powerKey) &&
-                !(userB.peek("power.devices") as string[] | undefined)?.includes(powerId),
+                !userB.has("brightness.A.displays") &&
+                !userB.has("power.A.devices") &&
+                !(userPeek(userB, "power.*.devices") as string[] | undefined)?.includes(powerId),
         );
         unsubscribe();
     });
@@ -617,10 +631,10 @@ describe("interconnect bridge", () => {
         const remoteId = "A/7";
 
         await waitFor(() => {
-            const ids = userB.peek("notification.list") as string[] | undefined;
+            const ids = userPeek(userB, "notification.*.set") as string[] | undefined;
             return ids?.includes(remoteId) ?? false;
         });
-        expect(userB.peek(`notification.list.${remoteId}` as "notification.list[]")).toEqual({
+        expect(userPeek(userB, `notification.A.set.${remoteId}` as "notification.list[]")).toEqual({
             ...existing,
             id: remoteId,
             sourceId: 1,
@@ -653,11 +667,11 @@ describe("interconnect bridge", () => {
         rawA.setData("notification.list.1" as "notification.list[]", notification);
         rawA.setData("notification.list", ["1"] as never);
         await waitFor(() => {
-            const ids = userB.peek("notification.list") as string[] | undefined;
+            const ids = userPeek(userB, "notification.*.set") as string[] | undefined;
             return ids?.includes("A/1") ?? false;
         });
 
-        const binding = userB.get("notification.list.A/1.delete" as "notification.list[].delete");
+        const binding = userGet(userB, "notification.*.set.A/1.delete" as "notification[].set[].delete");
         expect(binding.set).toBeTypeOf("function");
         await binding.set?.(true);
         await waitFor(() => deleted === "1");
@@ -668,10 +682,10 @@ describe("interconnect bridge", () => {
         rawA.setData("notification.list.2" as "notification.list[]", { ...notification, id: 2 });
         rawA.setData("notification.list", ["2"] as never);
         await waitFor(() => {
-            const ids = userB.peek("notification.list") as string[] | undefined;
+            const ids = userPeek(userB, "notification.*.set") as string[] | undefined;
             return ids?.includes("A/2") ?? false;
         });
-        expect(userB.peek("notification.list.A/2" as "notification.list[]")).toMatchObject({
+        expect(userPeek(userB, "notification.A.set.A/2" as "notification.list[]")).toMatchObject({
             id: "A/2",
             sourceId: 2,
         });
@@ -683,13 +697,13 @@ describe("interconnect bridge", () => {
         rawA.setData("notification.list.9" as "notification.list[]", withBigint);
         rawA.setData("notification.list", ["9"] as never);
         await waitFor(() => {
-            const ids = userB.peek("notification.list") as string[] | undefined;
+            const ids = userPeek(userB, "notification.*.set") as string[] | undefined;
             return ids?.includes("A/9") ?? false;
         });
-        expect(userB.peek("notification.list.A/9" as "notification.list[]")).toMatchObject({
+        expect(userPeek(userB, "notification.A.set.A/9" as "notification.list[]")).toMatchObject({
             title: "hello",
         });
-        expect(String(userB.peek("notification.list.A/9" as "notification.list[]")?.hints?.["sender-pid"])).toBe(
+        expect(String(userPeek(userB, "notification.A.set.A/9" as "notification.list[]")?.hints?.["sender-pid"])).toBe(
             "4242",
         );
     });
@@ -803,7 +817,7 @@ describe("interconnect bridge", () => {
         expect(received?.paths).toEqual(["/photos/photo.jpg"]);
         expect(received?.origin).toBe("A");
 
-        const remote = pair.userB.peek("clipboard.list.A/cb-1" as "clipboard.list[]");
+        const remote = userPeek(pair.userB, "clipboard.A.set.A/cb-1");
         expect(remote?.text).toBe("/photos/photo.jpg");
     });
 });

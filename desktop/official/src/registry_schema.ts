@@ -279,7 +279,9 @@ export interface RegistrySchema {
  * user registry 的键空间。
  *
  * 键模板里的 `[]` 是占位符，由 `Registry.buildVarId(template, ids)` 替换：
- * - 共享集合的列表项 id 是全网唯一 `<deviceId>/<localId>`；
+ * - 共享集合按设备放在顶层：`notification.<dev>.set`；item id 保持全局 `<deviceId>/<localId>`，
+ *   所以 item key 设备段重复，如 `notification.devA.set.devA/42`；
+ * - `*` 作为设备段可用于只读聚合访问：`notification.*.set`、`notification.*.set.devA/42`；
  * - 单设备命名空间在实体位置带 `<deviceId>`，子项不再重复带前缀。
  */
 export interface UserRegistrySchema {
@@ -297,8 +299,8 @@ export interface UserRegistrySchema {
     "power.profile[]": string;
     "power.profiles[]": id<"power.profiles[][]">[];
     "power.profiles[][]": RegistrySchema["power.profiles[]"];
-    "power.devices": id<"power.devices[]">[];
-    "power.devices[]": RegistrySchema["power.devices[]"];
+    "power[].devices": id<"power[].devices[]">[];
+    "power[].devices[]": RegistrySchema["power.devices[]"];
 
     "wifi[].enabled": boolean;
     "wifi[].accessPoints": id<"wifi[].accessPoints[]">[];
@@ -313,22 +315,22 @@ export interface UserRegistrySchema {
     "blue[].devices": id<"blue[].devices[]">[];
     "blue[].devices[]": RegistrySchema["blue.devices[]"];
 
-    "notification.list": id<"notification.list[]">[];
-    "notification.list[]": Omit<RegistrySchema["notification.list[]"], "id"> & { id: string; sourceId?: number };
-    "notification.list[].delete": boolean;
+    "notification[].set": id<"notification[].set[]">[];
+    "notification[].set[]": Omit<RegistrySchema["notification.list[]"], "id"> & { id: string; sourceId?: number };
+    "notification[].set[].delete": boolean;
 
-    "media.list": id<"media.list[]">[];
-    "media.list[]": RegistrySchema["media.list[]"];
-    "media.list[].play": boolean;
-    "media.list[].next": boolean;
-    "media.list[].previous": boolean;
-    "media.list[].currentTime": number;
+    "media[].set": id<"media[].set[]">[];
+    "media[].set[]": RegistrySchema["media.list[]"];
+    "media[].set[].play": boolean;
+    "media[].set[].next": boolean;
+    "media[].set[].previous": boolean;
+    "media[].set[].currentTime": number;
 
-    "tray.list": id<"tray.list[]">[];
-    "tray.list[]": RegistrySchema["tray.list[]"];
-    "tray.list[].active": boolean;
-    "tray.list[].menu": TrayMenuEntry[];
-    "tray.list[].menuClick": number;
+    "tray[].set": id<"tray[].set[]">[];
+    "tray[].set[]": RegistrySchema["tray.list[]"];
+    "tray[].set[].active": boolean;
+    "tray[].set[].menu": TrayMenuEntry[];
+    "tray[].set[].menuClick": number;
 
     "volume[].outputs": id<"volume[].outputs[]">[];
     "volume[].outputs[]": RegistrySchema["volume.outputs[]"];
@@ -351,9 +353,9 @@ export interface UserRegistrySchema {
     "volume[].input.default.setVolume": number;
     "volume[].input.default.setMuted": boolean;
 
-    "app.list": id<"app.list[]">[];
-    "app.list[]": RegistrySchema["app.list[]"];
-    "app.list[].launch": boolean | string;
+    "app[].set": id<"app[].set[]">[];
+    "app[].set[]": RegistrySchema["app.list[]"];
+    "app[].set[].launch": boolean | string;
     "app[].refresh": boolean;
 
     "display[].screens": id<"display[].screens[]">[];
@@ -361,10 +363,10 @@ export interface UserRegistrySchema {
     "display[].screens[].setMode": RegistrySchema["display.screens[].setMode"];
     "display[].screens[].setRefreshRate": number;
 
-    "clipboard.list": id<"clipboard.list[]">[];
-    "clipboard.list[]": RegistrySchema["clipboard.list[]"];
-    "clipboard.list[].copy": boolean;
-    "clipboard.list[].delete": boolean;
+    "clipboard[].set": id<"clipboard[].set[]">[];
+    "clipboard[].set[]": RegistrySchema["clipboard.list[]"];
+    "clipboard[].set[].copy": boolean;
+    "clipboard[].set[].delete": boolean;
     "clipboard[].clear": "clipboard" | "drag" | "all";
 
     "fingerprint[].devices": id<"fingerprint[].devices[]">[];
@@ -374,7 +376,7 @@ export interface UserRegistrySchema {
     "fingerprint[].verify.stop": string;
     "fingerprint[].refresh": boolean;
 
-    "brightness.displays": id<"brightness.displays[]">[];
-    "brightness.displays[]": RegistrySchema["brightness.displays[]"];
-    "brightness.displays[].brightness": number;
+    "brightness[].displays": id<"brightness[].displays[]">[];
+    "brightness[].displays[]": RegistrySchema["brightness.displays[]"];
+    "brightness[].displays[].brightness": number;
 }

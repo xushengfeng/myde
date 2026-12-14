@@ -65,7 +65,7 @@ export function createToolPool(registry: Registry<UserRegistrySchema>, op?: Tool
             };
         },
         powerDevices: () => {
-            const source = registry.get("power.devices");
+            const source = registry.get(registry.buildVarId("power[].devices", ["*"]));
             const us: (() => void)[] = [];
             const container = uScrollList<string>({
                 itemSize: sSize(1.5),
@@ -75,7 +75,7 @@ export function createToolPool(registry: Registry<UserRegistrySchema>, op?: Tool
                 keyExtractor: (x) => x,
                 renderItem: (k) => {
                     const row = uBatteryRow("", 0);
-                    const s = registry.get(registry.buildVarId("power.devices[]", [k])).getAndSubscribe((v) => {
+                    const s = registry.get(registry.buildVarId("power[].devices[]", ["*", k])).getAndSubscribe((v) => {
                         if (!v) return;
                         const remote =
                             v.deviceId && (!op?.localDeviceId || v.deviceId !== op.localDeviceId)
@@ -92,7 +92,7 @@ export function createToolPool(registry: Registry<UserRegistrySchema>, op?: Tool
             const unsub = source.getAndSubscribe((ids) => {
                 const visible: string[] = [];
                 for (const id of ids) {
-                    const value = registry.peek(registry.buildVarId("power.devices[]", [id]));
+                    const value = registry.peek(registry.buildVarId("power[].devices[]", ["*", id]));
                     if (!value) continue;
                     if (value.type === "Line Power") continue;
                     const typeUnknown = !value.type || value.type === "Unknown";

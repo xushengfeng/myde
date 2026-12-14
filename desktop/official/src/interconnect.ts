@@ -19,7 +19,7 @@ import { AnyTarget, type Connect } from "../../../src/connect/connect";
 import type { Hub } from "./hub";
 import type { Registry } from "./registry";
 import type { UserRegistrySchema } from "./registry_schema";
-import { makeUserId, parseUserId, userIdOwner } from "./user_registry_keys";
+import { makeUserId, parseUserId, sharedCollectionKey, sharedItemKey, userIdOwner } from "./user_registry_keys";
 
 export type SharedListKey =
     | "notification.list"
@@ -377,9 +377,10 @@ function concat(parts: Uint8Array[]): Uint8Array {
 
 /**
  * 桥的读写：
- * - 读 raw（本地观测，旧本地 id）；
- * - 写 user（id 化后的统一展示，列表项 id 为 `<deviceId>/<localId>`）；
- * - 动作回调按 id 注册在 user 上。
+ * - 读 raw（本地观测，旧本地 key）；
+ * - 写 user：共享集合按设备放在顶层（`notification.<dev>.set`），item 用全局 id
+ *   （`notification.devA.set.devA/42`），UI 通过 `*` 聚合访问；
+ * - 动作回调按具体设备 key 注册在 user 上。
  */
 export class InterconnectBridge {
     readonly app: AppClient;
@@ -605,7 +606,7 @@ export class InterconnectBridge {
             if (next.has(uid)) continue;
             announced.delete(uid);
             const id = this.globalId(uid);
-            this.deleteUser(adapter.itemKey(id));
+            this.deleteUser(this.userItemKey(adapter, id));
             this.deleteUserCompanions(adapter, id);
             this.broadcastRemove(adapter, uid);
         }
@@ -620,7 +621,7 @@ export class InterconnectBridge {
         const id = this.globalId(uid);
 
         if (value === undefined) {
-            this.deleteUser(adapter.itemKey(id));
+            this.deleteUser(this.userItemKey(adapter, id));
             this.deleteUserCompanions(adapter, id);
             if (!local.has(uid)) return;
             this.removeLocalUid(adapter, uid);
@@ -646,7 +647,8 @@ export class InterconnectBridge {
         value: unknown,
     ): void {
         if (this.disposed) return;
-        const key = `${adapter.key}.${this.globalId(companion.uid)}${this.companionSuffix(adapter, companion.field)}`;
+        const id = this.globalId(companion.uid);
+        const key = `${this.userItemKey(adapter, id)}${this.companionSuffix(adapter, companion.field)}`;
         if (value === undefined) this.deleteUser(key);
         else this.setUser(key, value);
 
@@ -664,7 +666,7 @@ export class InterconnectBridge {
     private mirrorLocalCompanions(adapter: CollectionAdapter, uid: string): void {
         const id = this.globalId(uid);
         for (const companion of adapter.companions) {
-            const key = `${adapter.key}.${id}${companion.suffix}`;
+            const key = `${this.userItemKey(adapter, id)}${companion.suffix}`;
             const value = this.peekRaw(`${adapter.key}.${uid}${companion.suffix}`);
             if (value === undefined) {
                 this.deleteUser(key);
@@ -691,18 +693,30 @@ export class InterconnectBridge {
 
     private refreshUserList(adapter: CollectionAdapter): void {
         const entries = (this.localEntries.get(adapter.key) ?? []).map((entry) => this.globalId(adapter.uidOf(entry)));
+        const key = this.userSetKey(adapter, this.myId);
+        const previous = (this.op.user.peek as (id: string) => unknown)(key) as string[] | undefined;
+        if (sameList(previous, entries)) return;
+        this.setUser(key, entries);
+    }
+
+    private refreshRemoteSet(adapter: CollectionAdapter, deviceId: string): void {
         const remote = this.remote.get(adapter.key);
-        if (remote) {
-            const sorted = [...remote.entries()].sort((a, b) => {
-                const orderA = a[1].order ?? Number.NEGATIVE_INFINITY;
-                const orderB = b[1].order ?? Number.NEGATIVE_INFINITY;
-                if (orderA !== orderB) return orderA - orderB;
-                return a[1].seq - b[1].seq;
-            });
-            for (const [id] of sorted) entries.push(id);
+        const entries = [...(remote?.entries() ?? [])].filter(([id]) => userIdOwner(id) === deviceId);
+        entries.sort((a, b) => {
+            const orderA = a[1].order ?? Number.NEGATIVE_INFINITY;
+            const orderB = b[1].order ?? Number.NEGATIVE_INFINITY;
+            if (orderA !== orderB) return orderA - orderB;
+            return a[1].seq - b[1].seq;
+        });
+        const key = this.userSetKey(adapter, deviceId);
+        const ids = entries.map(([id]) => id);
+        if (ids.length === 0) {
+            this.deleteUser(key);
+            return;
         }
-        if (sameList(this.op.user.peek(adapter.key), entries)) return;
-        this.setUser(adapter.key, entries);
+        const previous = (this.op.user.peek as (id: string) => unknown)(key) as string[] | undefined;
+        if (sameList(previous, ids)) return;
+        this.setUser(key, ids);
     }
 
     private setUser(key: string, value: unknown): void {
@@ -712,6 +726,20 @@ export class InterconnectBridge {
     private deleteUser(key: string): void {
         if (!this.op.user.has(key)) return;
         this.op.user.deleteData(key);
+    }
+
+    private userSetKey(adapter: CollectionAdapter, deviceId: string): string {
+        return sharedCollectionKey(adapter.key, deviceId);
+    }
+
+    private userItemKey(adapter: CollectionAdapter, id: string): string {
+        return this.collectionItemKey(adapter.key, id);
+    }
+
+    private collectionItemKey(list: SharedListKey, id: string): string {
+        const owner = userIdOwner(id);
+        if (!owner) throw new Error(`invalid shared item id: ${id}`);
+        return sharedItemKey(list, owner, id);
     }
 
     private globalId(uid: string): string {
@@ -730,15 +758,16 @@ export class InterconnectBridge {
     }
 
     private setUserItem(adapter: CollectionAdapter, id: string, value: unknown): void {
-        const key = adapter.itemKey(id);
+        const key = this.userItemKey(adapter, id);
         const item = this.userItemValue(adapter, id, value);
         if (sameValue((this.op.user.peek as (id: string) => unknown)(key), item)) return;
         this.setUser(key, item);
     }
 
     private deleteUserCompanions(adapter: CollectionAdapter, id: string): void {
+        const base = this.userItemKey(adapter, id);
         for (const companion of adapter.companions) {
-            this.deleteUser(`${adapter.key}.${id}${companion.suffix}`);
+            this.deleteUser(`${base}${companion.suffix}`);
         }
     }
 
@@ -828,11 +857,11 @@ export class InterconnectBridge {
                 seq: previous?.seq ?? ++this.remoteSeq,
             });
         }
-        this.refreshUserList(adapter);
+        this.refreshRemoteSet(adapter, this.idOwner(id));
     }
 
     private applyRemoteUpdate(adapter: CollectionAdapter, id: string, value: unknown): void {
-        if (!this.op.user.has(adapter.itemKey(id))) {
+        if (!this.op.user.has(this.userItemKey(adapter, id))) {
             this.applyRemoteAdd(adapter, id, value);
             return;
         }
@@ -844,7 +873,13 @@ export class InterconnectBridge {
         if (meta) {
             meta.order = adapter.order(value) ?? meta.order;
         }
-        this.refreshUserList(adapter);
+        this.refreshRemoteSet(adapter, this.idOwner(id));
+    }
+
+    private idOwner(id: string): string {
+        const owner = userIdOwner(id);
+        if (!owner) throw new Error(`invalid shared item id: ${id}`);
+        return owner;
     }
 
     /** 远端 wire 值里的 IconRef 换成已缓存的 blob URL；未缓存的挂起流式拉取，完成后刷新 user */
@@ -991,8 +1026,9 @@ export class InterconnectBridge {
     }
 
     private applyRemoteRemove(adapter: CollectionAdapter, id: string): void {
+        const owner = this.idOwner(id);
         this.removeRemoteEntry(adapter, id);
-        this.refreshUserList(adapter);
+        this.refreshRemoteSet(adapter, owner);
     }
 
     /** 删除一个远端条目的 user 镜像和伴随键，不刷新列表 */
@@ -1009,7 +1045,7 @@ export class InterconnectBridge {
             }
         }
         this.remote.get(adapter.key)?.delete(id);
-        this.deleteUser(adapter.itemKey(id));
+        this.deleteUser(this.userItemKey(adapter, id));
         this.deleteUserCompanions(adapter, id);
     }
 
@@ -1017,14 +1053,13 @@ export class InterconnectBridge {
     private clearRemoteDevice(deviceId: string): void {
         for (const adapter of SHARED_LISTS.map((key) => ADAPTERS[key])) {
             const remote = this.remote.get(adapter.key);
-            if (!remote) continue;
-            let changed = false;
-            for (const id of [...remote.keys()]) {
-                if (userIdOwner(id) !== deviceId) continue;
-                this.removeRemoteEntry(adapter, id);
-                changed = true;
+            if (remote) {
+                for (const id of [...remote.keys()]) {
+                    if (userIdOwner(id) !== deviceId) continue;
+                    this.removeRemoteEntry(adapter, id);
+                }
             }
-            if (changed) this.refreshUserList(adapter);
+            this.deleteUser(this.userSetKey(adapter, deviceId));
         }
         for (const id of [...this.remotePayloads.keys()]) {
             if (userIdOwner(id) !== deviceId) continue;
@@ -1048,8 +1083,13 @@ export class InterconnectBridge {
         for (const adapter of SHARED_LISTS.map((key) => ADAPTERS[key])) {
             const remote = this.remote.get(adapter.key);
             if (!remote || remote.size === 0) continue;
-            for (const id of [...remote.keys()]) this.removeRemoteEntry(adapter, id);
-            this.refreshUserList(adapter);
+            const devices = new Set<string>();
+            for (const id of [...remote.keys()]) {
+                const owner = userIdOwner(id);
+                if (owner) devices.add(owner);
+                this.removeRemoteEntry(adapter, id);
+            }
+            for (const deviceId of devices) this.deleteUser(this.userSetKey(adapter, deviceId));
         }
         this.remotePayloads.clear();
         this.payloadIconRefs.clear();
@@ -1112,9 +1152,10 @@ export class InterconnectBridge {
 
     private setRemoteCompanions(adapter: CollectionAdapter, id: string, value: unknown): void {
         const data = valueObject(value);
+        const base = this.userItemKey(adapter, id);
         for (const companion of adapter.companions) {
             if (!(companion.field in data)) continue;
-            this.setUser(`${adapter.key}.${id}${companion.suffix}`, data[companion.field]);
+            this.setUser(`${base}${companion.suffix}`, data[companion.field]);
         }
     }
 
@@ -1133,55 +1174,46 @@ export class InterconnectBridge {
                 } satisfies WireOp)
                 .catch((error: unknown) => console.warn("[interconnect] action failed", error));
         };
+        const base = this.userItemKey(adapter, id);
 
         if (adapter.key === "notification.list") {
-            this.op.user.setSetCallback(`notification.list.${id}.delete` as "notification.list[].delete", () =>
-                send("delete"),
-            );
+            this.op.user.setSetCallback(`${base}.delete` as "notification[].set[].delete", () => send("delete"));
             return;
         }
         if (adapter.key === "clipboard.list") {
-            this.op.user.setSetCallback(`clipboard.list.${id}.copy` as "clipboard.list[].copy", async () => {
+            this.op.user.setSetCallback(`${base}.copy` as "clipboard[].set[].copy", async () => {
                 await this.copyRemoteClipboard(id);
             });
-            this.op.user.setSetCallback(`clipboard.list.${id}.delete` as "clipboard.list[].delete", () =>
-                send("delete"),
-            );
+            this.op.user.setSetCallback(`${base}.delete` as "clipboard[].set[].delete", () => send("delete"));
             return;
         }
         if (adapter.key === "app.list") {
             // true 启动应用；字符串是快捷动作 id，一起路由回属主设备
-            this.op.user.setSetCallback(`app.list.${id}.launch` as "app.list[].launch", (value) =>
-                send("launch", value),
-            );
+            this.op.user.setSetCallback(`${base}.launch` as "app[].set[].launch", (value) => send("launch", value));
             return;
         }
         if (adapter.key === "media.list") {
-            this.op.user.setSetCallback(`media.list.${id}.play` as "media.list[].play", (_value) =>
-                send("play", _value),
-            );
-            this.op.user.setSetCallback(`media.list.${id}.next` as "media.list[].next", () => send("next"));
-            this.op.user.setSetCallback(`media.list.${id}.previous` as "media.list[].previous", () => send("previous"));
-            this.op.user.setSetCallback(`media.list.${id}.currentTime` as "media.list[].currentTime", (value) =>
+            this.op.user.setSetCallback(`${base}.play` as "media[].set[].play", (_value) => send("play", _value));
+            this.op.user.setSetCallback(`${base}.next` as "media[].set[].next", () => send("next"));
+            this.op.user.setSetCallback(`${base}.previous` as "media[].set[].previous", () => send("previous"));
+            this.op.user.setSetCallback(`${base}.currentTime` as "media[].set[].currentTime", (value) =>
                 send("currentTime", value),
             );
             return;
         }
         if (adapter.key === "brightness.displays") {
-            this.op.user.setSetCallback(
-                `brightness.displays.${id}.brightness` as "brightness.displays[].brightness",
-                (value) => send("brightness", value),
+            this.op.user.setSetCallback(`${base}.brightness` as "brightness[].displays[].brightness", (value) =>
+                send("brightness", value),
             );
             return;
         }
         if (adapter.key === "tray.list") {
-            this.op.user.setSetCallback(`tray.list.${id}.active` as "tray.list[].active", () => send("active"));
-            this.op.user.setSetCallback(`tray.list.${id}.menuClick` as "tray.list[].menuClick", (value) =>
+            this.op.user.setSetCallback(`${base}.active` as "tray[].set[].active", () => send("active"));
+            this.op.user.setSetCallback(`${base}.menuClick` as "tray[].set[].menuClick", (value) =>
                 send("menuClick", value),
             );
         }
     }
-
     private async copyRemoteClipboard(id: string): Promise<void> {
         const localId = this.remoteClipboardLocal.get(id);
         if (localId) {
@@ -1200,7 +1232,8 @@ export class InterconnectBridge {
         const task = (async () => {
             const parsed = parseUserId(id);
             if (!parsed) return;
-            const value = valueObject(this.op.user.peek(`clipboard.list.${id}` as "clipboard.list[]"));
+            const key = this.collectionItemKey("clipboard.list", id);
+            const value = valueObject((this.op.user.peek as (id: string) => unknown)(key));
             const mimes = Array.isArray(value.mimes) ? value.mimes.filter((mime) => typeof mime === "string") : [];
             if (mimes.length === 0) return;
             try {

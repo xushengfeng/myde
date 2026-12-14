@@ -56,6 +56,11 @@ describe("registry 列表", () => {
         );
         expect(app.id).toBe("test-app");
         expect(app.name).toBe("Test App");
+        const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
+        await desktop.waitFor(
+            `__mydeTest.userRegistry.peek('app.${dev}.set.${dev}/test-app')?.id === '${dev}/test-app'`,
+            10000,
+        );
     });
 
     run("clipboard.list 是数组，fingerprint.verify 有初始状态", { timeout: 60000 }, async () => {
@@ -69,10 +74,10 @@ describe("registry 列表", () => {
     });
 
     run("同步 collection 从 raw 镜像到 user", { timeout: 60000 }, async () => {
-        await desktop.waitFor("__mydeTest.userRegistry.peek('clipboard.list') !== undefined", 10000);
-        const clipboard = await desktop.evaluate<unknown>("__mydeTest.userRegistry.peek('clipboard.list')");
+        await desktop.waitFor("__mydeTest.userRegistry.peek('clipboard.*.set') !== undefined", 10000);
+        const clipboard = await desktop.evaluate<unknown>("__mydeTest.userRegistry.peek('clipboard.*.set')");
         expect(Array.isArray(clipboard)).toBe(true);
-        expect(await desktop.evaluate("__mydeTest.userRegistry.peek('clipboard.list').length")).toBe(
+        expect(await desktop.evaluate("__mydeTest.userRegistry.peek('clipboard.*.set').length")).toBe(
             await desktop.evaluate("__mydeTest.rawRegistry.peek('clipboard.list').length"),
         );
     });

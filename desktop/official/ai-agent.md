@@ -51,8 +51,10 @@
 
 user key 的 id 规则：
 
-- 跨设备共享集合（通知、媒体、应用、托盘、剪贴板、亮度、电源设备等）的列表项 id 为全网唯一 `<deviceId>/<localId>`，列表存 id，item 和动作都挂在同一 id 下，如 `notification.list.<deviceId>/42`、`notification.list.<deviceId>/42.delete`；本地设备也用 `deviceId/<localId>`，不再有 `remote:` 前缀。
-- 单设备命名空间把 `<deviceId>` 放在实体位置，子项不重复带前缀：`power.profile.<deviceId>`、`power.battery.<deviceId>`、`wifi.<deviceId>.enabled`、`wifi.<deviceId>.accessPoints.<ssid>`。
+- 跨设备共享集合（通知、媒体、应用、托盘、剪贴板、亮度、电源设备等）按设备放在顶层：`notification.<deviceId>.set`、`media.<deviceId>.set`、`app.<deviceId>.set`、`tray.<deviceId>.set`、`clipboard.<deviceId>.set`、`brightness.<deviceId>.displays`、`power.<deviceId>.devices`。集合值只表示成员集合，不约束顺序，UI 按自己需要排序。
+- 集合项的 id 保持全网唯一 `<deviceId>/<localId>`，item 和动作挂在同一 id 下，设备段会重复，如 `notification.devA.set.devA/42`、`notification.devA.set.devA/42.delete`；不再有 `remote:` 前缀。
+- `*` 作为设备段可只读聚合访问：`notification.*.set` 合并所有设备集合；`notification.*.set.devA/42`、`notification.*.set.devA/42.delete` 匹配具体设备的 item 和动作。list 顺序由使用方决定。
+- 单设备命名空间把 `<deviceId>` 放在实体位置，子项不重复带 `<deviceId>/` 前缀：`power.profile.<deviceId>`、`power.battery.<deviceId>`、`wifi.<deviceId>.enabled`、`wifi.<deviceId>.accessPoints.<ssid>`（wifi ssid 是设备内连接语义，不跨设备全局化）。
 - raw/store 和已有内部策略仍使用旧本地 key，由 hub 内部兼容映射到上述 user key。
 
 桌面不单独发送事件消息；低电量、通知、媒体变化等事件都通过对应 hub key 的状态变化体现，adapter 按需 `hub.getAndSubscribe` 订阅，桌面只在有效值变化时推 `hub.changed`。没订阅不推，值不变不推。

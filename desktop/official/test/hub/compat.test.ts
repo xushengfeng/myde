@@ -31,20 +31,30 @@ describe("user registry id 规则", () => {
             ["wifi.accessPoints.home", "wifi.devA.accessPoints.home"],
             ["volume.output.default.volume", "volume.devA.output.default.volume"],
             ["time.hour", "time.devA.hour"],
-            ["notification.list", "notification.list"],
-            ["notification.list.42", "notification.list.devA/42"],
-            ["notification.list.42.delete", "notification.list.devA/42.delete"],
-            ["app.list.foo.desktop.launch", "app.list.devA/foo.desktop.launch"],
-            ["power.devices./org/path", "power.devices.devA/%2Forg%2Fpath"],
+            ["notification.list", "notification.devA.set"],
+            ["notification.list.42", "notification.devA.set.devA/42"],
+            ["notification.list.42.delete", "notification.devA.set.devA/42.delete"],
+            ["media.list.spotify.play", "media.devA.set.devA/spotify.play"],
+            ["app.list.foo.desktop.launch", "app.devA.set.devA/foo.desktop.launch"],
+            ["brightness.displays", "brightness.devA.displays"],
+            ["brightness.displays.d1", "brightness.devA.displays.devA/d1"],
+            ["brightness.displays.d1.brightness", "brightness.devA.displays.devA/d1.brightness"],
+            ["power.devices", "power.devA.devices"],
+            ["power.devices./org/path", "power.devA.devices.devA/%2Forg%2Fpath"],
         ];
         for (const [legacy, userKey] of pairs) {
             expect(mapper.toUserKey(legacy)).toBe(userKey);
             expect(mapper.fromUserKey(userKey)).toBe(legacy);
         }
-        expect(mapper.fromUserKey("notification.list.devB/42")).toBeUndefined();
+        expect(mapper.fromUserKey("notification.devB.set.devB/42")).toBeUndefined();
+        expect(mapper.fromUserKey("notification.*.set")).toBeUndefined();
         expect(mapper.fromUserKey("wifi.devB.enabled")).toBeUndefined();
     });
 });
+
+function userPeek(user: Registry<UserRegistrySchema>, key: string): any {
+    return (user.peek as (id: string) => unknown)(key);
+}
 
 describe("hub user 兼容", () => {
     function setup() {
@@ -73,10 +83,10 @@ describe("hub user 兼容", () => {
 
     it("raw 镜像到 id 化 user key，并保持镜像 origin", () => {
         const { raw, user, hub } = setup();
-        expect(user.peek("power.profile.devA")).toBe("balanced");
-        expect(user.peek("wifi.devA.enabled")).toBe(true);
-        expect(user.peek("wifi.devA.accessPoints")).toEqual(["home"]);
-        expect(user.peek("wifi.devA.accessPoints.home" as "wifi[].accessPoints[]")).toEqual({
+        expect(userPeek(user, "power.profile.devA")).toBe("balanced");
+        expect(userPeek(user, "wifi.devA.enabled")).toBe(true);
+        expect(userPeek(user, "wifi.devA.accessPoints")).toEqual(["home"]);
+        expect(userPeek(user, "wifi.devA.accessPoints.home" as "wifi[].accessPoints[]")).toEqual({
             ssid: "home",
             connected: true,
         });
@@ -86,7 +96,7 @@ describe("hub user 兼容", () => {
         scope.on("user.power.profile", (value, event) => events.push({ value, origin: event.origin }));
 
         raw.setData("power.profile", "performance");
-        expect(user.peek("power.profile.devA")).toBe("performance");
+        expect(userPeek(user, "power.profile.devA")).toBe("performance");
         expect(events).toEqual([{ value: "performance", origin: "ui.mirror" }]);
     });
 
@@ -99,7 +109,7 @@ describe("hub user 兼容", () => {
         expect(hub.store.get("power.profile")).toBe("power-saver");
 
         hub.userSet("power.profile", "performance");
-        expect(user.peek("power.profile.devA")).toBe("performance");
+        expect(userPeek(user, "power.profile.devA")).toBe("performance");
 
         raw.setData("power.lidClosed", false);
         expect(hub.get("power.profile")).toBe("performance");
@@ -108,16 +118,16 @@ describe("hub user 兼容", () => {
     it("hub 旧 key 读写映射到 user 新 key", () => {
         const { raw, user, hub } = setup();
         hub.userSet("power.profile", "performance");
-        expect(user.peek("power.profile.devA")).toBe("performance");
+        expect(userPeek(user, "power.profile.devA")).toBe("performance");
         expect(hub.get("power.profile")).toBe("performance");
 
         const scope = hub.scope("policy", { writes: ["store.power.profile", "user.power.profile"] });
         scope.set("user.power.profile", "power-saver");
-        expect(user.peek("power.profile.devA")).toBe("power-saver");
+        expect(userPeek(user, "power.profile.devA")).toBe("power-saver");
         expect(hub.explain("power.profile").user).toEqual({ has: true, value: "power-saver" });
 
         raw.setData("power.profile", "balanced");
-        expect(user.peek("power.profile.devA")).toBe("balanced");
+        expect(userPeek(user, "power.profile.devA")).toBe("balanced");
         expect(hub.explain("power.profile").effectiveFrom).toBe("user");
     });
 });

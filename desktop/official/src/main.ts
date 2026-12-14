@@ -287,10 +287,13 @@ function publishApps(apps: DesktopApp[]) {
             ...(app.actions?.length ? { actions: app.actions } : {}),
         });
         const userId = makeUserId(localDeviceId, itemId);
-        userRegistry.setSetCallback(userRegistry.buildVarId("app.list[].launch", [userId]), async (value) => {
-            if (value === true) await launchRegisteredApp(itemId);
-            else if (typeof value === "string") await launchRegisteredApp(itemId, value);
-        });
+        userRegistry.setSetCallback(
+            userRegistry.buildVarId("app[].set[].launch", [localDeviceId, userId]),
+            async (value) => {
+                if (value === true) await launchRegisteredApp(itemId);
+                else if (typeof value === "string") await launchRegisteredApp(itemId, value);
+            },
+        );
         ids.push(itemId as id<"app.list[]">);
     }
     for (const itemId of knownAppIds) {
@@ -8531,12 +8534,18 @@ function publishClipboard() {
             origin: item.origin,
         });
         const userId = makeUserId(localDeviceId, itemId);
-        userRegistry.setSetCallback(userRegistry.buildVarId("clipboard.list[].copy", [userId]), async (value) => {
-            if (value) clipboard?.copy(itemId);
-        });
-        userRegistry.setSetCallback(userRegistry.buildVarId("clipboard.list[].delete", [userId]), async (value) => {
-            if (value) clipboard?.remove(itemId);
-        });
+        userRegistry.setSetCallback(
+            userRegistry.buildVarId("clipboard[].set[].copy", [localDeviceId, userId]),
+            async (value) => {
+                if (value) clipboard?.copy(itemId);
+            },
+        );
+        userRegistry.setSetCallback(
+            userRegistry.buildVarId("clipboard[].set[].delete", [localDeviceId, userId]),
+            async (value) => {
+                if (value) clipboard?.remove(itemId);
+            },
+        );
         ids.push(itemId as id<"clipboard.list[]">);
     }
     for (const itemId of knownClipboardIds) {
@@ -11220,9 +11229,12 @@ MSysApi.notification
                 await setItem(entry);
             })();
             const userId = makeUserId(localDeviceId, key);
-            userRegistry.setSetCallback(userRegistry.buildVarId("notification.list[].delete", [userId]), async () => {
-                await deleteNotificationLocal?.(key);
-            });
+            userRegistry.setSetCallback(
+                userRegistry.buildVarId("notification[].set[].delete", [localDeviceId, userId]),
+                async () => {
+                    await deleteNotificationLocal?.(key);
+                },
+            );
         });
 
         notification.on("closed", (id, reason) => {
@@ -11256,18 +11268,21 @@ MSysApi.media
             const playKey = registry.buildVarId("media.list[].play", [serverName]);
             const currentTimeKey = registry.buildVarId("media.list[].currentTime", [serverName]);
             const userId = makeUserId(localDeviceId, serverName);
-            const userPlayKey = userRegistry.buildVarId("media.list[].play", [userId]);
-            const userCurrentTimeKey = userRegistry.buildVarId("media.list[].currentTime", [userId]);
+            const userPlayKey = userRegistry.buildVarId("media[].set[].play", [localDeviceId, userId]);
+            const userCurrentTimeKey = userRegistry.buildVarId("media[].set[].currentTime", [localDeviceId, userId]);
 
             // 动作回调先注册，UI 拿到 list/item 后能立刻控制
-            userRegistry.setSetCallback(userRegistry.buildVarId("media.list[].next", [userId]), () => {
+            userRegistry.setSetCallback(userRegistry.buildVarId("media[].set[].next", [localDeviceId, userId]), () => {
                 p.next();
                 return Promise.resolve();
             });
-            userRegistry.setSetCallback(userRegistry.buildVarId("media.list[].previous", [userId]), () => {
-                p.previous();
-                return Promise.resolve();
-            });
+            userRegistry.setSetCallback(
+                userRegistry.buildVarId("media[].set[].previous", [localDeviceId, userId]),
+                () => {
+                    p.previous();
+                    return Promise.resolve();
+                },
+            );
             userRegistry.setSetCallback(userPlayKey, (v) => {
                 if (v) p.play();
                 else p.pause();
@@ -11487,7 +11502,7 @@ MSysApi.tray.init().then(async () => {
             void updateData();
         });
         userRegistry.setSetCallback(
-            userRegistry.buildVarId("tray.list[].active", [makeUserId(localDeviceId, k)]),
+            userRegistry.buildVarId("tray[].set[].active", [localDeviceId, makeUserId(localDeviceId, k)]),
             () => {
                 item.activate();
                 return Promise.resolve();
@@ -11717,7 +11732,7 @@ MSysApi.brightness
                 rawRegistry.setData(brightnessId, display.brightness);
                 const userId = makeUserId(localDeviceId, display.id);
                 userRegistry.setSetCallback(
-                    userRegistry.buildVarId("brightness.displays[].brightness", [userId]),
+                    userRegistry.buildVarId("brightness[].displays[].brightness", [localDeviceId, userId]),
                     async (value) => {
                         await MSysApi.brightness.setBrightness(display.id, value);
                     },
@@ -12156,7 +12171,7 @@ type RemoteAppEntry = {
     deviceId: string;
     /** 属主设备上的 desktopFile */
     uid: string;
-    item: UserRegistrySchema["app.list[]"];
+    item: UserRegistrySchema["app[].set[]"];
 };
 
 /** 远端应用条目：排在本地应用之后、按名称混排（不做设备区分） */
@@ -12164,11 +12179,15 @@ function listRemoteApps(): RemoteAppEntry[] {
     const out: RemoteAppEntry[] = [];
     // 直接扫 item key：列表键由互联桥维护顺序，条目本身才是真相（离线条目也会留下）
     for (const key of userRegistry.keys()) {
-        if (!key.startsWith("app.list.")) continue;
-        const entryId = key.slice("app.list.".length);
+        if (!key.startsWith("app.")) continue;
+        const marker = ".set.";
+        const markerIndex = key.indexOf(marker, "app.".length);
+        if (markerIndex === -1) continue;
+        const deviceId = key.slice("app.".length, markerIndex);
+        const entryId = key.slice(markerIndex + marker.length);
         const parsed = parseUserId(entryId);
-        if (!parsed || parsed.deviceId === localDeviceId) continue;
-        const item = userRegistry.peek(key as "app.list[]");
+        if (!parsed || parsed.deviceId !== deviceId || parsed.deviceId === localDeviceId) continue;
+        const item = userRegistry.peek(key as "app[].set[]");
         if (!item) continue;
         out.push({ id: entryId, deviceId: parsed.deviceId, uid: parsed.localId, item });
     }
@@ -12380,7 +12399,7 @@ function launchRemoteApp(
         timer: setTimeout(() => closeLaunchPlaceholder(pkey), LAUNCH_PLACEHOLDER_TIMEOUT),
     });
     // 通知属主设备启动该应用（或它的某个快捷动作）；窗口到达后由 launch 标记接走
-    void userRegistry.get(userRegistry.buildVarId("app.list[].launch", [entry.id])).set?.(actionId ?? true);
+    void userRegistry.get(userRegistry.buildVarId("app[].set[].launch", ["*", entry.id])).set?.(actionId ?? true);
 }
 
 /** 拉取后的远端窗口：本地镜像 + "新显示器"尺寸同步 */
@@ -14306,7 +14325,7 @@ const remoteAppTileRefreshers = new Set<() => void>();
 let remoteAppTileRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 
 userRegistry.onAny((key) => {
-    if (key !== "app.list" && !key.startsWith("app.list.")) return;
+    if (!key.startsWith("app.") || !key.includes(".set")) return;
     if (remoteAppTileRefreshTimer) return;
     remoteAppTileRefreshTimer = setTimeout(() => {
         remoteAppTileRefreshTimer = undefined;
@@ -15165,18 +15184,19 @@ tools.registerTool(
         const media = mMedia({
             map: async (k) => {
                 return {
-                    data: userRegistry.get(userRegistry.buildVarId("media.list[]", [k])),
-                    play: userRegistry.get(userRegistry.buildVarId("media.list[].play", [k])),
-                    currentTime: userRegistry.get(userRegistry.buildVarId("media.list[].currentTime", [k])),
-                    next: () => userRegistry.get(userRegistry.buildVarId("media.list[].next", [k])).set?.(true),
-                    previous: () => userRegistry.get(userRegistry.buildVarId("media.list[].previous", [k])).set?.(true),
+                    data: userRegistry.get(userRegistry.buildVarId("media[].set[]", ["*", k])),
+                    play: userRegistry.get(userRegistry.buildVarId("media[].set[].play", ["*", k])),
+                    currentTime: userRegistry.get(userRegistry.buildVarId("media[].set[].currentTime", ["*", k])),
+                    next: () => userRegistry.get(userRegistry.buildVarId("media[].set[].next", ["*", k])).set?.(true),
+                    previous: () =>
+                        userRegistry.get(userRegistry.buildVarId("media[].set[].previous", ["*", k])).set?.(true),
                 };
             },
         });
 
         media.el.addInto(tipEl);
 
-        userRegistry.get("media.list").getAndSubscribe((ids) => media.setList(ids));
+        userRegistry.get(userRegistry.buildVarId("media[].set", ["*"])).getAndSubscribe((ids) => media.setList(ids));
 
         return btn;
     },
@@ -15187,7 +15207,7 @@ tools.registerTool(
     "tray",
     ({ tipEl, showTip }) => {
         const el = view("x").style({ alignItems: "center" });
-        userRegistry.get("tray.list").getAndSubscribe(async (ids) => {
+        userRegistry.get(userRegistry.buildVarId("tray[].set", ["*"])).getAndSubscribe(async (ids) => {
             el.clear();
             for (const id of ids) {
                 // 托盘图标多为透明符号图标，不加白底槽位；远端条目在右下角显示连接角标
@@ -15201,18 +15221,18 @@ tools.registerTool(
                 icon.el.addInto(el);
                 const menuEl = tTrayMenu({
                     click: () => {
-                        userRegistry.get(userRegistry.buildVarId("tray.list[].active", [id])).set?.(true);
+                        userRegistry.get(userRegistry.buildVarId("tray[].set[].active", ["*", id])).set?.(true);
                     },
                     clickItem: () => {
                         showTip({ state: "hide", anchorEl: icon.el.el });
                     },
                     onItemClick: (menuId) => {
-                        userRegistry.get(userRegistry.buildVarId("tray.list[].menuClick", [id])).set?.(menuId);
+                        userRegistry.get(userRegistry.buildVarId("tray[].set[].menuClick", ["*", id])).set?.(menuId);
                     },
                 });
 
                 icon.el.on("click", async () => {
-                    const menu = await userRegistry.get(userRegistry.buildVarId("tray.list[].menu", [id])).get();
+                    const menu = await userRegistry.get(userRegistry.buildVarId("tray[].set[].menu", ["*", id])).get();
                     if (!menu) return;
                     menuEl.setTree(menu);
                     pack(tipEl).clear();
@@ -15220,7 +15240,7 @@ tools.registerTool(
                     showTip({ state: "show", anchorEl: icon.el.el });
                 });
                 // 订阅而不是只取一次：应用后续换图标 / 改标题时远程和本地都能跟着更新
-                userRegistry.get(userRegistry.buildVarId("tray.list[]", [id])).getAndSubscribe((data) => {
+                userRegistry.get(userRegistry.buildVarId("tray[].set[]", ["*", id])).getAndSubscribe((data) => {
                     if (!data) return;
                     icon.setIcon(data.icon || undefined);
                     menuEl.setTitle(data.title);
@@ -15524,21 +15544,21 @@ tools.registerTool(
             showTip();
         });
 
-        const notificationView = (id: string, x: UserRegistrySchema["notification.list[]"]) => ({
+        const notificationView = (id: string, x: UserRegistrySchema["notification[].set[]"]) => ({
             ...x,
             remote: userIdOwner(id) !== localDeviceId,
             delete: () => {
-                userRegistry.get(userRegistry.buildVarId("notification.list[].delete", [id]))?.set?.(true);
+                userRegistry.get(userRegistry.buildVarId("notification[].set[].delete", ["*", id]))?.set?.(true);
             },
         });
         const nl = nNotiList({
             map: async (id) => {
-                const x = await userRegistry.get(userRegistry.buildVarId("notification.list[]", [id])).get();
+                const x = await userRegistry.get(userRegistry.buildVarId("notification[].set[]", ["*", id])).get();
                 return notificationView(id, x);
             },
         });
 
-        userRegistry.get("notification.list").getAndSubscribe((ids) => {
+        userRegistry.get(userRegistry.buildVarId("notification[].set", ["*"])).getAndSubscribe((ids) => {
             nl.setList(ids);
         });
 
@@ -15569,7 +15589,7 @@ tools.registerTool(
         // 每条通知单独订阅，replaces_id 复用同一个 id 时也能再次提示
         const itemUnsubs = new Map<string, () => void>();
         let seeded = false;
-        userRegistry.get("notification.list").getAndSubscribe((ids) => {
+        userRegistry.get(userRegistry.buildVarId("notification[].set", ["*"])).getAndSubscribe((ids) => {
             const keep = new Set(ids.map((id) => String(id)));
             for (const [key, unsubscribe] of [...itemUnsubs]) {
                 if (keep.has(key)) continue;
@@ -15583,7 +15603,7 @@ tools.registerTool(
                 const suppressFirst = !seeded;
                 let firstValue = true;
                 const unsubscribe = userRegistry
-                    .get(userRegistry.buildVarId("notification.list[]", [key]))
+                    .get(userRegistry.buildVarId("notification[].set[]", ["*", key]))
                     .getAndSubscribe((value) => {
                         const isFirstValue = firstValue;
                         firstValue = false;
@@ -15727,7 +15747,7 @@ tools.registerTool(
 );
 
 function createBrightnessDisplays() {
-    const source = userRegistry.get("brightness.displays");
+    const source = userRegistry.get(userRegistry.buildVarId("brightness[].displays", ["*"]));
     const grid = uBrightnessList();
     const sliders = new Map<string, { el: ElType<HTMLElement>; unsubscribe: () => void }>();
 
@@ -15743,7 +15763,7 @@ function createBrightnessDisplays() {
             const mapKey = key as string;
             if (sliders.has(mapKey)) continue;
 
-            const brightnessKey = userRegistry.buildVarId("brightness.displays[].brightness", [key]);
+            const brightnessKey = userRegistry.buildVarId("brightness[].displays[].brightness", ["*", key]);
             const brightnessSource = userRegistry.get(brightnessKey);
             const setBrightness = MUtils.throttle((v: number) => {
                 brightnessSource.set?.(v * 100)?.catch((error) => {
@@ -15755,7 +15775,7 @@ function createBrightnessDisplays() {
                 onEnd: () => setBrightness.flush(),
             });
 
-            const itemKey = userRegistry.buildVarId("brightness.displays[]", [key]);
+            const itemKey = userRegistry.buildVarId("brightness[].displays[]", ["*", key]);
             const unsubItem = userRegistry.get(itemKey).getAndSubscribe((v) => {
                 // 列表先移除、item 后删除等顺序下会收到 undefined
                 if (!v) return;
@@ -15802,7 +15822,7 @@ tools.registerTool(
         displays.el.addInto(tipEl);
 
         const toastUnsubs = new Map<string, () => void>();
-        userRegistry.get("brightness.displays").getAndSubscribe((ids) => {
+        userRegistry.get(userRegistry.buildVarId("brightness[].displays", ["*"])).getAndSubscribe((ids) => {
             const keep = new Set(ids.map((id) => String(id)));
             for (const [key, unsub] of [...toastUnsubs]) {
                 if (keep.has(key)) continue;
@@ -15813,7 +15833,9 @@ tools.registerTool(
                 const key = String(id);
                 if (toastUnsubs.has(key)) continue;
                 let lastValue: number | undefined;
-                const brightness = userRegistry.get(userRegistry.buildVarId("brightness.displays[].brightness", [key]));
+                const brightness = userRegistry.get(
+                    userRegistry.buildVarId("brightness[].displays[].brightness", ["*", key]),
+                );
                 const unsub = brightness.getAndSubscribe((value) => {
                     if (typeof value !== "number") return;
                     const changed = lastValue !== undefined && lastValue !== value;

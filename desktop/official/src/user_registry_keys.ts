@@ -1,7 +1,10 @@
 /**
  * user registry 的 id 规则和旧本地 key 兼容映射。
  *
- * - 共享集合项 id 统一为 `<deviceId>/<encodeURIComponent(localId)>`；
+ * - 跨设备共享集合按设备放在顶层：`<entity>.<deviceId>.<name>`（如 `notification.<dev>.set`）；
+ * - 共享集合 item/action 的 id 保留全局 `<deviceId>/<encodeURIComponent(localId)>`，
+ *   物理 key 允许设备段重复：`notification.devA.set.devA/42`；
+ * - `*` 匹配设备段：`notification.*.set` 合并所有设备集合，`notification.*.set.devA/42` 匹配具体 item；
  * - 单设备命名空间在实体位置插入 `<deviceId>`（如 `wifi.<dev>.enabled`、`power.profile.<dev>`）；
  * - raw/store 和已有 hub 策略仍使用旧本地 key，通过 UserKeyMapper 与 user 键空间对应。
  */
@@ -11,6 +14,27 @@ export interface UserKeyMapper {
     toUserKey(legacyKey: string): string;
     fromUserKey(userKey: string): string | undefined;
 }
+
+export interface SharedCollectionSpec {
+    /** raw/hub 里的旧本地集合 key */
+    legacy: string;
+    /** user key 的实体前缀 */
+    entity: string;
+    /** user key 的集合名 */
+    name: string;
+    /** item 上的动作/伴随键后缀 */
+    suffixes: string[];
+}
+
+export const SHARED_COLLECTIONS: SharedCollectionSpec[] = [
+    { legacy: "notification.list", entity: "notification", name: "set", suffixes: [".delete"] },
+    { legacy: "media.list", entity: "media", name: "set", suffixes: [".play", ".next", ".previous", ".currentTime"] },
+    { legacy: "app.list", entity: "app", name: "set", suffixes: [".launch"] },
+    { legacy: "tray.list", entity: "tray", name: "set", suffixes: [".active", ".menu", ".menuClick"] },
+    { legacy: "clipboard.list", entity: "clipboard", name: "set", suffixes: [".copy", ".delete"] },
+    { legacy: "brightness.displays", entity: "brightness", name: "displays", suffixes: [".brightness"] },
+    { legacy: "power.devices", entity: "power", name: "devices", suffixes: [] },
+];
 
 const USER_ID_SEPARATOR = "/";
 
@@ -43,30 +67,37 @@ export function isLocalUserId(id: string, deviceId: string): boolean {
     return userIdOwner(id) === deviceId;
 }
 
-/** 当前官方桌面使用的新 user 键映射规则。 */
-export const SHARED_LIST_SUFFIXES: Record<string, string[]> = {
-    "notification.list": [".delete"],
-    "media.list": [".play", ".next", ".previous", ".currentTime"],
-    "app.list": [".launch"],
-    "tray.list": [".active", ".menu", ".menuClick"],
-    "clipboard.list": [".copy", ".delete"],
-    "brightness.displays": [".brightness"],
-    "power.devices": [],
-};
+export function sharedCollectionSpec(legacyKey: string): SharedCollectionSpec | undefined {
+    return SHARED_COLLECTIONS.find((item) => item.legacy === legacyKey);
+}
 
-function splitListKey(key: string): { list: string; rest: string; suffix: string } | undefined {
-    for (const [list, suffixes] of Object.entries(SHARED_LIST_SUFFIXES)) {
-        if (!key.startsWith(`${list}.`)) continue;
-        let rest = key.slice(list.length + 1);
+/** 某台设备在 user registry 里的共享集合 key，如 `notification.devA.set` */
+export function sharedCollectionKey(legacyKey: string, deviceId: string): string {
+    const spec = sharedCollectionSpec(legacyKey);
+    if (!spec) throw new Error(`unknown shared collection: ${legacyKey}`);
+    return `${spec.entity}.${deviceId}.${spec.name}`;
+}
+
+/** 共享集合项的 user key，如 `notification.devA.set.devA/42.delete`；id 为全局 id */
+export function sharedItemKey(legacyKey: string, deviceId: string, id: string, suffix = ""): string {
+    return `${sharedCollectionKey(legacyKey, deviceId)}.${id}${suffix}`;
+}
+
+function splitSharedLegacyKey(
+    legacyKey: string,
+): { spec: SharedCollectionSpec; rest: string; suffix: string } | undefined {
+    for (const spec of SHARED_COLLECTIONS) {
+        if (!legacyKey.startsWith(`${spec.legacy}.`)) continue;
+        let rest = legacyKey.slice(spec.legacy.length + 1);
         let suffix = "";
-        for (const candidate of suffixes) {
+        for (const candidate of spec.suffixes) {
             if (rest.endsWith(candidate)) {
                 suffix = candidate;
                 rest = rest.slice(0, -candidate.length);
                 break;
             }
         }
-        return { list, rest, suffix };
+        return { spec, rest, suffix };
     }
     return undefined;
 }
@@ -75,11 +106,12 @@ export function createUserKeyMapper(deviceId: string): UserKeyMapper {
     const devPrefix = (root: string) => `${root}.${deviceId}`;
 
     function toUserKey(legacyKey: string): string {
-        // 共享集合：列表 key 不变；item/action 的本地 uid 换成全网唯一 id
-        if (Object.hasOwn(SHARED_LIST_SUFFIXES, legacyKey)) return legacyKey;
-        const listKey = splitListKey(legacyKey);
-        if (listKey) {
-            return `${listKey.list}.${makeUserId(deviceId, listKey.rest)}${listKey.suffix}`;
+        const collection = sharedCollectionSpec(legacyKey);
+        if (collection) return sharedCollectionKey(legacyKey, deviceId);
+        const shared = splitSharedLegacyKey(legacyKey);
+        if (shared) {
+            const id = makeUserId(deviceId, shared.rest);
+            return sharedItemKey(shared.spec.legacy, deviceId, id, shared.suffix);
         }
 
         if (legacyKey === "power.profile") return devPrefix("power.profile");
@@ -104,12 +136,22 @@ export function createUserKeyMapper(deviceId: string): UserKeyMapper {
     }
 
     function fromUserKey(userKey: string): string | undefined {
-        if (Object.hasOwn(SHARED_LIST_SUFFIXES, userKey)) return userKey;
-        const listKey = splitListKey(userKey);
-        if (listKey) {
-            const parsed = parseUserId(listKey.rest);
+        for (const spec of SHARED_COLLECTIONS) {
+            const base = `${spec.entity}.${deviceId}.${spec.name}`;
+            if (userKey === base) return spec.legacy;
+            if (!userKey.startsWith(`${base}.`)) continue;
+            let rest = userKey.slice(base.length + 1);
+            let suffix = "";
+            for (const candidate of spec.suffixes) {
+                if (rest.endsWith(candidate)) {
+                    suffix = candidate;
+                    rest = rest.slice(0, -candidate.length);
+                    break;
+                }
+            }
+            const parsed = parseUserId(rest);
             if (!parsed || parsed.deviceId !== deviceId) return undefined;
-            return `${listKey.list}.${parsed.localId}${listKey.suffix}`;
+            return `${spec.legacy}.${parsed.localId}${suffix}`;
         }
 
         if (userKey === `power.profile.${deviceId}`) return "power.profile";
