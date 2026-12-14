@@ -622,23 +622,53 @@ const n = nNotiList({
         });
     },
 });
+/** 通知示例里的应用图标和大图，用内联 SVG 模拟应用提供的 data URL */
+const notiAppIcon = (bg: string, fg: string) =>
+    `data:image/svg+xml,${encodeURIComponent(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" rx="14" fill="${bg}"/><circle cx="32" cy="25" r="9" fill="${fg}"/><path d="M12 58c2-12 10-18 20-18s18 6 20 18" fill="${fg}"/></svg>`,
+    )}`;
+const notiPhoto = `data:image/svg+xml,${encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#34d399"/><stop offset="1" stop-color="#065f46"/></linearGradient></defs><rect width="200" height="200" fill="url(#g)"/><circle cx="55" cy="55" r="24" fill="#fde68a"/><path d="M0 170l60-50 40 28 46-54 54 60v46H0z" fill="#064e3b"/></svg>`,
+)}`;
+const photoIcon = notiAppIcon("#1d4ed8", "#dbeafe");
+const codeIcon = notiAppIcon("#7c3aed", "#ede9fe");
+const blueIcon = notiAppIcon("#0f766e", "#ccfbf1");
+
 const noMap = {
-    a: { title: "title", content: "aaaaaaaaaaaaaaaaa", time: Date.now() },
-    b: { title: "title", content: "bb bb", time: Date.now() - 60_000 },
+    a: {
+        title: "构建完成",
+        content: "myde · dist/index.js",
+        time: Date.now(),
+        appIcon: codeIcon,
+    },
+    b: {
+        title: "共享相册已更新",
+        content: "3 张照片已上传到共享相册",
+        time: Date.now() - 60_000,
+        appIcon: photoIcon,
+        image: notiPhoto,
+    },
     c: {
-        title: "title",
+        title: "只有应用图标",
         content: "xx xx xx x xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
         time: Date.now() - 24 * 60 * 60 * 1000,
+        appIcon: blueIcon,
+    },
+    d: {
+        title: "只有文字",
+        content: "应用没有提供图标或图片",
+        time: Date.now() - 2 * 60 * 60 * 1000,
     },
 };
 const noSet = new Set<string>();
 n.el.style({ width: "fit-content" });
 const noB = button("show").on("click", () => {
-    n.setList(["a", "b", "c"]);
+    n.setList(["a", "b", "c", "d"]);
     noSet.clear();
     noSet.add("a");
     noSet.add("b");
     noSet.add("c");
+    noSet.add("d");
 });
 const notificationColumn = popupColumn("通知", n.el);
 notificationColumn.add(noB);
@@ -1187,7 +1217,17 @@ const toastSamples: ReturnType<typeof view>[] = [
     uStatusToast({ icon: "connect", title: "新互联设备", detail: "Laptop" }),
     uStatusToast({ icon: "clipboard", title: "hello world", detail: "firefox · 12:34" }),
     uStatusToast({ icon: "battery", title: "正在充电", detail: "64%" }),
-    nNotiToast({ title: "构建完成", content: "myde · 12:34 · dist/index.js" }),
+    nNotiToast({
+        title: "构建完成",
+        content: "myde · 12:34 · dist/index.js",
+        icon: codeIcon,
+    }),
+    nNotiToast({
+        title: "共享相册已更新",
+        content: "3 张照片已上传到共享相册",
+        icon: photoIcon,
+        image: notiPhoto,
+    }),
 ];
 
 const toastList = uScrollList<number>({

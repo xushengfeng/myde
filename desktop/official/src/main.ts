@@ -105,10 +105,18 @@ import {
     type LaunchSlotView,
     type PendingLaunch,
 } from "./launch_controller";
+import {
+    desktopEntryHintId,
+    matchDesktopEntry,
+    type NotificationArt,
+    normalizeNotificationHints,
+    notificationPixelsToRgba,
+    takeNotificationArt,
+} from "./notification_image";
 import { createPerfLog, type PerfLog } from "./perf_log";
 import { createLidPowerPolicy, UI_MIRROR_SCOPE } from "./policies";
 import { createPolkitDialog } from "./polkit_dialog";
-import { fetchAsDataUrl, MAX_IMAGE_BYTES, portableImage } from "./portable_image";
+import { fetchAsDataUrl, isPortableImageSource, MAX_IMAGE_BYTES, portableImage } from "./portable_image";
 import { type BindingSource, Registry } from "./registry";
 import type { id, RegistrySchema } from "./registry_schema";
 import {
@@ -361,6 +369,64 @@ function transferableImage(src: string | undefined, size: number): Promise<strin
 
 function transferableCover(src: string | undefined): Promise<string | undefined> {
     return portableImage(src, 640, portableCoverDeps);
+}
+
+/** 通知 hint 的 RGB(A) 像素 → data URL；过大的图缩到 640px 并压成 JPEG。 */
+async function notificationPixelsImage(value: unknown): Promise<string | undefined> {
+    const pixels = notificationPixelsToRgba(value);
+    if (!pixels) return undefined;
+    const source = document.createElement("canvas");
+    source.width = pixels.width;
+    source.height = pixels.height;
+    const sourceCtx = source.getContext("2d");
+    if (!sourceCtx) return undefined;
+    const imageData = sourceCtx.createImageData(pixels.width, pixels.height);
+    imageData.data.set(pixels.rgba);
+    sourceCtx.putImageData(imageData, 0, 0);
+
+    const maxSide = 640;
+    const scale = Math.min(1, maxSide / Math.max(pixels.width, pixels.height));
+    let canvas = source;
+    if (scale < 1) {
+        canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(pixels.width * scale));
+        canvas.height = Math.max(1, Math.round(pixels.height * scale));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return undefined;
+        ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+    }
+    const dataUrl = canvas.toDataURL("image/png");
+    if (dataUrl.length <= MAX_IMAGE_BYTES) return dataUrl;
+    const fitted = await fitCoverImage(dataUrl, MAX_IMAGE_BYTES);
+    return fitted && fitted.length <= MAX_IMAGE_BYTES ? fitted : undefined;
+}
+
+/** 通知图片 hint → 可直接显示的 data URL；转换不出来就不显示图片。 */
+async function notificationArtwork(art: NotificationArt | undefined): Promise<string | undefined> {
+    if (!art) return undefined;
+    if (art.kind === "pixels") return notificationPixelsImage(art.value);
+    const image = await transferableCover(art.value);
+    return image && isPortableImageSource(image) ? image : undefined;
+}
+
+/**
+ * 通知的应用图标。
+ *
+ * `app_icon` 为空或解析不到时用 `desktop-entry` hint；Firefox、Slack 等会只给
+ * 这个 hint，而且值的大小写不一定和 `.desktop` 文件名一致。
+ */
+async function notificationAppIcon(entry: NotificationEntry, hints: Record<string, unknown>): Promise<string> {
+    const usable = (icon: string | undefined) => (icon && isPortableImageSource(icon) ? icon : undefined);
+    if (entry.app_icon) {
+        const direct = usable(await transferableImage(entry.app_icon, 64));
+        if (direct) return direct;
+    }
+    const id = desktopEntryHintId(hints["desktop-entry"]);
+    if (!id) return "";
+    let app = await desktopApp(id).catch(() => undefined);
+    if (!app) app = matchDesktopEntry(await desktopApps().catch(() => []), hints["desktop-entry"]);
+    if (!app?.icon) return "";
+    return usable(await transferableImage(app.icon, 64)) ?? "";
 }
 
 type InternalWindowEntry = {
@@ -11092,7 +11158,15 @@ MSysApi.blue
     })
     .catch((e) => console.error("blue init error", e));
 
-type NotificationEntry = NotificationData & { closed: boolean; reason: number; time: number };
+type NotificationEntry = NotificationData & {
+    closed: boolean;
+    reason: number;
+    time: number;
+    /** 通知 image hint 转成的 data URL；应用没提供图片时为空 */
+    image?: string;
+    /** app_icon / desktop-entry hint 解析出的应用图标 data URL */
+    resolvedIcon?: string;
+};
 const notifications = new Map<string, NotificationEntry>();
 let deleteNotificationLocal: ((uid: string) => Promise<void>) | undefined;
 
@@ -11107,7 +11181,6 @@ MSysApi.notification
         };
 
         const setItem = async (entry: NotificationEntry) => {
-            const appIcon = await transferableImage(entry.app_icon, 64);
             // 同一 id 可能被 replaces_id 换成新条目；旧条目的异步结果不再写入
             if (notifications.get(String(entry.id)) !== entry) return;
             registry.setData(`notification.list.${entry.id}` as "notification.list[]", {
@@ -11115,7 +11188,8 @@ MSysApi.notification
                 content: entry.body,
                 id: entry.id,
                 appName: entry.app_name,
-                appIcon: appIcon ?? "",
+                appIcon: entry.resolvedIcon ?? "",
+                image: entry.image,
                 actions: entry.actions,
                 hints: entry.hints,
                 expireTimeout: entry.expire_timeout,
@@ -11144,10 +11218,22 @@ MSysApi.notification
 
         notification.on("new", (n) => {
             const key = String(n.id);
-            const entry: NotificationEntry = { ...n, closed: false, reason: 0, time: Date.now() };
+            const hints = normalizeNotificationHints(n.hints);
+            const art = takeNotificationArt(hints);
+            const entry: NotificationEntry = { ...n, hints, closed: false, reason: 0, time: Date.now() };
             notifications.set(key, entry);
             setList();
-            void setItem(entry);
+            void (async () => {
+                const [image, appIcon] = await Promise.all([
+                    notificationArtwork(art).catch(() => undefined),
+                    notificationAppIcon(entry, hints).catch(() => ""),
+                ]);
+                // 图片解析期间通知可能已被 replaces_id 换掉
+                if (notifications.get(key) !== entry) return;
+                entry.image = image;
+                entry.resolvedIcon = appIcon;
+                await setItem(entry);
+            })();
             userRegistry.setSetCallback(`notification.list.${key}.delete` as "notification.list[].delete", async () => {
                 await deleteNotificationLocal?.(key);
             });
@@ -15534,8 +15620,11 @@ tools.registerTool(
         const removeToastNote = (key: string) => {
             hideToast(toastKey(key));
         };
-        const showToastNote = (key: string, note: { title: string; content: string }) => {
-            showToast(nNotiToast({ title: note.title, content: note.content }), {
+        const showToastNote = (
+            key: string,
+            note: { title: string; content: string; appIcon?: string; image?: string },
+        ) => {
+            showToast(nNotiToast({ title: note.title, content: note.content, icon: note.appIcon, image: note.image }), {
                 duration: 4500,
                 key: toastKey(key),
             });

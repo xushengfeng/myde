@@ -69,6 +69,8 @@ export interface RegistrySchema {
         appName: string;
         /** 官方桌面写 registry 前转成可直接显示的 data URL */
         appIcon: string;
+        /** 应用提供的大图（通知 image hint）转成的 data URL */
+        image?: string;
         actions: string[];
         hints: Record<string, unknown>;
         expireTimeout: number;

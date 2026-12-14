@@ -986,8 +986,86 @@ function formatNotiTime(ts: number) {
     return hm;
 }
 
+/** 通知图标和应用提供的大图共用同一个方槽位 */
+const NOTI_ART_SIZE = 36;
+/** 按官方桌面 48px 图标的比例缩小：圆角 12→9，内边距 6→4.5 */
+const NOTI_ART_RADIUS = 9;
+const NOTI_ART_PADDING = 4.5;
+const NOTI_BADGE_SIZE = 12;
+
+/** 只有浏览器能直接显示的来源才放进 img；图标名等原始值不显示 */
+function displayableImage(src: string | undefined): string | undefined {
+    if (!src) return undefined;
+    return /^(data:|https?:|blob:|file:|\/)/i.test(src) ? src : undefined;
+}
+
+/** 通知左侧的图标/图片；应用提供图片时，原始图标缩成右上角角标 */
+function notiArtwork(icon: string | undefined, picture: string | undefined) {
+    const art = displayableImage(picture);
+    const appIcon = displayableImage(icon);
+    const base = art ?? appIcon;
+    if (!base) return undefined;
+
+    const box = view("x").style({
+        position: "relative",
+        width: px(NOTI_ART_SIZE),
+        height: px(NOTI_ART_SIZE),
+        flexShrink: "0",
+    });
+
+    if (art) {
+        // 应用提供的图片保持原比例，不裁切、不加圆角
+        image(art, "").style({ width: "100%", height: "100%", objectFit: "contain" }).addInto(box);
+    } else {
+        // 和官方桌面的应用图标一致：白底圆角容器 + 内边距
+        const clip = view("x").style({
+            width: "100%",
+            height: "100%",
+            borderRadius: px(NOTI_ART_RADIUS),
+            padding: px(NOTI_ART_PADDING),
+            boxSizing: "border-box",
+            overflow: "hidden",
+            alignItems: "center",
+            justifyContent: "center",
+            background: "#ffffff",
+        });
+        image(appIcon ?? base, "")
+            .style({ width: "100%", height: "100%", objectFit: "cover" })
+            .addInto(clip);
+        box.add(clip);
+    }
+
+    if (art && appIcon) {
+        const badge = view("x").style({
+            position: "absolute",
+            top: px(2),
+            right: px(2),
+            width: px(NOTI_BADGE_SIZE),
+            height: px(NOTI_BADGE_SIZE),
+            padding: px(1.5),
+            boxSizing: "border-box",
+            borderRadius: px(3),
+            overflow: "hidden",
+            alignItems: "center",
+            justifyContent: "center",
+            background: "#ffffff",
+            boxShadow: "0 0 0 1px #0000001f",
+        });
+        image(appIcon, "").style({ width: "100%", height: "100%", objectFit: "cover" }).addInto(badge);
+        box.add(badge);
+    }
+    return box;
+}
+
 /** 通知条目的内容；下拉面板和临时提示共用同一套排版 */
-export function nNotiContent(op: { title: string; content: string; time?: number; onClose?: () => void }) {
+export function nNotiContent(op: {
+    title: string;
+    content: string;
+    time?: number;
+    onClose?: () => void;
+    icon?: string;
+    image?: string;
+}) {
     const titleRow = view("x").style({ alignItems: "center" });
     titleRow.add(
         aLineText()
@@ -1014,17 +1092,23 @@ export function nNotiContent(op: { title: string; content: string; time?: number
             }),
         );
     }
-    return view("y")
+    const text = view("y")
         .style({
-            height: "100%",
+            flexGrow: "1",
+            minWidth: "0",
             justifyContent: "center",
             gap: "2px",
         })
         .add([titleRow, aLineText().sv(op.content).style(fontStyle.low)]);
+    const row = view("x").style({ height: "100%", alignItems: "center", gap: px(8) });
+    const icon = notiArtwork(op.icon, op.image);
+    if (icon) row.add(icon);
+    row.add(text);
+    return row;
 }
 
 /** 顶栏临时提示里的通知卡片：L2 面板 + 与下拉列表相同的条目排版 */
-export function nNotiToast(op: { title: string; content: string }) {
+export function nNotiToast(op: { title: string; content: string; icon?: string; image?: string }) {
     return ui
         .barItem()
         .style({
@@ -1039,7 +1123,14 @@ export function nNotiToast(op: { title: string; content: string }) {
 }
 
 export function nNotiList(op: {
-    map: (k: string) => Promise<{ title: string; content: string; time: number; delete: () => void }>;
+    map: (k: string) => Promise<{
+        title: string;
+        content: string;
+        time: number;
+        delete: () => void;
+        appIcon?: string;
+        image?: string;
+    }>;
 }) {
     let list: string[] = [];
     const nl = uScrollList<string>({
@@ -1057,6 +1148,8 @@ export function nNotiList(op: {
                         content: n.content,
                         time: n.time,
                         onClose: n.delete,
+                        icon: n.appIcon,
+                        image: n.image,
                     }),
                 );
             });
