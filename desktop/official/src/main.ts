@@ -13181,7 +13181,8 @@ function pullRemoteWindow(key: string, auto = false): void {
             beginChildLaunch(mirrorFrame, childOf, {
                 name: `${remote.deviceName} · ${remote.window.title}`,
                 appid: undefined,
-                content: initialContent,
+                // 启动轨道吃视觉尺寸；initialContent 是发给源端的逻辑尺寸，界面缩放后要换算
+                content: windowManager.contentVisual(initialMode, layoutSpec(startContent)),
                 screen,
                 bare: true,
             });

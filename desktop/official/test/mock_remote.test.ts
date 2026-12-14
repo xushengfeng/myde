@@ -465,6 +465,57 @@ describe("远程互联 mock", () => {
         await desktop.evaluate(`__desktopMock.remote.removeWindow(${JSON.stringify(parentHandle)})`);
     }, 30000);
 
+    it("界面缩放不为 1 时，子窗口镜像按视觉尺寸出场并落定", async () => {
+        const parentHandle = await desktop.evaluate<string>(`
+            __desktopMock.remote.addWindow({
+                id: "w-hidpi-parent",
+                clientId: "client-hidpi",
+                appid: "mock.remote.hidpi",
+                title: "HiDPI Parent",
+                width: 640,
+                height: 480,
+            })
+        `);
+        const childHandle = await desktop.evaluate<string>(`
+            __desktopMock.remote.addWindow({
+                id: "w-hidpi-child",
+                clientId: "client-hidpi",
+                appid: "mock.remote.hidpi",
+                title: "HiDPI Dialog",
+                width: 360,
+                height: 240,
+                parent: "w-hidpi-parent",
+            })
+        `);
+        await desktop.evaluate("__mydeTest.applyUiScale(2)");
+        await desktop.waitFor(
+            `!!document.querySelector("[data-internal-window='remote-pending:remote/${parentHandle}']")`,
+            10000,
+        );
+        await desktop.evaluate(`(() => {
+            const el = [...document.querySelectorAll("button")].find(
+                (item) => item.textContent?.trim() === "拉取窗口" &&
+                    item.closest("[data-internal-window='remote-pending:remote/${parentHandle}']"),
+            );
+            el?.click();
+        })()`);
+        const childId = `remote-window:remote/${childHandle}`;
+        await desktop.waitFor(`!!document.querySelector("[data-internal-window='${childId}']")`, 10000);
+        await desktop.evaluate("__desktopMock.clock.step(3000)");
+        const rect = await desktop.evaluate<{ width: number; height: number }>(`
+            (() => {
+                const rect = document.querySelector("[data-internal-window='${childId}']")?.getBoundingClientRect();
+                return { width: rect?.width ?? 0, height: rect?.height ?? 0 };
+            })()
+        `);
+        expect(rect.width).toBeCloseTo(360 * 2, 0);
+        expect(rect.height).toBeCloseTo(240 * 2, 0);
+
+        await desktop.evaluate(`__desktopMock.remote.removeWindow(${JSON.stringify(childHandle)})`);
+        await desktop.evaluate(`__desktopMock.remote.removeWindow(${JSON.stringify(parentHandle)})`);
+        await desktop.evaluate("__mydeTest.applyUiScale(1)");
+    }, 30000);
+
     it("远端窗口都有预览角标：窗口图标 + 连接图标", async () => {
         const uid = "mock.remote.badge";
         // 注入远端应用条目：窗口 appid 能解析出窗口图标（mock getDesktopIcon 返回 data URL）
