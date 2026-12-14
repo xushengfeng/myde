@@ -31,7 +31,13 @@ import { type Cancel, createAnimationGear, delay, nextFrame, setAnimationSpeed }
 import { DEFAULT_COLOR_TEMPERATURE, parseCubeLut } from "./color";
 import { Cursor } from "./cursor";
 import { DragIcon } from "./drag_icon";
-import { createFileChooserContent, fileChooserHeaderIcon, fileChooserTitle } from "./file_chooser";
+import {
+    createFileChooserContent,
+    deviceFilePlaces,
+    type FileChooserPlace,
+    fileChooserHeaderIcon,
+    fileChooserTitle,
+} from "./file_chooser";
 import { FileShareManager } from "./file_share";
 import { installFingerprintRegistry } from "./fingerprint_registry";
 import {
@@ -6511,6 +6517,23 @@ function fileChooserParent(request: FileChooserRequest): MWinId | undefined {
     return rootWindow(focused);
 }
 
+/** 文件选择器左侧固定的设备位置；设备文件树没挂上时不提供，免得指向不存在的目录 */
+function fileChooserDevicePlaces(): FileChooserPlace[] {
+    if (!fileShareEnvironment.available || !fileShare.mounted) return [];
+    return deviceFilePlaces(
+        fileShareMountpoint,
+        connect.getConnections().map((connection) => ({
+            targetId: connection.targetId,
+            name: connection.remoteDeviceName === "unknown" ? connection.targetId : connection.remoteDeviceName,
+            connected: connection.connected,
+        })),
+    );
+}
+
+function createDesktopFileChooser(request: FileChooserRequest, close: () => void) {
+    return createFileChooserContent({ request, close, places: fileChooserDevicePlaces() });
+}
+
 function openFileChooserWindow(request: FileChooserRequest) {
     if (internalWindows.has(FILE_CHOOSER_WINDOW_ID)) {
         fileChooserQueue.push(request);
@@ -6533,7 +6556,7 @@ function openFileChooserWindow(request: FileChooserRequest) {
             if (next) openFileChooserWindow(next);
         },
         build: ({ close }) => {
-            const content = createFileChooserContent({ request, close });
+            const content = createDesktopFileChooser(request, close);
             return { el: content.el, dispose: content.dispose };
         },
     });
@@ -6913,7 +6936,7 @@ function openWallpaperChooser(slot: WallpaperSlot) {
             void request.cancel();
         },
         build: ({ close }) => {
-            const content = createFileChooserContent({ request, close });
+            const content = createDesktopFileChooser(request, close);
             return { el: content.el, dispose: content.dispose };
         },
     });
@@ -6962,7 +6985,7 @@ function openColorLutChooser(displayId: string) {
             void request.cancel();
         },
         build: ({ close }) => {
-            const content = createFileChooserContent({ request, close });
+            const content = createDesktopFileChooser(request, close);
             return { el: content.el, dispose: content.dispose };
         },
     });
@@ -7014,7 +7037,7 @@ function openDirectoryChooser(): Promise<string | null> {
                 finish(null);
             },
             build: ({ close }) => {
-                const content = createFileChooserContent({ request, close });
+                const content = createDesktopFileChooser(request, close);
                 return { el: content.el, dispose: content.dispose };
             },
         });

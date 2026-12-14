@@ -4,11 +4,13 @@ import { matchFilter } from "../../../src/sys_api/xdg_desktop_portal/filters";
 import { createDropdown } from "./dropdown";
 import { aLineText, gGlassStyle, gTextStyle, px, sSize2 } from "./ui";
 
-type Place = {
+export type FileChooserPlace = {
     id: string;
     label: string;
     path: string;
     icon: string;
+    /** 离线位置：仍然列出，点击后访问会返回错误；显示为弱化样式 */
+    offline?: boolean;
 };
 
 type IconKind = "folder" | "file" | "text" | "code" | "image" | "audio" | "video" | "archive" | "pdf";
@@ -60,6 +62,7 @@ const LINE_ICONS: Record<string, string> = {
     "folder-pictures": `<path d="M4 6.5h6l1.8 2H20v9.8H4z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><rect x="8" y="11" width="8" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8.8 15l2-2 1.4 1.3 1.2-1.4 1.8 2.1" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/>`,
     "folder-videos": `<path d="M4 6.5h6l1.8 2H20v9.8H4z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M10.4 11.6v4.2l3.8-2.1z" fill="currentColor"/>`,
     "drive-harddisk": `<rect x="3.5" y="7" width="17" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="7.6" cy="12" r="1" fill="currentColor"/><path d="M11 12h6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>`,
+    remote: `<rect x="3" y="4.5" width="7.5" height="7" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="13.5" y="12.5" width="7.5" height="7" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 8h3.5a2 2 0 0 1 2 2v2.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>`,
     folder: `<path d="M3.5 7a1.8 1.8 0 0 1 1.8-1.8h4l1.8 2.2h7.6A1.8 1.8 0 0 1 20.5 9.2v8.3a1.8 1.8 0 0 1-1.8 1.8H5.3a1.8 1.8 0 0 1-1.8-1.8z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>`,
     back: `<path d="M14.5 6 8.5 12l6 6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>`,
     up: `<path d="M12 19V6M6.5 11.5 12 6l5.5 5.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>`,
@@ -256,7 +259,46 @@ export type FileChooserContentOptions = {
     request: FileChooserRequest;
     /** 关闭并回收当前选择器窗口；在 accept 成功后调用 */
     close(): void;
+    /** 固定在左侧位置栏里的额外位置，例如互联设备的文件树 */
+    places?: FileChooserPlace[];
 };
+
+export type FileChooserDevice = {
+    /** 设备 id，同时是设备文件树挂载点下的目录名 */
+    targetId: string;
+    /** 显示名 */
+    name: string;
+    connected: boolean;
+};
+
+const DEVICE_ID = /^[A-Za-z0-9._-]+$/;
+
+/**
+ * 互联设备在文件选择器左侧的固定入口。
+ *
+ * 路径就是设备文件树的挂载点目录，离线设备的访问由 FUSE 返回 `EIO`，
+ * 这里仍然列出来让位置保持稳定。
+ */
+export function deviceFilePlaces(mountpoint: string, devices: FileChooserDevice[]): FileChooserPlace[] {
+    if (!mountpoint) return [];
+    const base = mountpoint.replace(/\/+$/, "");
+    const seen = new Set<string>();
+    return devices
+        .filter((device) => DEVICE_ID.test(device.targetId))
+        .filter((device) => {
+            if (seen.has(device.targetId)) return false;
+            seen.add(device.targetId);
+            return true;
+        })
+        .map((device) => ({
+            id: `device:${device.targetId}`,
+            label: device.name,
+            path: `${base}/${device.targetId}`,
+            icon: "remote",
+            ...(device.connected ? {} : { offline: true }),
+        }))
+        .sort((a, b) => a.label.localeCompare(b.label));
+}
 
 export type FileChooserContent = {
     el: ElType<HTMLElement>;
@@ -270,9 +312,11 @@ export function createFileChooserContent(op: FileChooserContentOptions): FileCho
     let loadToken = 0;
     const dropdowns: ReturnType<typeof createDropdown>[] = [];
 
-    let places: Place[] = [
+    const extraPlaces = op.places ?? [];
+    let places: FileChooserPlace[] = [
         { id: "home", label: "主目录", path: myde.MSysApi.getEnv().HOME || "/", icon: "user-home" },
         { id: "root", label: "根目录", path: "/", icon: "drive-harddisk" },
+        ...extraPlaces,
     ];
     let currentPath =
         req.currentFolder ?? (req.currentFile ? parentPath(req.currentFile) : myde.MSysApi.getEnv().HOME || "~");
@@ -590,9 +634,9 @@ export function createFileChooserContent(op: FileChooserContentOptions): FileCho
         return parts;
     }
 
-    async function fallbackPlaces(): Promise<Place[]> {
+    async function fallbackPlaces(): Promise<FileChooserPlace[]> {
         const home = myde.MSysApi.getEnv().HOME || "/";
-        const result: Place[] = [{ id: "home", label: "主目录", path: home, icon: "user-home" }];
+        const result: FileChooserPlace[] = [{ id: "home", label: "主目录", path: home, icon: "user-home" }];
         try {
             const listing = await myde.MSysApi.nativefs.list(home);
             for (const def of PLACE_FOLDERS) {
@@ -610,7 +654,7 @@ export function createFileChooserContent(op: FileChooserContentOptions): FileCho
     }
 
     async function loadPlaces(): Promise<void> {
-        let next: Place[] | undefined;
+        let next: FileChooserPlace[] | undefined;
         const portal = myde.MSysApi.portal;
         if (portal) {
             try {
@@ -622,7 +666,7 @@ export function createFileChooserContent(op: FileChooserContentOptions): FileCho
         }
         next ??= await fallbackPlaces();
         if (disposed) return;
-        places = next;
+        places = [...next, ...extraPlaces];
         renderPlaces();
         renderBreadcrumb();
     }
@@ -646,6 +690,10 @@ export function createFileChooserContent(op: FileChooserContentOptions): FileCho
                 })
                 .add([placeIconEl(place.icon), aLineText().sv(PLACE_LABELS[place.id] ?? place.label)])
                 .on("click", () => void navigate(place.path));
+            if (place.offline) {
+                item.style({ opacity: "0.5" });
+                item.el.title = "设备离线，打开时访问会失败";
+            }
             item.on("pointerenter", () => {
                 if (!samePath(place.path, currentPath)) item.style({ background: "#ffffff80" });
             });

@@ -10,6 +10,7 @@ import type {
 } from "../../../../src/desktop-api";
 import {
     createFileChooserContent,
+    deviceFilePlaces,
     type FileChooserContent,
     fileChooserHeaderIcon,
     fileChooserTitle,
@@ -102,6 +103,16 @@ const TREE: Record<string, MockNode[]> = {
 // 点进符号链接时和链接目标显示同一批条目，但路径仍按链接路径拼接
 TREE["/home/demo/docs-link"] = [f("guide.md", 4_200, 330), f("manual.pdf", 1_800_000, 340)];
 TREE["/home/demo/Desktop/documents"] = TREE["/home/demo/docs-link"];
+
+// 互联设备文件树的 mock：模拟挂载点下每台设备一个目录
+const DEVICES = "/run/user/1000/myde/devices";
+TREE[`${DEVICES}/pc`] = [d("Documents", 5), d("Pictures", 10), d("Media", 15)];
+TREE[`${DEVICES}/pc/Documents`] = [f("proposal.md", 12_000, 20), f("budget.xlsx", 33_000, 30)];
+TREE[`${DEVICES}/pc/Pictures`] = [f("wallpaper.jpg", 2_400_000, 40)];
+TREE[`${DEVICES}/pc/Media`] = [f("movie.mp4", 124_000_000, 50), f("song.flac", 28_000_000, 60)];
+TREE[`${DEVICES}/laptop`] = [d("Projects", 70), f("notes.md", 3_200, 80)];
+TREE[`${DEVICES}/laptop/Projects`] = [d("myde", 90)];
+TREE[`${DEVICES}/laptop/Projects/myde`] = [f("main.ts", 9_800, 100)];
 
 const MIME_TYPES: Record<string, string> = {
     txt: "text/plain",
@@ -508,6 +519,10 @@ function mount(): void {
     const created = createFileChooserContent({
         request,
         close: () => closeCurrent("窗口已关闭"),
+        places: deviceFilePlaces(DEVICES, [
+            { targetId: "pc", name: "客厅电脑", connected: true },
+            { targetId: "laptop", name: "笔记本", connected: false },
+        ]),
     });
     content = created;
 
