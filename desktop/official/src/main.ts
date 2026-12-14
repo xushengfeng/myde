@@ -96,7 +96,7 @@ import {
     WHEEL_SEQUENCE_DELAY,
     WHEEL_STEP,
 } from "./input_evdev";
-import { createInterconnectBridge, isRemoteId, parseIconTarget, parseRemoteId } from "./interconnect";
+import { createInterconnectBridge, parseIconTarget } from "./interconnect";
 import { latinVariants } from "./latin";
 import { type LaunchPositioning, type LaunchRect, resolveLaunchStart, screenRectOf } from "./launch_animation";
 import {
@@ -120,7 +120,7 @@ import { createLidPowerPolicy, UI_MIRROR_SCOPE } from "./policies";
 import { createPolkitDialog } from "./polkit_dialog";
 import { fetchAsDataUrl, isPortableImageSource, MAX_IMAGE_BYTES, portableImage } from "./portable_image";
 import { type BindingSource, Registry } from "./registry";
-import type { id, RegistrySchema, TrayMenuEntry } from "./registry_schema";
+import type { id, RegistrySchema, TrayMenuEntry, UserRegistrySchema } from "./registry_schema";
 import {
     createPendingMaskPanel,
     createPullWaitingPanel,
@@ -177,6 +177,7 @@ import {
     uSystemMenu,
     vVolume,
 } from "./ui";
+import { createUserKeyMapper, makeUserId, parseUserId, userIdOwner } from "./user_registry_keys";
 import {
     createAsciiKeyboard,
     createFullKeyboard,
@@ -285,7 +286,8 @@ function publishApps(apps: DesktopApp[]) {
             env: app.env,
             ...(app.actions?.length ? { actions: app.actions } : {}),
         });
-        userRegistry.setSetCallback(userRegistry.buildVarId("app.list[].launch", [itemId]), async (value) => {
+        const userId = makeUserId(localDeviceId, itemId);
+        userRegistry.setSetCallback(userRegistry.buildVarId("app.list[].launch", [userId]), async (value) => {
             if (value === true) await launchRegisteredApp(itemId);
             else if (typeof value === "string") await launchRegisteredApp(itemId, value);
         });
@@ -8528,10 +8530,11 @@ function publishClipboard() {
             size: item.size,
             origin: item.origin,
         });
-        userRegistry.setSetCallback(userRegistry.buildVarId("clipboard.list[].copy", [itemId]), async (value) => {
+        const userId = makeUserId(localDeviceId, itemId);
+        userRegistry.setSetCallback(userRegistry.buildVarId("clipboard.list[].copy", [userId]), async (value) => {
             if (value) clipboard?.copy(itemId);
         });
-        userRegistry.setSetCallback(userRegistry.buildVarId("clipboard.list[].delete", [itemId]), async (value) => {
+        userRegistry.setSetCallback(userRegistry.buildVarId("clipboard.list[].delete", [userId]), async (value) => {
             if (value) clipboard?.remove(itemId);
         });
         ids.push(itemId as id<"clipboard.list[]">);
@@ -8841,20 +8844,23 @@ async function restoreSavedColors(): Promise<void> {
 }
 
 function installDisplayCallbacks(itemId: string) {
-    userRegistry.setSetCallback(userRegistry.buildVarId("display.screens[].setMode", [itemId]), async (value) => {
-        const mode = value as { width?: unknown; height?: unknown; refreshRate?: unknown } | undefined;
-        if (!mode || typeof mode.width !== "number" || typeof mode.height !== "number") return;
-        try {
-            const ok = await screenManager.setResolution(mode.width, mode.height);
-            if (ok && typeof mode.refreshRate === "number") {
-                await screenManager.setRefreshRate(mode.refreshRate);
-            }
-        } catch (error) {
-            console.warn("[display] 设置模式失败", error);
-        }
-    });
     userRegistry.setSetCallback(
-        userRegistry.buildVarId("display.screens[].setRefreshRate", [itemId]),
+        userRegistry.buildVarId("display[].screens[].setMode", [localDeviceId, itemId]),
+        async (value) => {
+            const mode = value as { width?: unknown; height?: unknown; refreshRate?: unknown } | undefined;
+            if (!mode || typeof mode.width !== "number" || typeof mode.height !== "number") return;
+            try {
+                const ok = await screenManager.setResolution(mode.width, mode.height);
+                if (ok && typeof mode.refreshRate === "number") {
+                    await screenManager.setRefreshRate(mode.refreshRate);
+                }
+            } catch (error) {
+                console.warn("[display] 设置模式失败", error);
+            }
+        },
+    );
+    userRegistry.setSetCallback(
+        userRegistry.buildVarId("display[].screens[].setRefreshRate", [localDeviceId, itemId]),
         async (value) => {
             if (typeof value !== "number") return;
             try {
@@ -9588,11 +9594,15 @@ const LOCK_FINGERPRINT_NAMESPACE = "lock";
 let fingerprintRegistryReady = false;
 function requestLockFingerprint() {
     if (!fingerprintRegistryReady) return;
-    void userRegistry.get("fingerprint.verify.request").set?.(LOCK_FINGERPRINT_NAMESPACE);
+    void userRegistry
+        .get(userRegistry.buildVarId("fingerprint[].verify.request", [localDeviceId]))
+        .set?.(LOCK_FINGERPRINT_NAMESPACE);
 }
 function stopLockFingerprint() {
     if (!fingerprintRegistryReady) return;
-    void userRegistry.get("fingerprint.verify.stop").set?.(LOCK_FINGERPRINT_NAMESPACE);
+    void userRegistry
+        .get(userRegistry.buildVarId("fingerprint[].verify.stop", [localDeviceId]))
+        .set?.(LOCK_FINGERPRINT_NAMESPACE);
 }
 
 /** 桌面其它区域的焦点（搜索框、内部窗口）不能留在锁屏下面 */
@@ -10411,24 +10421,17 @@ async function confirm(text: string) {
 
 // 全局 Registry 实例
 
+const localDeviceId = connect.getId();
+const userKeyMapper = createUserKeyMapper(localDeviceId);
+
 // 硬件
 const rawRegistry = new Registry<RegistrySchema>();
 // 用户意图
-const userRegistry = new Registry<RegistrySchema>();
+const userRegistry = new Registry<UserRegistrySchema>();
 // hub 的权威状态
 const storeRegistry = new Registry<RegistrySchema>();
 
-// 只记录 lid/profile 的 raw 事件，避免 time.second 之类刷满历史
-const hub = createHub({
-    raw: rawRegistry,
-    user: userRegistry,
-    store: storeRegistry,
-    record: ({ source, key }) =>
-        (source !== "raw" || key === "power.lidClosed" || key === "power.profile") &&
-        !(source === "user" && key.startsWith("time.")),
-});
-
-/** UI 展示统一读 user；这些仍由本地 adapter 写入 raw 的 UI 键镜像到 user */
+/** UI 展示统一读 user；这些仍由本地 adapter 写入 raw 的 UI 键镜像到 user（hub 内部处理） */
 const UI_MIRROR_KEYS = [
     "time.hour",
     "time.minute",
@@ -10451,36 +10454,21 @@ const UI_MIRROR_KEYS = [
     "volume.input.default.muted",
 ] as const;
 const UI_MIRROR_LISTS = ["power.profiles", "wifi.accessPoints", "connect.devices", "blue.devices"] as const;
-const UI_MIRROR_KEY_SET = new Set<string>(UI_MIRROR_KEYS);
 
-const uiMirror = hub.scope(UI_MIRROR_SCOPE, {
-    reads: [/^raw\./],
-    writes: ["user.*"],
+// 只记录 lid/profile 的 raw 事件，避免 time.second 之类刷满历史
+const hub = createHub({
+    raw: rawRegistry,
+    user: userRegistry,
+    store: storeRegistry,
+    userCompat: {
+        toUserKey: userKeyMapper.toUserKey,
+        fromUserKey: userKeyMapper.fromUserKey,
+        mirrorRaw: { keys: UI_MIRROR_KEYS, lists: UI_MIRROR_LISTS, origin: UI_MIRROR_SCOPE },
+    },
+    record: ({ source, key }) =>
+        (source !== "raw" || key === "power.lidClosed" || key === "power.profile") &&
+        !(source === "user" && key.startsWith("time.")),
 });
-
-function mirrorUiKey(key: string, value: unknown): void {
-    if (value === undefined) {
-        if (uiMirror.user.has(key)) uiMirror.delete(`user.${key}`);
-        return;
-    }
-    uiMirror.set(`user.${key}`, value);
-}
-
-function isUiMirrorKey(key: string): boolean {
-    if (UI_MIRROR_KEY_SET.has(key)) return true;
-    return UI_MIRROR_LISTS.some((list) => key.startsWith(`${list}.`));
-}
-
-for (const key of UI_MIRROR_KEYS) {
-    uiMirror.on(`raw.${key}`, (value) => mirrorUiKey(key, value));
-}
-for (const list of UI_MIRROR_LISTS) {
-    uiMirror.on(`raw.${list}`, (value) => mirrorUiKey(list, value));
-    uiMirror.on(`raw.${list}.*`, (value, event) => mirrorUiKey(event.key, value));
-}
-for (const key of rawRegistry.keys()) {
-    if (isUiMirrorKey(key)) mirrorUiKey(key, rawRegistry.peek(key as keyof RegistrySchema & string));
-}
 
 createLidPowerPolicy(hub);
 installActionCallbacks();
@@ -10489,6 +10477,7 @@ const fingerprintRegistry = installFingerprintRegistry({
     api: MSysApi.fingerprint,
     raw: rawRegistry,
     user: userRegistry,
+    deviceId: localDeviceId,
     // 自动化测试注入指纹状态，不能连接宿主 fprintd（会占用真实设备）
     testMode,
 });
@@ -10920,7 +10909,7 @@ MSysApi.powerProfiles
         };
 
         profiles.on("changed", (active) => rawRegistry.setData("power.profile", active));
-        userRegistry.setSetCallback("power.profile", async (name) => {
+        userRegistry.setSetCallback(userRegistry.buildVarId("power.profile[]", [localDeviceId]), async (name) => {
             try {
                 hub.userSet("power.profile", name);
                 await profiles.setActiveProfile(name);
@@ -10952,7 +10941,7 @@ const WIFI_SCAN_MIN_INTERVAL = 5000;
 let lastWifiScanAt = 0;
 async function requestWifiScan() {
     if (Date.now() - lastWifiScanAt < WIFI_SCAN_MIN_INTERVAL) return;
-    if (!(await userRegistry.get("wifi.enabled").get())) return;
+    if (!(await userRegistry.get(userRegistry.buildVarId("wifi[].enabled", [localDeviceId])).get())) return;
     const device = MSysApi.network.getWifiDevices()[0];
     if (!device) return;
     lastWifiScanAt = Date.now();
@@ -11040,7 +11029,9 @@ MSysApi.network
         };
 
         registry.setData("wifi.enabled", await network.isWirelessEnabled());
-        userRegistry.setSetCallback("wifi.enabled", (v) => network.setWirelessEnabled(v));
+        userRegistry.setSetCallback(userRegistry.buildVarId("wifi[].enabled", [localDeviceId]), (v) =>
+            network.setWirelessEnabled(v),
+        );
 
         network.on("changed", (changed) => {
             if ("WirelessEnabled" in changed) {
@@ -11064,7 +11055,7 @@ MSysApi.network
     .catch((e) => console.error("network init error", e));
 
 rawRegistry.setData("connect.enabled", getConnectEnabled());
-userRegistry.setSetCallback("connect.enabled", async (enabled) => {
+userRegistry.setSetCallback(userRegistry.buildVarId("connect[].enabled", [localDeviceId]), async (enabled) => {
     await setConnectEnabled(enabled);
 });
 updateConnectRegistry();
@@ -11128,7 +11119,9 @@ MSysApi.blue
         };
 
         registry.setData("blue.power", await blue.isPowered());
-        userRegistry.setSetCallback("blue.power", (v) => blue.setPowered(v));
+        userRegistry.setSetCallback(userRegistry.buildVarId("blue[].power", [localDeviceId]), (v) =>
+            blue.setPowered(v),
+        );
 
         blue.on("adapter-changed", (changed) => {
             if ("Powered" in changed) {
@@ -11226,7 +11219,8 @@ MSysApi.notification
                 entry.resolvedIcon = appIcon;
                 await setItem(entry);
             })();
-            userRegistry.setSetCallback(`notification.list.${key}.delete` as "notification.list[].delete", async () => {
+            const userId = makeUserId(localDeviceId, key);
+            userRegistry.setSetCallback(userRegistry.buildVarId("notification.list[].delete", [userId]), async () => {
                 await deleteNotificationLocal?.(key);
             });
         });
@@ -11261,22 +11255,25 @@ MSysApi.media
             const itemKey = registry.buildVarId("media.list[]", [serverName]);
             const playKey = registry.buildVarId("media.list[].play", [serverName]);
             const currentTimeKey = registry.buildVarId("media.list[].currentTime", [serverName]);
+            const userId = makeUserId(localDeviceId, serverName);
+            const userPlayKey = userRegistry.buildVarId("media.list[].play", [userId]);
+            const userCurrentTimeKey = userRegistry.buildVarId("media.list[].currentTime", [userId]);
 
             // 动作回调先注册，UI 拿到 list/item 后能立刻控制
-            userRegistry.setSetCallback(registry.buildVarId("media.list[].next", [serverName]), () => {
+            userRegistry.setSetCallback(userRegistry.buildVarId("media.list[].next", [userId]), () => {
                 p.next();
                 return Promise.resolve();
             });
-            userRegistry.setSetCallback(registry.buildVarId("media.list[].previous", [serverName]), () => {
+            userRegistry.setSetCallback(userRegistry.buildVarId("media.list[].previous", [userId]), () => {
                 p.previous();
                 return Promise.resolve();
             });
-            userRegistry.setSetCallback(playKey, (v) => {
+            userRegistry.setSetCallback(userPlayKey, (v) => {
                 if (v) p.play();
                 else p.pause();
                 return Promise.resolve();
             });
-            userRegistry.setSetCallback(currentTimeKey, (v) => {
+            userRegistry.setSetCallback(userCurrentTimeKey, (v) => {
                 p.setCurrentTime(v);
                 return Promise.resolve();
             });
@@ -11489,10 +11486,13 @@ MSysApi.tray.init().then(async () => {
         item.ev.on("changed", () => {
             void updateData();
         });
-        userRegistry.setSetCallback(userRegistry.buildVarId("tray.list[].active", [k]), () => {
-            item.activate();
-            return Promise.resolve();
-        });
+        userRegistry.setSetCallback(
+            userRegistry.buildVarId("tray.list[].active", [makeUserId(localDeviceId, k)]),
+            () => {
+                item.activate();
+                return Promise.resolve();
+            },
+        );
     }
 });
 
@@ -11549,22 +11549,29 @@ async function applyVolumeAction(key: string, value: unknown) {
 
 /** 静态 user 动作，沿用原来的 setSetCallback 写法 */
 function installActionCallbacks() {
-    userRegistry.setSetCallback("volume.output.default.setVolume", (value) =>
+    const deviceKey = (
+        template:
+            | "volume[].output.default.setVolume"
+            | "volume[].output.default.setMuted"
+            | "volume[].input.default.setVolume"
+            | "volume[].input.default.setMuted",
+    ) => userRegistry.buildVarId(template, [localDeviceId]);
+    userRegistry.setSetCallback(deviceKey("volume[].output.default.setVolume"), (value) =>
         applyVolumeAction("volume.output.default.setVolume", value),
     );
-    userRegistry.setSetCallback("volume.output.default.setMuted", (value) =>
+    userRegistry.setSetCallback(deviceKey("volume[].output.default.setMuted"), (value) =>
         applyVolumeAction("volume.output.default.setMuted", value),
     );
-    userRegistry.setSetCallback("volume.input.default.setVolume", (value) =>
+    userRegistry.setSetCallback(deviceKey("volume[].input.default.setVolume"), (value) =>
         applyVolumeAction("volume.input.default.setVolume", value),
     );
-    userRegistry.setSetCallback("volume.input.default.setMuted", (value) =>
+    userRegistry.setSetCallback(deviceKey("volume[].input.default.setMuted"), (value) =>
         applyVolumeAction("volume.input.default.setMuted", value),
     );
-    userRegistry.setSetCallback("app.refresh", async (value) => {
+    userRegistry.setSetCallback(userRegistry.buildVarId("app[].refresh", [localDeviceId]), async (value) => {
         if (value) await refreshAppList();
     });
-    userRegistry.setSetCallback("clipboard.clear", async (value) => {
+    userRegistry.setSetCallback(userRegistry.buildVarId("clipboard[].clear", [localDeviceId]), async (value) => {
         if (value === "clipboard" || value === "drag" || value === "all") {
             clipboard?.clear(value === "all" ? undefined : value);
         }
@@ -11604,11 +11611,13 @@ MSysApi.volume
                     volume: device.volume ?? 0,
                     muted: device.isMuted ?? false,
                 });
-                userRegistry.setSetCallback(userRegistry.buildVarId("volume.outputs[].setVolume", [itemId]), (value) =>
-                    applyVolumeAction(`volume.outputs.${itemId}.setVolume`, value),
+                userRegistry.setSetCallback(
+                    userRegistry.buildVarId("volume[].outputs[].setVolume", [localDeviceId, itemId]),
+                    (value) => applyVolumeAction(`volume.outputs.${itemId}.setVolume`, value),
                 );
-                userRegistry.setSetCallback(userRegistry.buildVarId("volume.outputs[].setMuted", [itemId]), (value) =>
-                    applyVolumeAction(`volume.outputs.${itemId}.setMuted`, value),
+                userRegistry.setSetCallback(
+                    userRegistry.buildVarId("volume[].outputs[].setMuted", [localDeviceId, itemId]),
+                    (value) => applyVolumeAction(`volume.outputs.${itemId}.setMuted`, value),
                 );
                 outputIds.push(itemId as id<"volume.outputs[]">);
             }
@@ -11625,11 +11634,13 @@ MSysApi.volume
                     volume: device.volume ?? 0,
                     muted: device.isMuted ?? false,
                 });
-                userRegistry.setSetCallback(userRegistry.buildVarId("volume.inputs[].setVolume", [itemId]), (value) =>
-                    applyVolumeAction(`volume.inputs.${itemId}.setVolume`, value),
+                userRegistry.setSetCallback(
+                    userRegistry.buildVarId("volume[].inputs[].setVolume", [localDeviceId, itemId]),
+                    (value) => applyVolumeAction(`volume.inputs.${itemId}.setVolume`, value),
                 );
-                userRegistry.setSetCallback(userRegistry.buildVarId("volume.inputs[].setMuted", [itemId]), (value) =>
-                    applyVolumeAction(`volume.inputs.${itemId}.setMuted`, value),
+                userRegistry.setSetCallback(
+                    userRegistry.buildVarId("volume[].inputs[].setMuted", [localDeviceId, itemId]),
+                    (value) => applyVolumeAction(`volume.inputs.${itemId}.setMuted`, value),
                 );
                 inputIds.push(itemId as id<"volume.inputs[]">);
             }
@@ -11652,11 +11663,13 @@ MSysApi.volume
                     volume: stream.volume ?? 0,
                     muted: stream.isMuted ?? false,
                 });
-                userRegistry.setSetCallback(userRegistry.buildVarId("volume.streams[].setVolume", [itemId]), (value) =>
-                    applyVolumeAction(`volume.streams.${itemId}.setVolume`, value),
+                userRegistry.setSetCallback(
+                    userRegistry.buildVarId("volume[].streams[].setVolume", [localDeviceId, itemId]),
+                    (value) => applyVolumeAction(`volume.streams.${itemId}.setVolume`, value),
                 );
-                userRegistry.setSetCallback(userRegistry.buildVarId("volume.streams[].setMuted", [itemId]), (value) =>
-                    applyVolumeAction(`volume.streams.${itemId}.setMuted`, value),
+                userRegistry.setSetCallback(
+                    userRegistry.buildVarId("volume[].streams[].setMuted", [localDeviceId, itemId]),
+                    (value) => applyVolumeAction(`volume.streams.${itemId}.setMuted`, value),
                 );
                 ids.push(itemId as id<"volume.streams[]">);
             }
@@ -11702,9 +11715,13 @@ MSysApi.brightness
                     writable: display.writable,
                 });
                 rawRegistry.setData(brightnessId, display.brightness);
-                userRegistry.setSetCallback(brightnessId, async (value) => {
-                    await MSysApi.brightness.setBrightness(display.id, value);
-                });
+                const userId = makeUserId(localDeviceId, display.id);
+                userRegistry.setSetCallback(
+                    userRegistry.buildVarId("brightness.displays[].brightness", [userId]),
+                    async (value) => {
+                        await MSysApi.brightness.setBrightness(display.id, value);
+                    },
+                );
                 brightnessTargets.set(display.id, display.brightness);
                 ids.push(display.id as id<"brightness.displays[]">);
             }
@@ -12134,12 +12151,12 @@ function syncPendingRemoteMasks(): void {
 
 /** 互联桥同步来的远端应用条目 */
 type RemoteAppEntry = {
-    /** user registry 里的完整 id（`remote:设备/桌面文件`） */
+    /** user registry 里的全网唯一 id（`设备/桌面文件`） */
     id: string;
     deviceId: string;
     /** 属主设备上的 desktopFile */
     uid: string;
-    item: RegistrySchema["app.list[]"];
+    item: UserRegistrySchema["app.list[]"];
 };
 
 /** 远端应用条目：排在本地应用之后、按名称混排（不做设备区分） */
@@ -12149,11 +12166,11 @@ function listRemoteApps(): RemoteAppEntry[] {
     for (const key of userRegistry.keys()) {
         if (!key.startsWith("app.list.")) continue;
         const entryId = key.slice("app.list.".length);
-        if (!isRemoteId(entryId)) continue;
-        const parsed = parseRemoteId(entryId);
+        const parsed = parseUserId(entryId);
+        if (!parsed || parsed.deviceId === localDeviceId) continue;
         const item = userRegistry.peek(key as "app.list[]");
-        if (!parsed || !item) continue;
-        out.push({ id: entryId, deviceId: parsed.deviceId, uid: parsed.uid, item });
+        if (!item) continue;
+        out.push({ id: entryId, deviceId: parsed.deviceId, uid: parsed.localId, item });
     }
     out.sort((a, b) => (a.item.nameLocal || a.item.name).localeCompare(b.item.nameLocal || b.item.name));
     return out;
@@ -14715,14 +14732,14 @@ tools.registerTool(
         const hh = view();
         const mm = view();
         clockEl.add([hh, nNumber(":"), mm]);
-        userRegistry.get("time.hour").getAndSubscribe((v) => {
+        userRegistry.get(userRegistry.buildVarId("time[].hour", [localDeviceId])).getAndSubscribe((v) => {
             hh.clear().add(nNumber(v.toString().padStart(2, "0")));
         });
-        userRegistry.get("time.minute").getAndSubscribe((v) => {
+        userRegistry.get(userRegistry.buildVarId("time[].minute", [localDeviceId])).getAndSubscribe((v) => {
             mm.clear().add(nNumber(v.toString().padStart(2, "0")));
         });
 
-        const panel = createClockPanel(userRegistry);
+        const panel = createClockPanel(userRegistry, localDeviceId);
         panel.el.addInto(tipEl);
         clockEl.on("click", () => {
             showTip({ state: "show", anchorEl: clockEl.el });
@@ -15177,7 +15194,7 @@ tools.registerTool(
                 const icon = uIconTile({
                     size: 24,
                     plain: true,
-                    remote: isRemoteId(id),
+                    remote: userIdOwner(id) !== localDeviceId,
                     fallbackIcon: "launcher",
                 });
                 icon.el.data({ "tray-item": id });
@@ -15226,7 +15243,7 @@ tools.registerTool(
         el.add(batteryIndicator.el);
 
         let batteryPercentage = 0;
-        userRegistry.get("power.battery").getAndSubscribe((v) => {
+        userRegistry.get(userRegistry.buildVarId("power.battery[]", [localDeviceId])).getAndSubscribe((v) => {
             batteryPercentage = v;
             batteryIndicator.sv("value", v / 100);
         });
@@ -15299,12 +15316,14 @@ tools.registerTool(
 
         // 充电状态变化：插拔电源、充满后停止充电
         let lastCharging: boolean | undefined;
-        userRegistry.get("power.battery.charging").getAndSubscribe((charging) => {
-            const changed = lastCharging !== undefined && lastCharging !== charging;
-            lastCharging = charging;
-            if (!changed) return;
-            notify(charging ? "正在充电" : "已停止充电", `${Math.round(batteryPercentage)}%`);
-        });
+        userRegistry
+            .get(userRegistry.buildVarId("power.battery.charging[]", [localDeviceId]))
+            .getAndSubscribe((charging) => {
+                const changed = lastCharging !== undefined && lastCharging !== charging;
+                lastCharging = charging;
+                if (!changed) return;
+                notify(charging ? "正在充电" : "已停止充电", `${Math.round(batteryPercentage)}%`);
+            });
 
         el.on("click", () => {
             showTip({ state: "show", anchorEl: el.el });
@@ -15366,6 +15385,7 @@ tools.registerTool(
             showToast(uStatusToast({ icon: "wifi", title, detail }), { duration: 3200, key: "network" });
         };
         const panel = createWifiPanel(userRegistry, {
+            localDeviceId,
             toggleWifiAccessPoint: async (ap) => {
                 const device = MSysApi.network.getWifiDevices()[0];
                 if (!device) return;
@@ -15380,8 +15400,8 @@ tools.registerTool(
         });
 
         watchConnectedItems({
-            list: userRegistry.get("wifi.accessPoints"),
-            item: (key) => userRegistry.get(key as "wifi.accessPoints[]"),
+            list: userRegistry.get(userRegistry.buildVarId("wifi[].accessPoints", [localDeviceId])),
+            item: (key) => userRegistry.get(userRegistry.buildVarId("wifi[].accessPoints[]", [localDeviceId, key])),
             label: (value) => value.ssid,
             onConnect: (ssid) => notify("Wi-Fi 已连接", ssid),
             onDisconnect: (ssid) => notify("Wi-Fi 已断开", ssid),
@@ -15403,6 +15423,7 @@ tools.registerTool(
             .style({ alignItems: "center" })
             .add(getIconXEl("connect", { size: 20, width: 24, height: 24 }).el);
         const panel = createConnectPanel(userRegistry, {
+            localDeviceId,
             toggleConnectDevice: async (device) => {
                 if (device.connected) {
                     await disconnectDevice(device.id);
@@ -15426,8 +15447,8 @@ tools.registerTool(
             });
         };
         watchConnectedItems({
-            list: userRegistry.get("connect.devices"),
-            item: (key) => userRegistry.get(key as "connect.devices[]"),
+            list: userRegistry.get(userRegistry.buildVarId("connect[].devices", [localDeviceId])),
+            item: (key) => userRegistry.get(userRegistry.buildVarId("connect[].devices[]", [localDeviceId, key])),
             label: (value) => value.name,
             onAdded: (name) => notify("新互联设备", name),
             onConnect: (name) => notify("互联已连接", name),
@@ -15453,6 +15474,7 @@ tools.registerTool(
             showToast(uStatusToast({ icon: "blue", title, detail }), { duration: 3200, key: "blue" });
         };
         const panel = createBluePanel(userRegistry, {
+            localDeviceId,
             toggleBlueDevice: async (device) => {
                 let target: blueDevice | undefined;
                 for (const candidate of MSysApi.blue.getDevices()) {
@@ -15478,8 +15500,8 @@ tools.registerTool(
         });
 
         watchConnectedItems({
-            list: userRegistry.get("blue.devices"),
-            item: (key) => userRegistry.get(key as "blue.devices[]"),
+            list: userRegistry.get(userRegistry.buildVarId("blue[].devices", [localDeviceId])),
+            item: (key) => userRegistry.get(userRegistry.buildVarId("blue[].devices[]", [localDeviceId, key])),
             label: (value) => value.name,
             onAdded: (name) => notify("发现蓝牙设备", name),
             onConnect: (name) => notify("蓝牙已连接", name),
@@ -15502,16 +15524,16 @@ tools.registerTool(
             showTip();
         });
 
-        const notificationView = (id: string, x: RegistrySchema["notification.list[]"]) => ({
+        const notificationView = (id: string, x: UserRegistrySchema["notification.list[]"]) => ({
             ...x,
-            remote: isRemoteId(id),
+            remote: userIdOwner(id) !== localDeviceId,
             delete: () => {
-                userRegistry.get(`notification.list.${id}.delete` as "notification.list[].delete")?.set?.(true);
+                userRegistry.get(userRegistry.buildVarId("notification.list[].delete", [id]))?.set?.(true);
             },
         });
         const nl = nNotiList({
             map: async (id) => {
-                const x = await userRegistry.get(`notification.list.${id}` as "notification.list[]").get();
+                const x = await userRegistry.get(userRegistry.buildVarId("notification.list[]", [id])).get();
                 return notificationView(id, x);
             },
         });
@@ -15535,7 +15557,7 @@ tools.registerTool(
                     content: note.content,
                     icon: note.appIcon,
                     image: note.image,
-                    remote: isRemoteId(key),
+                    remote: userIdOwner(key) !== localDeviceId,
                 }),
                 {
                     duration: 4500,
@@ -15561,7 +15583,7 @@ tools.registerTool(
                 const suppressFirst = !seeded;
                 let firstValue = true;
                 const unsubscribe = userRegistry
-                    .get(`notification.list.${key}` as "notification.list[]")
+                    .get(userRegistry.buildVarId("notification.list[]", [key]))
                     .getAndSubscribe((value) => {
                         const isFirstValue = firstValue;
                         firstValue = false;
@@ -15624,34 +15646,40 @@ tools.registerTool(
         });
 
         // raw 只读观测；用户操作走 user 的 setSetCallback，落到 pactl
-        const outputVolume = userRegistry.get("volume.output.default.volume");
-        const inputVolume = userRegistry.get("volume.input.default.volume");
-        const outputMuted = userRegistry.get("volume.output.default.muted");
-        const inputMuted = userRegistry.get("volume.input.default.muted");
+        const volumeKey = <K extends keyof UserRegistrySchema & string>(template: K) =>
+            userRegistry.buildVarId(template, [localDeviceId]);
+        const outputVolume = userRegistry.get(volumeKey("volume[].output.default.volume"));
+        const inputVolume = userRegistry.get(volumeKey("volume[].input.default.volume"));
+        const outputMuted = userRegistry.get(volumeKey("volume[].output.default.muted"));
+        const inputMuted = userRegistry.get(volumeKey("volume[].input.default.muted"));
         const m = vVolume({
             outputM: {
                 get: () => outputMuted.get(),
                 subscribe: (cb) => outputMuted.subscribe(cb),
                 getAndSubscribe: (cb) => outputMuted.getAndSubscribe(cb),
-                set: (value) => userRegistry.get("volume.output.default.setMuted").set?.(value) ?? Promise.resolve(),
+                set: (value) =>
+                    userRegistry.get(volumeKey("volume[].output.default.setMuted")).set?.(value) ?? Promise.resolve(),
             },
             inputM: {
                 get: () => inputMuted.get(),
                 subscribe: (cb) => inputMuted.subscribe(cb),
                 getAndSubscribe: (cb) => inputMuted.getAndSubscribe(cb),
-                set: (value) => userRegistry.get("volume.input.default.setMuted").set?.(value) ?? Promise.resolve(),
+                set: (value) =>
+                    userRegistry.get(volumeKey("volume[].input.default.setMuted")).set?.(value) ?? Promise.resolve(),
             },
             outputV: {
                 get: () => outputVolume.get(),
                 subscribe: (cb) => outputVolume.subscribe(cb),
                 getAndSubscribe: (cb) => outputVolume.getAndSubscribe(cb),
-                set: (value) => userRegistry.get("volume.output.default.setVolume").set?.(value) ?? Promise.resolve(),
+                set: (value) =>
+                    userRegistry.get(volumeKey("volume[].output.default.setVolume")).set?.(value) ?? Promise.resolve(),
             },
             inputV: {
                 get: () => inputVolume.get(),
                 subscribe: (cb) => inputVolume.subscribe(cb),
                 getAndSubscribe: (cb) => inputVolume.getAndSubscribe(cb),
-                set: (value) => userRegistry.get("volume.input.default.setVolume").set?.(value) ?? Promise.resolve(),
+                set: (value) =>
+                    userRegistry.get(volumeKey("volume[].input.default.setVolume")).set?.(value) ?? Promise.resolve(),
             },
         });
 
@@ -15668,25 +15696,25 @@ tools.registerTool(
         let lastOutputM: boolean | undefined;
         let lastInputV: number | undefined;
         let lastInputM: boolean | undefined;
-        userRegistry.get("volume.output.default.volume").getAndSubscribe((value) => {
+        userRegistry.get(volumeKey("volume[].output.default.volume")).getAndSubscribe((value) => {
             const changed = lastOutputV !== undefined && lastOutputV !== value;
             lastOutputV = value;
             state.outputV = value;
             if (changed) notify("output");
         });
-        userRegistry.get("volume.output.default.muted").getAndSubscribe((value) => {
+        userRegistry.get(volumeKey("volume[].output.default.muted")).getAndSubscribe((value) => {
             const changed = lastOutputM !== undefined && lastOutputM !== value;
             lastOutputM = value;
             state.outputM = value;
             if (changed) notify("output");
         });
-        userRegistry.get("volume.input.default.volume").getAndSubscribe((value) => {
+        userRegistry.get(volumeKey("volume[].input.default.volume")).getAndSubscribe((value) => {
             const changed = lastInputV !== undefined && lastInputV !== value;
             lastInputV = value;
             state.inputV = value;
             if (changed) notify("input");
         });
-        userRegistry.get("volume.input.default.muted").getAndSubscribe((value) => {
+        userRegistry.get(volumeKey("volume[].input.default.muted")).getAndSubscribe((value) => {
             const changed = lastInputM !== undefined && lastInputM !== value;
             lastInputM = value;
             state.inputM = value;
@@ -15816,22 +15844,22 @@ tools.registerTool(
     const hh = view();
     const mm = view();
     clockEl.add([hh, nNumber(":", { fontSize: 120 }), mm]);
-    userRegistry.get("time.year").getAndSubscribe((v) => {
+    userRegistry.get(userRegistry.buildVarId("time[].year", [localDeviceId])).getAndSubscribe((v) => {
         y.clear().add(nNumber(v.toString()));
     });
-    userRegistry.get("time.month").getAndSubscribe((v) => {
+    userRegistry.get(userRegistry.buildVarId("time[].month", [localDeviceId])).getAndSubscribe((v) => {
         m.clear().add(nNumber(v.toString()));
     });
-    userRegistry.get("time.day").getAndSubscribe((v) => {
+    userRegistry.get(userRegistry.buildVarId("time[].day", [localDeviceId])).getAndSubscribe((v) => {
         d.clear().add(nNumber(v.toString()));
     });
-    userRegistry.get("time.weekday").getAndSubscribe((v) => {
+    userRegistry.get(userRegistry.buildVarId("time[].weekday", [localDeviceId])).getAndSubscribe((v) => {
         w.clear().add(nNumber(v.toString()));
     });
-    userRegistry.get("time.hour").getAndSubscribe((v) => {
+    userRegistry.get(userRegistry.buildVarId("time[].hour", [localDeviceId])).getAndSubscribe((v) => {
         hh.clear().add(nNumber(v.toString().padStart(2, "0"), { fontSize: 120 }));
     });
-    userRegistry.get("time.minute").getAndSubscribe((v) => {
+    userRegistry.get(userRegistry.buildVarId("time[].minute", [localDeviceId])).getAndSubscribe((v) => {
         mm.clear().add(nNumber(v.toString().padStart(2, "0"), { fontSize: 120 }));
     });
     const lockWallpaper = wallpaper.bind("lock", image(defaultWallpaperSrc, "wallpaper")).style({
@@ -17957,6 +17985,7 @@ if (testMode) {
     (globalThis as Record<string, unknown>).__mydeTest = {
         rawRegistry,
         userRegistry,
+        deviceId: localDeviceId,
         launchApp: (req: AppLaunchRequest) => launchApp(req),
         launchRemoteApp: (id: string, source?: { rect?: LaunchRect; iconSrc?: string }) => {
             const entry = listRemoteApps().find((item) => item.id === id);

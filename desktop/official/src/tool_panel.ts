@@ -2,7 +2,7 @@ import type { ElType } from "dkh-ui";
 import { txt } from "dkh-ui";
 import { AnimationGear, timingFunction } from "myde-ui";
 import type { Registry } from "./registry";
-import type { RegistrySchema } from "./registry_schema";
+import type { UserRegistrySchema } from "./registry_schema";
 import { attachBatteryFx, attachOrbitFx, attachRippleFx } from "./tool_fx";
 import { createToolPool, type ToolPoolOptions } from "./tool_pool";
 import { aLineText, aNumberText, gTextStyle, px, sSize, sSize2, ui, uToggleRow } from "./ui";
@@ -94,7 +94,7 @@ function utcOffsetLabel(date: Date) {
  * 时钟弹窗：大号时分秒 + 日期星期 + 时区。
  * 时间来自 registry 的 `time.*`，由 main.ts 每秒对齐刷新。
  */
-export function createClockPanel(registry: Registry<RegistrySchema>) {
+export function createClockPanel(registry: Registry<UserRegistrySchema>, deviceId: string) {
     const timeText = aNumberText({ fontSize: 36, lineHeight: 40 });
     const dateText = aLineText().style({
         ...gTextStyle.body,
@@ -139,31 +139,31 @@ export function createClockPanel(registry: Registry<RegistrySchema>) {
     };
 
     const unsubs = [
-        registry.get("time.hour").getAndSubscribe((v) => {
+        registry.get(registry.buildVarId("time[].hour", [deviceId])).getAndSubscribe((v) => {
             hour = v;
             renderTime();
         }),
-        registry.get("time.minute").getAndSubscribe((v) => {
+        registry.get(registry.buildVarId("time[].minute", [deviceId])).getAndSubscribe((v) => {
             minute = v;
             renderTime();
         }),
-        registry.get("time.second").getAndSubscribe((v) => {
+        registry.get(registry.buildVarId("time[].second", [deviceId])).getAndSubscribe((v) => {
             second = v;
             renderTime();
         }),
-        registry.get("time.year").getAndSubscribe((v) => {
+        registry.get(registry.buildVarId("time[].year", [deviceId])).getAndSubscribe((v) => {
             year = v;
             renderDate();
         }),
-        registry.get("time.month").getAndSubscribe((v) => {
+        registry.get(registry.buildVarId("time[].month", [deviceId])).getAndSubscribe((v) => {
             month = v;
             renderDate();
         }),
-        registry.get("time.day").getAndSubscribe((v) => {
+        registry.get(registry.buildVarId("time[].day", [deviceId])).getAndSubscribe((v) => {
             day = v;
             renderDate();
         }),
-        registry.get("time.weekday").getAndSubscribe((v) => {
+        registry.get(registry.buildVarId("time[].weekday", [deviceId])).getAndSubscribe((v) => {
             weekday = v;
             renderDate();
         }),
@@ -325,10 +325,11 @@ export function tPowerPanel(op: {
 }
 
 /** Wi-Fi 弹窗 + registry 订阅：开关状态、接入点列表显隐与点击连接 */
-export function createWifiPanel(registry: Registry<RegistrySchema>, op?: ToolPoolOptions) {
+export function createWifiPanel(registry: Registry<UserRegistrySchema>, op?: ToolPoolOptions) {
     const pool = createToolPool(registry, op);
+    const deviceId = op?.localDeviceId ?? "local";
     const panel = tWifiPanel({ control: pool.wifiToggle(), list: pool.wifiAccessPoints().el });
-    registry.get("wifi.enabled").getAndSubscribe((v) => {
+    registry.get(registry.buildVarId("wifi[].enabled", [deviceId])).getAndSubscribe((v) => {
         panel.setActive(v);
         panel.setListVisible(v);
     });
@@ -336,10 +337,11 @@ export function createWifiPanel(registry: Registry<RegistrySchema>, op?: ToolPoo
 }
 
 /** 蓝牙弹窗 + registry 订阅：开关状态、设备列表显隐与点击连接 */
-export function createBluePanel(registry: Registry<RegistrySchema>, op?: ToolPoolOptions) {
+export function createBluePanel(registry: Registry<UserRegistrySchema>, op?: ToolPoolOptions) {
     const pool = createToolPool(registry, op);
+    const deviceId = op?.localDeviceId ?? "local";
     const panel = tBluePanel({ control: pool.blueToggle(), list: pool.blueDevices().el });
-    registry.get("blue.power").getAndSubscribe((v) => {
+    registry.get(registry.buildVarId("blue[].power", [deviceId])).getAndSubscribe((v) => {
         panel.setActive(v);
         panel.setListVisible(v);
     });
@@ -347,12 +349,13 @@ export function createBluePanel(registry: Registry<RegistrySchema>, op?: ToolPoo
 }
 
 /** 互联弹窗 + registry 订阅：开关状态、本机 ID、设备列表显隐与点击连接 */
-export function createConnectPanel(registry: Registry<RegistrySchema>, op?: ToolPoolOptions) {
+export function createConnectPanel(registry: Registry<UserRegistrySchema>, op?: ToolPoolOptions) {
     const pool = createToolPool(registry, op);
+    const deviceId = op?.localDeviceId ?? "local";
     const idValue = txt("");
-    registry.get("connect.id").getAndSubscribe((id) => idValue.sv(id));
+    registry.get(registry.buildVarId("connect[].id", [deviceId])).getAndSubscribe((id) => idValue.sv(id));
     const panel = tConnectPanel({ control: pool.connectToggle(), idValue, list: pool.connectDevices().el });
-    registry.get("connect.enabled").getAndSubscribe((v) => {
+    registry.get(registry.buildVarId("connect[].enabled", [deviceId])).getAndSubscribe((v) => {
         panel.setActive(v);
         panel.setListVisible(v);
     });
@@ -360,17 +363,19 @@ export function createConnectPanel(registry: Registry<RegistrySchema>, op?: Tool
 }
 
 /** 电源弹窗 + registry 订阅：电量、充电、性能模式、设备列表 */
-export function createPowerPanel(registry: Registry<RegistrySchema>, op?: ToolPoolOptions) {
+export function createPowerPanel(registry: Registry<UserRegistrySchema>, op?: ToolPoolOptions) {
     const pool = createToolPool(registry, op);
+    const deviceId = op?.localDeviceId ?? "local";
     const panel = tPowerPanel({
         info: pool.powerBattery().el,
         profiles: pool.powerProfiles().el,
         devices: pool.powerDevices().el,
     });
-    registry.get("power.battery").getAndSubscribe((v) => panel.fx.setPercentage(v));
-    registry.get("power.battery.charging").getAndSubscribe((v) => panel.fx.setCharging(v));
-    registry.get("power.battery.present").getAndSubscribe((v) => panel.setBatteryVisible(v));
-    registry.get("power.profile").getAndSubscribe((v) => panel.fx.setProfile(v));
-    registry.get("power.profiles").getAndSubscribe((ids) => panel.setProfilesVisible(ids.length > 0));
+    const key = <K extends keyof UserRegistrySchema & string>(template: K) => registry.buildVarId(template, [deviceId]);
+    registry.get(key("power.battery[]")).getAndSubscribe((v) => panel.fx.setPercentage(v));
+    registry.get(key("power.battery.charging[]")).getAndSubscribe((v) => panel.fx.setCharging(v));
+    registry.get(key("power.battery.present[]")).getAndSubscribe((v) => panel.setBatteryVisible(v));
+    registry.get(key("power.profile[]")).getAndSubscribe((v) => panel.fx.setProfile(v));
+    registry.get(key("power.profiles[]")).getAndSubscribe((ids) => panel.setProfilesVisible(ids.length > 0));
     return panel;
 }

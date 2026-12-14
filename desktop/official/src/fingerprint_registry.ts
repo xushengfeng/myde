@@ -12,12 +12,13 @@
 
 import type { FingerprintVerifyState, fingerprint } from "../../../src/sys_api/fingerprint";
 import type { Registry } from "./registry";
-import type { id, RegistrySchema } from "./registry_schema";
+import type { id, RegistrySchema, UserRegistrySchema } from "./registry_schema";
 
 export type FingerprintRegistryOptions = {
     api: fingerprint | undefined;
     raw: Registry<RegistrySchema>;
-    user: Registry<RegistrySchema>;
+    user: Registry<UserRegistrySchema>;
+    deviceId: string;
     /** 测试环境不连接真实 fprintd */
     testMode: boolean;
 };
@@ -133,15 +134,18 @@ export function installFingerprintRegistry(op: FingerprintRegistryOptions): Fing
         op.raw.setData("fingerprint.devices", ids);
     }
 
-    op.user.setSetCallback("fingerprint.verify.request", async (value) => {
+    const requestKey = op.user.buildVarId("fingerprint[].verify.request", [op.deviceId]);
+    const stopKey = op.user.buildVarId("fingerprint[].verify.stop", [op.deviceId]);
+    const refreshKey = op.user.buildVarId("fingerprint[].refresh", [op.deviceId]);
+    op.user.setSetCallback(requestKey, async (value) => {
         if (typeof value === "string" && value !== "") {
             session?.acquire(value, { ttlMs: leaseTimeout });
         }
     });
-    op.user.setSetCallback("fingerprint.verify.stop", async (value) => {
+    op.user.setSetCallback(stopKey, async (value) => {
         if (typeof value === "string" && value !== "") await session?.release(value);
     });
-    op.user.setSetCallback("fingerprint.refresh", async (value) => {
+    op.user.setSetCallback(refreshKey, async (value) => {
         if (!value) return;
         if (op.testMode) {
             op.raw.setData("fingerprint.devices", []);

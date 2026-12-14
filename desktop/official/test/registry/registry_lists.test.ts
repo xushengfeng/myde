@@ -78,43 +78,50 @@ describe("registry 列表", () => {
     });
 
     run("UI 本地键从 raw 镜像到 user", { timeout: 60000 }, async () => {
+        await desktop.waitFor("typeof __mydeTest.deviceId === 'string'", 10000);
+        const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
         await desktop.waitFor(
-            "__mydeTest.userRegistry.peek('time.hour') === __mydeTest.rawRegistry.peek('time.hour')",
+            `__mydeTest.userRegistry.peek('time.${dev}.hour') === __mydeTest.rawRegistry.peek('time.hour')`,
             10000,
         );
-        expect(await desktop.evaluate("__mydeTest.userRegistry.peek('connect.enabled')")).toBe(
+        expect(await desktop.evaluate(`__mydeTest.userRegistry.peek('connect.${dev}.enabled')`)).toBe(
             await desktop.evaluate("__mydeTest.rawRegistry.peek('connect.enabled')"),
         );
     });
 
     run("user 动作通过 setSetCallback 执行", { timeout: 60000 }, async () => {
-        await desktop.evaluate("__mydeTest.userRegistry.get('app.refresh').set?.(true)");
-        await desktop.evaluate("__mydeTest.userRegistry.get('display.screens.0.setRefreshRate').set?.(60)");
-        await desktop.evaluate("__mydeTest.userRegistry.get('fingerprint.verify.request').set?.('test')");
+        const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
+        await desktop.evaluate(`__mydeTest.userRegistry.get('app.${dev}.refresh').set?.(true)`);
+        await desktop.evaluate(`__mydeTest.userRegistry.get('display.${dev}.screens.0.setRefreshRate').set?.(60)`);
+        await desktop.evaluate(`__mydeTest.userRegistry.get('fingerprint.${dev}.verify.request').set?.('test')`);
         await desktop.waitFor(
             "__mydeTest.rawRegistry.peek('fingerprint.verify')?.owners?.includes('test') === true",
             5000,
         );
-        await desktop.evaluate("__mydeTest.userRegistry.get('fingerprint.verify.stop').set?.('test')");
+        await desktop.evaluate(`__mydeTest.userRegistry.get('fingerprint.${dev}.verify.stop').set?.('test')`);
         await desktop.waitFor("__mydeTest.rawRegistry.peek('fingerprint.verify')?.active === false", 5000);
     });
 
     run("fingerprint request/stop 按命名空间隔离", { timeout: 60000 }, async () => {
-        await desktop.evaluate("__mydeTest.userRegistry.get('fingerprint.verify.request').set?.('a')");
-        await desktop.evaluate("__mydeTest.userRegistry.get('fingerprint.verify.request').set?.('b')");
+        const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
+        await desktop.evaluate(`__mydeTest.userRegistry.get('fingerprint.${dev}.verify.request').set?.('a')`);
+        await desktop.evaluate(`__mydeTest.userRegistry.get('fingerprint.${dev}.verify.request').set?.('b')`);
         await desktop.waitFor("__mydeTest.rawRegistry.peek('fingerprint.verify')?.owners?.join(',') === 'a,b'", 5000);
 
-        await desktop.evaluate("__mydeTest.userRegistry.get('fingerprint.verify.stop').set?.('a')");
+        await desktop.evaluate(`__mydeTest.userRegistry.get('fingerprint.${dev}.verify.stop').set?.('a')`);
         await desktop.waitFor("__mydeTest.rawRegistry.peek('fingerprint.verify')?.owners?.join(',') === 'b'", 5000);
         expect(await desktop.evaluate("__mydeTest.rawRegistry.peek('fingerprint.verify').active")).toBe(true);
 
-        await desktop.evaluate("__mydeTest.userRegistry.get('fingerprint.verify.stop').set?.('b')");
+        await desktop.evaluate(`__mydeTest.userRegistry.get('fingerprint.${dev}.verify.stop').set?.('b')`);
         await desktop.waitFor("__mydeTest.rawRegistry.peek('fingerprint.verify')?.active === false", 5000);
     });
 
     run("fingerprint 命名空间租约超时后发布 timeout", { timeout: 60000 }, async () => {
+        const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
         await desktop.evaluate("__mydeTest.fingerprintLease(50)");
-        await desktop.evaluate("__mydeTest.userRegistry.get('fingerprint.verify.request').set?.('timeout-test')");
+        await desktop.evaluate(
+            `__mydeTest.userRegistry.get('fingerprint.${dev}.verify.request').set?.('timeout-test')`,
+        );
         await desktop.waitFor(
             "__mydeTest.rawRegistry.peek('fingerprint.verify')?.owners?.includes('timeout-test') === true",
             5000,

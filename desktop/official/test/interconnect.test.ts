@@ -3,7 +3,7 @@ import { createConnectPair, sleep, waitFor } from "../../../src/connect/test_uti
 import { createHub, type Hub } from "../src/hub";
 import { createInterconnectBridge, type InterconnectActions } from "../src/interconnect";
 import { Registry } from "../src/registry";
-import type { RegistrySchema } from "../src/registry_schema";
+import type { RegistrySchema, UserRegistrySchema } from "../src/registry_schema";
 
 const actions: InterconnectActions = {
     notificationDelete() {},
@@ -37,8 +37,8 @@ async function createPair(
 
     const rawA = new Registry<RegistrySchema>();
     const rawB = new Registry<RegistrySchema>();
-    const userA = new Registry<RegistrySchema>();
-    const userB = new Registry<RegistrySchema>();
+    const userA = new Registry<UserRegistrySchema>();
+    const userB = new Registry<UserRegistrySchema>();
     beforeBridge?.(rawA, rawB);
     const hubA: Hub = createHub({ raw: rawA, user: userA });
     const hubB: Hub = createHub({ raw: rawB, user: userB });
@@ -76,19 +76,21 @@ const notification = {
 describe("interconnect bridge", () => {
     it("本地 raw 镜像到 user，远端写入 user 而不进 raw", async () => {
         const { rawA, rawB, userA, userB } = await createPair();
-        const remoteId = "remote:A/1";
+        const remoteId = "A/1";
 
         rawA.setData("notification.list.1" as "notification.list[]", notification);
         rawA.setData("notification.list", ["1"] as never);
 
-        // 本地：raw → user，raw 仍只有本地 id
-        await waitFor(() => userA.peek("notification.list")?.includes("1") ?? false);
+        const expected = { ...notification, id: remoteId, sourceId: 1 };
+
+        // 本地：raw → user，raw 仍只有本地 id；user 里本地和远端用同一个全局 id
+        await waitFor(() => userA.peek("notification.list")?.includes(remoteId) ?? false);
         expect(rawA.peek("notification.list")).toEqual(["1"]);
-        expect(userA.peek("notification.list.1" as "notification.list[]")).toEqual(notification);
+        expect(userA.peek(`notification.list.${remoteId}` as "notification.list[]")).toEqual(expected);
 
         // 远端：只进 user
         await waitFor(() => userB.peek("notification.list")?.includes(remoteId) ?? false);
-        expect(userB.peek(`notification.list.${remoteId}` as "notification.list[]")).toEqual(notification);
+        expect(userB.peek(`notification.list.${remoteId}` as "notification.list[]")).toEqual(expected);
         expect(rawB.peek("notification.list")).toBeUndefined();
         expect(rawB.has(`notification.list.${remoteId}`)).toBe(false);
 
@@ -108,7 +110,7 @@ describe("interconnect bridge", () => {
 
     it("本地 publisher 写 raw 列表不会冲掉 user 里的远端项", async () => {
         const { rawA, rawB, userB } = await createPair();
-        const remoteId = "remote:A/1";
+        const remoteId = "A/1";
 
         rawA.setData("notification.list.1" as "notification.list[]", notification);
         rawA.setData("notification.list", ["1"] as never);
@@ -118,14 +120,14 @@ describe("interconnect bridge", () => {
         rawB.setData("notification.list", ["2"] as never);
         await waitFor(() => {
             const ids = userB.peek("notification.list") as string[] | undefined;
-            return ids?.length === 2 && ids[0] === "2" && ids[1] === remoteId;
+            return ids?.length === 2 && ids[0] === "B/2" && ids[1] === remoteId;
         });
 
         rawB.setData("notification.list.3" as "notification.list[]", { ...notification, id: 3 });
         rawB.setData("notification.list", ["2", "3"] as never);
         await waitFor(() => {
             const ids = userB.peek("notification.list") as string[] | undefined;
-            return ids?.join(",") === `2,3,${remoteId}`;
+            return ids?.join(",") === `B/2,B/3,${remoteId}`;
         });
         expect(rawB.peek("notification.list")).toEqual(["2", "3"]);
     });
@@ -133,7 +135,7 @@ describe("interconnect bridge", () => {
     it("media 的 item 和 play/currentTime 一起同步到 user", async () => {
         const { rawA, userB } = await createPair();
         const uid = "spotify";
-        const remoteId = `remote:A/${uid}`;
+        const remoteId = `A/${uid}`;
         rawA.setData("media.list.spotify" as "media.list[]", {
             title: "song",
             cover: "",
@@ -169,7 +171,7 @@ describe("interconnect bridge", () => {
         let play: { set?: (value: boolean) => Promise<void> } | undefined;
         // 模拟媒体面板：list 一变就同步取 play 绑定
         const unsub = userB.get("media.list").subscribe((ids) => {
-            const id = ids.find((item) => item.startsWith("remote:"));
+            const id = ids.find((item) => item.startsWith("A/"));
             if (!id) return;
             remoteId = id;
             play = userB.get(`media.list.${id}.play` as "media.list[].play");
@@ -184,7 +186,7 @@ describe("interconnect bridge", () => {
         rawA.setData("media.list.spotify.play" as "media.list[].play", true);
         rawA.setData("media.list", ["spotify"] as never);
 
-        await waitFor(() => remoteId === "remote:A/spotify");
+        await waitFor(() => remoteId === "A/spotify");
         expect(play?.set).toBeTypeOf("function");
         await play?.set?.(false);
         await waitFor(() => calls.length > 0);
@@ -202,7 +204,7 @@ describe("interconnect bridge", () => {
         };
         const { rawA, userB } = await createPair(actionsA);
         const uid = "foo.desktop";
-        const remoteId = `remote:A/${uid}`;
+        const remoteId = `A/${uid}`;
         rawA.setData(`app.list.${uid}` as "app.list[]", {
             id: uid,
             desktopFile: uid,
@@ -243,7 +245,7 @@ describe("interconnect bridge", () => {
         };
         const { rawA, userB } = await createPair(actionsA);
         const uid = "org.kde.StatusNotifierItem-1";
-        const remoteId = `remote:A/${uid}`;
+        const remoteId = `A/${uid}`;
         rawA.setData(`tray.list.${uid}` as "tray.list[]", {
             icon: "data:image/png;base64,AA",
             title: "Test Tray",
@@ -304,7 +306,7 @@ describe("interconnect bridge", () => {
     it("托盘图标只同步对端可加载的来源", async () => {
         const { rawA, userB } = await createPair();
         const uid = "tray-blob";
-        const remoteId = `remote:A/${uid}`;
+        const remoteId = `A/${uid}`;
         rawA.setData(`tray.list.${uid}` as "tray.list[]", {
             icon: "blob:local-only",
             title: "Blob Tray",
@@ -346,7 +348,7 @@ describe("interconnect bridge", () => {
             };
         });
         const uid = "big-icon-tray";
-        const remoteId = `remote:A/${uid}`;
+        const remoteId = `A/${uid}`;
         const bigIcon = `data:image/png;base64,${"A".repeat(40 * 1024)}`;
         const bigMenuIcon = `data:image/svg+xml,${"B".repeat(40 * 1024)}`;
         rawA.setData(`tray.list.${uid}` as "tray.list[]", {
@@ -424,8 +426,8 @@ describe("interconnect bridge", () => {
         rawA.setData("media.list", ["spotify"] as never);
 
         await waitFor(() => {
-            const note = userB.peek("notification.list.remote:A/1" as "notification.list[]");
-            const media = userB.peek("media.list.remote:A/spotify" as "media.list[]");
+            const note = userB.peek("notification.list.A/1" as "notification.list[]");
+            const media = userB.peek("media.list.A/spotify" as "media.list[]");
             return !!(
                 note?.appIcon.startsWith("blob:") &&
                 note?.image?.startsWith("blob:") &&
@@ -453,7 +455,7 @@ describe("interconnect bridge", () => {
         };
         const { rawA, userB } = await createPair(actionsA);
         const uid = "d1";
-        const remoteId = `remote:A/${uid}`;
+        const remoteId = `A/${uid}`;
         const localBrightness = "brightness.displays.d1.brightness" as "brightness.displays[].brightness";
         const remoteBrightness = `brightness.displays.${remoteId}.brightness` as "brightness.displays[].brightness";
 
@@ -485,7 +487,7 @@ describe("interconnect bridge", () => {
         const { rawA, rawB, userB } = await createPair();
         const path = "/org/freedesktop/UPower/devices/battery_BAT0";
         const localKey = `power.devices.${path}`;
-        const remoteKey = `power.devices.remote:A/${encodeURIComponent(path)}`;
+        const remoteKey = `A/${encodeURIComponent(path)}`;
         const device = {
             name: "BAT0",
             percentage: 80,
@@ -503,7 +505,7 @@ describe("interconnect bridge", () => {
             const ids = userB.peek("power.devices") as string[] | undefined;
             return ids?.includes(remoteKey) ?? false;
         });
-        expect(userB.peek(remoteKey as "power.devices[]")).toEqual(device);
+        expect(userB.peek(`power.devices.${remoteKey}` as "power.devices[]")).toEqual(device);
         expect(rawB.peek("power.devices")).toBeUndefined();
     });
 
@@ -511,7 +513,7 @@ describe("interconnect bridge", () => {
         const { rawA, userB } = await createPair();
         const path = "/org/freedesktop/UPower/devices/headset";
         const localKey = `power.devices.${path}`;
-        const remoteKey = `power.devices.remote:A/${encodeURIComponent(path)}`;
+        const remoteKey = `A/${encodeURIComponent(path)}`;
         const device = {
             name: "Headset",
             percentage: 60,
@@ -532,7 +534,7 @@ describe("interconnect bridge", () => {
         rawA.setData("power.devices", [] as never);
         await waitFor(() => {
             const ids = userB.peek("power.devices") as string[] | undefined;
-            return !(ids?.includes(remoteKey) ?? false) && !userB.has(remoteKey);
+            return !(ids?.includes(remoteKey) ?? false) && !userB.has(`power.devices.${remoteKey}`);
         });
     });
 
@@ -540,7 +542,7 @@ describe("interconnect bridge", () => {
         const { rawA, userB, connectB } = await createPair();
         const path = "/org/freedesktop/UPower/devices/battery_BAT0";
         const localKey = `power.devices.${path}`;
-        const remoteKey = `power.devices.remote:A/${encodeURIComponent(path)}`;
+        const remoteKey = `A/${encodeURIComponent(path)}`;
 
         rawA.setData(localKey as "power.devices[]", {
             name: "BAT0",
@@ -564,10 +566,11 @@ describe("interconnect bridge", () => {
     it("UI 订阅者收到 undefined 抛错不妨碍断开清理", async () => {
         const { rawA, userB, connectB } = await createPair();
         const displayId = "d1";
-        const itemKey = `brightness.displays.remote:A/${displayId}`;
+        const itemKey = `brightness.displays.A/${displayId}`;
         const brightnessKey = `${itemKey}.brightness`;
         const devicePath = "/org/freedesktop/UPower/devices/headset";
-        const powerKey = `power.devices.remote:A/${encodeURIComponent(devicePath)}`;
+        const powerId = `A/${encodeURIComponent(devicePath)}`;
+        const powerKey = `power.devices.${powerId}`;
 
         rawA.setData(`brightness.displays.${displayId}` as "brightness.displays[]", {
             name: "eDP",
@@ -600,7 +603,7 @@ describe("interconnect bridge", () => {
                 !userB.has(itemKey) &&
                 !userB.has(brightnessKey) &&
                 !userB.has(powerKey) &&
-                !(userB.peek("power.devices") as string[] | undefined)?.includes(powerKey),
+                !(userB.peek("power.devices") as string[] | undefined)?.includes(powerId),
         );
         unsubscribe();
     });
@@ -611,13 +614,17 @@ describe("interconnect bridge", () => {
             rawA.setData("notification.list.7" as "notification.list[]", existing);
             rawA.setData("notification.list", ["7"] as never);
         });
-        const remoteId = "remote:A/7";
+        const remoteId = "A/7";
 
         await waitFor(() => {
             const ids = userB.peek("notification.list") as string[] | undefined;
             return ids?.includes(remoteId) ?? false;
         });
-        expect(userB.peek(`notification.list.${remoteId}` as "notification.list[]")).toEqual(existing);
+        expect(userB.peek(`notification.list.${remoteId}` as "notification.list[]")).toEqual({
+            ...existing,
+            id: remoteId,
+            sourceId: 1,
+        });
     });
 
     it("临时消息通过桥转发且不进入 registry", async () => {
@@ -647,10 +654,10 @@ describe("interconnect bridge", () => {
         rawA.setData("notification.list", ["1"] as never);
         await waitFor(() => {
             const ids = userB.peek("notification.list") as string[] | undefined;
-            return ids?.includes("remote:A/1") ?? false;
+            return ids?.includes("A/1") ?? false;
         });
 
-        const binding = userB.get("notification.list.remote:A/1.delete" as "notification.list[].delete");
+        const binding = userB.get("notification.list.A/1.delete" as "notification.list[].delete");
         expect(binding.set).toBeTypeOf("function");
         await binding.set?.(true);
         await waitFor(() => deleted === "1");
@@ -662,9 +669,12 @@ describe("interconnect bridge", () => {
         rawA.setData("notification.list", ["2"] as never);
         await waitFor(() => {
             const ids = userB.peek("notification.list") as string[] | undefined;
-            return ids?.includes("remote:A/2") ?? false;
+            return ids?.includes("A/2") ?? false;
         });
-        expect(userB.peek("notification.list.remote:A/2" as "notification.list[]")).toMatchObject({ id: 2 });
+        expect(userB.peek("notification.list.A/2" as "notification.list[]")).toMatchObject({
+            id: "A/2",
+            sourceId: 2,
+        });
     });
 
     it("通知 hints 里的 bigint 也能同步", async () => {
@@ -674,12 +684,12 @@ describe("interconnect bridge", () => {
         rawA.setData("notification.list", ["9"] as never);
         await waitFor(() => {
             const ids = userB.peek("notification.list") as string[] | undefined;
-            return ids?.includes("remote:A/9") ?? false;
+            return ids?.includes("A/9") ?? false;
         });
-        expect(userB.peek("notification.list.remote:A/9" as "notification.list[]")).toMatchObject({
+        expect(userB.peek("notification.list.A/9" as "notification.list[]")).toMatchObject({
             title: "hello",
         });
-        expect(String(userB.peek("notification.list.remote:A/9" as "notification.list[]")?.hints?.["sender-pid"])).toBe(
+        expect(String(userB.peek("notification.list.A/9" as "notification.list[]")?.hints?.["sender-pid"])).toBe(
             "4242",
         );
     });
@@ -793,7 +803,7 @@ describe("interconnect bridge", () => {
         expect(received?.paths).toEqual(["/photos/photo.jpg"]);
         expect(received?.origin).toBe("A");
 
-        const remote = pair.userB.peek("clipboard.list.remote:A/cb-1" as "clipboard.list[]");
+        const remote = pair.userB.peek("clipboard.list.A/cb-1" as "clipboard.list[]");
         expect(remote?.text).toBe("/photos/photo.jpg");
     });
 });

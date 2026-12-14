@@ -119,10 +119,25 @@ export interface Scope {
     dispose(): void;
 }
 
+export interface HubUserCompat {
+    /** 旧本地 key → user 实际 key */
+    toUserKey(key: string): string;
+    /** user 实际 key → 旧本地 key；不是本机标量/列表项时返回 undefined */
+    fromUserKey(key: string): string | undefined;
+    /** 把 raw 的 UI 键镜像到 user；原来由 ui.mirror scope 完成 */
+    mirrorRaw?: {
+        keys: readonly string[];
+        lists: readonly string[];
+        origin?: string;
+    };
+}
+
 export interface HubOptions {
     raw: Registry<any>;
     user?: Registry<any>;
     store?: Registry<any>;
+    /** user key 做了 id 化时，由 hub 内部做旧本地 key ↔ user key 兼容 */
+    userCompat?: HubUserCompat;
     /** 默认 store > user > raw；以后接 claim 栈时替换这里 */
     resolve?: (key: string, layers: { raw: HubLayer; user: HubLayer; store: HubLayer }) => unknown;
     /** 返回 false 的 key 不写入历史，避免 time.second 之类的高频键刷满 */
@@ -172,6 +187,13 @@ export function createHub(options: HubOptions): Hub {
     const historyLimit = options.historyLimit ?? 256;
     const maxSteps = options.maxSteps ?? 1000;
     const record = options.record ?? (() => true);
+    const userCompat = options.userCompat;
+    const toUserPhysical = (key: string) => (userCompat ? userCompat.toUserKey(key) : key);
+    const fromUserPhysical = (key: string): string | undefined => (userCompat ? userCompat.fromUserKey(key) : key);
+    const mirrorRaw = userCompat?.mirrorRaw;
+    const mirrorKeys = new Set(mirrorRaw?.keys ?? []);
+    const mirrorLists = mirrorRaw?.lists ?? [];
+    const mirrorOrigin = mirrorRaw?.origin ?? "ui.mirror";
 
     const scopes = new Map<string, ScopeState>();
     const log: HistoryEntry[] = [];
@@ -187,7 +209,7 @@ export function createHub(options: HubOptions): Hub {
 
     const layers: { raw: HubLayer; user: HubLayer; store: HubLayer } = {
         raw: createLayer(rawReg),
-        user: createLayer(userReg),
+        user: createUserLayer(userReg),
         store: createLayer(storeReg),
     };
 
@@ -198,8 +220,9 @@ export function createHub(options: HubOptions): Hub {
         }),
         userReg.onAny((key, value) => {
             if (isDirect(`user.${key}`)) return;
-            bump("user", key);
-            push("user", key, value, "user", true);
+            const logical = fromUserPhysical(key) ?? key;
+            bump("user", logical);
+            push("user", logical, value, "user", true);
         }),
     ];
 
@@ -209,6 +232,44 @@ export function createHub(options: HubOptions): Hub {
             has: (key: string) => reg.has(key),
             keys: () => reg.keys(),
         };
+    }
+
+    function createUserLayer(reg: Registry<any>): HubLayer {
+        return {
+            get: <T = unknown>(key: string) => reg.peek(toUserPhysical(key)) as T | undefined,
+            has: (key: string) => reg.has(toUserPhysical(key)),
+            keys: () => reg.keys().map((key) => fromUserPhysical(key) ?? key),
+        };
+    }
+
+    function isMirrorRawKey(key: string): boolean {
+        if (mirrorKeys.has(key)) return true;
+        return mirrorLists.some((list) => key === list || key.startsWith(`${list}.`));
+    }
+
+    function mirrorRawValue(key: string, value: unknown): unknown {
+        const list = mirrorLists.find((item) => key === item);
+        if (!list || !Array.isArray(value)) return value;
+        const prefix = `${list}.`;
+        return value.map((entry) =>
+            typeof entry === "string" && entry.startsWith(prefix) ? entry.slice(prefix.length) : entry,
+        );
+    }
+
+    function mirrorOneRawKey(key: string, value: unknown): void {
+        if (!isMirrorRawKey(key)) return;
+        if (value === undefined) {
+            deleteLayer(mirrorOrigin, "user", key);
+            return;
+        }
+        writeLayer(mirrorOrigin, "user", key, mirrorRawValue(key, value));
+    }
+
+    function seedRawMirror(): void {
+        for (const key of rawReg.keys()) {
+            if (!isMirrorRawKey(key)) continue;
+            mirrorOneRawKey(key, rawReg.peek(key));
+        }
     }
 
     function resolve(key: string): unknown {
@@ -250,6 +311,8 @@ export function createHub(options: HubOptions): Hub {
     function isDirect(id: string) {
         return (directWrites.get(id) ?? 0) > 0;
     }
+
+    if (mirrorRaw) seedRawMirror();
 
     function resolveSource(key: string): Explain["effectiveFrom"] {
         if (options.resolve) return "custom";
@@ -352,6 +415,7 @@ export function createHub(options: HubOptions): Hub {
     }
 
     function dispatch(event: HubEvent) {
+        if (event.source === "raw" && event.origin === "raw" && mirrorRaw) mirrorOneRawKey(event.key, event.value);
         const states = [...scopes.values()];
         for (const state of states) {
             if (state.disposed) continue;
@@ -396,14 +460,16 @@ export function createHub(options: HubOptions): Hub {
             return;
         }
         const reg = registryOf(source);
-        const old = reg.peek(key);
-        if (reg.has(key) && Object.is(old, value)) return;
+        const physicalKey = source === "user" ? toUserPhysical(key) : key;
+        const old = reg.peek(physicalKey);
+        if (reg.has(physicalKey) && Object.is(old, value)) return;
         const id = `${source}.${key}`;
-        beginDirect(id);
+        const directId = `${source}.${physicalKey}`;
+        beginDirect(directId);
         try {
-            reg.setData(key, value);
+            reg.setData(physicalKey, value);
         } finally {
-            endDirect(id);
+            endDirect(directId);
         }
         if (source === "user") bump("user", key);
         else if (source === "store") bump("store", key);
@@ -420,14 +486,16 @@ export function createHub(options: HubOptions): Hub {
             return;
         }
         const reg = registryOf(source);
-        if (!reg.has(key)) return;
-        const old = reg.peek(key);
+        const physicalKey = source === "user" ? toUserPhysical(key) : key;
+        if (!reg.has(physicalKey)) return;
+        const old = reg.peek(physicalKey);
         const id = `${source}.${key}`;
-        beginDirect(id);
+        const directId = `${source}.${physicalKey}`;
+        beginDirect(directId);
         try {
-            reg.deleteData(key);
+            reg.deleteData(physicalKey);
         } finally {
-            endDirect(id);
+            endDirect(directId);
         }
         if (source === "user") bump("user", key);
         else if (source === "store") bump("store", key);
@@ -594,7 +662,7 @@ export function createHub(options: HubOptions): Hub {
 
     function userSet(key: string, value: unknown) {
         if (disposed) throw new Error("hub disposed");
-        userReg.setData(key, value);
+        userReg.setData(toUserPhysical(key), value);
     }
 
     function dispose() {

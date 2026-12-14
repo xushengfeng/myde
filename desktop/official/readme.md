@@ -12,6 +12,8 @@
 
 关于系统api，比如操作和更新，通过`registry`推送订阅器来实现，它通过key统一不同myde api接口，rawRegistry把数据连接到hub中。hub可以通过自动化策略实现自动化行为、数据过滤等；可以通过互联推送和接收数据并聚合；可以提供给ai和ai操作（待开发）。最终hub数据传递给userReg最终呈现在ui上。
 
+userReg 按 id 绑定，raw/store 和内部策略仍用旧本地 key，由 hub 内部做兼容映射：共享集合（`notification.list`、`media.list`、`app.list`、`tray.list`、`clipboard.list`、`brightness.displays`、`power.devices`）的列表项 id 为全网唯一 `<deviceId>/<localId>`，本地设备同样带自己的 deviceId；单设备命名空间在实体位置插入 deviceId（如 `power.profile.<dev>`、`power.battery.<dev>`、`wifi.<dev>.enabled`、`wifi.<dev>.accessPoints.<ssid>`），子项不再重复带前缀。
+
 自动化、远程互联、ai控制调控系统 成为默认桌面的特色
 
 
@@ -330,7 +332,7 @@ resize ↔ `move` / `all_scroll` / `all_resize` 过渡时优先用十字的一�
 
 合盖沿用同一套流程：未锁屏时先锁屏，锁屏界面已显示时直接息屏；开盖回到锁屏界面。
 
-非息屏的锁屏界面都可用指纹解锁（如果可用）。指纹会话通过 registry 的 `fingerprint.verify.request` / `fingerprint.verify.stop` 以 `lock` 命名空间申请和结束；每个命名空间是租约，超时后锁屏还在显示就重新申请。
+非息屏的锁屏界面都可用指纹解锁（如果可用）。指纹会话通过 user registry 的 `fingerprint.<deviceId>.verify.request` / `fingerprint.<deviceId>.verify.stop` 以 `lock` 命名空间申请和结束；每个命名空间是租约，超时后锁屏还在显示就重新申请。
 
 ## 退出
 
@@ -568,7 +570,7 @@ canvas（渲染进程），两者都通过 `myde-screencast` 创建节点。窗�
 下拉内容：
 
 - Wi-Fi / 蓝牙：设备列表行点击在连接/断开之间切换，已连接的行右侧显示“已连接”；Wi-Fi 列表只含已保存的网络，蓝牙列表只含已配对的设备，不做密码输入和配对界面。每次展开 Wi-Fi 弹窗都会请求一次扫描（Wi-Fi 关闭或距上次扫描不到 5 秒时跳过），扫描结果通过 NetworkManager 的属性变化刷新列表；每次展开蓝牙弹窗都会按 BlueZ 的设备表重新同步一次，配对新设备等外部变化不必重开桌面
-- 互联：开关互联、显示本机 ID、列出已记忆和当前连接的设备；点击设备可在连接/断开之间切换。互联开关状态保存在 `connect.enabled`
+- 互联：开关互联、显示本机 ID、列出已记忆和当前连接的设备；点击设备可在连接/断开之间切换。互联开关状态保存在 `connect.<deviceId>.enabled`
 - 电源：下拉的第一条 L2 显示主电池；没有电池（如台式机）时整条隐藏。下面的设备电池列表不重复这台电池，也不显示类型或型号未知的设备
 - 时钟：点击工具栏时间展开，大号显示时、分、秒，并显示完整日期、星期和本地时区（UTC 偏移）
 

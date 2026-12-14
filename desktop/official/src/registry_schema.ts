@@ -275,5 +275,106 @@ export interface RegistrySchema {
     "time.weekday": number;
 }
 
-/** 可以整行点击切换的布尔键 */
-export type BooleanRegistryKeys = "wifi.enabled" | "blue.power" | "connect.enabled";
+/**
+ * user registry 的键空间。
+ *
+ * 键模板里的 `[]` 是占位符，由 `Registry.buildVarId(template, ids)` 替换：
+ * - 共享集合的列表项 id 是全网唯一 `<deviceId>/<localId>`；
+ * - 单设备命名空间在实体位置带 `<deviceId>`，子项不再重复带前缀。
+ */
+export interface UserRegistrySchema {
+    "time[].hour": number;
+    "time[].minute": number;
+    "time[].second": number;
+    "time[].year": number;
+    "time[].month": number;
+    "time[].day": number;
+    "time[].weekday": number;
+
+    "power.battery[]": number;
+    "power.battery.charging[]": boolean;
+    "power.battery.present[]": boolean;
+    "power.profile[]": string;
+    "power.profiles[]": id<"power.profiles[][]">[];
+    "power.profiles[][]": RegistrySchema["power.profiles[]"];
+    "power.devices": id<"power.devices[]">[];
+    "power.devices[]": RegistrySchema["power.devices[]"];
+
+    "wifi[].enabled": boolean;
+    "wifi[].accessPoints": id<"wifi[].accessPoints[]">[];
+    "wifi[].accessPoints[]": RegistrySchema["wifi.accessPoints[]"];
+
+    "connect[].enabled": boolean;
+    "connect[].id": string;
+    "connect[].devices": id<"connect[].devices[]">[];
+    "connect[].devices[]": RegistrySchema["connect.devices[]"];
+
+    "blue[].power": boolean;
+    "blue[].devices": id<"blue[].devices[]">[];
+    "blue[].devices[]": RegistrySchema["blue.devices[]"];
+
+    "notification.list": id<"notification.list[]">[];
+    "notification.list[]": Omit<RegistrySchema["notification.list[]"], "id"> & { id: string; sourceId?: number };
+    "notification.list[].delete": boolean;
+
+    "media.list": id<"media.list[]">[];
+    "media.list[]": RegistrySchema["media.list[]"];
+    "media.list[].play": boolean;
+    "media.list[].next": boolean;
+    "media.list[].previous": boolean;
+    "media.list[].currentTime": number;
+
+    "tray.list": id<"tray.list[]">[];
+    "tray.list[]": RegistrySchema["tray.list[]"];
+    "tray.list[].active": boolean;
+    "tray.list[].menu": TrayMenuEntry[];
+    "tray.list[].menuClick": number;
+
+    "volume[].outputs": id<"volume[].outputs[]">[];
+    "volume[].outputs[]": RegistrySchema["volume.outputs[]"];
+    "volume[].outputs[].setVolume": number;
+    "volume[].outputs[].setMuted": boolean;
+    "volume[].inputs": id<"volume[].inputs[]">[];
+    "volume[].inputs[]": RegistrySchema["volume.inputs[]"];
+    "volume[].inputs[].setVolume": number;
+    "volume[].inputs[].setMuted": boolean;
+    "volume[].streams": id<"volume[].streams[]">[];
+    "volume[].streams[]": RegistrySchema["volume.streams[]"];
+    "volume[].streams[].setVolume": number;
+    "volume[].streams[].setMuted": boolean;
+    "volume[].output.default.muted": boolean;
+    "volume[].input.default.muted": boolean;
+    "volume[].output.default.volume": number;
+    "volume[].input.default.volume": number;
+    "volume[].output.default.setVolume": number;
+    "volume[].output.default.setMuted": boolean;
+    "volume[].input.default.setVolume": number;
+    "volume[].input.default.setMuted": boolean;
+
+    "app.list": id<"app.list[]">[];
+    "app.list[]": RegistrySchema["app.list[]"];
+    "app.list[].launch": boolean | string;
+    "app[].refresh": boolean;
+
+    "display[].screens": id<"display[].screens[]">[];
+    "display[].screens[]": RegistrySchema["display.screens[]"];
+    "display[].screens[].setMode": RegistrySchema["display.screens[].setMode"];
+    "display[].screens[].setRefreshRate": number;
+
+    "clipboard.list": id<"clipboard.list[]">[];
+    "clipboard.list[]": RegistrySchema["clipboard.list[]"];
+    "clipboard.list[].copy": boolean;
+    "clipboard.list[].delete": boolean;
+    "clipboard[].clear": "clipboard" | "drag" | "all";
+
+    "fingerprint[].devices": id<"fingerprint[].devices[]">[];
+    "fingerprint[].devices[]": RegistrySchema["fingerprint.devices[]"];
+    "fingerprint[].verify": RegistrySchema["fingerprint.verify"];
+    "fingerprint[].verify.request": string;
+    "fingerprint[].verify.stop": string;
+    "fingerprint[].refresh": boolean;
+
+    "brightness.displays": id<"brightness.displays[]">[];
+    "brightness.displays[]": RegistrySchema["brightness.displays[]"];
+    "brightness.displays[].brightness": number;
+}

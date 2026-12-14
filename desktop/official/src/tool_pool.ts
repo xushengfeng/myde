@@ -1,6 +1,6 @@
 import type { ElType } from "dkh-ui";
-import type { Registry } from "./registry";
-import type { BooleanRegistryKeys, RegistrySchema } from "./registry_schema";
+import type { BindingSource, Registry } from "./registry";
+import type { RegistrySchema, UserRegistrySchema } from "./registry_schema";
 import { sSize, uBatteryInfo, uBatteryRow, uChoiceRow, uScrollList, uSegmented, uSwitch } from "./ui";
 
 /** registry 驱动的一个工具控件；toggle 供整行点击等场景切换 */
@@ -12,8 +12,11 @@ export interface ControlNode {
     unmount?(): void;
 }
 
-export function createToggle(registry: Registry<RegistrySchema>, id: BooleanRegistryKeys): ControlNode {
-    const source = registry.get(id);
+export function createToggle<K extends keyof UserRegistrySchema & string>(
+    registry: Registry<UserRegistrySchema>,
+    id: K,
+): ControlNode {
+    const source = registry.get(id) as unknown as BindingSource<boolean>;
     const sw = uSwitch(false, (value) => source.set?.(value));
     const unsub = source.getAndSubscribe((v) => sw.setValue(v));
     return { id, type: "toggle", el: sw.el, toggle: sw.toggle, unmount: unsub };
@@ -34,11 +37,12 @@ export interface ToolPoolOptions {
  * 网络 / 蓝牙 / 互联 / 电源弹窗里由 registry 驱动的控件。
  * `main.ts` 传真实 registry，`test/ui_example/ui_demo.ts` 传假数据，两边跑同一套订阅。
  */
-export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPoolOptions) {
+export function createToolPool(registry: Registry<UserRegistrySchema>, op?: ToolPoolOptions) {
+    const dev = op?.localDeviceId ?? "local";
     return {
         powerBattery: () => {
-            const percentage = registry.get("power.battery");
-            const charging = registry.get("power.battery.charging");
+            const percentage = registry.get(registry.buildVarId("power.battery[]", [dev]));
+            const charging = registry.get(registry.buildVarId("power.battery.charging[]", [dev]));
             const info = uBatteryInfo({ percentage: 0, charging: false });
             let percentageValue = 0;
             let chargingValue = false;
@@ -71,7 +75,7 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
                 keyExtractor: (x) => x,
                 renderItem: (k) => {
                     const row = uBatteryRow("", 0);
-                    const s = registry.get(k as "power.devices[]").getAndSubscribe((v) => {
+                    const s = registry.get(registry.buildVarId("power.devices[]", [k])).getAndSubscribe((v) => {
                         if (!v) return;
                         const remote =
                             v.deviceId && (!op?.localDeviceId || v.deviceId !== op.localDeviceId)
@@ -88,7 +92,7 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
             const unsub = source.getAndSubscribe((ids) => {
                 const visible: string[] = [];
                 for (const id of ids) {
-                    const value = registry.peek(id as "power.devices[]");
+                    const value = registry.peek(registry.buildVarId("power.devices[]", [id]));
                     if (!value) continue;
                     if (value.type === "Line Power") continue;
                     const typeUnknown = !value.type || value.type === "Unknown";
@@ -113,11 +117,12 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
             };
         },
         powerProfiles: () => {
-            const source = registry.get("power.profiles");
-            const activeSource = registry.get("power.profile");
+            const source = registry.get(registry.buildVarId("power.profiles[]", [dev]));
+            const activeSource = registry.get(registry.buildVarId("power.profile[]", [dev]));
+            const activeKey = registry.buildVarId("power.profile[]", [dev]);
             const segments = uSegmented<string>({
                 items: [],
-                onChange: (name) => registry.get("power.profile").set?.(name),
+                onChange: (name) => registry.get(activeKey).set?.(name),
             });
             const unsubActive = activeSource.getAndSubscribe((v) => segments.setValue(v));
             const unsubs: (() => void)[] = [];
@@ -133,10 +138,12 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
                     segments.setItems(items);
                 };
                 for (const id of ids) {
-                    const us = registry.get(id as "power.profiles[]").getAndSubscribe((v) => {
-                        data.set(id, { name: v.name, label: v.label });
-                        refresh();
-                    });
+                    const us = registry
+                        .get(registry.buildVarId("power.profiles[][]", [dev, id]))
+                        .getAndSubscribe((v) => {
+                            data.set(id, { name: v.name, label: v.label });
+                            refresh();
+                        });
                     unsubs.push(us);
                 }
             });
@@ -151,12 +158,13 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
                 },
             };
         },
-        wifiToggle: () => createToggle(registry, "wifi.enabled"),
+        wifiToggle: () => createToggle(registry, registry.buildVarId("wifi[].enabled", [dev])),
         wifiAccessPoints: () => {
-            const source = registry.get("wifi.accessPoints");
+            const source = registry.get(registry.buildVarId("wifi[].accessPoints", [dev]));
+            const enabledKey = registry.buildVarId("wifi[].enabled", [dev]);
             const us: (() => void)[] = [];
             let wifiEnabled = false;
-            const unsubEnabled = registry.get("wifi.enabled").getAndSubscribe((v) => {
+            const unsubEnabled = registry.get(enabledKey).getAndSubscribe((v) => {
                 wifiEnabled = v;
             });
             const container = uScrollList<string>({
@@ -173,8 +181,8 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
                         detail: "",
                         onClick: async () => {
                             if (!canClick) return;
-                            const ap = await registry.get(k as "wifi.accessPoints[]").get();
-                            if (!ap || !(await registry.get("wifi.enabled").get())) return;
+                            const ap = await registry.get(registry.buildVarId("wifi[].accessPoints[]", [dev, k])).get();
+                            if (!ap || !(await registry.get(enabledKey).get())) return;
                             try {
                                 await op?.toggleWifiAccessPoint?.(ap);
                             } catch (error) {
@@ -182,13 +190,15 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
                             }
                         },
                     });
-                    const s = registry.get(k as "wifi.accessPoints[]").getAndSubscribe((v) => {
-                        canClick = v.connected || wifiEnabled;
-                        row.setLabel(v.ssid);
-                        row.setDetail(v.connected ? "已连接" : "");
-                        row.setSelected(v.connected);
-                        row.el.style({ cursor: canClick ? "pointer" : "default" });
-                    });
+                    const s = registry
+                        .get(registry.buildVarId("wifi[].accessPoints[]", [dev, k]))
+                        .getAndSubscribe((v) => {
+                            canClick = v.connected || wifiEnabled;
+                            row.setLabel(v.ssid);
+                            row.setDetail(v.connected ? "已连接" : "");
+                            row.setSelected(v.connected);
+                            row.el.style({ cursor: canClick ? "pointer" : "default" });
+                        });
                     us.push(s);
                     return row.el;
                 },
@@ -208,12 +218,13 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
                 },
             };
         },
-        connectToggle: () => createToggle(registry, "connect.enabled"),
+        connectToggle: () => createToggle(registry, registry.buildVarId("connect[].enabled", [dev])),
         connectDevices: () => {
-            const source = registry.get("connect.devices");
+            const source = registry.get(registry.buildVarId("connect[].devices", [dev]));
+            const enabledKey = registry.buildVarId("connect[].enabled", [dev]);
             const us: (() => void)[] = [];
             let connectEnabled = false;
-            const unsubEnabled = registry.get("connect.enabled").getAndSubscribe((v) => {
+            const unsubEnabled = registry.get(enabledKey).getAndSubscribe((v) => {
                 connectEnabled = v;
             });
             const container = uScrollList<string>({
@@ -230,8 +241,10 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
                         detail: "",
                         onClick: async () => {
                             if (!canClick) return;
-                            const device = await registry.get(k as "connect.devices[]").get();
-                            if (!device || !(await registry.get("connect.enabled").get())) return;
+                            const device = await registry
+                                .get(registry.buildVarId("connect[].devices[]", [dev, k]))
+                                .get();
+                            if (!device || !(await registry.get(enabledKey).get())) return;
                             try {
                                 await op?.toggleConnectDevice?.(device);
                             } catch (error) {
@@ -239,13 +252,15 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
                             }
                         },
                     });
-                    const s = registry.get(k as "connect.devices[]").getAndSubscribe((v) => {
-                        canClick = v.connected || connectEnabled;
-                        row.setLabel(v.name);
-                        row.setDetail(v.connected ? "已连接" : v.remembered ? "已记忆" : "临时");
-                        row.setSelected(v.connected);
-                        row.el.style({ cursor: canClick ? "pointer" : "default" });
-                    });
+                    const s = registry
+                        .get(registry.buildVarId("connect[].devices[]", [dev, k]))
+                        .getAndSubscribe((v) => {
+                            canClick = v.connected || connectEnabled;
+                            row.setLabel(v.name);
+                            row.setDetail(v.connected ? "已连接" : v.remembered ? "已记忆" : "临时");
+                            row.setSelected(v.connected);
+                            row.el.style({ cursor: canClick ? "pointer" : "default" });
+                        });
                     us.push(s);
                     return row.el;
                 },
@@ -265,12 +280,13 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
                 },
             };
         },
-        blueToggle: () => createToggle(registry, "blue.power"),
+        blueToggle: () => createToggle(registry, registry.buildVarId("blue[].power", [dev])),
         blueDevices: () => {
-            const source = registry.get("blue.devices");
+            const source = registry.get(registry.buildVarId("blue[].devices", [dev]));
+            const powerKey = registry.buildVarId("blue[].power", [dev]);
             const us: (() => void)[] = [];
             let powered = false;
-            const unsubPowered = registry.get("blue.power").getAndSubscribe((v) => {
+            const unsubPowered = registry.get(powerKey).getAndSubscribe((v) => {
                 powered = v;
             });
             const container = uScrollList<string>({
@@ -287,8 +303,8 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
                         detail: "",
                         onClick: async () => {
                             if (!canClick) return;
-                            const device = await registry.get(k as "blue.devices[]").get();
-                            if (!device || !(await registry.get("blue.power").get())) return;
+                            const device = await registry.get(registry.buildVarId("blue[].devices[]", [dev, k])).get();
+                            if (!device || !(await registry.get(powerKey).get())) return;
                             try {
                                 await op?.toggleBlueDevice?.(device);
                             } catch (error) {
@@ -296,7 +312,7 @@ export function createToolPool(registry: Registry<RegistrySchema>, op?: ToolPool
                             }
                         },
                     });
-                    const s = registry.get(k as "blue.devices[]").getAndSubscribe((v) => {
+                    const s = registry.get(registry.buildVarId("blue[].devices[]", [dev, k])).getAndSubscribe((v) => {
                         canClick = v.connected || powered;
                         row.setLabel(v.name);
                         row.setDetail(v.connected ? "已连接" : "");

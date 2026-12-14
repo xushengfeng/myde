@@ -195,7 +195,7 @@ describe("远程互联 mock", () => {
     it("远程图标启动：占位卡从图标起飞，首窗到达原地替换成镜像", async () => {
         // 注入互联同步形态的远端应用条目：启动台格子（右上角远程徽标）渲染出来
         await desktop.evaluate(
-            `__mydeTest.userRegistry.setData("app.list.remote:remote/remote-editor.desktop", {
+            `__mydeTest.userRegistry.setData("app.list.remote/remote-editor.desktop", {
                 id: "remote-editor.desktop",
                 desktopFile: "remote-editor.desktop",
                 name: "Mock Remote App",
@@ -206,7 +206,7 @@ describe("远程互联 mock", () => {
                 exec: "",
             })`,
         );
-        const tileSelector = "[data-app-tile='remote:remote/remote-editor.desktop']";
+        const tileSelector = "[data-app-tile='remote/remote-editor.desktop']";
         await desktop.waitFor(`!!document.querySelector("${tileSelector}")`, 5000);
         const tile = await desktop.evaluate<{ label: string; badge: boolean }>(`
             (() => {
@@ -520,7 +520,7 @@ describe("远程互联 mock", () => {
         const uid = "mock.remote.badge";
         // 注入远端应用条目：窗口 appid 能解析出窗口图标（mock getDesktopIcon 返回 data URL）
         await desktop.evaluate(`
-            __mydeTest.userRegistry.setData("app.list.remote:remote/${uid}", {
+            __mydeTest.userRegistry.setData("app.list.remote/${uid}", {
                 id: "${uid}",
                 desktopFile: "${uid}",
                 name: "Badge App",
@@ -627,6 +627,6 @@ describe("远程互联 mock", () => {
         ).toContain("Badge Final");
 
         await desktop.evaluate(`__desktopMock.remote.removeWindow(${JSON.stringify(handle)})`);
-        await desktop.evaluate(`__mydeTest.userRegistry.deleteData("app.list.remote:remote/${uid}")`);
+        await desktop.evaluate(`__mydeTest.userRegistry.deleteData("app.list.remote/${uid}")`);
     }, 30000);
 });

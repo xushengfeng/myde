@@ -262,7 +262,7 @@ describe("mock 应用", () => {
     });
 
     run("远端应用快捷动作：搜索结果和右键菜单都走远程启动", { timeout: 60000 }, async () => {
-        const remoteId = "remote:dev/remote-editor.desktop";
+        const remoteId = "dev/remote-editor.desktop";
         await desktop.evaluate(
             `__mydeTest.userRegistry.setData("app.list.${remoteId}", ${JSON.stringify({
                 id: "remote-editor.desktop",

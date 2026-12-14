@@ -4,7 +4,7 @@ import { createClipboardStationTool } from "../../src/clipboard_tool";
 import { getIconXEl } from "../../src/icon";
 import { type PanelPreeditMode, resolveImePreedit } from "../../src/ime/ime";
 import { type BindingSource, Registry } from "../../src/registry";
-import type { RegistrySchema } from "../../src/registry_schema";
+import type { RegistrySchema, UserRegistrySchema } from "../../src/registry_schema";
 import { carousel, dynamicScrollList } from "../../src/scroll-list";
 import {
     createBluePanel,
@@ -892,123 +892,147 @@ searchStage.add(searchBar.el);
 renderSearchDemo("");
 
 // ── 假 registry：模拟系统写回 ────────────────────────────────────────────────────────────────────
-const demoRegistry = new Registry<RegistrySchema>();
+const DEMO_DEVICE = "demo";
+const demoRegistry = new Registry<UserRegistrySchema>();
+const demoKey = <K extends keyof UserRegistrySchema & string>(template: K, ...ids: string[]) =>
+    demoRegistry.buildVarId(template, ids);
 
-/**
- * 写一条列表项并返回它的完整 key；registry 的列表里存的是这种完整 key，
- * 与 main.ts 用 buildVarId 生成的一致。
- */
-function mockItem<K extends keyof RegistrySchema & string>(template: K, id: string, value: RegistrySchema[K]) {
-    const key = demoRegistry.buildVarId(template, [id]);
+function mockItem<K extends keyof UserRegistrySchema & string>(
+    template: K,
+    ids: string[],
+    value: UserRegistrySchema[K],
+) {
+    const key = demoKey(template, ...ids);
     demoRegistry.setData(key, value);
     return key;
 }
 
-function mockItemKey<K extends keyof RegistrySchema & string>(template: K, id: string) {
-    return demoRegistry.buildVarId(template, [id]) as K;
-}
+const wifiAccessPointKey = (id: string) => demoKey("wifi[].accessPoints[]", DEMO_DEVICE, id);
+const blueDeviceKey = (id: string) => demoKey("blue[].devices[]", DEMO_DEVICE, id);
+const connectDeviceKey = (id: string) => demoKey("connect[].devices[]", DEMO_DEVICE, id);
+const powerDeviceKey = (id: string) => demoKey("power.devices[]", id);
+let wifiAccessPointIds = ["home", "office", "guest"];
+mockItem("wifi[].accessPoints[]", [DEMO_DEVICE, "home"], { ssid: "Home-5G", connected: true });
+mockItem("wifi[].accessPoints[]", [DEMO_DEVICE, "office"], { ssid: "Office", connected: false });
+mockItem("wifi[].accessPoints[]", [DEMO_DEVICE, "guest"], { ssid: "访客网络", connected: false });
+demoRegistry.setData(demoKey("wifi[].enabled", DEMO_DEVICE), true);
+demoRegistry.setData(demoKey("wifi[].accessPoints", DEMO_DEVICE), wifiAccessPointIds as never);
 
-const wifiAccessPointKey = (id: string) => mockItemKey("wifi.accessPoints[]", id);
-const blueDeviceKey = (id: string) => mockItemKey("blue.devices[]", id);
-const connectDeviceKey = (id: string) => mockItemKey("connect.devices[]", id);
-const powerDeviceKey = (id: string) => mockItemKey("power.devices[]", id);
-let wifiAccessPointIds = [
-    mockItem("wifi.accessPoints[]", "home", { ssid: "Home-5G", connected: true }),
-    mockItem("wifi.accessPoints[]", "office", { ssid: "Office", connected: false }),
-    mockItem("wifi.accessPoints[]", "guest", { ssid: "访客网络", connected: false }),
-] as RegistrySchema["wifi.accessPoints"];
-demoRegistry.setData("wifi.enabled", true);
-demoRegistry.setData("wifi.accessPoints", wifiAccessPointIds);
+let blueDeviceIds = ["mx", "airpods", "keyboard"];
+mockItem("blue[].devices[]", [DEMO_DEVICE, "mx"], {
+    address: "AA:BB:CC:00:00:01",
+    name: "MX Master 3S",
+    connected: true,
+});
+mockItem("blue[].devices[]", [DEMO_DEVICE, "airpods"], {
+    address: "AA:BB:CC:00:00:02",
+    name: "AirPods Pro",
+    connected: false,
+});
+mockItem("blue[].devices[]", [DEMO_DEVICE, "keyboard"], {
+    address: "AA:BB:CC:00:00:03",
+    name: "键盘",
+    connected: true,
+});
+demoRegistry.setData(demoKey("blue[].power", DEMO_DEVICE), true);
+demoRegistry.setData(demoKey("blue[].devices", DEMO_DEVICE), blueDeviceIds as never);
 
-let blueDeviceIds = [
-    mockItem("blue.devices[]", "mx", { address: "AA:BB:CC:00:00:01", name: "MX Master 3S", connected: true }),
-    mockItem("blue.devices[]", "airpods", { address: "AA:BB:CC:00:00:02", name: "AirPods Pro", connected: false }),
-    mockItem("blue.devices[]", "keyboard", { address: "AA:BB:CC:00:00:03", name: "键盘", connected: true }),
-] as RegistrySchema["blue.devices"];
-demoRegistry.setData("blue.power", true);
-demoRegistry.setData("blue.devices", blueDeviceIds);
+let connectDeviceIds = ["mac", "pc", "temp"];
+mockItem("connect[].devices[]", [DEMO_DEVICE, "mac"], {
+    id: "mac",
+    name: "工作室 Mac",
+    connected: true,
+    remembered: true,
+});
+mockItem("connect[].devices[]", [DEMO_DEVICE, "pc"], {
+    id: "pc",
+    name: "客厅主机",
+    connected: false,
+    remembered: true,
+});
+mockItem("connect[].devices[]", [DEMO_DEVICE, "temp"], {
+    id: "temp",
+    name: "临时设备",
+    connected: false,
+    remembered: false,
+});
+demoRegistry.setData(demoKey("connect[].enabled", DEMO_DEVICE), true);
+demoRegistry.setData(demoKey("connect[].id", DEMO_DEVICE), "7f3a-92c1");
+demoRegistry.setData(demoKey("connect[].devices", DEMO_DEVICE), connectDeviceIds as never);
 
-let connectDeviceIds = [
-    mockItem("connect.devices[]", "mac", { id: "mac", name: "工作室 Mac", connected: true, remembered: true }),
-    mockItem("connect.devices[]", "pc", { id: "pc", name: "客厅主机", connected: false, remembered: true }),
-    mockItem("connect.devices[]", "temp", { id: "temp", name: "临时设备", connected: false, remembered: false }),
-] as RegistrySchema["connect.devices"];
-demoRegistry.setData("connect.enabled", true);
-demoRegistry.setData("connect.id", "7f3a-92c1");
-demoRegistry.setData("connect.devices", connectDeviceIds);
-
-let powerDeviceIds = [
-    mockItem("power.devices[]", "mouse", { name: "鼠标", percentage: 64, status: "Discharging" as const }),
-    mockItem("power.devices[]", "keyboard", { name: "键盘", percentage: 92, status: "Discharging" as const }),
-    mockItem("power.devices[]", "pad", { name: "手柄", percentage: 30, status: "Discharging" as const }),
-    mockItem("power.devices[]", "headset", { name: "耳机", percentage: 55, status: "Discharging" as const }),
-] as RegistrySchema["power.devices"];
+let powerDeviceIds = ["mouse", "keyboard", "pad", "headset"];
+mockItem("power.devices[]", ["demo/mouse"], { name: "鼠标", percentage: 64, status: "Discharging" as const });
+mockItem("power.devices[]", ["demo/keyboard"], { name: "键盘", percentage: 92, status: "Discharging" as const });
+mockItem("power.devices[]", ["demo/pad"], { name: "手柄", percentage: 30, status: "Discharging" as const });
+mockItem("power.devices[]", ["demo/headset"], { name: "耳机", percentage: 55, status: "Discharging" as const });
+powerDeviceIds = ["demo/mouse", "demo/keyboard", "demo/pad", "demo/headset"];
 let batteryPercentage = 70;
 let batteryCharging = false;
 let batteryPresent = true;
-const powerProfiles = [
-    mockItem("power.profiles[]", "power-saver", { name: "power-saver", label: "静音" }),
-    mockItem("power.profiles[]", "balanced", { name: "balanced", label: "平衡" }),
-    mockItem("power.profiles[]", "performance", { name: "performance", label: "性能" }),
-] as RegistrySchema["power.profiles"];
-demoRegistry.setData("power.profiles", powerProfiles);
-demoRegistry.setData("power.profile", "balanced");
-demoRegistry.setData("power.battery", batteryPercentage);
-demoRegistry.setData("power.battery.charging", batteryCharging);
-demoRegistry.setData("power.battery.present", batteryPresent);
-demoRegistry.setData("power.devices", powerDeviceIds);
+const powerProfiles = ["power-saver", "balanced", "performance"];
+mockItem("power.profiles[][]", [DEMO_DEVICE, "power-saver"], { name: "power-saver", label: "静音" });
+mockItem("power.profiles[][]", [DEMO_DEVICE, "balanced"], { name: "balanced", label: "平衡" });
+mockItem("power.profiles[][]", [DEMO_DEVICE, "performance"], { name: "performance", label: "性能" });
+demoRegistry.setData(demoKey("power.profiles[]", DEMO_DEVICE), powerProfiles as never);
+demoRegistry.setData(demoKey("power.profile[]", DEMO_DEVICE), "balanced");
+demoRegistry.setData(demoKey("power.battery[]", DEMO_DEVICE), batteryPercentage);
+demoRegistry.setData(demoKey("power.battery.charging[]", DEMO_DEVICE), batteryCharging);
+demoRegistry.setData(demoKey("power.battery.present[]", DEMO_DEVICE), batteryPresent);
+demoRegistry.setData("power.devices", powerDeviceIds as never);
 
 function syncDemoTime() {
     const now = new Date();
-    demoRegistry.setData("time.second", now.getSeconds());
-    demoRegistry.setData("time.minute", now.getMinutes());
-    demoRegistry.setData("time.hour", now.getHours());
-    demoRegistry.setData("time.day", now.getDate());
-    demoRegistry.setData("time.month", now.getMonth() + 1);
-    demoRegistry.setData("time.weekday", now.getDay());
-    demoRegistry.setData("time.year", now.getFullYear());
+    demoRegistry.setData(demoKey("time[].second", DEMO_DEVICE), now.getSeconds());
+    demoRegistry.setData(demoKey("time[].minute", DEMO_DEVICE), now.getMinutes());
+    demoRegistry.setData(demoKey("time[].hour", DEMO_DEVICE), now.getHours());
+    demoRegistry.setData(demoKey("time[].day", DEMO_DEVICE), now.getDate());
+    demoRegistry.setData(demoKey("time[].month", DEMO_DEVICE), now.getMonth() + 1);
+    demoRegistry.setData(demoKey("time[].weekday", DEMO_DEVICE), now.getDay());
+    demoRegistry.setData(demoKey("time[].year", DEMO_DEVICE), now.getFullYear());
 }
 syncDemoTime();
 setInterval(syncDemoTime, 1000);
 
 // 开关写回：关掉时清空列表，打开时恢复，和真实系统里的表现一致
-demoRegistry.setSetCallback("wifi.enabled", async (enabled) => {
-    demoRegistry.setData("wifi.enabled", enabled);
-    demoRegistry.setData("wifi.accessPoints", enabled ? wifiAccessPointIds : []);
+demoRegistry.setSetCallback(demoKey("wifi[].enabled", DEMO_DEVICE), async (enabled) => {
+    demoRegistry.setData(demoKey("wifi[].enabled", DEMO_DEVICE), enabled);
+    demoRegistry.setData(demoKey("wifi[].accessPoints", DEMO_DEVICE), (enabled ? wifiAccessPointIds : []) as never);
 });
-demoRegistry.setSetCallback("blue.power", async (enabled) => {
-    demoRegistry.setData("blue.power", enabled);
-    demoRegistry.setData("blue.devices", enabled ? blueDeviceIds : []);
+demoRegistry.setSetCallback(demoKey("blue[].power", DEMO_DEVICE), async (enabled) => {
+    demoRegistry.setData(demoKey("blue[].power", DEMO_DEVICE), enabled);
+    demoRegistry.setData(demoKey("blue[].devices", DEMO_DEVICE), (enabled ? blueDeviceIds : []) as never);
 });
-demoRegistry.setSetCallback("connect.enabled", async (enabled) => {
-    demoRegistry.setData("connect.enabled", enabled);
-    demoRegistry.setData("connect.devices", enabled ? connectDeviceIds : []);
+demoRegistry.setSetCallback(demoKey("connect[].enabled", DEMO_DEVICE), async (enabled) => {
+    demoRegistry.setData(demoKey("connect[].enabled", DEMO_DEVICE), enabled);
+    demoRegistry.setData(demoKey("connect[].devices", DEMO_DEVICE), (enabled ? connectDeviceIds : []) as never);
 });
-demoRegistry.setSetCallback("power.profile", async (profile) => {
-    demoRegistry.setData("power.profile", profile);
+demoRegistry.setSetCallback(demoKey("power.profile[]", DEMO_DEVICE), async (profile) => {
+    demoRegistry.setData(demoKey("power.profile[]", DEMO_DEVICE), profile);
 });
-demoRegistry.setSetCallback("power.battery", async (percentage) => {
-    demoRegistry.setData("power.battery", percentage);
+demoRegistry.setSetCallback(demoKey("power.battery[]", DEMO_DEVICE), async (percentage) => {
+    demoRegistry.setData(demoKey("power.battery[]", DEMO_DEVICE), percentage);
 });
-demoRegistry.setSetCallback("power.battery.charging", async (charging) => {
-    demoRegistry.setData("power.battery.charging", charging);
+demoRegistry.setSetCallback(demoKey("power.battery.charging[]", DEMO_DEVICE), async (charging) => {
+    demoRegistry.setData(demoKey("power.battery.charging[]", DEMO_DEVICE), charging);
 });
 
 /** 模拟点击接入点：连接时只保留一个，点已连接的就断开 */
 async function mockToggleWifi(ap: RegistrySchema["wifi.accessPoints[]"]) {
     const connect = !ap.connected;
-    for (const key of wifiAccessPointIds) {
-        const item = await demoRegistry.get(key as "wifi.accessPoints[]").get();
-        demoRegistry.setData(key as "wifi.accessPoints[]", { ...item, connected: connect && item.ssid === ap.ssid });
+    for (const id of wifiAccessPointIds) {
+        const key = wifiAccessPointKey(id);
+        const item = await demoRegistry.get(key).get();
+        demoRegistry.setData(key, { ...item, connected: connect && item.ssid === ap.ssid });
     }
 }
 
 /** 模拟点击蓝牙设备：切换它自己的连接状态 */
 async function mockToggleBlue(device: RegistrySchema["blue.devices[]"]) {
-    for (const key of blueDeviceIds) {
-        const item = await demoRegistry.get(key as "blue.devices[]").get();
+    for (const id of blueDeviceIds) {
+        const key = blueDeviceKey(id);
+        const item = await demoRegistry.get(key).get();
         const connected = item.address === device.address ? !item.connected : item.connected;
-        demoRegistry.setData(key as "blue.devices[]", { ...item, connected });
+        demoRegistry.setData(key, { ...item, connected });
     }
 }
 
@@ -1020,61 +1044,75 @@ function mockColumn(title: string, el: ElType<HTMLElement>, controls: ElType<HTM
 }
 
 // Wi-Fi：开关、接入点连接状态、列表增删
-const wifiPanel = createWifiPanel(demoRegistry, { toggleWifiAccessPoint: mockToggleWifi });
+const wifiPanel = createWifiPanel(demoRegistry, {
+    localDeviceId: DEMO_DEVICE,
+    toggleWifiAccessPoint: mockToggleWifi,
+});
 wifiPanel.setVisible(true);
 let wifiSeq = 0;
 popupRow.add(
     mockColumn("Wi-Fi", wifiPanel.el, [
         button("+ 接入点").on("click", () => {
-            const key = wifiAccessPointKey(`ap-${++wifiSeq}`);
+            const id = `ap-${++wifiSeq}`;
+            const key = wifiAccessPointKey(id);
             demoRegistry.setData(key, { ssid: `Mock 网络 ${wifiSeq}`, connected: false });
-            wifiAccessPointIds = [...wifiAccessPointIds, key as RegistrySchema["wifi.accessPoints"][number]];
-            demoRegistry.setData("wifi.accessPoints", wifiAccessPointIds);
+            wifiAccessPointIds = [...wifiAccessPointIds, id];
+            demoRegistry.setData(demoKey("wifi[].accessPoints", DEMO_DEVICE), wifiAccessPointIds as never);
         }),
         button("切换连接").on("click", async () => {
             const [first] = wifiAccessPointIds;
             if (!first) return;
-            const point = await demoRegistry.get(first as "wifi.accessPoints[]").get();
+            const firstKey = wifiAccessPointKey(first);
+            const point = await demoRegistry.get(firstKey).get();
             const connect = !point.connected;
-            for (const key of wifiAccessPointIds) {
-                const item = key === first ? point : await demoRegistry.get(key as "wifi.accessPoints[]").get();
-                demoRegistry.setData(key as "wifi.accessPoints[]", { ...item, connected: connect && key === first });
+            for (const id of wifiAccessPointIds) {
+                const key = wifiAccessPointKey(id);
+                const item = id === first ? point : await demoRegistry.get(key).get();
+                demoRegistry.setData(key, { ...item, connected: connect && id === first });
             }
         }),
     ]),
 );
 
 // 蓝牙：开关、设备列表增删
-const bluePanel = createBluePanel(demoRegistry, { toggleBlueDevice: mockToggleBlue });
+const bluePanel = createBluePanel(demoRegistry, {
+    localDeviceId: DEMO_DEVICE,
+    toggleBlueDevice: mockToggleBlue,
+});
 bluePanel.setVisible(true);
 let blueSeq = 0;
 popupRow.add(
     mockColumn("蓝牙", bluePanel.el, [
         button("+ 设备").on("click", () => {
-            const key = blueDeviceKey(`blue-${++blueSeq}`);
+            const id = `blue-${++blueSeq}`;
+            const key = blueDeviceKey(id);
             demoRegistry.setData(key, {
                 address: `AA:BB:CC:00:01:${String(blueSeq).padStart(2, "0")}`,
                 name: `蓝牙设备 ${blueSeq}`,
                 connected: false,
             });
-            blueDeviceIds = [...blueDeviceIds, key as RegistrySchema["blue.devices"][number]];
-            demoRegistry.setData("blue.devices", blueDeviceIds);
+            blueDeviceIds = [...blueDeviceIds, id];
+            demoRegistry.setData(demoKey("blue[].devices", DEMO_DEVICE), blueDeviceIds as never);
         }),
         button("切换连接").on("click", async () => {
             const [first] = blueDeviceIds;
             if (!first) return;
-            const device = await demoRegistry.get(first as "blue.devices[]").get();
-            demoRegistry.setData(first as "blue.devices[]", { ...device, connected: !device.connected });
+            const key = blueDeviceKey(first);
+            const device = await demoRegistry.get(key).get();
+            demoRegistry.setData(key, { ...device, connected: !device.connected });
         }),
     ]),
 );
 
 // 互联：开关、点击设备行连接 / 断开、设备列表增删
 const connectPanel = createConnectPanel(demoRegistry, {
+    localDeviceId: DEMO_DEVICE,
     toggleConnectDevice: async (device) => {
-        demoRegistry.setData(connectDeviceKey(device.id), {
-            ...device,
-            connected: !device.connected,
+        const key = connectDeviceKey(device.id);
+        const current = await demoRegistry.get(key).get();
+        demoRegistry.setData(key, {
+            ...current,
+            connected: !current.connected,
             remembered: true,
         });
     },
@@ -1084,55 +1122,57 @@ let connectSeq = 0;
 popupRow.add(
     mockColumn("互联", connectPanel.el, [
         button("+ 设备").on("click", () => {
-            const key = connectDeviceKey(`connect-${++connectSeq}`);
+            const id = `connect-${++connectSeq}`;
+            const key = connectDeviceKey(id);
             demoRegistry.setData(key, {
                 id: `connect-${connectSeq}`,
                 name: `临时设备 ${connectSeq}`,
                 connected: false,
                 remembered: false,
             });
-            connectDeviceIds = [...connectDeviceIds, key as RegistrySchema["connect.devices"][number]];
-            demoRegistry.setData("connect.devices", connectDeviceIds);
+            connectDeviceIds = [...connectDeviceIds, id];
+            demoRegistry.setData(demoKey("connect[].devices", DEMO_DEVICE), connectDeviceIds as never);
         }),
     ]),
 );
 
 // 电源：三档性能点选、电量 / 充电 / 设备列表
-const powerPanel = createPowerPanel(demoRegistry);
+const powerPanel = createPowerPanel(demoRegistry, { localDeviceId: DEMO_DEVICE });
 powerPanel.setVisible(true);
 let powerSeq = 0;
 popupRow.add(
     mockColumn("电源", powerPanel.el, [
         button("电量 -10").on("click", () => {
             batteryPercentage = Math.max(0, batteryPercentage - 10);
-            demoRegistry.setData("power.battery", batteryPercentage);
+            demoRegistry.setData(demoKey("power.battery[]", DEMO_DEVICE), batteryPercentage);
         }),
         button("电量 +10").on("click", () => {
             batteryPercentage = Math.min(100, batteryPercentage + 10);
-            demoRegistry.setData("power.battery", batteryPercentage);
+            demoRegistry.setData(demoKey("power.battery[]", DEMO_DEVICE), batteryPercentage);
         }),
         button("充电切换").on("click", () => {
             batteryCharging = !batteryCharging;
-            demoRegistry.setData("power.battery.charging", batteryCharging);
+            demoRegistry.setData(demoKey("power.battery.charging[]", DEMO_DEVICE), batteryCharging);
         }),
         button("电池切换").on("click", () => {
             batteryPresent = !batteryPresent;
-            demoRegistry.setData("power.battery.present", batteryPresent);
+            demoRegistry.setData(demoKey("power.battery.present[]", DEMO_DEVICE), batteryPresent);
         }),
         button("+ 设备").on("click", () => {
-            const key = powerDeviceKey(`device-${++powerSeq}`);
+            const id = `demo/device-${++powerSeq}`;
+            const key = powerDeviceKey(id);
             demoRegistry.setData(key, {
                 name: `设备 ${powerSeq}`,
                 percentage: 50,
                 status: "Discharging",
             });
-            powerDeviceIds = [...powerDeviceIds, key as RegistrySchema["power.devices"][number]];
-            demoRegistry.setData("power.devices", powerDeviceIds);
+            powerDeviceIds = [...powerDeviceIds, id];
+            demoRegistry.setData("power.devices", powerDeviceIds as never);
         }),
     ]),
 );
 
-const clockPanel = createClockPanel(demoRegistry);
+const clockPanel = createClockPanel(demoRegistry, DEMO_DEVICE);
 popupRow.add(popupColumn("时钟", clockPanel.el));
 
 // 电源各模式 × 电量：观察条纹配色、分界线与文字 / 图标位置
