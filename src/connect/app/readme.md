@@ -38,7 +38,7 @@ const PROTOCOL_VERSIONS = {
 - `reg`：通用 send/request；互联桥在其上用 `collection` 消息同步 registry 列表（通知、媒体、剪贴板、亮度、电源、应用列表 `app.list`），`appIcon` 请求按需取属主设备的应用图标（data URL）。set/remove/batch/ref 级的 registry 状态转发还没接入。
 - `file`：文件 offer、文件流。
 - `video`：视频订阅、control、视频流。
-- `clipboard`：剪贴板字节流；元数据走 reg。
+- `clipboard`：剪贴板字节流；元数据走 reg。共享目录里的路径由源端换成虚拟路径，拉取响应的 `meta.paths` 列出替换过的虚拟路径，消费端用自己的设备挂载前缀还原。
 - `msg`：临时文本消息；只经 connect 转发，不保存、不补发。
 - `window`：窗口共享；窗口列表和输入走普通消息，预览帧走 video。
 

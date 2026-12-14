@@ -177,7 +177,13 @@ export interface InterconnectActions {
         mimes: string[],
         bytes: Map<string, Uint8Array>,
         origin: string,
+        /** 源端在拉取响应里给出的虚拟路径；消费端据此换成自己的挂载路径 */
+        paths?: string[],
     ): Promise<string | undefined> | string | undefined;
+    /** 把本机剪贴板文本里的路径换成所有对端都能解析的虚拟路径 */
+    shareClipboardText?(text: string): string;
+    /** 把本机剪贴板某个 mime 的字节换成虚拟路径表示 */
+    shareClipboardMime?(mime: string, data: Uint8Array): { data: Uint8Array; paths: string[] } | undefined;
     clipboardCopy(uid: string): void;
     clipboardRemove(uid: string): void;
     clipboardOrigin(uid: string): string | undefined;
@@ -840,8 +846,13 @@ export class InterconnectBridge {
             const mimes = Array.isArray(value.mimes) ? value.mimes.filter((mime) => typeof mime === "string") : [];
             if (mimes.length === 0) return;
             try {
-                const bytes = await this.pullClipboard(parsed.deviceId, parsed.uid, mimes as string[]);
-                const localId = await this.op.actions.clipboardApply([...bytes.keys()], bytes, parsed.deviceId);
+                const pulled = await this.pullClipboard(parsed.deviceId, parsed.uid, mimes as string[]);
+                const localId = await this.op.actions.clipboardApply(
+                    [...pulled.bytes.keys()],
+                    pulled.bytes,
+                    parsed.deviceId,
+                    pulled.paths,
+                );
                 if (localId) this.remoteClipboardLocal.set(id, localId);
             } catch (error) {
                 console.warn("[interconnect] materialize clipboard failed", error);
@@ -853,7 +864,11 @@ export class InterconnectBridge {
         return task;
     }
 
-    private async pullClipboard(deviceId: string, uid: string, mimes: string[]): Promise<Map<string, Uint8Array>> {
+    private async pullClipboard(
+        deviceId: string,
+        uid: string,
+        mimes: string[],
+    ): Promise<{ bytes: Map<string, Uint8Array>; paths: string[] }> {
         await this.app.ensureProtocol(deviceId, "clipboard");
         const incoming = await this.app.streams.request(deviceId, {
             protocol: "clipboard",
@@ -861,6 +876,10 @@ export class InterconnectBridge {
             meta: { itemId: uid, mimes },
             window: 2 * 1024 * 1024,
         });
+        const rawPaths = (incoming.meta as { paths?: unknown } | undefined)?.paths;
+        const paths = Array.isArray(rawPaths)
+            ? rawPaths.filter((path): path is string => typeof path === "string")
+            : [];
         const parts = new Map<string, Uint8Array[]>();
         incoming.onData((chunk, info) => {
             const mime = (info.meta as { mime?: unknown } | undefined)?.mime;
@@ -875,7 +894,7 @@ export class InterconnectBridge {
         });
         const bytes = new Map<string, Uint8Array>();
         for (const [mime, chunks] of parts) bytes.set(mime, concat(chunks));
-        return bytes;
+        return { bytes, paths };
     }
 
     private async handleClipboardRequest(rq: StreamRequest): Promise<void> {
@@ -884,16 +903,24 @@ export class InterconnectBridge {
             return rq.reject("bad clipboard meta");
         }
         const mimes = meta.mimes.filter((mime): mime is string => typeof mime === "string");
-        const available = mimes.filter((mime) => this.op.actions.clipboardRead(meta.itemId as string, mime));
-        if (available.length === 0) return rq.reject("clipboard item not found");
-
-        const out = await rq.accept({
-            meta: { mimes: available },
-            window: 2 * 1024 * 1024,
-        });
-        for (const mime of available) {
+        const payloads = new Map<string, Uint8Array>();
+        const paths = new Set<string>();
+        for (const mime of mimes) {
             const bytes = this.op.actions.clipboardRead(meta.itemId as string, mime);
             if (!bytes) continue;
+            const shared = this.op.actions.shareClipboardMime?.(mime, bytes);
+            payloads.set(mime, shared?.data ?? bytes);
+            for (const path of shared?.paths ?? []) paths.add(path);
+        }
+        if (payloads.size === 0) return rq.reject("clipboard item not found");
+
+        const responseMeta: { mimes: string[]; paths?: string[] } = { mimes: [...payloads.keys()] };
+        if (paths.size > 0) responseMeta.paths = [...paths];
+        const out = await rq.accept({
+            meta: responseMeta,
+            window: 2 * 1024 * 1024,
+        });
+        for (const [mime, bytes] of payloads) {
             for (let offset = 0; offset < bytes.byteLength; offset += CLIPBOARD_CHUNK) {
                 await out.write(bytes.subarray(offset, offset + CLIPBOARD_CHUNK), { mime });
             }
@@ -914,6 +941,9 @@ export class InterconnectBridge {
         for (const companion of adapter.companions) {
             const field = this.peekRaw(`${adapter.key}.${uid}${companion.suffix}`);
             if (field !== undefined) data[companion.field] = field;
+        }
+        if (adapter.key === "clipboard.list" && typeof data.text === "string") {
+            data.text = this.op.actions.shareClipboardText?.(data.text) ?? data.text;
         }
         return data;
     }

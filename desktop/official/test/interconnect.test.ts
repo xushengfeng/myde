@@ -531,4 +531,54 @@ describe("interconnect bridge", () => {
         await sleep(100);
         expect(pair.rawA.peek("clipboard.list")).toEqual(["cb-1"]);
     });
+
+    it("clipboard 广播使用虚拟路径，拉取响应带 paths", async () => {
+        const store = new Map<string, Map<string, Uint8Array>>();
+        const encoder = new TextEncoder();
+        const decoder = new TextDecoder();
+        let received: { mimes: string[]; bytes: Map<string, Uint8Array>; origin: string; paths?: string[] } | undefined;
+
+        const actionsA: InterconnectActions = {
+            ...actions,
+            clipboardRead(uid, mime) {
+                return store.get(uid)?.get(mime);
+            },
+            shareClipboardText(text) {
+                return text.replace("/home/a/photo.jpg", "/photos/photo.jpg");
+            },
+            shareClipboardMime(mime, data) {
+                if (mime !== "text/plain" || !decoder.decode(data).includes("/home/a/photo.jpg")) return undefined;
+                return { data: encoder.encode("/photos/photo.jpg"), paths: ["/photos/photo.jpg"] };
+            },
+        };
+        const actionsB: InterconnectActions = {
+            ...actions,
+            clipboardApply(mimes, bytes, origin, paths) {
+                received = { mimes, bytes: new Map(bytes), origin, paths };
+                return "B-local";
+            },
+        };
+
+        const pair = await createPair(actionsA, actionsB);
+        store.set("cb-1", new Map([["text/plain", encoder.encode("/home/a/photo.jpg")]]));
+        pair.rawA.setData("clipboard.list.cb-1" as "clipboard.list[]", {
+            id: "cb-1",
+            mimes: ["text/plain"],
+            text: "/home/a/photo.jpg",
+            appid: "test",
+            seat: "seat0",
+            time: 1,
+            kind: "clipboard",
+            size: 18,
+        });
+        pair.rawA.setData("clipboard.list", ["cb-1"] as never);
+
+        await waitFor(() => !!received);
+        expect(decoder.decode(received?.bytes.get("text/plain"))).toBe("/photos/photo.jpg");
+        expect(received?.paths).toEqual(["/photos/photo.jpg"]);
+        expect(received?.origin).toBe("A");
+
+        const remote = pair.userB.peek("clipboard.list.remote:A/cb-1" as "clipboard.list[]");
+        expect(remote?.text).toBe("/photos/photo.jpg");
+    });
 });

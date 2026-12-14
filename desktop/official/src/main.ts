@@ -129,6 +129,12 @@ import {
     type InputDeviceSettingsInfo,
 } from "./settings";
 import type { ShareExport } from "./share_fs";
+import {
+    mapIncomingClipboardMime,
+    mapLocalToVirtual,
+    mapOutgoingClipboardMime,
+    mapOutgoingClipboardText,
+} from "./share_paths";
 import { createBluePanel, createClockPanel, createConnectPanel, createPowerPanel, createWifiPanel } from "./tool_panel";
 import {
     aLineText,
@@ -8280,6 +8286,12 @@ function setFileShareEnabled(enabled: boolean): void {
     else void fileShare.stop();
 }
 
+/** 剪贴板出站时把本机路径换成虚拟路径；只依赖导出表，和本机是否挂载设备无关。 */
+function shareClipboardPath(localPath: string): string | undefined {
+    if (!getFileShareEnabled()) return undefined;
+    return mapLocalToVirtual(getFileShareExports(), localPath);
+}
+
 const connect = myde.MConnect();
 let connectInited = false;
 
@@ -11499,9 +11511,25 @@ const interconnectBridge = createInterconnectBridge({
         clipboardRead(uid, mime) {
             return clipboard?.items.find((item) => item.id === uid)?.bytes.get(mime);
         },
-        async clipboardApply(mimes, bytes, origin) {
+        shareClipboardText(text) {
+            return mapOutgoingClipboardText(text, shareClipboardPath).text;
+        },
+        shareClipboardMime(mime, bytes) {
+            return mapOutgoingClipboardMime(mime, bytes, shareClipboardPath);
+        },
+        async clipboardApply(mimes, bytes, origin, paths) {
             if (!clipboard) return undefined;
-            const item = await clipboard.add(mimes, async (mime) => bytes.get(mime) ?? null, {
+            let source = bytes;
+            if (paths?.length && getFileShareEnabled() && fileShareEnvironment.available && fileShareMountpoint) {
+                source = new Map(bytes);
+                for (const mime of mimes) {
+                    const data = bytes.get(mime);
+                    if (!data) continue;
+                    const mapped = mapIncomingClipboardMime(mime, data, paths, fileShareMountpoint, origin);
+                    if (mapped) source.set(mime, mapped);
+                }
+            }
+            const item = await clipboard.add(mimes, async (mime) => source.get(mime) ?? null, {
                 appid: origin.slice(0, 8),
                 kind: "clipboard",
                 origin,
