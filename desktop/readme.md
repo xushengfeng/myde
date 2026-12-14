@@ -543,6 +543,8 @@ fprintd 没有设备热插拔信号，插入指纹仪后调用 `refreshDevices()
 
 适配器属性变化发出 `adapter-changed`，设备属性变化发出 `changed`，设备增减发出 `device-added`/`device-removed`
 
+`refresh()` 重新读一次 BlueZ 的设备表，补上漏掉的增减（例如外部配对、bluetoothd 重启），并发出对应的 `device-added`/`device-removed`
+
 ### network
 
 主要查看无线网络连接名称，包括设备连接和断开，还没有开发新连接

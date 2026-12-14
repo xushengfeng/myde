@@ -31,39 +31,74 @@ export class blue extends EventEmitter<BlueEvents> {
             this.emit("adapter-changed", changedProperties);
         });
 
-        const objects = await (await this.client.getService("org.bluez")).getObject("/");
-        const introspectable = await objects.getInterface("org.freedesktop.DBus.ObjectManager");
-        const [managedObjects] = await introspectable.call("GetManagedObjects").as<"a{oa{sa{sv}}}">();
-
-        for (const [path, interfaces] of managedObjects) {
-            for (const [interfaceName] of interfaces) {
-                if (interfaceName === "org.bluez.Device1") {
-                    const device = new blueDevice(this.client, path);
-                    await device.init();
-                    this.devices.set(path, device);
-                }
-            }
-        }
-
         const objectManager = await (await this.client.getService("org.bluez")).getObject("/");
         const objManagerIface = await objectManager.getInterface("org.freedesktop.DBus.ObjectManager");
 
         await objManagerIface.on<"oa{sa{sv}}">("InterfacesAdded", async (path, interfaces) => {
-            if (!interfaces["org.bluez.Device1"] || this.devices.has(path)) return;
-            const device = new blueDevice(this.client, path);
-            await device.init();
+            if (!interfaces.some(([name]) => name === "org.bluez.Device1") || this.devices.has(path)) return;
+            const device = await this.createDevice(path);
+            if (!device) return;
             this.devices.set(path, device);
             this.emit("device-added", device);
         });
 
         await objManagerIface.on<"oas">("InterfacesRemoved", (path, interfaces) => {
             if (!interfaces.includes("org.bluez.Device1")) return;
-            const device = this.devices.get(path);
-            if (!device) return;
-            device.destroy();
-            this.devices.delete(path);
-            this.emit("device-removed", path);
+            this.removeDevice(path);
         });
+
+        await this.syncDevices();
+    }
+
+    /**
+     * 重新读一次 BlueZ 的设备表。
+     * 配对、扫描这类外部变化不一定都能从属性信号看到，调用方需要可靠结果时用它补齐。
+     */
+    async refresh() {
+        await this.syncDevices();
+    }
+
+    private async createDevice(path: string) {
+        const device = new blueDevice(this.client, path);
+        try {
+            await device.init();
+        } catch (error) {
+            // 设备可能在初始化和订阅属性之间就被移除，交给下次 refresh 再试
+            console.warn("blue: device init failed", path, error);
+            return undefined;
+        }
+        return device;
+    }
+
+    private removeDevice(path: string) {
+        const device = this.devices.get(path);
+        if (!device) return;
+        device.destroy();
+        this.devices.delete(path);
+        this.emit("device-removed", path);
+    }
+
+    /** 以 GetManagedObjects 为准补上缺失的设备、清掉已经不在的设备 */
+    private async syncDevices() {
+        const objects = await (await this.client.getService("org.bluez")).getObject("/");
+        const introspectable = await objects.getInterface("org.freedesktop.DBus.ObjectManager");
+        const [managedObjects] = await introspectable.call("GetManagedObjects").as<"a{oa{sa{sv}}}">();
+
+        const paths = new Set<string>();
+        for (const [path, interfaces] of managedObjects) {
+            if (!interfaces.some(([name]) => name === "org.bluez.Device1")) continue;
+            paths.add(path);
+            if (this.devices.has(path)) continue;
+            const device = await this.createDevice(path);
+            if (!device) continue;
+            this.devices.set(path, device);
+            this.emit("device-added", device);
+        }
+
+        for (const path of this.devices.keys()) {
+            if (paths.has(path)) continue;
+            this.removeDevice(path);
+        }
     }
 
     getDevices() {

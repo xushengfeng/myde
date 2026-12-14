@@ -10948,6 +10948,9 @@ updateConnectRegistry();
 void subscribeConnect(updateConnectRegistry);
 void setConnectEnabled(getConnectEnabled());
 
+/** 打开蓝牙弹窗时按 BlueZ 的设备表重新同步一次，配对、bluetoothd 重启等外部变化也能看到 */
+let refreshBlueDevices: (() => Promise<void>) | undefined;
+
 MSysApi.blue
     .init()
     .then(async () => {
@@ -10967,18 +10970,33 @@ MSysApi.blue
             const connected: string[] = [];
             const other: string[] = [];
             for (const device of blue.getDevices()) {
-                await updateDevice(device);
-                // 列表只放已配对（bonded）的设备，和点击时能直接连接的保持一致
-                if (!(await device.isPaired()) && !(await device.isBonded())) continue;
-                const address = await device.getAddress();
-                if (await device.isConnected()) connected.push(address);
-                else other.push(address);
+                try {
+                    await updateDevice(device);
+                    // 列表只放已配对（bonded）的设备，和点击时能直接连接的保持一致
+                    if (!(await device.isPaired()) && !(await device.isBonded())) continue;
+                    const address = await device.getAddress();
+                    if (await device.isConnected()) connected.push(address);
+                    else other.push(address);
+                } catch (error) {
+                    // 扫描期间设备随时可能被移除，单个设备读失败不该让整张列表停在旧状态
+                    console.warn("blue: read device failed", device.getPath(), error);
+                }
             }
             registry.setData(
                 "blue.devices",
                 connected.concat(other).map((i) => `blue.devices.${i}` as id<"blue.devices[]">),
             );
         };
+
+        const refreshDevices = async () => {
+            try {
+                await blue.refresh();
+            } catch (error) {
+                console.warn("blue: refresh devices failed", error);
+            }
+            await updateDevices();
+        };
+        refreshBlueDevices = refreshDevices;
 
         const watchDevice = (device: blueDevice) => {
             device.on("changed", () => {
@@ -15361,7 +15379,10 @@ tools.registerTool(
             },
         });
         panel.el.addInto(tipEl);
-        onTipVisibleChange(panel.setVisible);
+        onTipVisibleChange((visible) => {
+            panel.setVisible(visible);
+            if (visible) void refreshBlueDevices?.();
+        });
 
         watchConnectedItems({
             list: userRegistry.get("blue.devices"),

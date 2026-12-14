@@ -1456,6 +1456,9 @@ export class MockBlueManager {
             async init() {
                 manager.log("blue.init");
             },
+            async refresh() {
+                manager.log("blue.refresh");
+            },
             async isPowered() {
                 return manager.powered;
             },
