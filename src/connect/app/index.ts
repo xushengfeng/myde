@@ -38,6 +38,15 @@ export {
     fsCodeOf,
     normalizeFsPath,
 } from "./fs";
+export {
+    type IconAcceptMeta,
+    IconProtocol,
+    type IconPullResult,
+    type IconRef,
+    type IconSource,
+    type IconValue,
+    isIconRef,
+} from "./icon";
 export { type AppTextMessage, type IncomingTextMessage, MsgProtocol } from "./msg";
 export {
     APP_PROTOCOL_VERSION,

@@ -46,6 +46,35 @@ describe("connect app", () => {
         expect(appA.getPeer("B")?.versions).toEqual(PROTOCOL_VERSIONS);
     });
 
+    it("icon 协议按块流式拉取图标", async () => {
+        const { appA, appB } = await createPair();
+        const bytes = pattern(700 * 1024);
+        const readOffsets: number[] = [];
+        appB.icon.setResolver((id) =>
+            id === "big"
+                ? {
+                      mime: "image/png",
+                      size: bytes.length,
+                      read: async (offset, length) => {
+                          readOffsets.push(offset);
+                          return bytes.slice(offset, Math.min(bytes.length, offset + length));
+                      },
+                  }
+                : undefined,
+        );
+
+        expect(appA.supports("B", "icon")).toBe(true);
+        const result = await appA.icon.pull("B", "big");
+        expect(result.mime).toBe("image/png");
+        expect(result.size).toBe(bytes.length);
+        const pulled = new Uint8Array(await result.blob.arrayBuffer());
+        expect(Buffer.from(pulled).equals(Buffer.from(bytes))).toBe(true);
+        expect(readOffsets.length).toBeGreaterThan(1);
+
+        await expect(appA.icon.pull("B", "missing")).rejects.toThrow();
+        await expect(appA.icon.pull("B", "big", { maxBytes: 1024 })).rejects.toThrow();
+    });
+
     it("send 和 request 带协议版本", async () => {
         const { appA, appB } = await createPair();
 

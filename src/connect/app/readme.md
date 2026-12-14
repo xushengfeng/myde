@@ -16,6 +16,7 @@ const PROTOCOL_VERSIONS = {
     window: 2,
     compute: 1,
     fs: 1,
+    icon: 1,
 } as const;
 ```
 
@@ -26,7 +27,7 @@ const PROTOCOL_VERSIONS = {
 ```ts
 {
     serverName: "myde.app",
-    protocol: "reg" | "file" | "video" | "clipboard" | "msg" | "window" | "compute" | "fs",
+    protocol: "reg" | "file" | "video" | "clipboard" | "msg" | "window" | "compute" | "fs" | "icon",
     v: 1,
     type: string,
     data?: unknown,
@@ -35,12 +36,13 @@ const PROTOCOL_VERSIONS = {
 }
 ```
 
-- `reg`：通用 send/request；互联桥在其上用 `collection` 消息同步 registry 列表（通知、媒体、剪贴板、亮度、电源、应用列表 `app.list`），`appIcon` 请求按需取属主设备的应用图标（data URL）。set/remove/batch/ref 级的 registry 状态转发还没接入。
+- `reg`：通用 send/request；互联桥在其上用 `collection` 消息同步 registry 列表（通知、媒体、剪贴板、亮度、电源、应用列表 `app.list`、托盘 `tray.list`）。图标/图片字段用 `IconValue` 传输，大图走 `icon` 协议流式拉取；`appIcon` 请求保留给不支持 `icon` 的老对端按需取应用图标（data URL）。set/remove/batch/ref 级的 registry 状态转发还没接入。
 - `file`：文件 offer、文件流。
 - `video`：视频订阅、control、视频流。
 - `clipboard`：剪贴板字节流；元数据走 reg。共享目录里的路径由源端换成虚拟路径，拉取响应的 `meta.paths` 列出替换过的虚拟路径，消费端用自己的设备挂载前缀还原。
 - `msg`：临时文本消息；只经 connect 转发，不保存、不补发。
 - `window`：窗口共享；窗口列表和输入走普通消息，预览帧走 video。
+- `icon`：图标流；图标值可以用内联字符串（data URL / http URL），也可以用 `IconRef` 引用属主设备上的图标源，字节按块走 icon 流拉取，适合大图标，不要求单条消息一次传完。
 
 ## 基本用法
 
@@ -75,6 +77,34 @@ const off = app.msg.onText((message) => {
 ```
 
 `msg` 只承载一次性文本，不进入 registry、不写磁盘，也不会为断线期间的消息补发。
+
+## 图标
+
+图标值 `IconValue` 是 `string | IconRef`：小图标仍可直接内联 data URL / http URL；大图标或本机文件来源用 `IconRef`（`{ type: "icon", id }`），由属主设备按 id 解析图标源并分块发送。
+
+```ts
+import { isIconRef, type IconValue } from "./app";
+
+appB.icon.setResolver((id) => {
+    const file = findIconFile(id);
+    if (!file) return undefined;
+    return {
+        mime: "image/png",
+        size: file.size,
+        read: (offset, length) => file.read(offset, length),
+    };
+});
+
+const value: IconValue = { type: "icon", id: "tray-icon:foo:rev" };
+if (isIconRef(value)) {
+    const { blob, mime } = await appA.icon.pull("B", value.id);
+    // blob 用于本地展示，或转成 object URL
+}
+```
+
+- `IconSource.read(offset, length)` 按块读取底层文件/Blob，字节不随 registry 消息一次发送。
+- icon 流复用可靠有序流，有 ack 窗背压；`pull` 可传 `signal` 取消、`maxBytes` 限制大小。
+- 远端 `IconRef` 只有属主设备能解析；解析不到或对端不支持 `icon` 协议时，调用方退回内联值或占位图标。
 
 ## 窗口共享
 

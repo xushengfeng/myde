@@ -1551,18 +1551,19 @@ export function nNotiToast(op: { title: string; content: string; icon?: string; 
         .add(nNotiContent(op));
 }
 
-export function nNotiList(op: {
-    map: (k: string) => Promise<{
-        title: string;
-        content: string;
-        time: number;
-        delete: () => void;
-        appIcon?: string;
-        image?: string;
-        remote?: boolean;
-    }>;
-}) {
+export type NotiListView = {
+    title: string;
+    content: string;
+    time: number;
+    delete: () => void;
+    appIcon?: string;
+    image?: string;
+    remote?: boolean;
+};
+
+export function nNotiList(op: { map: (k: string) => Promise<NotiListView> }) {
     let list: string[] = [];
+    const paints = new Map<string, (view: NotiListView) => void>();
     const nl = uScrollList<string>({
         itemSize: sSize(2),
         containerSize: sSize(2) * 4,
@@ -1571,7 +1572,7 @@ export function nNotiList(op: {
         keyExtractor: (k) => k,
         renderItem: (id) => {
             const el = iItem({ type: "h", size: 2 }).style({ padding: px(sSize2.padding), alignItems: "center" });
-            op.map(id).then((n) => {
+            const paint = (n: NotiListView) => {
                 el.clear().add(
                     nNotiContent({
                         title: n.title,
@@ -1583,6 +1584,10 @@ export function nNotiList(op: {
                         remote: n.remote,
                     }),
                 );
+            };
+            paints.set(id, paint);
+            op.map(id).then((n) => {
+                if (paints.get(id) === paint) paint(n);
             });
             return el;
         },
@@ -1619,10 +1624,17 @@ export function nNotiList(op: {
         ]).el,
         setList: (l: string[]) => {
             list = l;
+            for (const key of [...paints.keys()]) {
+                if (!l.includes(key)) paints.delete(key);
+            }
             // 最新通知在最上面
             const desc = [...l].reverse();
             // 清空时直接收起列表，避免旧项退场动画和空提示重叠
             nl.setList(desc, desc.length === 0);
+        },
+        /** 通知内容原地更新（例如远端图标拉取完成后），不重建列表 */
+        update: (id: string, view: NotiListView) => {
+            paints.get(id)?.(view);
         },
     };
 }

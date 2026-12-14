@@ -7,10 +7,16 @@
  * - 每个 collection 的 id 约定集中在 adapter 里，桥不再判断具体列表。
  */
 
-import { type AppClient, createAppClient, ok, type StreamRequest } from "../../../src/connect/app";
+import {
+    type AppClient,
+    createAppClient,
+    type IconValue,
+    isIconRef,
+    ok,
+    type StreamRequest,
+} from "../../../src/connect/app";
 import { AnyTarget, type Connect } from "../../../src/connect/connect";
 import type { Hub } from "./hub";
-import { isPortableImageSource } from "./portable_image";
 import type { Registry } from "./registry";
 import type { RegistrySchema } from "./registry_schema";
 
@@ -92,7 +98,9 @@ export interface CollectionAdapter {
     /** 排名/时间字段 */
     order(value: unknown): number | undefined;
     /** 发送前剥掉只在本机可用的值（函数等），保证对端拿到纯数据 */
-    toWire?(value: unknown): unknown;
+    toWire?(value: unknown, uid: string): unknown;
+    /** 值里可能带 IconRef（流式图标），远端写入 user 前需要按需解析成可显示 URL */
+    iconRefs?: boolean;
 }
 
 function createAdapter(config: {
@@ -102,7 +110,8 @@ function createAdapter(config: {
     companions?: CollectionCompanion[];
     /** 只用于动作、不随 item 同步的后缀 */
     actions?: string[];
-    toWire?(value: unknown): unknown;
+    toWire?(value: unknown, uid: string): unknown;
+    iconRefs?: boolean;
 }): CollectionAdapter {
     const prefix = `${config.key}.`;
     const companions = config.companions ?? [];
@@ -139,11 +148,90 @@ function createAdapter(config: {
             return typeof time === "number" ? time : undefined;
         },
         toWire: config.toWire,
+        iconRefs: config.iconRefs,
     };
 }
 
-/** 托盘菜单只同步数据和已解析图标，点击函数留在属主设备 */
-function wireTrayMenu(value: unknown): unknown {
+/** 小图标内联进 registry；大图标 / 本机文件来源改走 icon 流 */
+const INLINE_ICON_MAX_LENGTH = 32 * 1024;
+
+function iconRevision(value: string): string {
+    let hash = 2166136261;
+    for (let i = 0; i < value.length; i++) {
+        hash ^= value.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+    }
+    return `${value.length.toString(36)}-${(hash >>> 0).toString(36)}`;
+}
+
+export function trayIconId(uid: string, icon: string): string {
+    return `tray-icon:${encodeURIComponent(uid)}:${iconRevision(icon)}`;
+}
+
+export function trayMenuIconId(uid: string, menuId: number, icon: string): string {
+    return `tray-menu-icon:${encodeURIComponent(uid)}:${menuId}:${iconRevision(icon)}`;
+}
+
+export function notificationAppIconId(uid: string, icon: string): string {
+    return `notification-app-icon:${encodeURIComponent(uid)}:${iconRevision(icon)}`;
+}
+
+export function notificationImageId(uid: string, image: string): string {
+    return `notification-image:${encodeURIComponent(uid)}:${iconRevision(image)}`;
+}
+
+export function mediaCoverId(uid: string, cover: string): string {
+    return `media-cover:${encodeURIComponent(uid)}:${iconRevision(cover)}`;
+}
+
+export function appIconId(uid: string, size: number): string {
+    return `app-icon:${encodeURIComponent(uid)}:${Math.max(1, Math.round(size))}`;
+}
+
+export type IconTarget =
+    | { kind: "tray"; uid: string }
+    | { kind: "tray-menu"; uid: string; menuId: number }
+    | { kind: "notification"; uid: string; field: "appIcon" | "image" }
+    | { kind: "media"; uid: string }
+    | { kind: "app"; uid: string; size: number };
+
+export function parseIconTarget(id: string): IconTarget | undefined {
+    const parts = id.split(":");
+    if (parts.length < 2) return undefined;
+    const encodedUid = parts[1];
+    if (!encodedUid) return undefined;
+    let uid: string;
+    try {
+        uid = decodeURIComponent(encodedUid);
+    } catch {
+        return undefined;
+    }
+    if (parts[0] === "tray-icon") return { kind: "tray", uid };
+    if (parts[0] === "tray-menu-icon") {
+        const menuId = Number(parts[2]);
+        if (!Number.isFinite(menuId)) return undefined;
+        return { kind: "tray-menu", uid, menuId };
+    }
+    if (parts[0] === "notification-app-icon") return { kind: "notification", uid, field: "appIcon" };
+    if (parts[0] === "notification-image") return { kind: "notification", uid, field: "image" };
+    if (parts[0] === "media-cover") return { kind: "media", uid };
+    if (parts[0] === "app-icon") {
+        const size = Number(parts[2]);
+        if (!Number.isFinite(size)) return undefined;
+        return { kind: "app", uid, size };
+    }
+    return undefined;
+}
+
+function shareIcon(icon: unknown, id: string): IconValue | undefined {
+    if (typeof icon !== "string" || !icon) return undefined;
+    if (/^https?:\/\//i.test(icon)) return icon;
+    if (icon.startsWith("data:") && icon.length <= INLINE_ICON_MAX_LENGTH) return icon;
+    return { type: "icon", id };
+}
+
+/** 托盘菜单只同步数据和图标引用，点击函数留在属主设备 */
+function wireTrayMenu(value: unknown, uid: string): unknown {
     if (!Array.isArray(value)) return undefined;
     return value.map((entry) => {
         const item = valueObject(entry);
@@ -154,11 +242,17 @@ function wireTrayMenu(value: unknown): unknown {
             enabled: item.enabled,
             visible: item.visible,
         };
-        if (typeof item.icon === "string" && isPortableImageSource(item.icon)) out.icon = item.icon;
+        if (typeof item.icon === "string" && item.icon) {
+            const menuId = Number(item.id);
+            const icon = Number.isFinite(menuId)
+                ? shareIcon(item.icon, trayMenuIconId(uid, menuId, item.icon))
+                : item.icon;
+            if (icon !== undefined) out.icon = icon;
+        }
         if (item.shortcut !== undefined) out.shortcut = item.shortcut;
         if (item.toggleType !== undefined) out.toggleType = item.toggleType;
         if (item.toggleState !== undefined) out.toggleState = item.toggleState;
-        if (Array.isArray(item.children)) out.children = wireTrayMenu(item.children);
+        if (Array.isArray(item.children)) out.children = wireTrayMenu(item.children, uid);
         return out;
     });
 }
@@ -167,6 +261,20 @@ export const ADAPTERS: Record<SharedListKey, CollectionAdapter> = {
     "notification.list": createAdapter({
         key: "notification.list",
         actions: [".delete"],
+        iconRefs: true,
+        toWire(value, uid) {
+            const data = valueObject(value);
+            const wire: Record<string, unknown> = { ...data };
+            const appIcon = shareIcon(
+                data.appIcon,
+                typeof data.appIcon === "string" ? notificationAppIconId(uid, data.appIcon) : "",
+            );
+            if (typeof data.appIcon === "string") wire.appIcon = appIcon ?? "";
+            if (typeof data.image === "string" && data.image) {
+                wire.image = shareIcon(data.image, notificationImageId(uid, data.image)) ?? "";
+            }
+            return wire;
+        },
     }),
     "media.list": createAdapter({
         key: "media.list",
@@ -175,6 +283,15 @@ export const ADAPTERS: Record<SharedListKey, CollectionAdapter> = {
             { field: "currentTime", suffix: ".currentTime", delay: 1000 },
         ],
         actions: [".next", ".previous"],
+        iconRefs: true,
+        toWire(value, uid) {
+            const data = valueObject(value);
+            const wire: Record<string, unknown> = { ...data };
+            if (typeof data.cover === "string" && data.cover) {
+                wire.cover = shareIcon(data.cover, mediaCoverId(uid, data.cover)) ?? "";
+            }
+            return wire;
+        },
     }),
     "clipboard.list": createAdapter({
         key: "clipboard.list",
@@ -198,14 +315,13 @@ export const ADAPTERS: Record<SharedListKey, CollectionAdapter> = {
         key: "tray.list",
         companions: [{ field: "menu", suffix: ".menu", delay: 100 }],
         actions: [".active", ".menuClick"],
-        toWire(value) {
+        iconRefs: true,
+        toWire(value, uid) {
             const data = valueObject(value);
             const wire: Record<string, unknown> = { ...data };
-            if ("menu" in data) wire.menu = wireTrayMenu(data.menu);
-            // 本机 blob/路径之类对端无法加载，清掉让对端显示兜底图标
-            if (typeof wire.icon === "string" && wire.icon && !isPortableImageSource(wire.icon)) {
-                wire.icon = "";
-            }
+            const icon = shareIcon(data.icon, typeof data.icon === "string" ? trayIconId(uid, data.icon) : "");
+            wire.icon = icon ?? "";
+            if ("menu" in data) wire.menu = wireTrayMenu(data.menu, uid);
             return wire;
         },
     }),
@@ -307,6 +423,13 @@ export class InterconnectBridge {
     /** 远端应用图标缓存：`设备|uid|尺寸` → data URL；空串表示对端也没有 */
     private readonly appIconCache = new Map<string, string>();
     private readonly appIconPending = new Map<string, Promise<string | undefined>>();
+    /** 远端流式图标：`设备|iconId` → 本机 blob URL */
+    private readonly remoteIconUrls = new Map<string, string>();
+    private readonly remoteIconPending = new Map<string, Promise<string | undefined>>();
+    private readonly remoteIconRefCounts = new Map<string, number>();
+    /** 每个远端条目的最新 wire 值及其引用的流式图标 id */
+    private readonly remotePayloads = new Map<string, unknown>();
+    private readonly payloadIconRefs = new Map<string, Set<string>>();
     private readonly materializing = new Map<string, Promise<void>>();
     private readonly synced = new Set<string>();
     private readonly syncing = new Set<string>();
@@ -400,8 +523,8 @@ export class InterconnectBridge {
     }
 
     /**
-     * 向属主设备要应用图标（data URL）；本地缓存命中不发请求。
-     * 对端没有该图标（或太老不响应）时返回 undefined，调用方退回本地解析/兜底。
+     * 向属主设备要应用图标；本地缓存命中不发请求。
+     * 新对端用 icon 协议流式拉取，老对端退回 reg 的 appIcon 请求。
      */
     fetchAppIcon(deviceId: string, uid: string, size = 48): Promise<string | undefined> {
         const cacheKey = `${deviceId}|${uid}|${size}`;
@@ -411,6 +534,15 @@ export class InterconnectBridge {
         if (pending) return pending;
         const task = (async () => {
             try {
+                await this.app.ensurePeer(deviceId);
+                if (this.app.supports(deviceId, "icon")) {
+                    const result = await this.app.icon.pull(deviceId, appIconId(uid, size), {
+                        maxBytes: 16 * 1024 * 1024,
+                    });
+                    const url = URL.createObjectURL(result.blob);
+                    this.appIconCache.set(cacheKey, url);
+                    return url;
+                }
                 const result = await this.app.request<{ icon?: string }>(
                     deviceId,
                     "reg",
@@ -697,8 +829,9 @@ export class InterconnectBridge {
     private applyRemoteAdd(adapter: CollectionAdapter, id: string, value: unknown): void {
         // 先注册动作，再写 item/list：UI 在 list 更新时就会取绑定
         this.registerActions(adapter, id);
-        this.setUserItem(adapter, id, value);
-        this.setRemoteCompanions(adapter, id, value);
+        const prepared = this.prepareRemoteValue(adapter, id, value);
+        this.setUserItem(adapter, id, prepared);
+        this.setRemoteCompanions(adapter, id, prepared);
         const remote = this.remote.get(adapter.key);
         if (remote) {
             const previous = remote.get(id);
@@ -716,13 +849,157 @@ export class InterconnectBridge {
             return;
         }
         this.registerActions(adapter, id);
-        this.setUserItem(adapter, id, value);
-        this.setRemoteCompanions(adapter, id, value);
+        const prepared = this.prepareRemoteValue(adapter, id, value);
+        this.setUserItem(adapter, id, prepared);
+        this.setRemoteCompanions(adapter, id, prepared);
         const meta = this.remote.get(adapter.key)?.get(id);
         if (meta) {
             meta.order = adapter.order(value) ?? meta.order;
         }
         this.refreshUserList(adapter);
+    }
+
+    /** 远端 wire 值里的 IconRef 换成已缓存的 blob URL；未缓存的挂起流式拉取，完成后刷新 user */
+    private prepareRemoteValue(adapter: CollectionAdapter, id: string, value: unknown): unknown {
+        if (!adapter.iconRefs) return value;
+        const deviceId = parseRemoteId(id)?.deviceId;
+        if (!deviceId) return value;
+        this.remotePayloads.set(id, value);
+        this.setPayloadIcons(id, value);
+        const pending = new Set<string>();
+        const prepared = this.materializeRemoteIcons(deviceId, value, pending);
+        for (const iconId of pending) {
+            void this.loadRemoteIcon(deviceId, iconId).then((url) => {
+                if (!url || this.disposed) return;
+                // 拉取期间条目被更新或删除则丢弃旧结果
+                if (this.remotePayloads.get(id) !== value) return;
+                const next = this.materializeRemoteIcons(deviceId, value, new Set());
+                this.setUserItem(adapter, id, next);
+                this.setRemoteCompanions(adapter, id, next);
+            });
+        }
+        return prepared;
+    }
+
+    private materializeRemoteIcons(deviceId: string, value: unknown, pending?: Set<string>): unknown {
+        if (isIconRef(value)) {
+            const key = `${deviceId}|${value.id}`;
+            const url = this.remoteIconUrls.get(key);
+            if (url) return url;
+            pending?.add(value.id);
+            return "";
+        }
+        if (Array.isArray(value)) {
+            return value.map((item) => this.materializeRemoteIcons(deviceId, item, pending));
+        }
+        if (typeof value === "object" && value !== null) {
+            const out: Record<string, unknown> = {};
+            for (const [key, item] of Object.entries(value)) {
+                out[key] = this.materializeRemoteIcons(deviceId, item, pending);
+            }
+            return out;
+        }
+        return value;
+    }
+
+    private collectIconRefs(value: unknown, out: Set<string> = new Set()): Set<string> {
+        if (isIconRef(value)) {
+            out.add(value.id);
+            return out;
+        }
+        if (Array.isArray(value)) {
+            for (const item of value) this.collectIconRefs(item, out);
+            return out;
+        }
+        if (typeof value === "object" && value !== null) {
+            for (const item of Object.values(value)) this.collectIconRefs(item, out);
+        }
+        return out;
+    }
+
+    private setPayloadIcons(id: string, value: unknown): void {
+        const deviceId = parseRemoteId(id)?.deviceId;
+        if (!deviceId) return;
+        const next = this.collectIconRefs(value);
+        const prev = this.payloadIconRefs.get(id) ?? new Set<string>();
+        for (const iconId of prev) {
+            if (!next.has(iconId)) this.releaseIconRef(deviceId, iconId);
+        }
+        for (const iconId of next) {
+            if (!prev.has(iconId)) this.acquireIconRef(deviceId, iconId);
+        }
+        if (next.size > 0) this.payloadIconRefs.set(id, next);
+        else this.payloadIconRefs.delete(id);
+    }
+
+    private clearPayloadIcons(id: string): void {
+        const prev = this.payloadIconRefs.get(id);
+        if (!prev) return;
+        const deviceId = parseRemoteId(id)?.deviceId;
+        if (deviceId) {
+            for (const iconId of prev) this.releaseIconRef(deviceId, iconId);
+        }
+        this.payloadIconRefs.delete(id);
+    }
+
+    private acquireIconRef(deviceId: string, iconId: string): void {
+        const key = `${deviceId}|${iconId}`;
+        this.remoteIconRefCounts.set(key, (this.remoteIconRefCounts.get(key) ?? 0) + 1);
+    }
+
+    private releaseIconRef(deviceId: string, iconId: string): void {
+        const key = `${deviceId}|${iconId}`;
+        const count = (this.remoteIconRefCounts.get(key) ?? 0) - 1;
+        if (count > 0) {
+            this.remoteIconRefCounts.set(key, count);
+            return;
+        }
+        this.remoteIconRefCounts.delete(key);
+        const url = this.remoteIconUrls.get(key);
+        if (url) {
+            URL.revokeObjectURL(url);
+            this.remoteIconUrls.delete(key);
+        }
+    }
+
+    private loadRemoteIcon(deviceId: string, iconId: string): Promise<string | undefined> {
+        const key = `${deviceId}|${iconId}`;
+        const cached = this.remoteIconUrls.get(key);
+        if (cached) return Promise.resolve(cached);
+        const pending = this.remoteIconPending.get(key);
+        if (pending) return pending;
+        const task = (async () => {
+            try {
+                await this.app.ensurePeer(deviceId);
+                if (this.disposed || !this.app.supports(deviceId, "icon")) return undefined;
+                const result = await this.app.icon.pull(deviceId, iconId);
+                if (this.disposed) return undefined;
+                if ((this.remoteIconRefCounts.get(key) ?? 0) <= 0) return undefined;
+                const existing = this.remoteIconUrls.get(key);
+                if (existing) return existing;
+                const url = URL.createObjectURL(result.blob);
+                this.remoteIconUrls.set(key, url);
+                return url;
+            } catch {
+                return undefined;
+            } finally {
+                this.remoteIconPending.delete(key);
+            }
+        })();
+        this.remoteIconPending.set(key, task);
+        return task;
+    }
+
+    private revokeDeviceIcons(deviceId: string): void {
+        const prefix = `${deviceId}|`;
+        for (const [key, url] of [...this.remoteIconUrls]) {
+            if (!key.startsWith(prefix)) continue;
+            URL.revokeObjectURL(url);
+            this.remoteIconUrls.delete(key);
+        }
+        for (const key of [...this.remoteIconRefCounts.keys()]) {
+            if (key.startsWith(prefix)) this.remoteIconRefCounts.delete(key);
+        }
     }
 
     private applyRemoteRemove(adapter: CollectionAdapter, id: string): void {
@@ -732,6 +1009,10 @@ export class InterconnectBridge {
 
     /** 删除一个远端条目的 user 镜像和伴随键，不刷新列表 */
     private removeRemoteEntry(adapter: CollectionAdapter, id: string): void {
+        if (adapter.iconRefs) {
+            this.remotePayloads.delete(id);
+            this.clearPayloadIcons(id);
+        }
         if (adapter.key === "clipboard.list") {
             const localId = this.remoteClipboardLocal.get(id);
             if (localId) {
@@ -757,6 +1038,21 @@ export class InterconnectBridge {
             }
             if (changed) this.refreshUserList(adapter);
         }
+        for (const id of [...this.remotePayloads.keys()]) {
+            if (parseRemoteId(id)?.deviceId !== deviceId) continue;
+            this.remotePayloads.delete(id);
+            this.clearPayloadIcons(id);
+        }
+        this.revokeDeviceIcons(deviceId);
+        const iconPrefix = `${deviceId}|`;
+        for (const [key, value] of [...this.appIconCache]) {
+            if (!key.startsWith(iconPrefix)) continue;
+            if (value.startsWith("blob:")) URL.revokeObjectURL(value);
+            this.appIconCache.delete(key);
+        }
+        for (const key of [...this.appIconPending.keys()]) {
+            if (key.startsWith(iconPrefix)) this.appIconPending.delete(key);
+        }
     }
 
     /** 关闭互联或销毁桥时清掉所有远端条目 */
@@ -767,6 +1063,16 @@ export class InterconnectBridge {
             for (const id of [...remote.keys()]) this.removeRemoteEntry(adapter, id);
             this.refreshUserList(adapter);
         }
+        this.remotePayloads.clear();
+        this.payloadIconRefs.clear();
+        for (const url of this.remoteIconUrls.values()) URL.revokeObjectURL(url);
+        this.remoteIconUrls.clear();
+        this.remoteIconRefCounts.clear();
+        for (const value of this.appIconCache.values()) {
+            if (value.startsWith("blob:")) URL.revokeObjectURL(value);
+        }
+        this.appIconCache.clear();
+        this.appIconPending.clear();
     }
 
     private async applyLocalRemove(list: SharedListKey, uid: string): Promise<void> {
@@ -1009,7 +1315,7 @@ export class InterconnectBridge {
         if (adapter.key === "clipboard.list" && typeof data.text === "string") {
             data.text = this.op.actions.shareClipboardText?.(data.text) ?? data.text;
         }
-        return adapter.toWire ? adapter.toWire(data) : data;
+        return adapter.toWire ? adapter.toWire(data, uid) : data;
     }
 
     private broadcastAdd(adapter: CollectionAdapter, uid: string, value: unknown): void {

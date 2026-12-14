@@ -1,5 +1,6 @@
 import { addClass, addStyle, button, type ElType, ele, image, pack, txt, view } from "dkh-ui";
 import { type AnimationGear, timingFunction } from "myde-ui";
+import type { IconSource } from "../../../src/connect/app";
 import type {
     ColorDisplay,
     ConnectConnection,
@@ -95,7 +96,7 @@ import {
     WHEEL_SEQUENCE_DELAY,
     WHEEL_STEP,
 } from "./input_evdev";
-import { createInterconnectBridge, isRemoteId, parseRemoteId } from "./interconnect";
+import { createInterconnectBridge, isRemoteId, parseIconTarget, parseRemoteId } from "./interconnect";
 import { latinVariants } from "./latin";
 import { type LaunchPositioning, type LaunchRect, resolveLaunchStart, screenRectOf } from "./launch_animation";
 import {
@@ -368,78 +369,6 @@ async function fitCoverImage(src: string, maxLength: number): Promise<string | u
 
 function transferableImage(src: string | undefined, size: number): Promise<string | undefined> {
     return portableImage(src, size, portableImageDeps);
-}
-
-/** 浏览器能直接加载的来源；图标名、本机路径等不能直接放进 img */
-function isLoadableImageSource(src: string): boolean {
-    return /^(data:|https?:|blob:|file:|\/)/i.test(src);
-}
-
-/** 把图标栅格化成小尺寸 PNG：大 SVG / 无法直接跨设备读取的图标也能同步给对端 */
-async function rasterizeTrayIcon(src: string, size: number): Promise<string | undefined> {
-    try {
-        const img = new Image();
-        img.decoding = "async";
-        img.src = src;
-        await img.decode();
-        const width = img.naturalWidth;
-        const height = img.naturalHeight;
-        if (!width || !height) return undefined;
-        const scale = Math.min(1, size / Math.max(width, height));
-        const drawWidth = Math.max(1, Math.round(width * scale));
-        const drawHeight = Math.max(1, Math.round(height * scale));
-        const canvas = document.createElement("canvas");
-        canvas.width = size;
-        canvas.height = size;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return undefined;
-        // 图标保持原比例居中，透明背景不变
-        ctx.drawImage(
-            img,
-            Math.round((size - drawWidth) / 2),
-            Math.round((size - drawHeight) / 2),
-            drawWidth,
-            drawHeight,
-        );
-        return canvas.toDataURL("image/png");
-    } catch {
-        return undefined;
-    }
-}
-
-/**
- * 托盘图标写 registry 前的可传输形式。
- *
- * 先按普通图标规则转换；如果得到的是 blob/路径这类只能本机使用的值，
- * 或原图过大，再栅格化成小尺寸 PNG，保证互联对端一定能显示。
- */
-async function portableTrayIcon(src: string | undefined, size: number): Promise<string | undefined> {
-    if (!src) return undefined;
-    const portable = await transferableImage(src, size).catch(() => undefined);
-    if (portable && isLoadableImageSource(portable)) {
-        if (portable.startsWith("blob:") || portable.startsWith("file:") || portable.length > 128 * 1024) {
-            const raster = await rasterizeTrayIcon(portable, size);
-            if (raster) return raster;
-        }
-        if (isPortableImageSource(portable)) return portable;
-    }
-    // 图标名等未解析成图片：先按主题解析，再栅格化
-    const resolved = await MSysApi.getDesktopIcon(src, {
-        size,
-        theme: setting.get("icon.theme"),
-    }).catch(() => undefined);
-    if (resolved) {
-        const raster = await rasterizeTrayIcon(resolved, size);
-        if (raster) return raster;
-    }
-    // 仍然返回原值：本机还能显示 blob/路径，远端缺失由连接角标兜底
-    return portable;
-}
-
-/** 图标在屏幕上对应的物理像素尺寸，避免 1.5x 缩放时发虚 */
-function iconPixelSize(size: number): number {
-    const ratio = typeof window === "undefined" ? 1 : window.devicePixelRatio || 1;
-    return Math.max(size, Math.round(size * ratio));
 }
 
 function transferableCover(src: string | undefined): Promise<string | undefined> {
@@ -11414,7 +11343,7 @@ async function trayMenuEntries(menu: MenuItem[], theme: string): Promise<TrayMen
             const entry: TrayMenuEntry = { ...item };
             if (item.iconUrl) {
                 const src = await item.iconUrl({ theme }).catch(() => undefined);
-                const icon = src ? await portableTrayIcon(src, iconPixelSize(16)) : undefined;
+                const icon = src ? await transferableImage(src, 16).catch(() => undefined) : undefined;
                 if (icon) entry.icon = icon;
             }
             if (item.children?.length) {
@@ -11437,6 +11366,79 @@ function trayMenuClick(menu: MenuItem[], id: number): boolean {
     return false;
 }
 
+function findTrayMenuEntry(menu: TrayMenuEntry[] | undefined, id: number): TrayMenuEntry | undefined {
+    if (!menu) return undefined;
+    for (const item of menu) {
+        if (item.id === id) return item;
+        if (item.children?.length) {
+            const found = findTrayMenuEntry(item.children, id);
+            if (found) return found;
+        }
+    }
+    return undefined;
+}
+
+/** 把本机图标字符串/名称解析成可逐块读取的文件流来源 */
+async function localIconSource(src: string | undefined): Promise<IconSource | undefined> {
+    if (!src) return undefined;
+    let url = src;
+    if (!/^(data:|https?:|blob:)/i.test(url)) {
+        const resolved = await MSysApi.getDesktopIcon(src, {
+            size: 256,
+            theme: setting.get("icon.theme"),
+        }).catch(() => undefined);
+        if (!resolved) return undefined;
+        url = resolved;
+    }
+    try {
+        const res = await fetch(url);
+        if (!res.ok) return undefined;
+        const blob = await res.blob();
+        const mime = blob.type || "application/octet-stream";
+        return {
+            mime,
+            size: blob.size,
+            read: async (offset, length) => {
+                if (offset >= blob.size) return new Uint8Array(0);
+                const end = Math.min(blob.size, offset + Math.max(1, length));
+                return new Uint8Array(await blob.slice(offset, end).arrayBuffer());
+            },
+        };
+    } catch {
+        return undefined;
+    }
+}
+
+/** 互联对端按 IconRef id 拉取图标：从本机 raw 对应条目取当前图标流 */
+async function resolveLocalIconSource(iconId: string): Promise<IconSource | undefined> {
+    const target = parseIconTarget(iconId);
+    if (!target) return undefined;
+    if (target.kind === "tray") {
+        const item = rawRegistry.peek(rawRegistry.buildVarId("tray.list[]", [target.uid]));
+        return localIconSource(item?.icon);
+    }
+    if (target.kind === "tray-menu") {
+        const menu = rawRegistry.peek(rawRegistry.buildVarId("tray.list[].menu", [target.uid]));
+        return localIconSource(findTrayMenuEntry(menu, target.menuId)?.icon);
+    }
+    if (target.kind === "notification") {
+        const item = rawRegistry.peek(rawRegistry.buildVarId("notification.list[]", [target.uid]));
+        return localIconSource(target.field === "appIcon" ? item?.appIcon : item?.image);
+    }
+    if (target.kind === "media") {
+        const item = rawRegistry.peek(rawRegistry.buildVarId("media.list[]", [target.uid]));
+        return localIconSource(item?.cover);
+    }
+    // app.list 条目只存图标名，按当前主题解析成图片
+    const app = await desktopApp(target.uid).catch(() => undefined);
+    if (!app?.icon) return undefined;
+    const src = await MSysApi.getDesktopIcon(app.icon, {
+        size: target.size,
+        theme: setting.get("icon.theme"),
+    }).catch(() => undefined);
+    return localIconSource(src);
+}
+
 MSysApi.tray.init().then(async () => {
     const tray = MSysApi.tray;
     rawRegistry.setData("tray.list", Array.from(tray.tarysService.keys()) as id<"tray.list[]">[]);
@@ -11454,11 +11456,11 @@ MSysApi.tray.init().then(async () => {
         let dataVersion = 0;
         const updateData = async () => {
             const version = ++dataVersion;
-            const icon = await portableTrayIcon(
+            const icon = await transferableImage(
                 (await item.getIcon({
                     theme: setting.get("icon.theme"),
                 })) || "",
-                iconPixelSize(32),
+                32,
             );
             const title = await item.title();
             const itemIsMenu = await item.itemIsMenu();
@@ -11809,6 +11811,7 @@ const interconnectBridge = createInterconnectBridge({
         },
     },
 });
+interconnectBridge.app.icon.setResolver(resolveLocalIconSource);
 
 // ── 窗口共享 ─────────────────────────────────────────────────────────────────────────────────
 /** 设备显示名：连接信息里的名字，拿不到时用 id 前缀 */
@@ -15498,16 +15501,17 @@ tools.registerTool(
             showTip();
         });
 
+        const notificationView = (id: string, x: RegistrySchema["notification.list[]"]) => ({
+            ...x,
+            remote: isRemoteId(id),
+            delete: () => {
+                userRegistry.get(`notification.list.${id}.delete` as "notification.list[].delete")?.set?.(true);
+            },
+        });
         const nl = nNotiList({
             map: async (id) => {
                 const x = await userRegistry.get(`notification.list.${id}` as "notification.list[]").get();
-                return {
-                    ...x,
-                    remote: isRemoteId(id),
-                    delete: () => {
-                        userRegistry.get(`notification.list.${id}.delete` as "notification.list[].delete")?.set?.(true);
-                    },
-                };
+                return notificationView(id, x);
             },
         });
 
@@ -15564,6 +15568,7 @@ tools.registerTool(
                             removeToastNote(key);
                             return;
                         }
+                        nl.update(key, notificationView(key, value));
                         if (value.closed) {
                             removeToastNote(key);
                             return;

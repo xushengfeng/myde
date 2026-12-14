@@ -20,6 +20,7 @@ export const PROTOCOL_VERSIONS = {
     window: 2,
     compute: 1,
     fs: 1,
+    icon: 1,
 } as const;
 
 export type AppProtocolName = keyof typeof PROTOCOL_VERSIONS;
@@ -139,7 +140,8 @@ export function isProtocolName(value: unknown): value is AppProtocolName {
         value === "msg" ||
         value === "window" ||
         value === "compute" ||
-        value === "fs"
+        value === "fs" ||
+        value === "icon"
     );
 }
 

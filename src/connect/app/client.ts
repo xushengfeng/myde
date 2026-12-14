@@ -12,6 +12,7 @@
 import { AnyTarget, Connect } from "../connect";
 import { FileProtocol } from "./file";
 import { FsProtocol } from "./fs";
+import { IconProtocol } from "./icon";
 import { MsgProtocol } from "./msg";
 import {
     APP_PROTOCOL_VERSION,
@@ -72,6 +73,7 @@ const DEFAULT_HELLO_TIMEOUT = 10000;
 export class AppClient {
     readonly file: FileProtocol;
     readonly fs: FsProtocol;
+    readonly icon: IconProtocol;
     readonly video: VideoProtocol;
     readonly msg: MsgProtocol;
     readonly streams: StreamHub;
@@ -108,6 +110,7 @@ export class AppClient {
         });
         this.file = new FileProtocol(this);
         this.fs = new FsProtocol(this);
+        this.icon = new IconProtocol(this);
         this.video = new VideoProtocol(this);
         this.msg = new MsgProtocol(this);
 
@@ -332,6 +335,7 @@ export class AppClient {
         this.helloRequests.clear();
         this.file.dispose();
         this.fs.dispose();
+        this.icon.dispose();
         this.video.dispose();
         this.streams.dispose();
     }
@@ -371,6 +375,7 @@ export class AppClient {
             window: Number(hello.versions.window),
             compute: Number(hello.versions.compute),
             fs: Number(hello.versions.fs),
+            icon: Number(hello.versions.icon),
         };
         const existed = this.peers.has(targetId);
         this.peers.set(targetId, { versions, capabilities: hello.capabilities });
@@ -476,7 +481,13 @@ export class AppClient {
         }
 
         if (json.stream) {
-            if (protocol === "file" || protocol === "video" || protocol === "clipboard" || protocol === "compute") {
+            if (
+                protocol === "file" ||
+                protocol === "video" ||
+                protocol === "clipboard" ||
+                protocol === "compute" ||
+                protocol === "icon"
+            ) {
                 this.streams.handle(protocol as StreamProtocol, json.stream as StreamFrame, bins, meta);
             }
             return;

@@ -325,7 +325,122 @@ describe("interconnect bridge", () => {
 
         await waitFor(() => (userB.peek("tray.list") as string[] | undefined)?.includes(remoteId) ?? false);
         expect(userB.peek(`tray.list.${remoteId}` as "tray.list[]")?.icon).toBe("");
-        expect(userB.peek(`tray.list.${remoteId}.menu` as "tray.list[].menu")?.[0]?.icon).toBeUndefined();
+        expect(userB.peek(`tray.list.${remoteId}.menu` as "tray.list[].menu")?.[0]?.icon).toBe("");
+    });
+
+    it("大托盘图标走 icon 流分块拉取，更新图标后重新拉取", async () => {
+        const bytes = new Uint8Array(600 * 1024);
+        for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251;
+        const readOffsets: number[] = [];
+        const resolvedIds: string[] = [];
+        const { rawA, userB, bridgeA } = await createPair();
+        bridgeA.app.icon.setResolver((id) => {
+            resolvedIds.push(id);
+            return {
+                mime: "image/png",
+                size: bytes.length,
+                read: async (offset, length) => {
+                    readOffsets.push(offset);
+                    return bytes.slice(offset, Math.min(bytes.length, offset + length));
+                },
+            };
+        });
+        const uid = "big-icon-tray";
+        const remoteId = `remote:A/${uid}`;
+        const bigIcon = `data:image/png;base64,${"A".repeat(40 * 1024)}`;
+        const bigMenuIcon = `data:image/svg+xml,${"B".repeat(40 * 1024)}`;
+        rawA.setData(`tray.list.${uid}` as "tray.list[]", {
+            icon: bigIcon,
+            title: "Big Tray",
+            itemIsMenu: false,
+        });
+        rawA.setData(`tray.list.${uid}.menu` as "tray.list[].menu", [
+            {
+                id: 1,
+                type: "standard",
+                label: "Open",
+                enabled: true,
+                visible: true,
+                icon: bigMenuIcon,
+                click() {},
+            },
+        ]);
+        rawA.setData("tray.list", [uid] as never);
+
+        await waitFor(() => {
+            const icon = userB.peek(`tray.list.${remoteId}` as "tray.list[]")?.icon;
+            return typeof icon === "string" && icon.startsWith("blob:");
+        });
+        const firstUrl = userB.peek(`tray.list.${remoteId}` as "tray.list[]")?.icon ?? "";
+        const pulled = new Uint8Array(await (await fetch(firstUrl)).arrayBuffer());
+        expect(Buffer.from(pulled).equals(Buffer.from(bytes))).toBe(true);
+        expect(readOffsets.length).toBeGreaterThan(1);
+
+        await waitFor(() => {
+            const icon = userB.peek(`tray.list.${remoteId}.menu` as "tray.list[].menu")?.[0]?.icon;
+            return typeof icon === "string" && icon.startsWith("blob:");
+        });
+        expect(resolvedIds.some((id) => id.startsWith("tray-icon:"))).toBe(true);
+        expect(resolvedIds.some((id) => id.startsWith("tray-menu-icon:"))).toBe(true);
+
+        // 图标内容变化 → 引用 revision 变化 → 重新拉取并换新 URL
+        rawA.setData(`tray.list.${uid}` as "tray.list[]", {
+            icon: `data:image/png;base64,${"C".repeat(40 * 1024)}`,
+            title: "Big Tray",
+            itemIsMenu: false,
+        });
+        await waitFor(() => {
+            const icon = userB.peek(`tray.list.${remoteId}` as "tray.list[]")?.icon;
+            return typeof icon === "string" && icon.startsWith("blob:") && icon !== firstUrl;
+        });
+    });
+
+    it("通知图片、媒体封面和远程应用图标走 icon 流", async () => {
+        const bytes = new Uint8Array(320 * 1024);
+        for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 7) % 251;
+        const resolvedIds: string[] = [];
+        const { rawA, userB, bridgeA, bridgeB } = await createPair();
+        bridgeA.app.icon.setResolver((id) => {
+            resolvedIds.push(id);
+            return {
+                mime: "image/png",
+                size: bytes.length,
+                read: async (offset, length) => bytes.slice(offset, Math.min(bytes.length, offset + length)),
+            };
+        });
+        const big = `data:image/png;base64,${"D".repeat(40 * 1024)}`;
+        rawA.setData("notification.list.1" as "notification.list[]", {
+            ...notification,
+            appIcon: big,
+            image: big,
+        });
+        rawA.setData("notification.list", ["1"] as never);
+        rawA.setData("media.list.spotify" as "media.list[]", {
+            title: "song",
+            cover: big,
+            artist: ["artist"],
+            duration: 200,
+        });
+        rawA.setData("media.list", ["spotify"] as never);
+
+        await waitFor(() => {
+            const note = userB.peek("notification.list.remote:A/1" as "notification.list[]");
+            const media = userB.peek("media.list.remote:A/spotify" as "media.list[]");
+            return !!(
+                note?.appIcon.startsWith("blob:") &&
+                note?.image?.startsWith("blob:") &&
+                media?.cover.startsWith("blob:")
+            );
+        });
+        expect(resolvedIds.some((id) => id.startsWith("notification-app-icon:"))).toBe(true);
+        expect(resolvedIds.some((id) => id.startsWith("notification-image:"))).toBe(true);
+        expect(resolvedIds.some((id) => id.startsWith("media-cover:"))).toBe(true);
+
+        const appIcon = await bridgeB.fetchAppIcon("A", "foo.desktop", 64);
+        expect(appIcon?.startsWith("blob:")).toBe(true);
+        expect(resolvedIds.some((id) => id === "app-icon:foo.desktop:64")).toBe(true);
+        const pulled = new Uint8Array(await (await fetch(appIcon ?? "")).arrayBuffer());
+        expect(Buffer.from(pulled).equals(Buffer.from(bytes))).toBe(true);
     });
 
     it("亮度 item、亮度和远端控制同步到 user", async () => {
