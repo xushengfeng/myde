@@ -517,7 +517,7 @@ fprintd 没有设备热插拔信号，插入指纹仪后调用 `refreshDevices()
 
 拖盘
 
-托盘项新增/移除发出 `new` / `remove`，菜单变化发出 `menuUpdate`，图标、标题等属性变化发出 `changed`。官方桌面写 `tray.list[].icon` 前会把图标转成 data URL；托盘项列表暂不参与互联。
+托盘项新增/移除发出 `new` / `remove`，菜单变化发出 `menuUpdate`，图标、标题等属性变化发出 `changed`。官方桌面写 `tray.list[].icon` 和菜单项图标前会把图标转成 data URL，托盘项列表可以随互联同步到其它设备。
 
 `init()` 会在当前会话总线上提供 `org.kde.StatusNotifierWatcher`（内部总线模式下由 MyDE 自己承担 watcher；外部已有 watcher 时排队并使用已有的那个），应用通过 `RegisterStatusNotifierItem` 注册托盘项；项所属连接断开后自动移除。
 

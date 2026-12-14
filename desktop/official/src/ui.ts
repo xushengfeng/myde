@@ -1,10 +1,10 @@
 import { button, type ElType, image, input, pack, spacer, trackPoint, txt, view } from "dkh-ui";
 import { AnimationGear, timingFunction } from "myde-ui";
 import type { ImComposeState } from "../../../src/sys_api/input_method";
-import type { MenuItem } from "../../../src/sys_api/menu";
 import { throttle } from "../../../src/utils/throttle";
 import { getIconXEl } from "./icon";
 import type { BindingSource } from "./registry";
+import type { TrayMenuEntry } from "./registry_schema";
 import { carousel, dynamicScrollList, type ScrollListSize } from "./scroll-list";
 
 export function sSize(s: 1 | 1.5 | 2 | 2.5 | 3 | 3.5 | 4 | 4.5 | 5 | 5.5 | 6 | 6.5 | 7 | 7.7 | 8 | 9 | 10 | 11 | 12) {
@@ -1331,6 +1331,8 @@ export function uIconTile(op: {
     picture?: string;
     badge?: string;
     remote?: boolean;
+    /** 不加白底圆角槽位，图标按原样铺满（托盘等透明图标） */
+    plain?: boolean;
     fallbackText?: string;
     fallbackIcon?: string;
 }) {
@@ -1353,13 +1355,13 @@ export function uIconTile(op: {
     const clip = view("x").style({
         width: "100%",
         height: "100%",
-        borderRadius: px(radius),
-        padding: px(padding),
+        borderRadius: op.plain ? "0" : px(radius),
+        padding: op.plain ? "0" : px(padding),
         boxSizing: "border-box",
         overflow: "hidden",
         alignItems: "center",
         justifyContent: "center",
-        background: "#ffffff",
+        background: op.plain ? "transparent" : "#ffffff",
     });
 
     function renderFallback() {
@@ -1389,7 +1391,17 @@ export function uIconTile(op: {
             renderFallback();
             return;
         }
-        clip.clear().add(image(src, "").style({ width: "100%", height: "100%", objectFit: "contain" }));
+        clip.clear();
+        const img = image(src, "").style({ width: "100%", height: "100%", objectFit: "contain" });
+        // 来源失效（blob 被回收、跨设备路径等）时退回占位，不留下空白槽位
+        img.el.addEventListener(
+            "error",
+            () => {
+                if (clip.el.contains(img.el)) renderFallback();
+            },
+            { once: true },
+        );
+        clip.add(img);
     };
 
     if (op.picture) {
@@ -1948,7 +1960,12 @@ export function mMedia(op: {
     };
 }
 
-export function tTrayMenu(op: { click: () => void; clickItem: () => void }) {
+export function tTrayMenu(op: {
+    click: () => void;
+    clickItem: () => void;
+    /** 远端菜单项没有本地 click，回调按菜单 id 发给属主设备 */
+    onItemClick?: (id: number) => void;
+}) {
     const titleEl = aLineText().style({
         ...gTextStyle.captionStrong,
         color: gTextStyle.color.secondary,
@@ -1963,7 +1980,7 @@ export function tTrayMenu(op: { click: () => void; clickItem: () => void }) {
     const backMenu = view("x")
         .style({ alignItems: "center", justifyContent: "center", height: px(sSize(1)) })
         .add(getIconXEl("chevron.left"));
-    const data = new Map<number, MenuItem>();
+    const data = new Map<number, TrayMenuEntry>();
     /** 子菜单返回栈：每层保存上一层的 id 列表 */
     const menuStack: number[][] = [];
     const list = dynamicScrollList<number>({
@@ -1977,14 +1994,23 @@ export function tTrayMenu(op: { click: () => void; clickItem: () => void }) {
                 console.error(`tray ui ${i} cannot find item`);
                 return iItem({ type: "h", size: 1 });
             }
-            const hasIcon = items.some((id) => data.get(id)?.iconUrl);
+            const hasIcon = items.some((id) => {
+                const entry = data.get(id);
+                return entry?.icon || entry?.iconUrl;
+            });
             const iconBox = hasIcon ? view().style({ width: "16px", height: "16px", flexShrink: "0" }) : undefined;
-            if (iconBox && item.iconUrl) {
-                item.iconUrl({ theme: "breeze" }).then((url) => {
-                    image(url ?? "", "icon")
+            if (iconBox) {
+                if (item.icon) {
+                    image(item.icon, "icon")
                         .style({ width: "16px", height: "16px", objectFit: "cover" })
                         .addInto(iconBox);
-                });
+                } else if (item.iconUrl) {
+                    item.iconUrl({ theme: "breeze" }).then((url) => {
+                        image(url ?? "", "icon")
+                            .style({ width: "16px", height: "16px", objectFit: "cover" })
+                            .addInto(iconBox);
+                    });
+                }
             }
             const right = item.children?.length
                 ? view().add(getIconXEl("chevron.right", { size: 14, width: 16, height: 16 }))
@@ -2016,7 +2042,8 @@ export function tTrayMenu(op: { click: () => void; clickItem: () => void }) {
                         backMenu.style({ display: "flex" });
                         return;
                     }
-                    item.click();
+                    if (item.click) item.click();
+                    else op.onItemClick?.(item.id);
                     op.clickItem();
                 },
             });
@@ -2033,9 +2060,9 @@ export function tTrayMenu(op: { click: () => void; clickItem: () => void }) {
     });
     const menuEl = ui.bar([ui.barItem().add(mainClick), ui.barItem().add([backMenu, list.el])]);
 
-    function set(tree: MenuItem[]) {
+    function set(tree: TrayMenuEntry[]) {
         data.clear();
-        function w(tree: MenuItem[]) {
+        function w(tree: TrayMenuEntry[]) {
             for (const i of tree) {
                 data.set(i.id, i);
                 if (i.children?.length) {
@@ -2050,7 +2077,7 @@ export function tTrayMenu(op: { click: () => void; clickItem: () => void }) {
         // 全部更新而不是局部更新
         // 一方面，拖盘弹窗点击就关闭，对更新页面不敏感
         // 其次，软件实现也有不同，有更新局部的，有全部更新的
-        setTree: (tree: MenuItem[]) => {
+        setTree: (tree: TrayMenuEntry[]) => {
             set(tree);
             menuStack.length = 0;
             backMenu.style({ display: "none" });

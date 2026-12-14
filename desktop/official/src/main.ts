@@ -18,6 +18,7 @@ import type {
 } from "../../../src/desktop-api";
 import { InputEventCodes } from "../../../src/input_codes/types";
 import type { blueDevice } from "../../../src/sys_api/blue";
+import type { MenuItem } from "../../../src/sys_api/menu";
 import type { wifiDevice } from "../../../src/sys_api/network";
 import type { NotificationData } from "../../../src/sys_api/notification";
 import type { powerDevice } from "../../../src/sys_api/power";
@@ -118,7 +119,7 @@ import { createLidPowerPolicy, UI_MIRROR_SCOPE } from "./policies";
 import { createPolkitDialog } from "./polkit_dialog";
 import { fetchAsDataUrl, isPortableImageSource, MAX_IMAGE_BYTES, portableImage } from "./portable_image";
 import { type BindingSource, Registry } from "./registry";
-import type { id, RegistrySchema } from "./registry_schema";
+import type { id, RegistrySchema, TrayMenuEntry } from "./registry_schema";
 import {
     createPendingMaskPanel,
     createPullWaitingPanel,
@@ -367,6 +368,78 @@ async function fitCoverImage(src: string, maxLength: number): Promise<string | u
 
 function transferableImage(src: string | undefined, size: number): Promise<string | undefined> {
     return portableImage(src, size, portableImageDeps);
+}
+
+/** 浏览器能直接加载的来源；图标名、本机路径等不能直接放进 img */
+function isLoadableImageSource(src: string): boolean {
+    return /^(data:|https?:|blob:|file:|\/)/i.test(src);
+}
+
+/** 把图标栅格化成小尺寸 PNG：大 SVG / 无法直接跨设备读取的图标也能同步给对端 */
+async function rasterizeTrayIcon(src: string, size: number): Promise<string | undefined> {
+    try {
+        const img = new Image();
+        img.decoding = "async";
+        img.src = src;
+        await img.decode();
+        const width = img.naturalWidth;
+        const height = img.naturalHeight;
+        if (!width || !height) return undefined;
+        const scale = Math.min(1, size / Math.max(width, height));
+        const drawWidth = Math.max(1, Math.round(width * scale));
+        const drawHeight = Math.max(1, Math.round(height * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return undefined;
+        // 图标保持原比例居中，透明背景不变
+        ctx.drawImage(
+            img,
+            Math.round((size - drawWidth) / 2),
+            Math.round((size - drawHeight) / 2),
+            drawWidth,
+            drawHeight,
+        );
+        return canvas.toDataURL("image/png");
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * 托盘图标写 registry 前的可传输形式。
+ *
+ * 先按普通图标规则转换；如果得到的是 blob/路径这类只能本机使用的值，
+ * 或原图过大，再栅格化成小尺寸 PNG，保证互联对端一定能显示。
+ */
+async function portableTrayIcon(src: string | undefined, size: number): Promise<string | undefined> {
+    if (!src) return undefined;
+    const portable = await transferableImage(src, size).catch(() => undefined);
+    if (portable && isLoadableImageSource(portable)) {
+        if (portable.startsWith("blob:") || portable.startsWith("file:") || portable.length > 128 * 1024) {
+            const raster = await rasterizeTrayIcon(portable, size);
+            if (raster) return raster;
+        }
+        if (isPortableImageSource(portable)) return portable;
+    }
+    // 图标名等未解析成图片：先按主题解析，再栅格化
+    const resolved = await MSysApi.getDesktopIcon(src, {
+        size,
+        theme: setting.get("icon.theme"),
+    }).catch(() => undefined);
+    if (resolved) {
+        const raster = await rasterizeTrayIcon(resolved, size);
+        if (raster) return raster;
+    }
+    // 仍然返回原值：本机还能显示 blob/路径，远端缺失由连接角标兜底
+    return portable;
+}
+
+/** 图标在屏幕上对应的物理像素尺寸，避免 1.5x 缩放时发虚 */
+function iconPixelSize(size: number): number {
+    const ratio = typeof window === "undefined" ? 1 : window.devicePixelRatio || 1;
+    return Math.max(size, Math.round(size * ratio));
 }
 
 function transferableCover(src: string | undefined): Promise<string | undefined> {
@@ -10448,13 +10521,7 @@ const UI_MIRROR_KEYS = [
     "volume.input.default.volume",
     "volume.input.default.muted",
 ] as const;
-const UI_MIRROR_LISTS = [
-    "tray.list",
-    "power.profiles",
-    "wifi.accessPoints",
-    "connect.devices",
-    "blue.devices",
-] as const;
+const UI_MIRROR_LISTS = ["power.profiles", "wifi.accessPoints", "connect.devices", "blue.devices"] as const;
 const UI_MIRROR_KEY_SET = new Set<string>(UI_MIRROR_KEYS);
 
 const uiMirror = hub.scope(UI_MIRROR_SCOPE, {
@@ -11340,6 +11407,36 @@ MSysApi.media
     })
     .catch((e) => console.error("media player init error", e));
 
+/** 托盘菜单图标在写 registry 前解析成可传输图标；`click` 留给本机 UI 直接调用 */
+async function trayMenuEntries(menu: MenuItem[], theme: string): Promise<TrayMenuEntry[]> {
+    return Promise.all(
+        menu.map(async (item) => {
+            const entry: TrayMenuEntry = { ...item };
+            if (item.iconUrl) {
+                const src = await item.iconUrl({ theme }).catch(() => undefined);
+                const icon = src ? await portableTrayIcon(src, iconPixelSize(16)) : undefined;
+                if (icon) entry.icon = icon;
+            }
+            if (item.children?.length) {
+                entry.children = await trayMenuEntries(item.children, theme);
+            }
+            return entry;
+        }),
+    );
+}
+
+/** 本机托盘菜单里按 id 找项并点击，供远端菜单点击回传 */
+function trayMenuClick(menu: MenuItem[], id: number): boolean {
+    for (const item of menu) {
+        if (item.id === id) {
+            item.click();
+            return true;
+        }
+        if (item.children?.length && trayMenuClick(item.children, id)) return true;
+    }
+    return false;
+}
+
 MSysApi.tray.init().then(async () => {
     const tray = MSysApi.tray;
     rawRegistry.setData("tray.list", Array.from(tray.tarysService.keys()) as id<"tray.list[]">[]);
@@ -11357,11 +11454,11 @@ MSysApi.tray.init().then(async () => {
         let dataVersion = 0;
         const updateData = async () => {
             const version = ++dataVersion;
-            const icon = await transferableImage(
+            const icon = await portableTrayIcon(
                 (await item.getIcon({
                     theme: setting.get("icon.theme"),
                 })) || "",
-                32,
+                iconPixelSize(32),
             );
             const title = await item.title();
             const itemIsMenu = await item.itemIsMenu();
@@ -11374,13 +11471,18 @@ MSysApi.tray.init().then(async () => {
             });
         };
         await updateData();
-        item.getMenu().then((menu) => {
-            rawRegistry.setData(rawRegistry.buildVarId("tray.list[].menu", [k]), menu);
-        });
-        item.ev.on("menuUpdate", async () => {
-            item.getMenu().then((menu) => {
-                rawRegistry.setData(rawRegistry.buildVarId("tray.list[].menu", [k]), menu);
-            });
+        let menuVersion = 0;
+        const updateMenu = async () => {
+            const version = ++menuVersion;
+            const menu = await item.getMenu();
+            const entries = await trayMenuEntries(menu, setting.get("icon.theme"));
+            // 菜单更新可能并发，旧结果不覆盖新结果
+            if (version !== menuVersion) return;
+            rawRegistry.setData(rawRegistry.buildVarId("tray.list[].menu", [k]), entries);
+        };
+        void updateMenu().catch((error) => console.warn("tray menu init error", error));
+        item.ev.on("menuUpdate", () => {
+            void updateMenu().catch((error) => console.warn("tray menu update error", error));
         });
         item.ev.on("changed", () => {
             void updateData();
@@ -11696,6 +11798,14 @@ const interconnectBridge = createInterconnectBridge({
             if (!app?.icon) return undefined;
             const src = await MSysApi.getDesktopIcon(app.icon, { size, theme: setting.get("icon.theme") });
             return src ? await transferableImage(src, size) : undefined;
+        },
+        async trayActivate(uid) {
+            await MSysApi.tray.tarysService.get(uid)?.activate();
+        },
+        async trayMenuClick(uid, menuId) {
+            const item = MSysApi.tray.tarysService.get(uid);
+            if (!item) return;
+            trayMenuClick(await item.getMenu(), menuId);
         },
     },
 });
@@ -15059,35 +15169,41 @@ tools.registerTool(
         userRegistry.get("tray.list").getAndSubscribe(async (ids) => {
             el.clear();
             for (const id of ids) {
-                const icon = view().addInto(el);
+                // 托盘图标多为透明符号图标，不加白底槽位；远端条目在右下角显示连接角标
+                const icon = uIconTile({
+                    size: 24,
+                    plain: true,
+                    remote: isRemoteId(id),
+                    fallbackIcon: "launcher",
+                });
+                icon.el.data({ "tray-item": id });
+                icon.el.addInto(el);
                 const menuEl = tTrayMenu({
                     click: () => {
                         userRegistry.get(userRegistry.buildVarId("tray.list[].active", [id])).set?.(true);
                     },
                     clickItem: () => {
-                        showTip({ state: "hide", anchorEl: icon.el });
+                        showTip({ state: "hide", anchorEl: icon.el.el });
+                    },
+                    onItemClick: (menuId) => {
+                        userRegistry.get(userRegistry.buildVarId("tray.list[].menuClick", [id])).set?.(menuId);
                     },
                 });
 
-                userRegistry
-                    .get(userRegistry.buildVarId("tray.list[]", [id]))
-                    .get()
-                    .then((data) => {
-                        image(data.icon, data.title)
-                            .style({ width: "24px", height: "24px", objectFit: "cover" })
-                            .addInto(icon);
-                        icon.on("click", async () => {
-                            const menu = await userRegistry
-                                .get(userRegistry.buildVarId("tray.list[].menu", [id]))
-                                .get();
-                            if (!menu) return;
-                            menuEl.setTree(menu);
-                            pack(tipEl).clear();
-                            menuEl.el.addInto(tipEl);
-                            showTip({ state: "show", anchorEl: icon.el });
-                        });
-                        menuEl.setTitle(data.title);
-                    });
+                icon.el.on("click", async () => {
+                    const menu = await userRegistry.get(userRegistry.buildVarId("tray.list[].menu", [id])).get();
+                    if (!menu) return;
+                    menuEl.setTree(menu);
+                    pack(tipEl).clear();
+                    menuEl.el.addInto(tipEl);
+                    showTip({ state: "show", anchorEl: icon.el.el });
+                });
+                // 订阅而不是只取一次：应用后续换图标 / 改标题时远程和本地都能跟着更新
+                userRegistry.get(userRegistry.buildVarId("tray.list[]", [id])).getAndSubscribe((data) => {
+                    if (!data) return;
+                    icon.setIcon(data.icon || undefined);
+                    menuEl.setTitle(data.title);
+                });
             }
         });
 

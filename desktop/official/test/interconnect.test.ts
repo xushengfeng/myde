@@ -24,6 +24,8 @@ const actions: InterconnectActions = {
     appIcon() {
         return Promise.resolve(undefined);
     },
+    trayActivate() {},
+    trayMenuClick() {},
 };
 
 async function createPair(
@@ -226,6 +228,104 @@ describe("interconnect bridge", () => {
             { uid, actionId: undefined },
             { uid, actionId: "new-window" },
         ]);
+    });
+
+    it("托盘图标和菜单同步，激活与菜单点击路由回属主设备", async () => {
+        const calls: Array<{ kind: "activate" | "menu"; uid: string; menuId?: number }> = [];
+        const actionsA: InterconnectActions = {
+            ...actions,
+            trayActivate(uid) {
+                calls.push({ kind: "activate", uid });
+            },
+            trayMenuClick(uid, menuId) {
+                calls.push({ kind: "menu", uid, menuId });
+            },
+        };
+        const { rawA, userB } = await createPair(actionsA);
+        const uid = "org.kde.StatusNotifierItem-1";
+        const remoteId = `remote:A/${uid}`;
+        rawA.setData(`tray.list.${uid}` as "tray.list[]", {
+            icon: "data:image/png;base64,AA",
+            title: "Test Tray",
+            itemIsMenu: false,
+        });
+        rawA.setData(`tray.list.${uid}.menu` as "tray.list[].menu", [
+            {
+                id: 1,
+                type: "standard",
+                label: "Open",
+                enabled: true,
+                visible: true,
+                icon: "data:image/png;base64,BB",
+                iconUrl: () => Promise.resolve("blob:local-only"),
+                click() {},
+            },
+            {
+                id: 2,
+                type: "standard",
+                label: "More",
+                enabled: true,
+                visible: true,
+                click() {},
+                children: [
+                    {
+                        id: 3,
+                        type: "standard",
+                        label: "Sub",
+                        enabled: true,
+                        visible: true,
+                        click() {},
+                    },
+                ],
+            },
+        ]);
+        rawA.setData("tray.list", [uid] as never);
+
+        await waitFor(() => (userB.peek("tray.list") as string[] | undefined)?.includes(remoteId) ?? false);
+        expect(userB.peek(`tray.list.${remoteId}` as "tray.list[]")).toMatchObject({
+            title: "Test Tray",
+            itemIsMenu: false,
+        });
+        const menu = userB.peek(`tray.list.${remoteId}.menu` as "tray.list[].menu");
+        expect(menu?.[0]?.icon).toBe("data:image/png;base64,BB");
+        expect(menu?.[0]?.click).toBeUndefined();
+        expect(menu?.[0]?.iconUrl).toBeUndefined();
+        expect(menu?.[1]?.children?.[0]?.id).toBe(3);
+
+        await userB.get(`tray.list.${remoteId}.active` as "tray.list[].active").set?.(true);
+        await userB.get(`tray.list.${remoteId}.menuClick` as "tray.list[].menuClick").set?.(3);
+        await waitFor(() => calls.length === 2);
+        expect(calls).toEqual([
+            { kind: "activate", uid },
+            { kind: "menu", uid, menuId: 3 },
+        ]);
+    });
+
+    it("托盘图标只同步对端可加载的来源", async () => {
+        const { rawA, userB } = await createPair();
+        const uid = "tray-blob";
+        const remoteId = `remote:A/${uid}`;
+        rawA.setData(`tray.list.${uid}` as "tray.list[]", {
+            icon: "blob:local-only",
+            title: "Blob Tray",
+            itemIsMenu: false,
+        });
+        rawA.setData(`tray.list.${uid}.menu` as "tray.list[].menu", [
+            {
+                id: 1,
+                type: "standard",
+                label: "Open",
+                enabled: true,
+                visible: true,
+                icon: "file:///tmp/local-only.png",
+                click() {},
+            },
+        ]);
+        rawA.setData("tray.list", [uid] as never);
+
+        await waitFor(() => (userB.peek("tray.list") as string[] | undefined)?.includes(remoteId) ?? false);
+        expect(userB.peek(`tray.list.${remoteId}` as "tray.list[]")?.icon).toBe("");
+        expect(userB.peek(`tray.list.${remoteId}.menu` as "tray.list[].menu")?.[0]?.icon).toBeUndefined();
     });
 
     it("亮度 item、亮度和远端控制同步到 user", async () => {

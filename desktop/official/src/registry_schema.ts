@@ -3,6 +3,19 @@ import type { MenuItem } from "../../../src/sys_api/menu";
 /** 特殊 id 类型，表示可以用 registry.get 获取 */
 export type id<T extends string = string> = string & { __brand: T };
 
+/**
+ * 托盘菜单在 registry 里的形态。
+ *
+ * 本机菜单项带 `click`；远端菜单项只同步数据，点击通过 `tray.list[].menuClick`
+ * 回传到属主设备。`icon` 是解析好的可传输图标，远端不需要再调用 `iconUrl`。
+ */
+export type TrayMenuEntry = Omit<MenuItem, "click" | "iconUrl" | "children"> & {
+    click?: () => void;
+    iconUrl?: MenuItem["iconUrl"];
+    icon?: string;
+    children?: TrayMenuEntry[];
+};
+
 /** RegistrySchema 定义所有键值对类型 */
 export interface RegistrySchema {
     "power.battery": number;
@@ -102,7 +115,9 @@ export interface RegistrySchema {
         itemIsMenu: boolean;
     };
     "tray.list[].active": boolean;
-    "tray.list[].menu": MenuItem[];
+    "tray.list[].menu": TrayMenuEntry[];
+    /** 远端菜单项点击：值是菜单 id，路由回属主设备 */
+    "tray.list[].menuClick": number;
     "volume.outputs": id<"volume.outputs[]">[];
     "volume.outputs[]": {
         /** pactl id 的字符串形式；source / source-output 为负数 */

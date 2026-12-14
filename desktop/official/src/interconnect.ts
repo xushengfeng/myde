@@ -10,6 +10,7 @@
 import { type AppClient, createAppClient, ok, type StreamRequest } from "../../../src/connect/app";
 import { AnyTarget, type Connect } from "../../../src/connect/connect";
 import type { Hub } from "./hub";
+import { isPortableImageSource } from "./portable_image";
 import type { Registry } from "./registry";
 import type { RegistrySchema } from "./registry_schema";
 
@@ -19,7 +20,8 @@ export type SharedListKey =
     | "clipboard.list"
     | "brightness.displays"
     | "power.devices"
-    | "app.list";
+    | "app.list"
+    | "tray.list";
 
 export const SHARED_LISTS: SharedListKey[] = [
     "notification.list",
@@ -28,13 +30,14 @@ export const SHARED_LISTS: SharedListKey[] = [
     "brightness.displays",
     "power.devices",
     "app.list",
+    "tray.list",
 ];
 
 const REMOTE_PREFIX = "remote:";
 const CLIPBOARD_CHUNK = 256 * 1024;
 
 const SHARED_KEY =
-    /^raw\.(notification\.list|media\.list|clipboard\.list|brightness\.displays|power\.devices|app\.list)(\..*)?$/;
+    /^raw\.(notification\.list|media\.list|clipboard\.list|brightness\.displays|power\.devices|app\.list|tray\.list)(\..*)?$/;
 const USER_WRITE = /^user\./;
 
 export function isRemoteId(id: string): boolean {
@@ -88,6 +91,8 @@ export interface CollectionAdapter {
     companions: CollectionCompanion[];
     /** 排名/时间字段 */
     order(value: unknown): number | undefined;
+    /** 发送前剥掉只在本机可用的值（函数等），保证对端拿到纯数据 */
+    toWire?(value: unknown): unknown;
 }
 
 function createAdapter(config: {
@@ -97,6 +102,7 @@ function createAdapter(config: {
     companions?: CollectionCompanion[];
     /** 只用于动作、不随 item 同步的后缀 */
     actions?: string[];
+    toWire?(value: unknown): unknown;
 }): CollectionAdapter {
     const prefix = `${config.key}.`;
     const companions = config.companions ?? [];
@@ -132,7 +138,29 @@ function createAdapter(config: {
             const time = valueObject(value).time;
             return typeof time === "number" ? time : undefined;
         },
+        toWire: config.toWire,
     };
+}
+
+/** 托盘菜单只同步数据和已解析图标，点击函数留在属主设备 */
+function wireTrayMenu(value: unknown): unknown {
+    if (!Array.isArray(value)) return undefined;
+    return value.map((entry) => {
+        const item = valueObject(entry);
+        const out: Record<string, unknown> = {
+            id: item.id,
+            type: item.type,
+            label: item.label,
+            enabled: item.enabled,
+            visible: item.visible,
+        };
+        if (typeof item.icon === "string" && isPortableImageSource(item.icon)) out.icon = item.icon;
+        if (item.shortcut !== undefined) out.shortcut = item.shortcut;
+        if (item.toggleType !== undefined) out.toggleType = item.toggleType;
+        if (item.toggleState !== undefined) out.toggleState = item.toggleState;
+        if (Array.isArray(item.children)) out.children = wireTrayMenu(item.children);
+        return out;
+    });
 }
 
 export const ADAPTERS: Record<SharedListKey, CollectionAdapter> = {
@@ -165,6 +193,22 @@ export const ADAPTERS: Record<SharedListKey, CollectionAdapter> = {
         key: "app.list",
         actions: [".launch"],
     }),
+    // 托盘：图标、标题和菜单同步给对端，激活/菜单点击路由回属主设备
+    "tray.list": createAdapter({
+        key: "tray.list",
+        companions: [{ field: "menu", suffix: ".menu", delay: 100 }],
+        actions: [".active", ".menuClick"],
+        toWire(value) {
+            const data = valueObject(value);
+            const wire: Record<string, unknown> = { ...data };
+            if ("menu" in data) wire.menu = wireTrayMenu(data.menu);
+            // 本机 blob/路径之类对端无法加载，清掉让对端显示兜底图标
+            if (typeof wire.icon === "string" && wire.icon && !isPortableImageSource(wire.icon)) {
+                wire.icon = "";
+            }
+            return wire;
+        },
+    }),
 };
 
 export interface InterconnectActions {
@@ -192,6 +236,11 @@ export interface InterconnectActions {
     appLaunch(uid: string, actionId?: string): void | Promise<void>;
     /** 本机应用图标的可传输形式（data URL）；解析不到返回 undefined */
     appIcon(uid: string, size: number): Promise<string | undefined>;
+
+    /** 远端点托盘项：激活本机托盘项 */
+    trayActivate(uid: string): void | Promise<void>;
+    /** 远端点托盘菜单项：在本机托盘菜单里点击对应 id */
+    trayMenuClick(uid: string, menuId: number): void | Promise<void>;
 }
 
 type WireOp =
@@ -757,6 +806,14 @@ export class InterconnectBridge {
             const brightness = Number(value);
             if (Number.isFinite(brightness)) this.op.actions.brightness(uid, brightness);
         }
+        if (list === "tray.list") {
+            if (action === "active") {
+                await this.op.actions.trayActivate(uid);
+            } else if (action === "menuClick") {
+                const menuId = Number(value);
+                if (Number.isFinite(menuId)) await this.op.actions.trayMenuClick(uid, menuId);
+            }
+        }
     }
 
     private setRemoteCompanions(adapter: CollectionAdapter, id: string, value: unknown): void {
@@ -820,6 +877,13 @@ export class InterconnectBridge {
             this.op.user.setSetCallback(
                 `brightness.displays.${id}.brightness` as "brightness.displays[].brightness",
                 (value) => send("brightness", value),
+            );
+            return;
+        }
+        if (adapter.key === "tray.list") {
+            this.op.user.setSetCallback(`tray.list.${id}.active` as "tray.list[].active", () => send("active"));
+            this.op.user.setSetCallback(`tray.list.${id}.menuClick` as "tray.list[].menuClick", (value) =>
+                send("menuClick", value),
             );
         }
     }
@@ -945,7 +1009,7 @@ export class InterconnectBridge {
         if (adapter.key === "clipboard.list" && typeof data.text === "string") {
             data.text = this.op.actions.shareClipboardText?.(data.text) ?? data.text;
         }
-        return data;
+        return adapter.toWire ? adapter.toWire(data) : data;
     }
 
     private broadcastAdd(adapter: CollectionAdapter, uid: string, value: unknown): void {
