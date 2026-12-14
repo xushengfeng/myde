@@ -13,7 +13,7 @@ describe("设置 · 文件共享弹窗", () => {
         if (desktop) await desktop.close();
     });
 
-    it("从设备行打开文件共享配置", async () => {
+    it("从共享目录打开统一映射配置", async () => {
         await desktop.evaluate("window.__mydeTest.openSettings()");
         await desktop.waitFor("document.body.innerText.includes('互联')");
         await desktop.evaluate(
@@ -22,7 +22,7 @@ describe("设置 · 文件共享弹窗", () => {
         await desktop.waitFor("document.body.innerText.includes('文件共享')");
 
         const clicked = await desktop.evaluate<boolean>(`(() => {
-            const button = [...document.querySelectorAll("button")].find((node) => node.textContent === "文件");
+            const button = [...document.querySelectorAll("button")].find((node) => node.textContent === "配置…");
             if (button instanceof HTMLElement) {
                 button.click();
                 return true;
@@ -33,7 +33,7 @@ describe("设置 · 文件共享弹窗", () => {
 
         await desktop.waitFor("document.body.innerText.includes('添加目录')");
         const text = await desktop.evaluate<string>("document.body.innerText");
-        expect(text).toContain("文件共享 ·");
+        expect(text).toContain("共享目录");
         expect(text).toContain("对方看到的是虚拟路径");
     }, 60000);
 
@@ -74,15 +74,19 @@ describe("设置 · 文件共享弹窗", () => {
             "!document.querySelector('[data-internal-window^=\"internal:share-dir-chooser\"]')",
             30000,
         );
-        await desktop.waitFor("document.body.innerText.includes('对方路径')", 30000);
+        await desktop.waitFor(
+            `[...document.querySelectorAll("input[type=text]")].some(
+                (node) => node instanceof HTMLInputElement && node.value.startsWith("/"),
+            )`,
+            30000,
+        );
         const text = await desktop.evaluate<string>("document.body.innerText");
         expect(text).toContain("添加目录");
-        expect(text).toContain("文件共享 ·");
+        expect(text).toContain("共享目录");
         const remote = await desktop.evaluate<string>(`(() => {
-            const dialogs = [...document.querySelectorAll('[data-internal-window]')].filter(
-                (node) => node.textContent?.includes("文件共享 ·"),
+            const input = [...document.querySelectorAll("input[type=text]")].find(
+                (node) => node instanceof HTMLInputElement && node.value.startsWith("/"),
             );
-            const input = dialogs[0]?.querySelector("input[type=text]");
             return input instanceof HTMLInputElement ? input.value : "";
         })()`);
         expect(remote.startsWith("/")).toBe(true);

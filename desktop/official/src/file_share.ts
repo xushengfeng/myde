@@ -339,7 +339,8 @@ export interface FileShareManagerOptions {
     /** 固定挂载点，通常是 `$XDG_RUNTIME_DIR/myde/devices` */
     mountpoint: string;
     isEnabled(): boolean;
-    getExports(targetId: string): ShareExport[];
+    /** 全局共享目录表，所有对端使用同一套虚拟路径 */
+    getExports(): ShareExport[];
     onError?(message: string): void;
 }
 
@@ -434,7 +435,7 @@ export class FileShareManager {
         if (existing) return existing;
         const provider = new OverlayShareFs({
             nativefs: this.op.nativefs,
-            exports: () => this.op.getExports(targetId),
+            exports: () => this.op.getExports(),
             onError: (item, error) => {
                 this.op.onError?.(
                     `共享 ${item.localPath} 失败：${error instanceof Error ? error.message : String(error)}`,

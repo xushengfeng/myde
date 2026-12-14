@@ -56,6 +56,7 @@ describe("设置 · 文件共享", () => {
             await desktop.waitFor("document.body.innerText.includes('共享挂载点')");
             const text = await desktop.evaluate<string>("document.body.innerText");
             expect(text).toContain("文件共享");
+            expect(text).toContain("共享目录");
             expect(text).toContain("共享挂载点");
             expect(text).toContain(mountpoint);
 

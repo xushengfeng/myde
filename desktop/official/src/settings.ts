@@ -154,8 +154,8 @@ export type SettingsContentOptions = {
     getFileShareEnabled(): boolean;
     setFileShareEnabled(enabled: boolean): void;
     getFileShareMountpoint(): string;
-    getFileShareExports(targetId: string): ShareExport[];
-    setFileShareExports(targetId: string, exports: ShareExport[]): void;
+    getFileShareExports(): ShareExport[];
+    setFileShareExports(exports: ShareExport[]): void;
     chooseDirectory(): Promise<string | null>;
     createConnectPairing(): Promise<PairingSession>;
     subscribeConnect(callback: () => void): () => void;
@@ -953,19 +953,15 @@ function openConnectDetailsDialog(op: SettingsContentOptions, device: ConnectCon
     void load();
 }
 
-function openFileShareDialog(op: SettingsContentOptions, device: ConnectConnection) {
+function openFileShareDialog(op: SettingsContentOptions) {
     const { overlay, card } = createDiagnosticOverlay(640);
-    const exports: ShareExport[] = op.getFileShareExports(device.targetId).map((item) => ({ ...item }));
+    const exports: ShareExport[] = op.getFileShareExports().map((item) => ({ ...item }));
     const list = view("y").style({ gap: "8px" });
     const status = txt("").style({ fontSize: "11px", color: "#c33", minHeight: "14px", lineHeight: "1.5" });
     const addButton = dialogButton("添加目录", true);
     const closeButton = dialogButton("关闭");
 
-    const save = () =>
-        op.setFileShareExports(
-            device.targetId,
-            exports.map((item) => ({ ...item })),
-        );
+    const save = () => op.setFileShareExports(exports.map((item) => ({ ...item })));
 
     const remotePathError = (value: string): string | undefined => {
         if (!value.startsWith("/")) return "远端路径要以 / 开头";
@@ -978,7 +974,7 @@ function openFileShareDialog(op: SettingsContentOptions, device: ConnectConnecti
         list.clear();
         if (exports.length === 0) {
             list.add(
-                txt("还没有共享目录。添加后它会出现在对方的设备目录下。").style({
+                txt("还没有共享目录。添加后它会出现在每台互联设备的设备目录下。").style({
                     fontSize: "12px",
                     opacity: "0.6",
                     lineHeight: "1.5",
@@ -1057,7 +1053,7 @@ function openFileShareDialog(op: SettingsContentOptions, device: ConnectConnecti
                         view("x")
                             .style({ alignItems: "center", gap: "8px" })
                             .add([
-                                txt("对方路径").style({ fontSize: "11px", opacity: "0.55", flexShrink: "0" }),
+                                txt("虚拟路径").style({ fontSize: "11px", opacity: "0.55", flexShrink: "0" }),
                                 remote,
                                 txt("可写").style({ fontSize: "11px", opacity: "0.6", flexShrink: "0" }),
                                 writable,
@@ -1090,12 +1086,12 @@ function openFileShareDialog(op: SettingsContentOptions, device: ConnectConnecti
     render();
     overlay.add(card).addInto(op.modalHost);
     card.add([
-        txt(`文件共享 · ${connectDeviceName(device)}`).style({
+        txt("共享目录").style({
             ...gTextStyle.title,
             fontSize: "17px",
             color: gTextStyle.color.primary,
         }),
-        txt("这里设置的是本机目录在对方设备上的显示位置；对方看到的是虚拟路径，不是本机真实路径。").style({
+        txt("这里设置的是本机目录在所有互联设备上的虚拟位置；对方看到的是虚拟路径，不是本机真实路径。").style({
             fontSize: "11px",
             opacity: "0.6",
             lineHeight: "1.5",
@@ -1857,8 +1853,6 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                             !device.connected && !pendingAction && lastLog?.level === "error" ? lastLog : undefined;
                         const actions = view("x").style({ gap: "6px", flexShrink: "0", alignItems: "center" });
 
-                        actions.add(actionButton("文件").on("click", () => openFileShareDialog(op, device)));
-
                         if (device.connected) {
                             actions.add(actionButton("详情").on("click", () => openConnectDetailsDialog(op, device)));
                         }
@@ -1974,9 +1968,14 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                         settingRow(
                             "文件共享",
                             op.fileShareAvailable
-                                ? "把本机目录共享给已连接的设备；每台设备的目录和权限单独设置。"
+                                ? "把本机目录共享给已连接的设备；所有设备使用同一份目录映射。"
                                 : "当前环境没有可用的 FUSE，文件共享暂不可用。",
                             createToggle(op.getFileShareEnabled, op.setFileShareEnabled),
+                        ),
+                        settingRow(
+                            "共享目录",
+                            "本机目录 → 所有互联设备看到的虚拟路径；可添加多条，每条单独设置只读或可写。",
+                            dialogButton("配置…").on("click", () => openFileShareDialog(op)),
                         ),
                         settingRow(
                             "共享挂载点",

@@ -8240,16 +8240,12 @@ const connectSetting = MSetting.init({
     },
 });
 
-interface FileShareDeviceSetting {
-    exports: ShareExport[];
-}
-
 const fileShareSetting = MSetting.init({
     version: "0.0.1",
     nameSpace: "fileShare",
     defaultNsSetting: {
         enabled: true,
-        devices: {} as Record<string, FileShareDeviceSetting>,
+        exports: [] as ShareExport[],
     },
 });
 
@@ -8266,17 +8262,16 @@ function getFileShareEnabled() {
     return fileShareSetting.nget("enabled") ?? true;
 }
 
-function getFileShareExports(targetId: string): ShareExport[] {
-    const devices = fileShareSetting.nget("devices") ?? {};
-    return devices[targetId]?.exports ?? [];
+function getFileShareExports(): ShareExport[] {
+    return fileShareSetting.nget("exports") ?? [];
 }
 
-function setFileShareExports(targetId: string, exports: ShareExport[]): void {
-    const devices = { ...(fileShareSetting.nget("devices") ?? {}) };
-    if (exports.length === 0) delete devices[targetId];
-    else devices[targetId] = { exports: exports.map((item) => ({ ...item })) };
-    fileShareSetting.nset("devices", devices);
-    fileShare.invalidate(targetId);
+function setFileShareExports(exports: ShareExport[]): void {
+    fileShareSetting.nset(
+        "exports",
+        exports.map((item) => ({ ...item })),
+    );
+    fileShare.invalidate();
 }
 
 function setFileShareEnabled(enabled: boolean): void {
