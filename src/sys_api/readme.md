@@ -32,9 +32,9 @@ fprintd 没有设备热插拔信号，用 `refreshDevices()` 重新枚举。`fin
 
 `temperature.ts` 读 `/sys/class/hwmon` 和 `/sys/class/thermal` 的温度传感器，按 cpu/gpu/nvme/battery/wifi/acpi/other 归类；无需 root，没有内核事件，`init()` 后默认 5 秒轮询，变化时发出 `changed`。
 
-`nativefs.ts` 提供原生文件系统的只读接口：`list` 枚举目录和元数据，`readImage` 只读取图片文件并返回 data URL（默认上限 32MB）；路径支持绝对路径和 `~`。文件选择器用它列目录，桌面壁纸等只需要图片内容的场景用 `readImage`，不提供读取其他文件内容的接口。
+`nativefs.ts` 提供原生文件系统接口：`list` 枚举目录和元数据，`readImage` 只读取图片文件并返回 data URL（默认上限 32MB），路径支持绝对路径和 `~`。`root(path)` 返回一个只能访问该目录的受限句柄，支持 `stat`/`list`/`open`/`read`/`write`/`create`/`rename`/`unlink` 等；路径相对根目录，符号链接解析到根外时按不存在处理，读写走 `open` 返回的句柄。文件选择器用 `list` 列目录，壁纸等只需要图片内容的场景用 `readImage`，共享目录等需要文件内容的场景用 `root`。
 
-`fuse.ts` 是通用 FUSE 宿主：桌面或插件通过 `MSysApi.fuse.mount({ name, fs })` 注册异步文件系统回调（`getattr`/`readdir`/`read`/`write`/`create`/`setattr` 等），返回带 `mountpoint` 和 `unmount()` 的卷；不指定挂载点时在 `$XDG_RUNTIME_DIR/myde/fuse/<name>` 创建并负责清理。只支持 Linux，需要 `/dev/fuse` 与 `fusermount3`，`checkEnvironment()` 用于探测。原生实现位于 `packages/myde-fuse`（Rust neon，基于 `fuse3` 自己实现协议，用 `fusermount3` 无特权挂载，不依赖 libfuse）。回调在 FUSE 请求上下文执行，访问同一挂载点必须用异步 API；未实现的写操作返回 ENOSYS，`open` 带 `O_TRUNC` 时由文件系统自己截断。
+`fuse.ts` 是通用 FUSE 宿主：桌面或插件通过 `MSysApi.fuse.mount({ name, fs })` 注册异步文件系统回调（`getattr`/`readdir`/`read`/`write`/`create`/`setattr` 等），返回带 `mountpoint` 和 `unmount()` 的卷；不指定挂载点时在 `$XDG_RUNTIME_DIR/myde/fuse/<name>` 创建并负责清理；显式传 `mountpoint` 时会自动创建缺失的目录，卸载后保留；`reclaim: true` 会先强制卸载挂载点上的残留挂载。只支持 Linux，需要 `/dev/fuse` 与 `fusermount3`，`checkEnvironment()` 用于探测。原生实现位于 `packages/myde-fuse`（Rust neon，基于 `fuse3` 自己实现协议，用 `fusermount3` 无特权挂载，不依赖 libfuse）。回调在 FUSE 请求上下文执行，访问同一挂载点必须用异步 API；未实现的写操作返回 ENOSYS，`open` 带 `O_TRUNC` 时由文件系统自己截断。
 
 `screenshot.ts` 截取桌面页面（整个输出或一块矩形），返回 PNG 字节并提供保存到图片目录的接口；主进程侧用 Electron `webContents.capturePage` 实现。portal 的 Screenshot 后端用它完成截图，沙箱应用通过 xdg-desktop-portal 请求。
 

@@ -571,11 +571,24 @@ class DesktopRunnerImpl implements DesktopRunner {
         if (this.closed) return;
         this.closed = true;
         this.cdp.close();
+        // 强制结束的桌面可能来不及卸载设备文件树，关闭前后都清一次实例自己的挂载点
+        const fileShareDir = path.join(this.userDataDir, "file-share");
+        await forceUnmount(fileShareDir);
         await killProcessTree(this.runtime);
+        await forceUnmount(fileShareDir);
         this.display?.stop();
         this.bus?.stop();
         removeUserDataDir(this.userDataDir);
         if (this.exitMessage) this.processOutput.push(this.exitMessage);
+    }
+}
+
+async function forceUnmount(mountpoint: string): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+        await new Promise<void>((resolve) => {
+            child_process.execFile("fusermount3", ["-uz", mountpoint], { timeout: 5000 }, () => resolve());
+        });
+        await sleep(100);
     }
 }
 
@@ -618,6 +631,8 @@ export async function startDesktopRunner(opts: DesktopRunnerOptions = {}): Promi
         userDataDir,
         extraEnv: {
             ...(opts.showWindow ? { MYDE_TEST_SHOW_WINDOW: "1" } : {}),
+            // 设备文件树按实例隔离，不要把挂载建到宿主会话的 XDG_RUNTIME_DIR 上
+            MYDE_FILE_SHARE_DIR: path.join(userDataDir, "file-share"),
             ...opts.env,
         },
     });

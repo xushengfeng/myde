@@ -11,6 +11,7 @@
 
 import { AnyTarget, Connect } from "../connect";
 import { FileProtocol } from "./file";
+import { FsProtocol } from "./fs";
 import { MsgProtocol } from "./msg";
 import {
     APP_PROTOCOL_VERSION,
@@ -39,11 +40,14 @@ export type AppTarget = string | typeof AnyTarget;
 
 type PendingRequest = {
     targetId: string;
-    resolve: (result: AppResult) => void;
+    resolve: (result: AppResult, bins: ArrayBuffer[]) => void;
     reject: (error: Error) => void;
     timer: ReturnType<typeof setTimeout>;
     cleanup: () => void;
 };
+
+/** 请求处理函数可以直接返回结果，也可以顺带返回二进制。 */
+export type RequestReply = AppResult | { result: AppResult; bins?: ArrayBuffer[] };
 
 type HelloWaiter = {
     promise: Promise<ProtocolVersions>;
@@ -60,13 +64,14 @@ type RequestHandler<T = unknown> = (request: {
     type: string;
     data?: T;
     bins: ArrayBuffer[];
-}) => AppResult | Promise<AppResult>;
+}) => RequestReply | Promise<RequestReply>;
 
 const DEFAULT_REQUEST_TIMEOUT = 15000;
 const DEFAULT_HELLO_TIMEOUT = 10000;
 
 export class AppClient {
     readonly file: FileProtocol;
+    readonly fs: FsProtocol;
     readonly video: VideoProtocol;
     readonly msg: MsgProtocol;
     readonly streams: StreamHub;
@@ -102,6 +107,7 @@ export class AppClient {
             },
         });
         this.file = new FileProtocol(this);
+        this.fs = new FsProtocol(this);
         this.video = new VideoProtocol(this);
         this.msg = new MsgProtocol(this);
 
@@ -237,6 +243,27 @@ export class AppClient {
         return this.requestWire(target, protocol, PROTOCOL_VERSIONS[protocol], type, data, op) as Promise<AppResult<T>>;
     }
 
+    /** 和 `request` 一样，但请求和应答都可以带二进制。 */
+    async requestWithBins<T = unknown>(
+        target: string,
+        protocol: AppProtocolName,
+        type: string,
+        data?: unknown,
+        op?: { timeout?: number; signal?: AbortSignal; bins?: ArrayBuffer[] },
+    ): Promise<{ result: AppResult<T>; bins: ArrayBuffer[] }> {
+        await this.ensurePeer(target);
+        this.assertProtocol(target, protocol);
+        return (await this.requestWireBins(
+            target,
+            protocol,
+            PROTOCOL_VERSIONS[protocol],
+            type,
+            data,
+            op,
+            op?.bins,
+        )) as { result: AppResult<T>; bins: ArrayBuffer[] };
+    }
+
     on<T = unknown>(protocol: AppProtocolName, type: string, handler: EventHandler<T>): () => void {
         const key = `${protocol}:${type}`;
         let set = this.handlers.get(key);
@@ -304,6 +331,7 @@ export class AppClient {
         this.helloWaiters.clear();
         this.helloRequests.clear();
         this.file.dispose();
+        this.fs.dispose();
         this.video.dispose();
         this.streams.dispose();
     }
@@ -342,6 +370,7 @@ export class AppClient {
             msg: Number(hello.versions.msg),
             window: Number(hello.versions.window),
             compute: Number(hello.versions.compute),
+            fs: Number(hello.versions.fs),
         };
         const existed = this.peers.has(targetId);
         this.peers.set(targetId, { versions, capabilities: hello.capabilities });
@@ -455,7 +484,7 @@ export class AppClient {
 
         if (meta.messageId) {
             if (type.endsWith(".reply")) {
-                this.resolvePending(meta.messageId, json.data as AppResult);
+                this.resolvePending(meta.messageId, json.data as AppResult, bins);
                 return;
             }
             void this.handleRequest(protocol, version, json as AppMessage, meta, bins);
@@ -493,23 +522,30 @@ export class AppClient {
         const key = `${protocol}:${json.type}`;
         const handler = this.requestHandlers.get(key);
         let result: AppResult;
+        let replyBins: ArrayBuffer[] = [];
         if (!handler) {
             result = fail("UNSUPPORTED", `no request handler: ${key}`);
         } else {
             try {
-                result = await handler({
+                const handled = await handler({
                     from: meta.path?.[0] ?? meta.sourceId ?? "",
                     protocol,
                     type: json.type,
                     data: json.data,
                     bins,
                 });
+                if (isAppResult(handled)) {
+                    result = handled;
+                } else {
+                    result = handled.result;
+                    replyBins = handled.bins ?? [];
+                }
             } catch (error) {
                 result = fail("HANDLER_ERROR", error instanceof Error ? error.message : String(error));
             }
         }
         if (meta.sourceId && meta.messageId) {
-            await this.reply(meta.sourceId, protocol, version, json.type, meta.messageId, result);
+            await this.reply(meta.sourceId, protocol, version, json.type, meta.messageId, result, replyBins);
         }
     }
 
@@ -520,6 +556,7 @@ export class AppClient {
         type: string,
         messageId: string,
         result: AppResult,
+        bins: ArrayBuffer[] = [],
     ): Promise<void> {
         const declared = version;
         await this.connect.sendTo({
@@ -532,11 +569,12 @@ export class AppClient {
                 data: result,
                 _: { messageId, sourceId: this.myId },
             },
+            bins,
             strict: true,
         });
     }
 
-    private requestWire(
+    private async requestWire(
         targetId: string,
         protocol: AppProtocol,
         version: number,
@@ -544,11 +582,24 @@ export class AppClient {
         data?: unknown,
         op?: { timeout?: number; signal?: AbortSignal },
     ): Promise<AppResult> {
+        const reply = await this.requestWireBins(targetId, protocol, version, type, data, op);
+        return reply.result;
+    }
+
+    private requestWireBins(
+        targetId: string,
+        protocol: AppProtocol,
+        version: number,
+        type: string,
+        data?: unknown,
+        op?: { timeout?: number; signal?: AbortSignal },
+        bins?: ArrayBuffer[],
+    ): Promise<{ result: AppResult; bins: ArrayBuffer[] }> {
         if (op?.signal?.aborted) {
             return Promise.reject(new AppProtocolError("ABORTED", "request aborted"));
         }
         const messageId = crypto.randomUUID();
-        const result = Promise.withResolvers<AppResult>();
+        const result = Promise.withResolvers<{ result: AppResult; bins: ArrayBuffer[] }>();
         const timer = setTimeout(() => {
             this.pending.delete(messageId);
             cleanup();
@@ -566,10 +617,10 @@ export class AppClient {
         op?.signal?.addEventListener("abort", onAbort, { once: true });
         this.pending.set(messageId, {
             targetId,
-            resolve: (value) => {
+            resolve: (value, responseBins) => {
                 clearTimeout(timer);
                 cleanup();
-                result.resolve(value);
+                result.resolve({ result: value, bins: responseBins });
             },
             reject: (error) => {
                 clearTimeout(timer);
@@ -593,6 +644,7 @@ export class AppClient {
                     data,
                     _: { messageId, sourceId: this.myId },
                 },
+                bins,
                 strict: true,
             })
             .catch((error: unknown) => {
@@ -605,7 +657,7 @@ export class AppClient {
         return result.promise;
     }
 
-    private resolvePending(messageId: string, value: AppResult): void {
+    private resolvePending(messageId: string, value: AppResult, bins: ArrayBuffer[] = []): void {
         const pending = this.pending.get(messageId);
         if (!pending) return;
         this.pending.delete(messageId);
@@ -613,6 +665,6 @@ export class AppClient {
             pending.reject(new AppProtocolError("BAD_RESPONSE", "invalid app response"));
             return;
         }
-        pending.resolve(value);
+        pending.resolve(value, bins);
     }
 }

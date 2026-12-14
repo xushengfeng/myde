@@ -32,6 +32,7 @@ import { DEFAULT_COLOR_TEMPERATURE, parseCubeLut } from "./color";
 import { Cursor } from "./cursor";
 import { DragIcon } from "./drag_icon";
 import { createFileChooserContent, fileChooserHeaderIcon, fileChooserTitle } from "./file_chooser";
+import { FileShareManager } from "./file_share";
 import { installFingerprintRegistry } from "./fingerprint_registry";
 import {
     applyClientFrameChrome,
@@ -121,6 +122,7 @@ import {
     type InputDeviceConfig,
     type InputDeviceSettingsInfo,
 } from "./settings";
+import type { ShareExport } from "./share_fs";
 import { createBluePanel, createClockPanel, createConnectPanel, createPowerPanel, createWifiPanel } from "./tool_panel";
 import {
     aLineText,
@@ -6474,6 +6476,13 @@ function openSettingsWindow(source?: { rect?: LaunchRect; iconSrc?: string }) {
                 getConnectLog: () => connectLogs,
                 subscribeConnectLog,
                 clearConnectLog,
+                fileShareAvailable: fileShareEnvironment.available,
+                getFileShareEnabled,
+                setFileShareEnabled,
+                getFileShareMountpoint: () => fileShareMountpoint,
+                getFileShareExports,
+                setFileShareExports,
+                chooseDirectory: () => openDirectoryChooser(),
                 createConnectPairing,
                 subscribeConnect,
                 restartDesktop: async () => {
@@ -6956,6 +6965,59 @@ function openColorLutChooser(displayId: string) {
             const content = createFileChooserContent({ request, close });
             return { el: content.el, dispose: content.dispose };
         },
+    });
+}
+
+/** 设置里选择共享目录：复用桌面文件选择器的目录模式。 */
+function openDirectoryChooser(): Promise<string | null> {
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = (value: string | null) => {
+            if (settled) return;
+            settled = true;
+            resolve(value);
+        };
+        const request: FileChooserRequest = {
+            id: `share-dir:${Date.now()}`,
+            appId: "myde.desktop",
+            parentWindow: "",
+            modal: true,
+            title: "选择要共享的文件夹",
+            mode: "open",
+            acceptLabel: "选择",
+            multiple: false,
+            directory: true,
+            filters: [],
+            choices: [],
+            currentName: "",
+            files: [],
+            cancel: async () => {},
+            fail: async () => {},
+            onCancel: () => () => finish(null),
+            accept: async (selection) => {
+                const path = selection.paths[0];
+                if (!path) return { ok: false, error: "没有选择文件夹" };
+                finish(path);
+                return { ok: true };
+            },
+        };
+        openInternalWindow({
+            id: `internal:share-dir-chooser:${request.id}`,
+            title: fileChooserTitle(request),
+            icon: fileChooserHeaderIcon(request),
+            width: 860,
+            height: 580,
+            parent: SETTINGS_WINDOW_ID,
+            modal: true,
+            onClose: () => {
+                void request.cancel();
+                finish(null);
+            },
+            build: ({ close }) => {
+                const content = createFileChooserContent({ request, close });
+                return { el: content.el, dispose: content.dispose };
+            },
+        });
     });
 }
 
@@ -8154,6 +8216,51 @@ const connectSetting = MSetting.init({
         enabled: true,
     },
 });
+
+interface FileShareDeviceSetting {
+    exports: ShareExport[];
+}
+
+const fileShareSetting = MSetting.init({
+    version: "0.0.1",
+    nameSpace: "fileShare",
+    defaultNsSetting: {
+        enabled: true,
+        devices: {} as Record<string, FileShareDeviceSetting>,
+    },
+});
+
+const fileShareEnvironment = MSysApi.fuse.checkEnvironment();
+
+const fileShareMountpoint = (() => {
+    const env = MSysApi.getEnv();
+    if (env.MYDE_FILE_SHARE_DIR) return env.MYDE_FILE_SHARE_DIR;
+    const dir = env.XDG_RUNTIME_DIR;
+    return dir ? `${dir.replace(/\/+$/, "")}/myde/devices` : "";
+})();
+
+function getFileShareEnabled() {
+    return fileShareSetting.nget("enabled") ?? true;
+}
+
+function getFileShareExports(targetId: string): ShareExport[] {
+    const devices = fileShareSetting.nget("devices") ?? {};
+    return devices[targetId]?.exports ?? [];
+}
+
+function setFileShareExports(targetId: string, exports: ShareExport[]): void {
+    const devices = { ...(fileShareSetting.nget("devices") ?? {}) };
+    if (exports.length === 0) delete devices[targetId];
+    else devices[targetId] = { exports: exports.map((item) => ({ ...item })) };
+    fileShareSetting.nset("devices", devices);
+    fileShare.invalidate(targetId);
+}
+
+function setFileShareEnabled(enabled: boolean): void {
+    fileShareSetting.nset("enabled", enabled);
+    if (enabled) void fileShare.start();
+    else void fileShare.stop();
+}
 
 const connect = myde.MConnect();
 let connectInited = false;
@@ -11405,6 +11512,25 @@ const windowShare = createWindowShareHub({
     driveWindow: (handle) => viewData.remoteDriveWin(handle),
     releaseWindow: (handle) => viewData.remoteReleaseWin(handle),
 });
+
+const fileShare = new FileShareManager({
+    connect,
+    app: interconnectBridge.app,
+    nativefs: MSysApi.nativefs,
+    fuse: MSysApi.fuse,
+    mountpoint: fileShareMountpoint,
+    isEnabled: getFileShareEnabled,
+    getExports: getFileShareExports,
+    onError: (message) => {
+        console.warn("[file-share]", message);
+        if (fileShareEnvironment.available) pushConnectLog({ level: "error", message });
+    },
+});
+if (fileShareMountpoint) {
+    void fileShare.start();
+} else {
+    pushConnectLog({ level: "error", message: "文件共享需要 XDG_RUNTIME_DIR" });
+}
 
 function drawRemoteFrame(canvas: HTMLCanvasElement, frame: RemoteWindowFrame): void {
     const width = frame.width;

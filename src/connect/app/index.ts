@@ -26,6 +26,18 @@ export {
     type FileSink,
     type FileSource,
 } from "./file";
+export {
+    type FsEntry,
+    FsError,
+    type FsKind,
+    FsProtocol,
+    type FsProvider,
+    type FsSetAttr,
+    type FsStat,
+    type FsStatfs,
+    fsCodeOf,
+    normalizeFsPath,
+} from "./fs";
 export { type AppTextMessage, type IncomingTextMessage, MsgProtocol } from "./msg";
 export {
     APP_PROTOCOL_VERSION,

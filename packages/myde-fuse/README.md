@@ -43,7 +43,7 @@ await volume.unmount();
 - 未实现的写操作返回 `ENOSYS`；`create` 不实现时内核回退到 `mknod` + `open`。
 - 错误用 `FuseError`（`errno`）或带 Node `code` 的错误抛出；其他错误映射为 `EIO`。
 - 回调在 FUSE 请求上下文执行，不能同步访问同一个挂载点（会阻塞事件循环导致死锁），必须使用异步 API。
-- 默认进程异常退出会留下不可访问的挂载；传 `autoUnmount: true` 可让 `fusermount3` 自动卸载（代价是挂载点可能突然变空）。
+- 默认进程异常退出会留下不可访问的挂载；传 `autoUnmount: true` 可让 `fusermount3` 自动卸载（代价是挂载点可能突然变空）。在 Electron 渲染进程里 `autoUnmount` 可能让挂载调用卡住，桌面侧改用系统 API 的 `reclaim` 在下次启动时清理。
 
 ## 构建
 

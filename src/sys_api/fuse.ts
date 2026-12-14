@@ -1,6 +1,8 @@
 const fs = require("node:fs") as typeof import("node:fs");
 const os = require("node:os") as typeof import("node:os");
 const path = require("node:path") as typeof import("node:path");
+// 桌面加载完成后会删掉 window.require；和 screenshot/screencast 一样在模块载入时抓住它
+const nodeRequire = typeof require === "function" ? require : undefined;
 
 import type { FuseEnvironment, FuseErrnoName, FuseFileSystem, FuseMountOptions, FuseVolume } from "myde-fuse";
 
@@ -10,6 +12,8 @@ export interface FuseMountRequest extends FuseMountOptions {
     mountpoint?: string;
     /** 挂载点名，默认自动生成；同时用作 fsName。 */
     name?: string;
+    /** 挂载点已有残留挂载时先强制卸载再挂载。 */
+    reclaim?: boolean;
 }
 
 export interface FuseMountInfo {
@@ -58,7 +62,8 @@ export class fuse {
     private load() {
         if (this.pkg) return this.pkg;
         try {
-            this.pkg = require("myde-fuse") as typeof import("myde-fuse");
+            if (!nodeRequire) throw new Error("当前环境没有 Node 模块加载能力");
+            this.pkg = nodeRequire("myde-fuse") as typeof import("myde-fuse");
             return this.pkg;
         } catch (error) {
             const reason = error instanceof Error ? error.message : String(error);
@@ -93,8 +98,12 @@ export class fuse {
         const name = sanitizeName(request.name) ?? `fuse-${process.pid}-${counter++}`;
         const created = !request.mountpoint;
         const mountpoint = request.mountpoint ?? this.createMountpoint(name);
-        const { fs, mountpoint: _mountpoint, name: _name, ...options } = request;
+        const { fs, mountpoint: _mountpoint, name: _name, reclaim, ...options } = request;
         if (this.mounts.has(mountpoint)) throw new Error(`已经挂载: ${mountpoint}`);
+        if (!created) {
+            if (reclaim) await this.reclaimMountpoint(mountpoint);
+            this.ensureMountpoint(mountpoint);
+        }
 
         try {
             const volume = await pkg.mount(mountpoint, fs, {
@@ -133,6 +142,31 @@ export class fuse {
         await Promise.allSettled(entries.map((entry) => entry.volume.unmount(true)));
     }
 
+    /** 挂载点上有上次进程留下的挂载时，强制卸载后再挂。 */
+    private async reclaimMountpoint(mountpoint: string): Promise<void> {
+        if (!isMounted(mountpoint)) return;
+        if (!nodeRequire) return;
+        const { execFile } = nodeRequire("node:child_process") as typeof import("node:child_process");
+        await new Promise<void>((resolve) => {
+            execFile("fusermount3", ["-uz", mountpoint], { timeout: 5000 }, () => resolve());
+        });
+        const deadline = Date.now() + 2000;
+        while (isMounted(mountpoint) && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+    }
+
+    /** 显式指定的挂载点缺失时自动创建（卸载时不删除）。 */
+    private ensureMountpoint(mountpoint: string) {
+        try {
+            const stats = fs.statSync(mountpoint);
+            if (!stats.isDirectory()) throw new Error(`挂载点不是目录: ${mountpoint}`);
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+            fs.mkdirSync(mountpoint, { recursive: true, mode: 0o700 });
+        }
+    }
+
     private createMountpoint(name: string): string {
         const base = this.env.XDG_RUNTIME_DIR
             ? path.join(this.env.XDG_RUNTIME_DIR, "myde", "fuse")
@@ -164,10 +198,35 @@ export class fuse {
     }
 }
 
+function isMounted(mountpoint: string): boolean {
+    try {
+        const info = fs.readFileSync("/proc/self/mountinfo", "utf8");
+        return info
+            .split("\n")
+            .some(
+                (line) =>
+                    line
+                        .split(" ")[4]
+                        ?.replace(/\\([0-7]{3})/g, (_, code) => String.fromCharCode(Number.parseInt(code, 8))) ===
+                    mountpoint,
+            );
+    } catch {
+        return false;
+    }
+}
+
 export type {
+    FuseCreateResult,
+    FuseDirEntry,
     FuseEnvironment,
+    FuseErrnoName,
     FuseFileSystem,
+    FuseFileType,
     FuseMountOptions,
+    FuseOpenResult,
+    FuseSetAttr,
     FuseStat,
+    FuseStatfs,
+    FuseTime,
     FuseVolume,
 } from "myde-fuse";

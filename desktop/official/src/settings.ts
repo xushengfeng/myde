@@ -14,6 +14,7 @@ import { createBatteryChart } from "./battery_chart";
 import { createDropdown } from "./dropdown";
 import { createFrameChart } from "./frame_chart";
 import type { BatteryReport } from "./perf_log";
+import type { ShareExport } from "./share_fs";
 import { aLineText, gGlassStyle, gRadius, gTextStyle, px, rRange, sSize, sSize2 } from "./ui";
 import type { WallpaperSlot } from "./wallpaper";
 
@@ -149,6 +150,13 @@ export type SettingsContentOptions = {
     getConnectLog(): ConnectLogEntry[];
     subscribeConnectLog(callback: () => void): () => void;
     clearConnectLog(): void;
+    fileShareAvailable: boolean;
+    getFileShareEnabled(): boolean;
+    setFileShareEnabled(enabled: boolean): void;
+    getFileShareMountpoint(): string;
+    getFileShareExports(targetId: string): ShareExport[];
+    setFileShareExports(targetId: string, exports: ShareExport[]): void;
+    chooseDirectory(): Promise<string | null>;
     createConnectPairing(): Promise<PairingSession>;
     subscribeConnect(callback: () => void): () => void;
     /** 重新载入桌面界面；不会重启 myde 进程，也不影响 myde-wrap */
@@ -518,13 +526,10 @@ function openConnectDialog(op: SettingsContentOptions, onDone: () => void) {
         if (closed) return;
         closed = true;
         session?.cancel();
-        window.removeEventListener("pointerdown", onOutside, true);
+        unwatchOutside();
         overlay.remove();
     }
-    function onOutside(e: PointerEvent) {
-        if (!card.el.contains(e.target as Node)) close();
-    }
-    window.addEventListener("pointerdown", onOutside, true);
+    const unwatchOutside = watchDialogOutside(op, card, close);
 
     const connectButton = dialogButton("连接", true).on("click", async () => {
         if (!session) {
@@ -768,6 +773,25 @@ function createDiagnosticOverlay(width: number) {
     return { overlay, card };
 }
 
+/**
+ * 点到弹窗卡片以外的位置时关闭。
+ *
+ * 弹窗挂在设置窗口里，而文件选择器是同一页里的另一个内部窗口：
+ * 在别的内部窗口里的点击不算“点到外面”，否则选完目录弹窗会被一起关掉。
+ */
+function watchDialogOutside(op: SettingsContentOptions, card: ElType<HTMLElement>, close: () => void): () => void {
+    const owner = op.modalHost.closest("[data-internal-window]");
+    const onPointerDown = (e: PointerEvent) => {
+        const target = e.target as Element | null;
+        if (!(target instanceof Element)) return;
+        const otherWindow = target.closest("[data-internal-window]");
+        if (otherWindow && otherWindow !== owner) return;
+        if (!card.el.contains(target)) close();
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => window.removeEventListener("pointerdown", onPointerDown, true);
+}
+
 function openConnectDetailsDialog(op: SettingsContentOptions, device: ConnectConnection) {
     const { overlay, card } = createDiagnosticOverlay(560);
     const body = view("y").style({ gap: "10px" });
@@ -921,15 +945,167 @@ function openConnectDetailsDialog(op: SettingsContentOptions, device: ConnectCon
     speedButton.on("click", () => void testSpeed());
 
     function close() {
-        window.removeEventListener("pointerdown", onOutside, true);
+        unwatchOutside();
         overlay.remove();
     }
-    function onOutside(e: PointerEvent) {
-        if (!card.el.contains(e.target as Node)) close();
-    }
+    const unwatchOutside = watchDialogOutside(op, card, close);
     closeButton.on("click", close);
-    window.addEventListener("pointerdown", onOutside, true);
     void load();
+}
+
+function openFileShareDialog(op: SettingsContentOptions, device: ConnectConnection) {
+    const { overlay, card } = createDiagnosticOverlay(640);
+    const exports: ShareExport[] = op.getFileShareExports(device.targetId).map((item) => ({ ...item }));
+    const list = view("y").style({ gap: "8px" });
+    const status = txt("").style({ fontSize: "11px", color: "#c33", minHeight: "14px", lineHeight: "1.5" });
+    const addButton = dialogButton("添加目录", true);
+    const closeButton = dialogButton("关闭");
+
+    const save = () =>
+        op.setFileShareExports(
+            device.targetId,
+            exports.map((item) => ({ ...item })),
+        );
+
+    const remotePathError = (value: string): string | undefined => {
+        if (!value.startsWith("/")) return "远端路径要以 / 开头";
+        if (value.split("/").some((part) => part === "..")) return "远端路径不能包含 ..";
+        if (value !== "/" && value.endsWith("/")) return "远端路径不要以 / 结尾";
+        return undefined;
+    };
+
+    function render() {
+        list.clear();
+        if (exports.length === 0) {
+            list.add(
+                txt("还没有共享目录。添加后它会出现在对方的设备目录下。").style({
+                    fontSize: "12px",
+                    opacity: "0.6",
+                    lineHeight: "1.5",
+                }),
+            );
+            return;
+        }
+        exports.forEach((item, index) => {
+            const local = txt(item.localPath || "未选择目录").style({
+                fontFamily: "monospace",
+                fontSize: "11px",
+                color: item.localPath ? gTextStyle.color.primary : "#c33",
+                overflowWrap: "anywhere",
+                cursor: "pointer",
+                userSelect: "text",
+                flexGrow: "1",
+                minWidth: "0",
+            });
+            local.on("click", async () => {
+                const chosen = await op.chooseDirectory();
+                if (!chosen) return;
+                exports[index] = { ...exports[index], localPath: chosen };
+                save();
+                render();
+            });
+
+            const remote = fieldStyle(input("text").sv(item.remotePath));
+            remote.style({ width: "150px" });
+            remote.on("input", () => {
+                const value = remote.gv;
+                const error =
+                    remotePathError(value) ??
+                    (exports.some((other, otherIndex) => otherIndex !== index && other.remotePath === value)
+                        ? "这个路径已经被另一条共享使用"
+                        : undefined);
+                remote.style({ borderColor: error ? "#c33" : "#00000024" });
+                if (error) {
+                    status.sv(error);
+                    return;
+                }
+                status.sv("");
+                exports[index] = { ...exports[index], remotePath: value };
+                save();
+            });
+
+            const writable = createToggle(
+                () => item.writable,
+                (value) => {
+                    exports[index] = { ...exports[index], writable: value };
+                    save();
+                },
+            );
+
+            const remove = dialogButton("移除").on("click", () => {
+                exports.splice(index, 1);
+                save();
+                render();
+            });
+
+            list.add(
+                view("y")
+                    .style({
+                        gap: "6px",
+                        padding: `${px(sSize2.padding)} ${px(sSize2.padding + 4)}`,
+                        borderRadius: px(sSize2.radius1),
+                        ...gGlassStyle.itemInBg,
+                    })
+                    .add([
+                        view("x")
+                            .style({ alignItems: "center", gap: "8px" })
+                            .add([
+                                txt("本机").style({ fontSize: "11px", opacity: "0.55", flexShrink: "0" }),
+                                local,
+                                remove,
+                            ]),
+                        view("x")
+                            .style({ alignItems: "center", gap: "8px" })
+                            .add([
+                                txt("对方路径").style({ fontSize: "11px", opacity: "0.55", flexShrink: "0" }),
+                                remote,
+                                txt("可写").style({ fontSize: "11px", opacity: "0.6", flexShrink: "0" }),
+                                writable,
+                            ]),
+                    ]),
+            );
+        });
+    }
+
+    addButton.on("click", async () => {
+        const chosen = await op.chooseDirectory();
+        if (!chosen) return;
+        const base = chosen.split("/").filter(Boolean).pop() ?? "share";
+        const used = new Set(exports.map((item) => item.remotePath));
+        let remote = `/${base}`;
+        let index = 1;
+        while (used.has(remote)) remote = `/${base}-${index++}`;
+        exports.push({ localPath: chosen, remotePath: remote, writable: false });
+        save();
+        render();
+    });
+
+    function close() {
+        unwatchOutside();
+        overlay.remove();
+    }
+    const unwatchOutside = watchDialogOutside(op, card, close);
+    closeButton.on("click", close);
+
+    render();
+    overlay.add(card).addInto(op.modalHost);
+    card.add([
+        txt(`文件共享 · ${connectDeviceName(device)}`).style({
+            ...gTextStyle.title,
+            fontSize: "17px",
+            color: gTextStyle.color.primary,
+        }),
+        txt("这里设置的是本机目录在对方设备上的显示位置；对方看到的是虚拟路径，不是本机真实路径。").style({
+            fontSize: "11px",
+            opacity: "0.6",
+            lineHeight: "1.5",
+        }),
+        list,
+        status,
+        view("x")
+            .style({ justifyContent: "flex-end", gap: "6px", alignItems: "center" })
+            .add([addButton, spacer(), closeButton]),
+    ]);
 }
 
 const INPUT_DEVICE_KIND_LABEL: Record<InputDeviceKind, string> = {
@@ -1681,6 +1857,8 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                             !device.connected && !pendingAction && lastLog?.level === "error" ? lastLog : undefined;
                         const actions = view("x").style({ gap: "6px", flexShrink: "0", alignItems: "center" });
 
+                        actions.add(actionButton("文件").on("click", () => openFileShareDialog(op, device)));
+
                         if (device.connected) {
                             actions.add(actionButton("详情").on("click", () => openConnectDetailsDialog(op, device)));
                         }
@@ -1792,6 +1970,25 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                             "添加设备",
                             "输入对方配对 ID 和 PIN；把本机配对 ID/PIN 告诉对方完成配对。",
                             addButton,
+                        ),
+                        settingRow(
+                            "文件共享",
+                            op.fileShareAvailable
+                                ? "把本机目录共享给已连接的设备；每台设备的目录和权限单独设置。"
+                                : "当前环境没有可用的 FUSE，文件共享暂不可用。",
+                            createToggle(op.getFileShareEnabled, op.setFileShareEnabled),
+                        ),
+                        settingRow(
+                            "共享挂载点",
+                            "其他设备出现在这个目录下，按设备 ID 分目录；离线设备访问时返回错误。",
+                            txt(op.getFileShareMountpoint() || "-").style({
+                                fontFamily: "monospace",
+                                fontSize: "11px",
+                                userSelect: "text",
+                                overflowWrap: "anywhere",
+                                maxWidth: "260px",
+                                textAlign: "right",
+                            }),
                         ),
                         view("y")
                             .style({ gap: "6px" })

@@ -162,6 +162,7 @@ mock 客户端 `test/simple_app` 的 `window_open` 支持 `DECORATED=1`（请求
 - `MYDE_INTERNAL_PORTAL=1` 的测试实例自己拉起内部 dbus/portal，不依赖继承值。
 - 从宿主继承的 `MYDE_INTERNAL_BUS_ADDRESS` 会被丢弃；测试在运行时设置的总线保留。
 - `MYDE_WRAP_*`、`runAsDesktop`、`DISPLAY`、`WAYLAND_DISPLAY` 不会传给测试子进程。
+- `MYDE_FILE_SHARE_DIR` 指向实例自己的临时目录，官方桌面的设备文件树不会挂到宿主的 `XDG_RUNTIME_DIR`。
 
 ## 运行
 

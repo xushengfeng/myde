@@ -14,6 +14,8 @@ const PROTOCOL_VERSIONS = {
     clipboard: 1,
     msg: 1,
     window: 2,
+    compute: 1,
+    fs: 1,
 } as const;
 ```
 
@@ -24,7 +26,7 @@ const PROTOCOL_VERSIONS = {
 ```ts
 {
     serverName: "myde.app",
-    protocol: "reg" | "file" | "video" | "clipboard" | "msg" | "window",
+    protocol: "reg" | "file" | "video" | "clipboard" | "msg" | "window" | "compute" | "fs",
     v: 1,
     type: string,
     data?: unknown,
@@ -130,6 +132,27 @@ await appA.file.pull(
 - `offset` 是文件位置，用于续传；流的字节 offset 仍从 0 开始。
 - `write` 写盘完成后才 resolve，流层随后 ack。
 - 远端只能拉已经注册/offer 的 `transferId`，不能传任意路径。
+
+## 远程文件系统
+
+`fs` 协议把提供端的一张虚拟文件系统暴露成路径操作，挂载端（通常是 FUSE）只发请求，不关心背后是本地目录还是别的虚拟文件：
+
+```ts
+app.fs.serve((from) => providerForPeer(from)); // 提供端，按请求方返回 FsProvider
+const entries = await app.fs.client.list("B", "/");
+const file = await app.fs.client.open("B", "/a.txt", 2);
+const chunk = await app.fs.client.read("B", file.fh, 0, 4096);
+await app.fs.client.write("B", file.fh, 0, bytes);
+await app.fs.client.release("B", file.fh);
+```
+
+操作：`stat`、`list`、`open`、`read`、`write`、`fsync`、`release`、`create`、`mkdir`、`unlink`、`rmdir`、`rename`、`setattr`、`statfs`、`access`。
+
+- 路径是提供端解释的虚拟绝对路径，由 `normalizeFsPath` 校验，拒绝 `..`。
+- `read`/`write` 的数据走请求自带的二进制（`AppClient.requestWithBins`），不 base64。
+- 错误用 errno 名（`ENOENT`/`EROFS`/`EXDEV` 等）放在 `AppResult.error.code`。
+- 提供端按请求方选择 `FsProvider`，所以每台设备看到的导出树可以不同。
+- 挂载端打开的句柄由提供端记录，peer 断开时统一 `release`。
 
 ## 视频
 

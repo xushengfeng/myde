@@ -104,7 +104,17 @@ await MSysApi.nativefs.list("/", { showHidden: true });
 
 const imageDataUrl = await MSysApi.nativefs.readImage("~/Pictures/wallpaper.jpg");
 // data:image/jpeg;base64,...；只接受 image/*，可用 { maxBytes } 调整大小上限
+
+// 需要读写文件内容时打开受限目录句柄；所有路径相对该目录，不能越界
+const root = await MSysApi.nativefs.root("~/Projects");
+const entries = await root.list(""); // [{ name, stat }]，stat.mode 含文件类型位
+const fh = await root.open("a.txt", 0); // Linux open(2) flags
+const chunk = await root.read(fh, 0, 4096);
+await root.close(fh);
+await root.dispose(); // 关闭所有句柄
 ```
+
+`root` 会跟随符号链接；解析后落在目录外的链接按不存在处理，避免共享目录通过链接泄漏。元数据操作（`stat`/`list`/`unlink` 等）每次都会校验父目录真实路径，`open` 之后按 fd 读写。
 
 目录项按目录优先、名称自然排序。符号链接的 `kind` 为 `symlink`，指向目录时 `targetKind` 为 `directory`。文件选择器用它列出目录。
 
@@ -156,7 +166,7 @@ MSysApi.fuse.checkEnvironment(); // { available, reason?, fusermount3? }
 ```
 
 - `mode` 是完整的 POSIX mode（含 `S_IFDIR`/`S_IFREG` 类型位）；省略类型位按普通文件处理。属主/时间等可省略，取当前用户和当前时间。
-- 不传 `mountpoint` 时挂载点自动创建，卸载后会删除；传了则要求目录已存在且为空。
+- 不传 `mountpoint` 时挂载点自动创建，卸载后会删除；传了会自动创建缺失的目录，卸载时保留，目录已有内容时由 `fusermount3` 报错。
 - `readdir` 返回名称数组时会对每个名字调用 `getattr` 得到类型/属性；返回 `{ name, kind, stat }` 可跳过这次查询。
 - `open`/`opendir` 不实现时按无状态 IO 处理；`O_TRUNC`、`O_APPEND` 等打开语义由文件系统自己在 `open` 里处理。
 - 未实现的写操作返回 `ENOSYS`；`create` 不实现时内核会回退到 `mknod` + `open`。
@@ -164,7 +174,8 @@ MSysApi.fuse.checkEnvironment(); // { available, reason?, fusermount3? }
 - 回调在 FUSE 请求上下文执行，不能同步访问同一个挂载点，否则会阻塞事件循环导致挂载卡死；一律使用异步 API。
 - 回调可以返回 Promise，适合访问网络、数据库等慢资源：FUSE 请求会等待 Promise，多个请求可并行；网络调用应自带超时，避免应用一直卡在 read/stat 上。
 - 默认只有当前用户可访问；`allowOther`/`allowRoot` 需要 `/etc/fuse.conf` 允许，跨用户权限检查可开 `defaultPermissions` 或实现 `access`。
-- `autoUnmount: true` 让进程异常退出时由 `fusermount3` 自动卸载；默认关闭，因为挂载点突然变空可能让备份/镜像工具误判文件被删除。
+- `reclaim: true` 会在挂载前把挂载点上残留的挂载（例如上次进程崩溃留下）用 `fusermount3 -uz` 清掉，适合固定挂载点的桌面特性。
+- `autoUnmount: true` 让进程异常退出时由 `fusermount3` 自动卸载；默认关闭，因为挂载点突然变空可能让备份/镜像工具误判文件被删除。在 Electron 渲染进程里它可能让挂载调用卡住，官方桌面改用 `reclaim`，不在桌面进程里开 `autoUnmount`。
 - 只支持 Linux，需要 `/dev/fuse` 和 `fusermount3`（不依赖 libfuse 运行库）。`checkEnvironment()` 返回不可用原因。
 
 ### login
@@ -1039,6 +1050,23 @@ const localStats = await connect.getTransportStats("peer-device-id");
 `remember: false` 创建临时连接，不写入存储。事件：`connection-added`、`connection-removed`、`connection-changed`、`connected`、`disconnected`、`id-changed`、`error`。
 
 官方桌面的自动连接只让一侧拨号：比较 `connect.getId()` 和 `device.targetId`，较小的一侧调用 `setAutoConnect`，另一侧只保持注册等待对方连入。两端同时拨号会互相把对方的连接当成重复连接关掉。
+
+### 官方桌面的设备文件树
+
+官方桌面在 `$XDG_RUNTIME_DIR/myde/devices` 挂一个 FUSE 目录，下面按设备 id 分目录：
+
+```
+$XDG_RUNTIME_DIR/myde/devices/<设备 id>/<对方导出的虚拟路径>
+```
+
+- 挂载点固定，不随设备增删变化；设备目录在访问时按需请求，离线或对端不支持时返回 `EIO`。启动时用 `reclaim` 清掉上次崩溃留下的残留挂载。
+- `MYDE_FILE_SHARE_DIR` 可覆盖挂载根（默认 `$XDG_RUNTIME_DIR/myde/devices`），测试用它隔离实例。
+- 设置里只为每台设备配置“本机目录 → 对方看到的虚拟路径”，可多条，每条单独只读/可写；对方的文件树完全由对方设置决定，本机不参与。
+- 路径按最长前缀叠加：对方可以把 `/` 整体导出，再把 `/photos` 叠在上面；只用于中间层的目录是合成目录，只能浏览，不能创建或删除。
+- 跨导出根或跨设备的 `rename` 返回 `EXDEV`，由 `mv` 自己退化成拷贝 + 删除。
+- 实际传输走 connect 应用层的 `fs` 协议（`src/connect/app/fs.ts`），挂载端只发路径操作，不关心提供端背后是本地目录还是别的虚拟文件。
+- 一次 `readdir` 返回整个目录，超大目录会占用较多内存；每次 `read`/`write` 是一次 connect 往返，适合中低吞吐，后续可以按句柄换成长流。
+- 回调不能同步访问同一个挂载点；桌面和读取方在同一个进程里，所有访问都要用异步 API。
 
 ## Wayland 服务器
 

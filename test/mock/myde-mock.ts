@@ -1945,6 +1945,10 @@ function createMockNativeFs(verbose: boolean): MockType<DesktopApi["MSysApi"]["n
             log("readImage");
             return "data:image/png;base64,";
         },
+        root: async (dir: string) => {
+            log("root", dir);
+            throw new Error("mock 环境没有本机目录访问");
+        },
         namespace: namespaceOf,
     };
 }
