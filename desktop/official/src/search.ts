@@ -12,6 +12,10 @@ export type SearchResult = {
     score?: number;
     /** 结果行图标；异步加载，返回 undefined 时显示首字母 */
     icon?: () => Promise<string | undefined>;
+    /** 右上角应用图标角标：动作有自己的图标时指向所属应用 */
+    iconBadge?: () => Promise<string | undefined>;
+    /** 来自互联设备：图标右下角显示连接图标 */
+    remote?: boolean;
     run: () => void | Promise<void>;
 };
 

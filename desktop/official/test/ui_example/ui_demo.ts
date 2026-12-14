@@ -33,6 +33,7 @@ import {
     OSD_HEIGHT,
     OSD_WIDTH,
     rRange,
+    type SearchBarItem,
     sourceTag,
     sSize,
     sSize2,
@@ -43,6 +44,7 @@ import {
     ui,
     uLevelRow,
     uScrollList,
+    uSearchBar,
     uStatusToast,
     uSystemMenu,
     vVolume,
@@ -795,6 +797,99 @@ const systemMenu = uSystemMenu({
     onSuspend: () => {},
 });
 popupRow.add(popupColumn("系统菜单", systemMenu.el));
+
+// ── 搜索栏 ──────────────────────────────────────────────────────────────────────────────────────
+// 结构来自 src/ui.ts 的 uSearchBar：白底图标槽、动作图标右上角应用角标、互联项右下角连接图标。
+const searchDemo = view("y").style({ marginTop: "30px", gap: "12px" }).addInto();
+searchDemo.add(
+    aLineText()
+        .sv("搜索栏")
+        .style({ ...gTextStyle.display, color: gTextStyle.color.primary }),
+);
+const searchStage = view()
+    .data({ "ui-demo": "search-bar" })
+    .style({
+        position: "relative",
+        height: "440px",
+        borderRadius: px(12),
+        overflow: "hidden",
+        background: "linear-gradient(135deg, #dbeafe, #ede9fe)",
+    })
+    .addInto(searchDemo);
+
+const searchPhoto = notiAppIcon("#1d4ed8", "#dbeafe");
+const searchEdit = notiAppIcon("#7c3aed", "#ede9fe");
+const searchShare = notiAppIcon("#0f766e", "#ccfbf1");
+const searchTerminal = notiAppIcon("#111827", "#e5e7eb");
+const searchBrowser = notiAppIcon("#b45309", "#fef3c7");
+
+const searchSamples: SearchBarItem[] = [
+    {
+        key: "app:photos",
+        title: "照片",
+        subtitle: "查看和整理图片",
+        badge: "应用",
+        icon: async () => searchPhoto,
+    },
+    {
+        key: "action:photos:edit",
+        title: "编辑照片",
+        subtitle: "照片",
+        badge: "动作",
+        icon: async () => searchEdit,
+        iconBadge: async () => searchPhoto,
+    },
+    {
+        key: "remote-action:photos:share",
+        title: "共享相册",
+        subtitle: "照片 · 工作室 Mac",
+        badge: "远程动作",
+        icon: async () => searchShare,
+        iconBadge: async () => searchPhoto,
+        remote: true,
+    },
+    {
+        key: "remote-app:terminal",
+        title: "远程终端",
+        subtitle: "工作室 Mac",
+        badge: "远程应用",
+        icon: async () => searchTerminal,
+        remote: true,
+    },
+    {
+        key: "app:unknown",
+        title: "没有图标的应用",
+        subtitle: "图标缺失时显示首字母",
+        badge: "应用",
+    },
+    {
+        key: "window:remote",
+        title: "远程窗口",
+        subtitle: "客厅主机 · Firefox",
+        badge: "窗口",
+        icon: async () => searchBrowser,
+        remote: true,
+    },
+];
+
+function renderSearchDemo(query: string) {
+    const q = query.trim().toLowerCase();
+    searchBar.setItems(
+        searchSamples.filter(
+            (item) => !q || item.title.toLowerCase().includes(q) || (item.subtitle ?? "").toLowerCase().includes(q),
+        ),
+    );
+    searchBar.setSelected(0);
+}
+
+const searchBar = uSearchBar({
+    onInput: (value) => renderSearchDemo(value),
+    onActivate: () => {},
+    onEscape: () => {},
+});
+searchBar.el.style({ top: "16px", opacity: "1", visibility: "visible", pointerEvents: "auto" });
+searchStage.add(searchBar.el);
+renderSearchDemo("");
 
 // ── 假 registry：模拟系统写回 ────────────────────────────────────────────────────────────────────
 const demoRegistry = new Registry<RegistrySchema>();

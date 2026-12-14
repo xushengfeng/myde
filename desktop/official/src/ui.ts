@@ -1,4 +1,4 @@
-import { button, type ElType, image, pack, spacer, trackPoint, txt, view } from "dkh-ui";
+import { button, type ElType, image, input, pack, spacer, trackPoint, txt, view } from "dkh-ui";
 import { AnimationGear, timingFunction } from "myde-ui";
 import type { ImComposeState } from "../../../src/sys_api/input_method";
 import type { MenuItem } from "../../../src/sys_api/menu";
@@ -37,6 +37,18 @@ export const gRadius = {
 /** 临时提示（OSD）的统一宽度和高度 */
 export const OSD_WIDTH = sSize(6);
 export const OSD_HEIGHT = sSize(1.5);
+
+/** 搜索栏输入行高度 */
+export const LAUNCHER_HEIGHT = 52;
+/** 搜索栏外壳高度：输入行 + 上下 padding */
+export const LAUNCHER_SHELL_HEIGHT = LAUNCHER_HEIGHT + sSize2.padding * 2;
+/** 搜索结果固定行高（4 × 12） */
+export const SEARCH_RESULT_ITEM_HEIGHT = 48;
+/** 搜索结果面板固定 7 行：要么隐藏，要么 7 × 48 */
+export const SEARCH_RESULT_ROWS = 7;
+export const SEARCH_RESULT_PANEL_HEIGHT = SEARCH_RESULT_ITEM_HEIGHT * SEARCH_RESULT_ROWS;
+/** 搜索结果左侧图标槽 */
+const SEARCH_ICON_SIZE = 30;
 
 const gFontWeight = {
     regular: "400",
@@ -551,6 +563,316 @@ export function uScrollList<T>(op: {
     };
 }
 
+/** 搜索栏的一行；图标和角标都是异步加载 */
+export type SearchBarItem = {
+    /** 稳定 key，列表重排时用它复用行 */
+    key: string;
+    /** 原始结果 id，写到 data-search-result 供调试和自动化使用 */
+    id?: string;
+    title: string;
+    subtitle?: string;
+    /** 右侧来源标签，例如「应用」「动作」「窗口」 */
+    badge?: string;
+    /** 主图标；返回 undefined 时显示 fallbackText */
+    icon?: () => Promise<string | undefined>;
+    /** 右上角应用图标角标：动作有自己的图标时指向所属应用 */
+    iconBadge?: () => Promise<string | undefined>;
+    /** 来自互联设备：图标右下角显示连接图标 */
+    remote?: boolean;
+    /** 调用方数据，组件不解释 */
+    data?: unknown;
+};
+
+/**
+ * 顶部搜索栏：输入行 + 固定 7 行的结果列表。
+ * 只负责排版、选中和图标加载；搜索、位置动画和结果执行由调用方通过回调接入。
+ */
+export function uSearchBar(op: {
+    placeholder?: string;
+    onInput: (value: string) => void;
+    /** 点击行或回车；iconEl 是图标槽，用于启动动画起点 */
+    onActivate: (item: SearchBarItem, iconEl: HTMLElement | undefined) => void;
+    onEscape?: () => void;
+}) {
+    /** 列表本身只放可复制的纯数据，图标函数和调用方数据留在 map 里 */
+    type SearchBarRow = {
+        key: string;
+        id: string;
+        title: string;
+        subtitle?: string;
+        badge?: string;
+        remote?: boolean;
+    };
+    let rows: SearchBarRow[] = [];
+    let selectedIndex = 0;
+    let listTop = 0;
+    const rowEls = new Map<string, ElType<HTMLElement>>();
+    const itemByKey = new Map<string, SearchBarItem>();
+
+    const shell = view("y")
+        .style({
+            position: "absolute",
+            top: "0px",
+            left: "50%",
+            width: "min(560px, calc(80vw / var(--desktop-ui-scale, 1)))",
+            padding: px(sSize2.padding),
+            boxSizing: "border-box",
+            alignItems: "stretch",
+            gap: px(sSize2.padding),
+            overflow: "hidden",
+            borderRadius: px(gRadius.container),
+            ...gSurfaceStyle.backdrop,
+            opacity: "0",
+            transform: "translateX(-50%)",
+            visibility: "hidden",
+            pointerEvents: "none",
+            willChange: "top, opacity, filter",
+            zIndex: "2",
+        })
+        .data({ "desktop-ui": "launcher", "launcher-input": "" });
+
+    const inputPanel = ui.barItem().style({
+        display: "flex",
+        height: px(LAUNCHER_HEIGHT),
+        padding: "0 12px",
+        boxSizing: "border-box",
+        alignItems: "center",
+        flexShrink: "0",
+    });
+    const field = input("text")
+        .style({
+            width: "100%",
+            height: "100%",
+            border: "none",
+            outline: "none",
+            background: "transparent",
+            padding: "0",
+            ...gTextStyle.title,
+            fontWeight: gTextStyle.weight.regular,
+            color: gTextStyle.color.primary,
+        })
+        .attr({ placeholder: op.placeholder ?? "搜索应用或窗口" });
+    inputPanel.add(field);
+
+    const resultsPanel = ui.barItem().style({
+        display: "none",
+        flexShrink: "0",
+    });
+    const list = uScrollList<SearchBarRow>({
+        itemSize: SEARCH_RESULT_ITEM_HEIGHT,
+        containerSize: SEARCH_RESULT_PANEL_HEIGHT,
+        direction: "down",
+        crossSize: "100%",
+        // 搜索结果不做逐项进出 / 位移动画，避免按键搜索时列表还在补间
+        animationDuration: 0,
+        keyExtractor: (item) => item.key,
+        renderItem: (item) => createRow(item),
+        onScroll: (index, progress) => {
+            listTop = index + progress;
+        },
+        empty: "未找到匹配项",
+    });
+    resultsPanel.add(list.el);
+    shell.add([inputPanel, resultsPanel]);
+    shell.on("click", () => field.el.focus());
+
+    function selectedKey() {
+        return rows[selectedIndex]?.key;
+    }
+
+    function setSelected(index: number, ensureVisible = false) {
+        if (rows.length === 0) return;
+        selectedIndex = (index + rows.length) % rows.length;
+        const key = selectedKey();
+        for (const [rowKey, row] of rowEls) {
+            row.style({
+                background: rowKey === key ? gSurfaceStyle.solid.backgroundColor : "transparent",
+            });
+        }
+        if (!ensureVisible) return;
+        // 不修改 scroll-list：用已有的 scrollTo 只滚到能看见选中项
+        const top = selectedIndex * SEARCH_RESULT_ITEM_HEIGHT;
+        const bottom = top + SEARCH_RESULT_ITEM_HEIGHT;
+        const viewTop = listTop * SEARCH_RESULT_ITEM_HEIGHT;
+        const viewBottom = viewTop + SEARCH_RESULT_PANEL_HEIGHT;
+        if (top < viewTop) list.scrollTo(top);
+        else if (bottom > viewBottom) list.scrollTo(bottom - SEARCH_RESULT_PANEL_HEIGHT);
+    }
+
+    function activate(key: string) {
+        const item = itemByKey.get(key);
+        if (!item) return;
+        const iconEl = rowEls.get(key)?.el.firstElementChild as HTMLElement | undefined;
+        op.onActivate(item, iconEl);
+    }
+
+    function createRow(row: SearchBarRow) {
+        const item = itemByKey.get(row.key);
+        const el = view("x")
+            .data({ "search-result": row.id })
+            .style({
+                height: px(SEARCH_RESULT_ITEM_HEIGHT),
+                padding: "0 12px",
+                borderRadius: px(gRadius.item),
+                boxSizing: "border-box",
+                alignItems: "center",
+                gap: "10px",
+                cursor: "pointer",
+                flexShrink: "0",
+                background: row.key === selectedKey() ? gSurfaceStyle.solid.backgroundColor : "transparent",
+            });
+        el.on("pointerenter", () => {
+            const index = rows.findIndex((entry) => entry.key === row.key);
+            if (index >= 0) setSelected(index);
+        });
+        el.on("click", (e) => {
+            e.stopPropagation();
+            activate(row.key);
+        });
+
+        const tile = uIconTile({
+            size: SEARCH_ICON_SIZE,
+            fallbackText: (row.title.trim()[0] || "?").toUpperCase(),
+            remote: row.remote,
+        });
+        const iconPromise = item?.icon?.();
+        if (iconPromise) {
+            void iconPromise
+                .then((url) => {
+                    if (!url || !el.el.isConnected) return;
+                    tile.setIcon(url);
+                })
+                .catch(() => {});
+        }
+        const badgePromise = item?.iconBadge?.();
+        if (badgePromise) {
+            void badgePromise
+                .then((url) => {
+                    if (!url || !el.el.isConnected) return;
+                    tile.setBadge(url);
+                })
+                .catch(() => {});
+        }
+
+        const textCol = view("y").style({ flex: "1", minWidth: "0", gap: "1px" });
+        textCol.add(
+            aLineText()
+                .sv(row.title)
+                .style({ ...gTextStyle.body, color: gTextStyle.color.primary }),
+        );
+        if (row.subtitle) {
+            textCol.add(
+                aLineText()
+                    .sv(row.subtitle)
+                    .style({ ...gTextStyle.caption, color: gTextStyle.color.secondary }),
+            );
+        }
+        el.add([tile.el, textCol]);
+        if (row.badge) el.add(sourceTag(row.badge));
+        rowEls.set(row.key, el);
+        return el;
+    }
+
+    function syncItems() {
+        for (const key of rowEls.keys()) {
+            if (!itemByKey.has(key)) rowEls.delete(key);
+        }
+        list.setEmpty("未找到匹配项");
+        resultsPanel.style({ display: "flex" });
+        if (rows.length === 0) {
+            showNotice("未找到匹配项");
+            return;
+        }
+        resultsPanel.style({ height: px(SEARCH_RESULT_PANEL_HEIGHT) });
+        // 稳定 key：保留的行由 dynamicScrollList 计算位移动画
+        list.setList(rows);
+        list.scrollTo(0);
+        listTop = 0;
+        setSelected(Math.min(selectedIndex, rows.length - 1));
+    }
+
+    function setItems(next: SearchBarItem[]) {
+        itemByKey.clear();
+        const used = new Set<string>();
+        rows = next.map((item, index) => {
+            // 同一批结果里 key 应唯一；真撞车时加下标兜底，避免列表复用错行
+            let key = item.key;
+            if (used.has(key)) key = `${key}#${index}`;
+            used.add(key);
+            itemByKey.set(key, item);
+            return {
+                key,
+                id: item.id ?? item.key,
+                title: item.title,
+                subtitle: item.subtitle,
+                badge: item.badge,
+                remote: item.remote,
+            };
+        });
+        syncItems();
+    }
+
+    function showNotice(text: string) {
+        rows = [];
+        selectedIndex = 0;
+        rowEls.clear();
+        itemByKey.clear();
+        list.setEmpty(text);
+        list.setList([], true);
+        resultsPanel.style({ display: "flex", height: px(SEARCH_RESULT_PANEL_HEIGHT) });
+    }
+
+    function hideResults() {
+        rows = [];
+        selectedIndex = 0;
+        rowEls.clear();
+        itemByKey.clear();
+        list.setList([], true);
+        resultsPanel.style({ display: "none" });
+    }
+
+    field.on("input", () => op.onInput(field.gv));
+    field.on("keydown", (e) => {
+        if (e.isComposing) return;
+        if (e.code === "ArrowDown" || e.code === "ArrowUp") {
+            if (rows.length === 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setSelected(selectedIndex + (e.code === "ArrowDown" ? 1 : -1), true);
+            return;
+        }
+        if (e.code === "Enter") {
+            if (rows.length === 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const row = rows[selectedIndex];
+            if (row) activate(row.key);
+            return;
+        }
+        if (e.code === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            op.onEscape?.();
+        }
+    });
+
+    return {
+        el: shell,
+        fieldEl: field.el,
+        setItems,
+        setSelected,
+        showNotice,
+        hideResults,
+        text: () => field.gv.trim(),
+        hasText: () => field.gv.trim().length > 0,
+        setText: (value: string) => field.sv(value),
+        focus: () => field.el.focus({ preventScroll: true }),
+        blur: () => {
+            if (document.activeElement === field.el) field.el.blur();
+        },
+    };
+}
+
 /** 统一开关：44 × 24，开启蓝底白钮 */
 export function uSwitch(initial: boolean, onChange: (value: boolean) => void) {
     let value = initial;
@@ -988,12 +1310,6 @@ function formatNotiTime(ts: number) {
 
 /** 通知图标和应用提供的大图共用同一个方槽位 */
 const NOTI_ART_SIZE = 36;
-/** 按官方桌面 48px 图标的比例缩小：圆角 12→9，内边距 6→4.5 */
-const NOTI_ART_RADIUS = 9;
-const NOTI_ART_PADDING = 4.5;
-const NOTI_BADGE_SIZE = 12;
-const NOTI_REMOTE_BADGE_SIZE = 14;
-const NOTI_REMOTE_GLYPH_SIZE = 9;
 
 /** 只有浏览器能直接显示的来源才放进 img；图标名等原始值不显示 */
 function displayableImage(src: string | undefined): string | undefined {
@@ -1001,105 +1317,159 @@ function displayableImage(src: string | undefined): string | undefined {
     return /^(data:|https?:|blob:|file:|\/)/i.test(src) ? src : undefined;
 }
 
-/** 互联通知的右下角连接图标 */
-function notiRemoteBadge() {
-    return view()
-        .style({
-            width: px(NOTI_REMOTE_BADGE_SIZE),
-            height: px(NOTI_REMOTE_BADGE_SIZE),
-            borderRadius: "50%",
-            background: "#ffffff",
-            boxShadow: "0 1px 3px rgba(0, 0, 0, 0.25)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-        })
-        .add(
-            getIconXEl("connect", {
-                size: NOTI_REMOTE_GLYPH_SIZE,
-                width: NOTI_REMOTE_GLYPH_SIZE,
-                height: NOTI_REMOTE_GLYPH_SIZE,
-            }),
+/**
+ * 图标槽：白底圆角容器 + 内边距，和桌面应用图标一致。
+ *
+ * - `picture` 是应用提供的大图：按原比例显示，不套白底、不裁切；
+ * - `badge` 叠在右上角，用于动作图标上再标出所属应用；
+ * - `remote` 在右下角叠互联图标，没有图标时用连接图标占位；
+ * - `fallbackText` / `fallbackIcon` 是主图标加载前或缺失时的占位。
+ */
+export function uIconTile(op: {
+    size: number;
+    icon?: string;
+    picture?: string;
+    badge?: string;
+    remote?: boolean;
+    fallbackText?: string;
+    fallbackIcon?: string;
+}) {
+    const size = op.size;
+    const radius = (size * 9) / 36;
+    const padding = (size * 4.5) / 36;
+    const appBadgeSize = Math.max(10, Math.round((size * 12) / 36));
+    const appBadgeInset = Math.max(1, (size * 2) / 36);
+    const appBadgePadding = Math.max(1, (size * 1.5) / 36);
+    const remoteBadgeSize = Math.max(12, Math.round((size * 14) / 36));
+    const remoteGlyphSize = Math.round((remoteBadgeSize * 9) / 14);
+
+    const box = view("x").style({
+        position: "relative",
+        width: px(size),
+        height: px(size),
+        flexShrink: "0",
+    });
+
+    const clip = view("x").style({
+        width: "100%",
+        height: "100%",
+        borderRadius: px(radius),
+        padding: px(padding),
+        boxSizing: "border-box",
+        overflow: "hidden",
+        alignItems: "center",
+        justifyContent: "center",
+        background: "#ffffff",
+    });
+
+    function renderFallback() {
+        clip.clear();
+        if (op.fallbackText) {
+            clip.add(
+                aLineText()
+                    .sv(op.fallbackText)
+                    .style({
+                        ...gTextStyle.captionStrong,
+                        color: gTextStyle.color.secondary,
+                        width: "100%",
+                        textAlign: "center",
+                    }),
+            );
+        } else if (op.fallbackIcon) {
+            const glyph = Math.round(size * 0.55);
+            clip.add(getIconXEl(op.fallbackIcon, { size: glyph, width: glyph, height: glyph }));
+        } else if (op.remote) {
+            const glyph = Math.round(size * 0.55);
+            clip.add(getIconXEl("connect", { size: glyph, width: glyph, height: glyph }));
+        }
+    }
+
+    const setIcon = (src: string | undefined) => {
+        if (!src) {
+            renderFallback();
+            return;
+        }
+        clip.clear().add(image(src, "").style({ width: "100%", height: "100%", objectFit: "contain" }));
+    };
+
+    if (op.picture) {
+        // 应用提供的图片保持原比例，不裁切、不加圆角
+        image(op.picture, "").style({ width: "100%", height: "100%", objectFit: "contain" }).addInto(box);
+    } else {
+        box.add(clip);
+        setIcon(op.icon);
+    }
+
+    let badgeEl: ElType<HTMLElement> | undefined;
+    const setBadge = (src: string | undefined) => {
+        if (!src) {
+            badgeEl?.remove();
+            badgeEl = undefined;
+            return;
+        }
+        if (!badgeEl) {
+            badgeEl = view("x").style({
+                position: "absolute",
+                top: px(appBadgeInset),
+                right: px(appBadgeInset),
+                width: px(appBadgeSize),
+                height: px(appBadgeSize),
+                padding: px(appBadgePadding),
+                boxSizing: "border-box",
+                borderRadius: px(appBadgeSize / 4),
+                overflow: "hidden",
+                alignItems: "center",
+                justifyContent: "center",
+                background: "#ffffff",
+                boxShadow: "0 0 0 1px #0000001f",
+            });
+            box.add(badgeEl);
+        }
+        badgeEl.clear().add(image(src, "").style({ width: "100%", height: "100%", objectFit: "cover" }));
+    };
+    setBadge(op.badge);
+
+    if (op.remote) {
+        box.add(
+            view()
+                .style({
+                    position: "absolute",
+                    right: px(Math.max(1, (size * 2) / 36)),
+                    bottom: px(Math.max(1, (size * 2) / 36)),
+                    width: px(remoteBadgeSize),
+                    height: px(remoteBadgeSize),
+                    borderRadius: "50%",
+                    background: "#ffffff",
+                    boxShadow: "0 1px 3px rgba(0, 0, 0, 0.25)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                })
+                .add(
+                    getIconXEl("connect", {
+                        size: remoteGlyphSize,
+                        width: remoteGlyphSize,
+                        height: remoteGlyphSize,
+                    }),
+                ),
         );
+    }
+
+    return { el: box, setIcon, setBadge };
 }
 
 /** 通知左侧的图标/图片；应用提供图片时，原始图标缩成右上角角标 */
 function notiArtwork(icon: string | undefined, picture: string | undefined, remote = false) {
     const art = displayableImage(picture);
     const appIcon = displayableImage(icon);
-    const base = art ?? appIcon;
-
-    const box = view("x").style({
-        position: "relative",
-        width: px(NOTI_ART_SIZE),
-        height: px(NOTI_ART_SIZE),
-        flexShrink: "0",
-    });
-
-    if (!base) {
-        if (!remote) return undefined;
-        // 没有图标/图片的互联通知：用连接图标占住图标区，标明来源
-        const clip = view("x").style({
-            width: "100%",
-            height: "100%",
-            borderRadius: px(NOTI_ART_RADIUS),
-            padding: px(NOTI_ART_PADDING),
-            boxSizing: "border-box",
-            overflow: "hidden",
-            alignItems: "center",
-            justifyContent: "center",
-            background: "#ffffff",
-        });
-        clip.add(getIconXEl("connect", { size: 20, width: 20, height: 20 }));
-        box.add(clip);
-        return box;
-    }
-
-    if (art) {
-        // 应用提供的图片保持原比例，不裁切、不加圆角
-        image(art, "").style({ width: "100%", height: "100%", objectFit: "contain" }).addInto(box);
-    } else {
-        // 和官方桌面的应用图标一致：白底圆角容器 + 内边距
-        const clip = view("x").style({
-            width: "100%",
-            height: "100%",
-            borderRadius: px(NOTI_ART_RADIUS),
-            padding: px(NOTI_ART_PADDING),
-            boxSizing: "border-box",
-            overflow: "hidden",
-            alignItems: "center",
-            justifyContent: "center",
-            background: "#ffffff",
-        });
-        image(appIcon ?? base, "")
-            .style({ width: "100%", height: "100%", objectFit: "cover" })
-            .addInto(clip);
-        box.add(clip);
-    }
-
-    if (art && appIcon) {
-        const badge = view("x").style({
-            position: "absolute",
-            top: px(2),
-            right: px(2),
-            width: px(NOTI_BADGE_SIZE),
-            height: px(NOTI_BADGE_SIZE),
-            padding: px(1.5),
-            boxSizing: "border-box",
-            borderRadius: px(3),
-            overflow: "hidden",
-            alignItems: "center",
-            justifyContent: "center",
-            background: "#ffffff",
-            boxShadow: "0 0 0 1px #0000001f",
-        });
-        image(appIcon, "").style({ width: "100%", height: "100%", objectFit: "cover" }).addInto(badge);
-        box.add(badge);
-    }
-    if (remote) {
-        box.add(notiRemoteBadge().style({ position: "absolute", right: px(2), bottom: px(2) }));
-    }
-    return box;
+    if (!art && !appIcon && !remote) return undefined;
+    return uIconTile({
+        size: NOTI_ART_SIZE,
+        picture: art,
+        icon: art ? undefined : appIcon,
+        badge: art ? appIcon : undefined,
+        remote,
+    }).el;
 }
 
 /** 通知条目的内容；下拉面板和临时提示共用同一套排版 */

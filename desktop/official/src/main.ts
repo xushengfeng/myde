@@ -1,4 +1,4 @@
-import { addClass, addStyle, button, type ElType, ele, image, input, pack, txt, view } from "dkh-ui";
+import { addClass, addStyle, button, type ElType, ele, image, pack, txt, view } from "dkh-ui";
 import { type AnimationGear, timingFunction } from "myde-ui";
 import type {
     ColorDisplay,
@@ -150,8 +150,8 @@ import {
     gGlassStyle,
     gRadius,
     gShadowStyle,
-    gSurfaceStyle,
     gTextStyle,
+    LAUNCHER_SHELL_HEIGHT,
     mMedia,
     nNotiList,
     nNotiToast,
@@ -159,16 +159,18 @@ import {
     OSD_HEIGHT,
     OSD_WIDTH,
     px,
-    sourceTag,
+    type SearchBarItem,
     sSize,
     sSize2,
     tTrayMenu,
     uBrightnessList,
     uBrightnessSlider,
     uChoiceRow,
+    uIconTile,
     ui,
     uLevelRow,
     uScrollList,
+    uSearchBar,
     uStatusToast,
     uSystemMenu,
     vVolume,
@@ -1043,15 +1045,6 @@ const GESTURE_AXIS_DEADZONE = 12;
 const OVERVIEW_SWIPE_DISTANCE = 0.25;
 /** 三指下拉展开启动器输入框的完整行程，按可用高度比例 */
 const LAUNCHER_SWIPE_DISTANCE = 0.2;
-/** 启动器输入 L2 高度（CSS px） */
-const LAUNCHER_HEIGHT = 52;
-/** 启动器 L1 外壳高度：输入 L2 + 上下 padding */
-const LAUNCHER_SHELL_HEIGHT = LAUNCHER_HEIGHT + sSize2.padding * 2;
-/** 搜索结果固定行高（4 × 12） */
-const SEARCH_RESULT_ITEM_HEIGHT = 48;
-/** 搜索结果面板固定 7 行：要么隐藏，要么 7 × 48 */
-const SEARCH_RESULT_ROWS = 7;
-const SEARCH_RESULT_PANEL_HEIGHT = SEARCH_RESULT_ITEM_HEIGHT * SEARCH_RESULT_ROWS;
 /** 全局预览时启动器距工作区顶部（CSS px） */
 const OVERVIEW_LAUNCHER_TOP = 12;
 /** 全局预览 grid 顶部为启动器留出的高度 */
@@ -2158,6 +2151,8 @@ class ViewData {
             appid: string;
             screenId: string;
             current: boolean;
+            /** 互联设备窗口的本地镜像 */
+            remote: boolean;
         }[] = [];
         for (const screen of this.screens) {
             for (const handle of screen.winIds) {
@@ -2169,6 +2164,7 @@ class ViewData {
                     appid: internal ? "桌面窗口" : info?.appid || "",
                     screenId: screen.id,
                     current: screen.id === this.currentId,
+                    remote: /^remote-(window|pending):/.test(handle),
                 });
             }
         }
@@ -13535,6 +13531,23 @@ function searchIconByAppid(appid: string) {
     };
 }
 
+/** 远端应用图标：先找本机同名图标，再用互联同步过来的原始图标 */
+function remoteAppSearchIcon(entry: RemoteAppEntry) {
+    return async () =>
+        (await MSysApi.getDesktopIcon(entry.item.icon, { theme: setting.get("icon.theme") }).catch(() => undefined)) ||
+        remoteAppIconSource(entry);
+}
+
+/** 窗口结果的图标：远端镜像先取互联同步的应用图标，否则按 appid 查本机应用 */
+function searchIconByWindow(win: { handle: string; appid: string; remote: boolean }) {
+    if (win.remote) {
+        const key = win.handle.replace(/^remote-(?:window|pending):/, "");
+        const remote = windowShare.get(key);
+        if (remote) return () => remoteWindowIcon(remote.deviceId, remote.window.appid);
+    }
+    return searchIconByAppid(win.appid);
+}
+
 type ScoredSearchResult = { score: number; result: SearchResult };
 
 /** 搜索行执行前先记下图标矩形：closeSearch 会同步清空结果 DOM */
@@ -13586,6 +13599,8 @@ function createAppSearchProvider(): SearchProvider {
                 for (const action of app.actions ?? []) {
                     const actionScore = scoreLatin(query, actionSearchVariants(action));
                     if (actionScore === -Infinity) continue;
+                    // 动作有自己的图标时，把应用图标缩成右上角角标；没有就沿用应用图标
+                    const actionIcon = action.icon ? searchIcon(action.icon) : undefined;
                     scored.push({
                         score: actionScore,
                         result: {
@@ -13594,7 +13609,8 @@ function createAppSearchProvider(): SearchProvider {
                             title: action.nameLocal || action.name || action.id,
                             subtitle: app.nameLocal || app.name,
                             badge: "动作",
-                            icon: searchIcon(action.icon || app.icon),
+                            icon: actionIcon ?? searchIcon(app.icon),
+                            iconBadge: actionIcon ? searchIcon(app.icon) : undefined,
                             run: () => {
                                 const source = pendingSearchLaunchSource;
                                 launchApp({
@@ -13615,10 +13631,7 @@ function createAppSearchProvider(): SearchProvider {
             for (const entry of listRemoteApps()) {
                 const remoteScore = scoreLatin(query, latinVariants(entry.item.name, entry.item.nameLocal));
                 const remoteEntry = entry;
-                const icon = async () =>
-                    (await MSysApi.getDesktopIcon(entry.item.icon, {
-                        theme: setting.get("icon.theme"),
-                    }).catch(() => undefined)) || remoteAppIconSource(remoteEntry);
+                const appIcon = remoteAppSearchIcon(remoteEntry);
                 if (remoteScore !== -Infinity) {
                     scored.push({
                         score: remoteScore,
@@ -13631,7 +13644,8 @@ function createAppSearchProvider(): SearchProvider {
                                     ? entry.item.name
                                     : undefined,
                             badge: "远程应用",
-                            icon,
+                            icon: appIcon,
+                            remote: true,
                             run: () => {
                                 launchRemoteApp(remoteEntry, pendingSearchLaunchSource);
                             },
@@ -13642,6 +13656,13 @@ function createAppSearchProvider(): SearchProvider {
                 for (const action of entry.item.actions ?? []) {
                     const actionScore = scoreLatin(query, actionSearchVariants(action));
                     if (actionScore === -Infinity) continue;
+                    // 动作图标加载失败时退回远端应用图标，和本地动作的角标规则一致
+                    const actionIcon = action.icon
+                        ? async () =>
+                              (await MSysApi.getDesktopIcon(action.icon, {
+                                  theme: setting.get("icon.theme"),
+                              }).catch(() => undefined)) || appIcon()
+                        : undefined;
                     scored.push({
                         score: actionScore,
                         result: {
@@ -13650,10 +13671,9 @@ function createAppSearchProvider(): SearchProvider {
                             title: action.nameLocal || action.name || action.id,
                             subtitle: entry.item.nameLocal || entry.item.name,
                             badge: "远程动作",
-                            icon: async () =>
-                                (await MSysApi.getDesktopIcon(action.icon || entry.item.icon, {
-                                    theme: setting.get("icon.theme"),
-                                }).catch(() => undefined)) || remoteAppIconSource(remoteEntry),
+                            icon: actionIcon ?? appIcon,
+                            iconBadge: actionIcon ? appIcon : undefined,
+                            remote: true,
                             run: () => {
                                 launchRemoteApp(remoteEntry, pendingSearchLaunchSource, action.id);
                             },
@@ -13699,7 +13719,8 @@ function createWindowSearchProvider(): SearchProvider {
                         title: win.title,
                         subtitle: win.current ? `${win.appid || "窗口"} · 当前` : win.appid || undefined,
                         badge: "窗口",
-                        icon: searchIconByAppid(win.appid),
+                        icon: searchIconByWindow(win),
+                        remote: win.remote,
                         run: () => jump2Win(win.handle),
                     },
                 });
@@ -13750,7 +13771,10 @@ const APP_MENU_LONG_PRESS_SLOP = 8;
 let appActionMenu: { close: () => void } | undefined;
 
 /** 快捷动作菜单需要的应用信息：应用格子、注入的测试应用都能提供 */
-type AppActionTarget = Pick<DesktopApp, "desktopFile" | "name" | "nameLocal" | "icon" | "actions">;
+type AppActionTarget = Pick<DesktopApp, "desktopFile" | "name" | "nameLocal" | "icon" | "actions"> & {
+    /** 互联同步来的应用：图标和动作都先走远端来源 */
+    remote?: RemoteAppEntry;
+};
 
 /** 菜单项执行：本地应用默认 launchApp；远端应用换成远程启动对应 Action */
 type AppActionRunner = (action: DesktopAction, source: { rect?: LaunchRect }) => void;
@@ -13794,6 +13818,27 @@ function openAppActionMenu(
     if (actions.length === 0) return;
     closeAppActionMenu();
 
+    const remote = app.remote !== undefined;
+    const appIcon = app.remote ? remoteAppSearchIcon(app.remote) : searchIcon(app.icon);
+    /** 动作行图标：动作图标 + 右上角应用角标；动作没有图标时直接显示应用图标 */
+    const actionIcon = (action: DesktopAction) => {
+        const tile = uIconTile({ size: 24, fallbackIcon: "launcher", remote });
+        const icon = action.icon ? async () => (await searchIcon(action.icon)()) || appIcon() : appIcon;
+        void icon()
+            .then((url) => {
+                if (url) tile.setIcon(url);
+            })
+            .catch(() => {});
+        if (action.icon) {
+            void appIcon()
+                .then((url) => {
+                    if (url) tile.setBadge(url);
+                })
+                .catch(() => {});
+        }
+        return tile.el;
+    };
+
     const panel = view("y")
         .data({ "desktop-ui": "app-menu" })
         .style({
@@ -13816,6 +13861,7 @@ function openAppActionMenu(
     for (const action of actions) {
         const row = uChoiceRow({
             label: action.nameLocal || action.name || action.id,
+            icon: actionIcon(action),
             size: 1,
             // 菜单里没有已选项，强调色只留给悬停
             emphasize: false,
@@ -14021,7 +14067,7 @@ function createAppTileFactory(op: AppTileFactoryOptions) {
                 op.onAppLaunch?.();
                 launchRemoteApp(remoteEntry, { rect: elementRect(iconEl.el) });
             });
-            // 右上角远程徽标：不做设备区分，统一"连接"图标
+            // 右下角远程徽标：不做设备区分，统一"连接"图标
             const badgeSize = Math.max(16, Math.round(op.iconSize * 0.3));
             const glyphSize = Math.round(badgeSize * 0.62);
             iconView.style({ position: "relative" });
@@ -14029,7 +14075,7 @@ function createAppTileFactory(op: AppTileFactoryOptions) {
                 view()
                     .style({
                         position: "absolute",
-                        top: "-3px",
+                        bottom: "-3px",
                         right: "-3px",
                         width: `${badgeSize}px`,
                         height: `${badgeSize}px`,
@@ -14194,94 +14240,21 @@ function createLauncher(): LauncherController {
             zoom: "var(--desktop-ui-scale, 1)",
         })
         .addInto(windowElWarp);
-    // L1 外壳：唯一负责 padding / gap 和毛玻璃的层
-    const shell = view("y")
-        .style({
-            position: "absolute",
-            top: `${hiddenTop}px`,
-            left: "50%",
-            width: "min(560px, calc(80vw / var(--desktop-ui-scale, 1)))",
-            padding: px(sSize2.padding),
-            boxSizing: "border-box",
-            alignItems: "stretch",
-            gap: px(sSize2.padding),
-            overflow: "hidden",
-            borderRadius: px(gRadius.container),
-            ...gSurfaceStyle.backdrop,
-            opacity: "0",
-            transform: "translateX(-50%)",
-            visibility: "hidden",
-            pointerEvents: "none",
-            willChange: "top, opacity, filter",
-            zIndex: "2",
-        })
-        .data({ "desktop-ui": "launcher", "launcher-input": "" })
-        .addInto(layer);
-
-    // L2 输入面板：L1 只直接放 L2，输入框本身不带层间距
-    const inputPanel = ui.barItem().style({
-        display: "flex",
-        height: px(LAUNCHER_HEIGHT),
-        padding: "0 12px",
-        boxSizing: "border-box",
-        alignItems: "center",
-        flexShrink: "0",
+    const bar = uSearchBar({
+        placeholder: "搜索应用或窗口",
+        onInput: (value) => requestSearch(value),
+        onActivate: (item, iconEl) => activateResult(item, iconEl),
+        onEscape: () => closeSearch(),
     });
-    const field = input("text")
-        .style({
-            width: "100%",
-            height: "100%",
-            border: "none",
-            outline: "none",
-            background: "transparent",
-            padding: "0",
-            ...gTextStyle.title,
-            fontWeight: gTextStyle.weight.regular,
-            color: gTextStyle.color.primary,
-        })
-        .attr({ placeholder: "搜索应用或窗口" });
-    inputPanel.add(field);
-
-    // L2 结果面板：要么隐藏，要么固定 7 × 48；空提示由 uScrollList 居中显示
-    const resultsPanel = ui.barItem().style({
-        display: "none",
-        flexShrink: "0",
-    });
-    /** 列表当前顶部（单位：条），用于键盘选中时只滚最短距离 */
-    let resultListTop = 0;
-    const resultList = uScrollList<string>({
-        itemSize: SEARCH_RESULT_ITEM_HEIGHT,
-        containerSize: SEARCH_RESULT_PANEL_HEIGHT,
-        direction: "down",
-        crossSize: "100%",
-        // 搜索结果不做逐项进出 / 位移动画，避免按键搜索时列表还在补间
-        animationDuration: 0,
-        // key 带渲染批次：同长度的新搜索结果不会复用旧行
-        keyExtractor: (key) => key,
-        renderItem: (key) => {
-            const entry = resultByKey.get(key);
-            if (!entry) return view();
-            return createResultEl(entry.result, key);
-        },
-        onScroll: (index, progress) => {
-            resultListTop = index + progress;
-        },
-        empty: "未找到匹配项",
-    });
-    resultsPanel.add(resultList.el);
-    shell.add([inputPanel, resultsPanel]);
-    shell.on("click", () => field.el.focus());
+    const shell = bar.el.addInto(layer);
+    shell.style({ top: `${hiddenTop}px` });
 
     /** 由 ViewData 的纵轴驱动；这里只负责把 (level, route) 映射成搜索栏位置 */
     let level = 0;
     let route: LauncherRoute = "line";
     let currentOpacity = 0;
     let wasFullyVisible = false;
-    const blurInput = () => {
-        if (document.activeElement instanceof HTMLElement && document.activeElement.closest("[data-launcher-input]")) {
-            document.activeElement.blur();
-        }
-    };
+    const blurInput = () => bar.blur();
     const apply = () => {
         const top =
             route === "line"
@@ -14303,7 +14276,7 @@ function createLauncher(): LauncherController {
         // 只在“刚变成完全可见”时抢焦点；布局每帧都会调 setLevel，不能反复把焦点夺回来
         const fullyVisible = opacity >= 1;
         if (fullyVisible && !wasFullyVisible) {
-            if (document.activeElement !== field.el) field.el.focus({ preventScroll: true });
+            if (document.activeElement !== bar.fieldEl) bar.focus();
             // 搜索栏接管键盘：客户端全部失焦，core 在 leave 前把按住的键补成 release
             viewData.beginOverlayKeyboard();
         } else if (opacity <= 0.001) {
@@ -14321,179 +14294,22 @@ function createLauncher(): LauncherController {
     };
 
     // ── 搜索结果 ──────────────────────────────────────────────────────────────────────────────
-    let results: SearchResult[] = [];
-    /** 稳定 key -> 当前结果和下标；key 不变，列表才能识别出「移动」 */
-    const resultByKey = new Map<string, { result: SearchResult; index: number }>();
-    const keyByIndex: string[] = [];
-    /** 已渲染的搜索结果行；按 key 保存，行可以跨重排复用 */
-    const resultRowEls = new Map<string, ElType<HTMLElement>>();
-    let selectedIndex = 0;
     let querySeq = 0;
     let aiSeq = 0;
     let queryTimer: number | undefined;
 
-    function resultKey(result: SearchResult) {
-        return `${result.badge ?? ""}:${result.id}`;
-    }
-
-    function setSelected(index: number, ensureVisible = false) {
-        if (results.length === 0) return;
-        selectedIndex = (index + results.length) % results.length;
-        const key = keyByIndex[selectedIndex];
-        for (const [rowKey, row] of resultRowEls) {
-            row.style({
-                background: rowKey === key ? gSurfaceStyle.solid.backgroundColor : "transparent",
-            });
-        }
-        if (!ensureVisible) return;
-        // 不修改 scroll-list：用已有的 scrollTo 只滚到能看见选中项
-        const top = selectedIndex * SEARCH_RESULT_ITEM_HEIGHT;
-        const bottom = top + SEARCH_RESULT_ITEM_HEIGHT;
-        const viewTop = resultListTop * SEARCH_RESULT_ITEM_HEIGHT;
-        const viewBottom = viewTop + SEARCH_RESULT_PANEL_HEIGHT;
-        if (top < viewTop) resultList.scrollTo(top);
-        else if (bottom > viewBottom) resultList.scrollTo(bottom - SEARCH_RESULT_PANEL_HEIGHT);
-    }
-
-    function hideResults() {
-        results = [];
-        selectedIndex = 0;
-        resultByKey.clear();
-        keyByIndex.length = 0;
-        resultRowEls.clear();
-        resultList.setList([], true);
-        resultsPanel.style({ display: "none" });
-    }
-
-    function showNotice(text: string) {
-        results = [];
-        selectedIndex = 0;
-        resultByKey.clear();
-        keyByIndex.length = 0;
-        resultRowEls.clear();
-        resultList.setEmpty(text);
-        resultList.setList([], true);
-        resultsPanel.style({
-            display: "flex",
-            height: px(SEARCH_RESULT_PANEL_HEIGHT),
-        });
-    }
-
-    function createResultEl(result: SearchResult, key: string) {
-        const selectedKey = keyByIndex[selectedIndex];
-        const row = view("x")
-            .data({ "search-result": result.id })
-            .style({
-                height: px(SEARCH_RESULT_ITEM_HEIGHT),
-                padding: "0 12px",
-                borderRadius: px(gRadius.item),
-                boxSizing: "border-box",
-                alignItems: "center",
-                gap: "10px",
-                cursor: "pointer",
-                flexShrink: "0",
-                background: key === selectedKey ? gSurfaceStyle.solid.backgroundColor : "transparent",
-            });
-        row.on("pointerenter", () => {
-            const entry = resultByKey.get(key);
-            if (entry) setSelected(entry.index);
-        });
-        row.on("click", (e) => {
-            const entry = resultByKey.get(key);
-            if (!entry) return;
-            e.stopPropagation();
-            activateResult(entry.index);
-        });
-
-        const iconBox = view().style({
-            width: "30px",
-            height: "30px",
-            borderRadius: px(gRadius.icon),
-            background: "#ffffff",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            overflow: "hidden",
-            flexShrink: "0",
-        });
-        iconBox.add(
-            aLineText()
-                .sv((result.title.trim()[0] || "?").toUpperCase())
-                .style({
-                    ...gTextStyle.captionStrong,
-                    color: gTextStyle.color.secondary,
-                    width: "100%",
-                    textAlign: "center",
-                }),
-        );
-        const iconPromise = result.icon?.();
-        if (iconPromise) {
-            void iconPromise
-                .then((url) => {
-                    if (!url || !row.el.isConnected) return;
-                    iconBox
-                        .clear()
-                        .add(
-                            ele("img")
-                                .style({ width: "100%", height: "100%", objectFit: "contain" })
-                                .attr({ src: url, alt: "" }),
-                        );
-                })
-                .catch(() => {});
-        }
-
-        const textCol = view("y").style({ flex: "1", minWidth: "0", gap: "1px" });
-        textCol.add(
-            aLineText()
-                .sv(result.title)
-                .style({ ...gTextStyle.body, color: gTextStyle.color.primary }),
-        );
-        if (result.subtitle) {
-            textCol.add(
-                aLineText()
-                    .sv(result.subtitle)
-                    .style({ ...gTextStyle.caption, color: gTextStyle.color.secondary }),
-            );
-        }
-        row.add([iconBox, textCol]);
-        if (result.badge) row.add(sourceTag(result.badge));
-        resultRowEls.set(key, row);
-        return row;
-    }
-
-    function renderResults(query: string) {
-        if (!query.trim()) {
-            hideResults();
-            return;
-        }
-        resultByKey.clear();
-        keyByIndex.length = 0;
-        const keys: string[] = [];
-        for (let index = 0; index < results.length; index++) {
-            const result = results[index];
-            let key = resultKey(result);
-            // 同一 provider 内 id 应唯一；真撞车时加下标兜底
-            if (resultByKey.has(key)) key = `${key}#${index}`;
-            resultByKey.set(key, { result, index });
-            keyByIndex[index] = key;
-            keys.push(key);
-        }
-        // 只保留当前结果对应的行；被移除的行让列表自己播放退场
-        for (const key of resultRowEls.keys()) {
-            if (!resultByKey.has(key)) resultRowEls.delete(key);
-        }
-        resultList.setEmpty("未找到匹配项");
-        resultsPanel.style({ display: "flex" });
-        if (results.length === 0) {
-            showNotice("未找到匹配项");
-            return;
-        }
-        resultsPanel.style({ height: px(SEARCH_RESULT_PANEL_HEIGHT) });
-        // 稳定 key：保留的行由 dynamicScrollList 计算位移动画
-        resultList.setList(keys);
-        resultList.scrollTo(0);
-        resultListTop = 0;
-        setSelected(Math.min(selectedIndex, results.length - 1));
+    function toSearchBarItem(result: SearchResult): SearchBarItem {
+        return {
+            key: `${result.badge ?? ""}:${result.id}`,
+            id: result.id,
+            title: result.title,
+            subtitle: result.subtitle,
+            badge: result.badge,
+            icon: result.icon,
+            iconBadge: result.iconBadge,
+            remote: result.remote,
+            data: result,
+        };
     }
 
     function requestSearch(value: string, delay = 80) {
@@ -14505,9 +14321,7 @@ function createLauncher(): LauncherController {
         }
         if (!value.trim()) {
             search.cancel();
-            results = [];
-            selectedIndex = 0;
-            hideResults();
+            bar.hideResults();
             return;
         }
         queryTimer = window.setTimeout(async () => {
@@ -14515,20 +14329,17 @@ function createLauncher(): LauncherController {
             const response = await search.search(value);
             // 输入已经变了，或者这次搜索被中断；异步结果直接丢弃
             if (!response || seq !== querySeq) return;
-            results = response.results;
-            selectedIndex = 0;
-            renderResults(response.query);
+            bar.setItems(response.results.map(toSearchBarItem));
+            bar.setSelected(0);
         }, delay);
     }
 
-    function activateResult(index: number) {
-        const result = results[index];
+    function activateResult(item: SearchBarItem, iconEl?: HTMLElement) {
+        const result = item.data as SearchResult | undefined;
         if (!result) return;
-        const key = keyByIndex[index];
         // 先量图标，closeSearch 会同步清空结果 DOM；启动动画从这一格开始
-        const iconBox = (key ? resultRowEls.get(key) : undefined)?.el.firstElementChild as HTMLElement | undefined;
-        const rect = iconBox ? elementRect(iconBox) : undefined;
-        pendingSearchLaunchSource = rect ? { rect, iconSrc: sourceIconSrc(iconBox) } : undefined;
+        const rect = iconEl ? elementRect(iconEl) : undefined;
+        pendingSearchLaunchSource = rect ? { rect, iconSrc: sourceIconSrc(iconEl) } : undefined;
         // 确认结果后先收起搜索栏；全局预览里由退出预览的流程恢复停靠位置
         closeSearch();
         void Promise.resolve()
@@ -14547,10 +14358,8 @@ function createLauncher(): LauncherController {
             queryTimer = undefined;
         }
         search.cancel();
-        results = [];
-        selectedIndex = 0;
-        field.sv("");
-        hideResults();
+        bar.setText("");
+        bar.hideResults();
     }
 
     function closeSearch() {
@@ -14565,7 +14374,7 @@ function createLauncher(): LauncherController {
 
     function openSearch() {
         if (viewData.overview || currentOpacity >= 0.999) {
-            field.el.focus({ preventScroll: true });
+            bar.focus();
             return;
         }
         viewData.requestLauncherLevel(-1);
@@ -14574,7 +14383,7 @@ function createLauncher(): LauncherController {
     /** 把按键文字接进搜索框：全局预览里搜索框没聚焦时，其它按键也交给搜索 */
     function insertText(text: string) {
         openSearch();
-        const el = field.el;
+        const el = bar.fieldEl;
         el.focus({ preventScroll: true });
         const start = el.selectionStart ?? el.value.length;
         const end = el.selectionEnd ?? start;
@@ -14588,13 +14397,11 @@ function createLauncher(): LauncherController {
         // AI 返回前搜索栏已关闭、重新输入或又发起一次 AI 请求：不要覆盖当前状态
         if (seq !== aiSeq) return;
         if (!handled) {
-            showNotice("AI 未接入");
+            bar.showNotice("AI 未接入");
             return;
         }
-        field.sv("");
-        results = [];
-        selectedIndex = 0;
-        hideResults();
+        bar.setText("");
+        bar.hideResults();
     }
 
     function copilot() {
@@ -14602,34 +14409,10 @@ function createLauncher(): LauncherController {
             openSearch();
             return;
         }
-        const text = field.gv.trim();
+        const text = bar.text();
         if (text) void handToAi(text);
         else closeSearch();
     }
-
-    field.on("input", () => requestSearch(field.gv));
-    field.on("keydown", (e) => {
-        if (e.isComposing) return;
-        if (e.code === "ArrowDown" || e.code === "ArrowUp") {
-            if (results.length === 0) return;
-            e.preventDefault();
-            e.stopPropagation();
-            setSelected(selectedIndex + (e.code === "ArrowDown" ? 1 : -1), true);
-            return;
-        }
-        if (e.code === "Enter") {
-            if (results.length === 0) return;
-            e.preventDefault();
-            e.stopPropagation();
-            activateResult(selectedIndex);
-            return;
-        }
-        if (e.code === "Escape") {
-            e.preventDefault();
-            e.stopPropagation();
-            closeSearch();
-        }
-    });
 
     return {
         setLevel,
@@ -14637,7 +14420,7 @@ function createLauncher(): LauncherController {
         blur: blurInput,
         open: openSearch,
         close: closeSearch,
-        hasText: () => field.gv.trim().length > 0,
+        hasText: () => bar.hasText(),
         insertText,
         copilot,
         setAiHandler: (handler) => search.setAiHandler(handler),
