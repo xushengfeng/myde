@@ -15604,6 +15604,7 @@ tools.registerTool(
                 const x = await userRegistry.get(`notification.list.${id}` as "notification.list[]").get();
                 return {
                     ...x,
+                    remote: isRemoteId(id),
                     delete: () => {
                         userRegistry.get(`notification.list.${id}.delete` as "notification.list[].delete")?.set?.(true);
                     },
@@ -15624,10 +15625,19 @@ tools.registerTool(
             key: string,
             note: { title: string; content: string; appIcon?: string; image?: string },
         ) => {
-            showToast(nNotiToast({ title: note.title, content: note.content, icon: note.appIcon, image: note.image }), {
-                duration: 4500,
-                key: toastKey(key),
-            });
+            showToast(
+                nNotiToast({
+                    title: note.title,
+                    content: note.content,
+                    icon: note.appIcon,
+                    image: note.image,
+                    remote: isRemoteId(key),
+                }),
+                {
+                    duration: 4500,
+                    key: toastKey(key),
+                },
+            );
         };
 
         // 每条通知单独订阅，replaces_id 复用同一个 id 时也能再次提示

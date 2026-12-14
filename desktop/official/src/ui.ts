@@ -992,6 +992,8 @@ const NOTI_ART_SIZE = 36;
 const NOTI_ART_RADIUS = 9;
 const NOTI_ART_PADDING = 4.5;
 const NOTI_BADGE_SIZE = 12;
+const NOTI_REMOTE_BADGE_SIZE = 14;
+const NOTI_REMOTE_GLYPH_SIZE = 9;
 
 /** 只有浏览器能直接显示的来源才放进 img；图标名等原始值不显示 */
 function displayableImage(src: string | undefined): string | undefined {
@@ -999,12 +1001,33 @@ function displayableImage(src: string | undefined): string | undefined {
     return /^(data:|https?:|blob:|file:|\/)/i.test(src) ? src : undefined;
 }
 
+/** 互联通知的右下角连接图标 */
+function notiRemoteBadge() {
+    return view()
+        .style({
+            width: px(NOTI_REMOTE_BADGE_SIZE),
+            height: px(NOTI_REMOTE_BADGE_SIZE),
+            borderRadius: "50%",
+            background: "#ffffff",
+            boxShadow: "0 1px 3px rgba(0, 0, 0, 0.25)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+        })
+        .add(
+            getIconXEl("connect", {
+                size: NOTI_REMOTE_GLYPH_SIZE,
+                width: NOTI_REMOTE_GLYPH_SIZE,
+                height: NOTI_REMOTE_GLYPH_SIZE,
+            }),
+        );
+}
+
 /** 通知左侧的图标/图片；应用提供图片时，原始图标缩成右上角角标 */
-function notiArtwork(icon: string | undefined, picture: string | undefined) {
+function notiArtwork(icon: string | undefined, picture: string | undefined, remote = false) {
     const art = displayableImage(picture);
     const appIcon = displayableImage(icon);
     const base = art ?? appIcon;
-    if (!base) return undefined;
 
     const box = view("x").style({
         position: "relative",
@@ -1012,6 +1035,25 @@ function notiArtwork(icon: string | undefined, picture: string | undefined) {
         height: px(NOTI_ART_SIZE),
         flexShrink: "0",
     });
+
+    if (!base) {
+        if (!remote) return undefined;
+        // 没有图标/图片的互联通知：用连接图标占住图标区，标明来源
+        const clip = view("x").style({
+            width: "100%",
+            height: "100%",
+            borderRadius: px(NOTI_ART_RADIUS),
+            padding: px(NOTI_ART_PADDING),
+            boxSizing: "border-box",
+            overflow: "hidden",
+            alignItems: "center",
+            justifyContent: "center",
+            background: "#ffffff",
+        });
+        clip.add(getIconXEl("connect", { size: 20, width: 20, height: 20 }));
+        box.add(clip);
+        return box;
+    }
 
     if (art) {
         // 应用提供的图片保持原比例，不裁切、不加圆角
@@ -1054,6 +1096,9 @@ function notiArtwork(icon: string | undefined, picture: string | undefined) {
         image(appIcon, "").style({ width: "100%", height: "100%", objectFit: "cover" }).addInto(badge);
         box.add(badge);
     }
+    if (remote) {
+        box.add(notiRemoteBadge().style({ position: "absolute", right: px(2), bottom: px(2) }));
+    }
     return box;
 }
 
@@ -1065,6 +1110,8 @@ export function nNotiContent(op: {
     onClose?: () => void;
     icon?: string;
     image?: string;
+    /** 来自互联设备：右下角显示连接图标 */
+    remote?: boolean;
 }) {
     const titleRow = view("x").style({ alignItems: "center" });
     titleRow.add(
@@ -1092,6 +1139,7 @@ export function nNotiContent(op: {
             }),
         );
     }
+    const icon = notiArtwork(op.icon, op.image, op.remote);
     const text = view("y")
         .style({
             flexGrow: "1",
@@ -1101,14 +1149,13 @@ export function nNotiContent(op: {
         })
         .add([titleRow, aLineText().sv(op.content).style(fontStyle.low)]);
     const row = view("x").style({ height: "100%", alignItems: "center", gap: px(8) });
-    const icon = notiArtwork(op.icon, op.image);
     if (icon) row.add(icon);
     row.add(text);
     return row;
 }
 
 /** 顶栏临时提示里的通知卡片：L2 面板 + 与下拉列表相同的条目排版 */
-export function nNotiToast(op: { title: string; content: string; icon?: string; image?: string }) {
+export function nNotiToast(op: { title: string; content: string; icon?: string; image?: string; remote?: boolean }) {
     return ui
         .barItem()
         .style({
@@ -1130,6 +1177,7 @@ export function nNotiList(op: {
         delete: () => void;
         appIcon?: string;
         image?: string;
+        remote?: boolean;
     }>;
 }) {
     let list: string[] = [];
@@ -1150,6 +1198,7 @@ export function nNotiList(op: {
                         onClose: n.delete,
                         icon: n.appIcon,
                         image: n.image,
+                        remote: n.remote,
                     }),
                 );
             });

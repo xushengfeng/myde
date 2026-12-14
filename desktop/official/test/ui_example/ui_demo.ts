@@ -615,6 +615,7 @@ const n = nNotiList({
     map: (k) => {
         return Promise.resolve({
             ...noMap[k],
+            remote: k === "b",
             delete: () => {
                 noSet.delete(k);
                 n.setList(Array.from(noSet));
@@ -1227,6 +1228,7 @@ const toastSamples: ReturnType<typeof view>[] = [
         content: "3 张照片已上传到共享相册",
         icon: photoIcon,
         image: notiPhoto,
+        remote: true,
     }),
 ];
 
