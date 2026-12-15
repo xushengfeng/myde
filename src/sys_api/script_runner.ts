@@ -27,12 +27,17 @@ export interface LoadScriptOptions {
 /**
  * 脚本函数调用参数。
  *
- * `helpers` 会作为属性合并进脚本函数的输入对象，例如 `exec` helper 在脚本里就是
- * `async function search({ query, exec })`。参数和返回值通过 JSON 字符串交换，
+ * `helpers` 会作为属性合并进脚本函数的输入对象，支持嵌套对象，例如
+ * `helpers: { api: { exec } }` 在脚本里就是 `async function search({ query, api })`。
+ * 参数和返回值通过 JSON 字符串交换，
  * 脚本拿不到宿主对象的引用。
  */
+export type ScriptHelper = (args: unknown[]) => unknown;
+export type ScriptHelpers = { [name: string]: ScriptHelper | ScriptHelpers };
+
 export interface CallScriptOptions {
-    helpers?: Record<string, (args: unknown[]) => unknown>;
+    /** 注入脚本输入顶层的能力对象；函数会包成沙箱内可调用 helper，对象可继续嵌套 */
+    helpers?: ScriptHelpers;
     /** 本次调用的总超时（含异步），默认 5000ms */
     timeoutMs?: number;
     /** 脚本同步执行部分超时，默认 200ms */
@@ -378,6 +383,64 @@ function transformModuleSource(code: string): { source: string; esm: boolean } {
     return { source, esm: true };
 }
 
+function createHelperWrapper(
+    context: VmContext,
+    helperName: string,
+    helper: ScriptHelper,
+    syncTimeoutMs: number,
+): unknown {
+    // 沙箱内的 wrapper 只通过闭包持有宿主函数，不把宿主函数直接挂到全局对象上
+    const hostHelper = async (argsText: unknown): Promise<string> => {
+        let args: unknown[];
+        try {
+            const parsed = JSON.parse(String(argsText));
+            if (!Array.isArray(parsed)) throw new Error("参数不是数组");
+            args = parsed;
+        } catch (error) {
+            throw new Error(`${helperName} 参数解析失败：${errorMessage(error)}`);
+        }
+        const result = await helper(args);
+        const resultText = JSON.stringify(result ?? null);
+        if (typeof resultText !== "string") throw new Error(`${helperName} 返回值不能序列化`);
+        return resultText;
+    };
+    let factory: unknown;
+    try {
+        factory = helperFactoryScript.runInContext(context, { timeout: syncTimeoutMs });
+    } catch (error) {
+        throw new Error(`脚本 helper 初始化失败：${errorMessage(error)}`);
+    }
+    if (typeof factory !== "function") throw new Error("脚本 helper 初始化失败");
+    return (factory as (fn: typeof hostHelper) => unknown)(hostHelper);
+}
+
+function buildSandboxHelpers(
+    context: VmContext,
+    helpers: ScriptHelpers,
+    prefix: string,
+    syncTimeoutMs: number,
+): Record<string, unknown> {
+    let container: unknown;
+    try {
+        container = helperContainerScript.runInContext(context, { timeout: syncTimeoutMs });
+    } catch (error) {
+        throw new Error(`脚本 helper 初始化失败：${errorMessage(error)}`);
+    }
+    if (!container || typeof container !== "object") throw new Error("脚本 helper 初始化失败");
+    const out = container as Record<string, unknown>;
+    for (const [name, helper] of Object.entries(helpers)) {
+        const qualified = prefix ? `${prefix}.${name}` : name;
+        if (typeof helper === "function") {
+            out[name] = createHelperWrapper(context, qualified, helper, syncTimeoutMs);
+        } else if (helper && typeof helper === "object" && !Array.isArray(helper)) {
+            out[name] = buildSandboxHelpers(context, helper as ScriptHelpers, qualified, syncTimeoutMs);
+        } else {
+            throw new TypeError(`helper ${qualified} 必须是函数或对象`);
+        }
+    }
+    return out;
+}
+
 function compileScript(code: string, filename: string): VmScript {
     if (typeof code !== "string" || !code.trim()) throw new Error("脚本 code 不能为空");
     if (Buffer.byteLength(code, "utf8") > MAX_SCRIPT_BYTES) {
@@ -467,34 +530,7 @@ export async function callScriptModule(
     const fn = resolveExportedFunction(exported, name);
     if (typeof fn !== "function") throw new Error(`脚本未导出函数 ${name}`);
 
-    const helperObject: Record<string, unknown> = {};
-    const helpers = options.helpers ?? {};
-    for (const [helperName, helper] of Object.entries(helpers)) {
-        if (typeof helper !== "function") throw new TypeError(`helper ${helperName} 必须是函数`);
-        // 沙箱内的 wrapper 只通过闭包持有宿主函数，不把宿主函数直接挂到全局对象上
-        const hostHelper = async (argsText: unknown): Promise<string> => {
-            let args: unknown[];
-            try {
-                const parsed = JSON.parse(String(argsText));
-                if (!Array.isArray(parsed)) throw new Error("参数不是数组");
-                args = parsed;
-            } catch (error) {
-                throw new Error(`${helperName} 参数解析失败：${errorMessage(error)}`);
-            }
-            const result = await helper(args);
-            const resultText = JSON.stringify(result ?? null);
-            if (typeof resultText !== "string") throw new Error(`${helperName} 返回值不能序列化`);
-            return resultText;
-        };
-        let factory: unknown;
-        try {
-            factory = helperFactoryScript.runInContext(context, { timeout: syncTimeoutMs });
-        } catch (error) {
-            throw new Error(`脚本 helper 初始化失败：${errorMessage(error)}`);
-        }
-        if (typeof factory !== "function") throw new Error("脚本 helper 初始化失败");
-        helperObject[helperName] = (factory as (fn: typeof hostHelper) => unknown)(hostHelper);
-    }
+    const helperObject = buildSandboxHelpers(context, options.helpers ?? {}, "", syncTimeoutMs);
 
     sandbox.__myde_input__ = inputText;
     sandbox.__myde_fn__ = fn;
@@ -546,6 +582,8 @@ export async function callScriptModule(
         );
     });
 }
+
+const helperContainerScript = new nodeVm.Script("({})", { filename: "myde-script-helper-container.js" });
 
 const helperFactoryScript = new nodeVm.Script(
     `(function(hostHelper) {

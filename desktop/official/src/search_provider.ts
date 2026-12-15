@@ -114,6 +114,8 @@ export interface SearchProviderManagerOptions {
     }) => void | Promise<void>;
     /** 点击远端窗口结果：在本地虚拟屏里跳到对应的镜像/待拉取窗口；无本地窗口时返回 false */
     jumpToRemoteWindow?: (info: { deviceId: string; windowId: string }) => boolean;
+    /** 跨设备请求：让发起设备为属主设备上的应用准备启动占位并 markAutoPull */
+    requestRemoteLaunchPrepare?: (info: { deviceId: string; appId: string; title: string }) => Promise<void> | void;
     /** 自定义 provider 脚本可调用的命令执行能力 */
     exec?: ProviderExec;
     /** 自定义 provider 脚本 vm 运行时（由桌面加载器提供） */
@@ -294,7 +296,12 @@ export class SearchProviderManager {
     private readonly save: (definitions: SearchProviderDefinition[]) => void;
     private readonly deps: Pick<
         SearchProviderManagerOptions,
-        "toPortableIcon" | "prepareRemoteLaunch" | "launchAppOnDevice" | "jumpToRemoteWindow" | "exec"
+        | "toPortableIcon"
+        | "prepareRemoteLaunch"
+        | "launchAppOnDevice"
+        | "jumpToRemoteWindow"
+        | "requestRemoteLaunchPrepare"
+        | "exec"
     >;
     private readonly scriptRunner?: ProviderScriptRuntime;
     private readonly now: () => number;
@@ -317,6 +324,7 @@ export class SearchProviderManager {
             prepareRemoteLaunch: options.prepareRemoteLaunch,
             launchAppOnDevice: options.launchAppOnDevice,
             jumpToRemoteWindow: options.jumpToRemoteWindow,
+            requestRemoteLaunchPrepare: options.requestRemoteLaunchPrepare,
             exec: options.exec,
         };
         this.scriptRunner = options.scriptRunner;
@@ -564,7 +572,12 @@ export class SearchProviderManager {
     }
 
     /** 属主设备执行结果 invoke：具体行为在本机 result.run 内部；devid 选择其他设备时由内置 apps provider 处理转发 */
-    async invokeResult(providerId: string, globalResultId: string, value: SearchProviderInvokeValue): Promise<void> {
+    async invokeResult(
+        providerId: string,
+        globalResultId: string,
+        value: SearchProviderInvokeValue,
+        requesterDeviceId?: string,
+    ): Promise<void> {
         const stored = this.storedResults.get(storedKey(providerId, globalResultId));
         if (!stored) throw new Error("搜索结果不存在或已过期");
         const { devid } = parseInvokeValue(value);
@@ -581,7 +594,7 @@ export class SearchProviderManager {
             });
             return;
         }
-        await Promise.resolve().then(result.run);
+        await Promise.resolve().then(() => result.run({ ...(requesterDeviceId ? { requesterDeviceId } : {}) }));
     }
 
     private customEngineProvider(id: string): SearchProvider {
@@ -632,7 +645,8 @@ export class SearchProviderManager {
             providerId: definition.id,
             query,
             signal,
-            invoke: (raw, invokeQuery) => this.runCustomInvoke(definition.id, raw, invokeQuery),
+            invoke: (raw, invokeQuery, requesterDeviceId) =>
+                this.runCustomInvoke(definition.id, raw, invokeQuery, requesterDeviceId),
         });
     }
 
@@ -640,6 +654,7 @@ export class SearchProviderManager {
         providerId: string,
         rawResult: Record<string, unknown>,
         query: string,
+        requesterDeviceId?: string,
     ): Promise<void> {
         const definition = this.definitions.get(providerId);
         if (!definition) throw new Error(`搜索 provider 不存在: ${providerId}`);
@@ -649,10 +664,31 @@ export class SearchProviderManager {
         const runtime = this.scriptRunner;
         if (!runtime) throw new Error("当前环境未提供自定义 provider 脚本运行时");
         const module = this.getCustomScript(definition);
+        const resultTitle = typeof rawResult.title === "string" ? rawResult.title.trim() : undefined;
         await invokeProviderScript({
             module,
             runtime,
             exec: this.deps.exec,
+            launchapp: async (app, options) => {
+                if (!this.deps.launchAppOnDevice) throw new Error("当前环境未提供应用启动能力");
+                const requester = requesterDeviceId || this.localDeviceId;
+                if (requester !== this.localDeviceId) {
+                    if (!this.deps.requestRemoteLaunchPrepare) {
+                        throw new Error("当前环境未提供远端启动占位准备能力");
+                    }
+                    await this.deps.requestRemoteLaunchPrepare({
+                        deviceId: requester,
+                        appId: app,
+                        title: options?.title ?? resultTitle ?? app,
+                    });
+                }
+                await this.deps.launchAppOnDevice({
+                    deviceId: this.localDeviceId,
+                    app,
+                    ...(options?.actionId ? { actionId: options.actionId } : {}),
+                    ...(options?.args?.length ? { args: options.args } : {}),
+                });
+            },
             result: rawResult,
             query,
         });

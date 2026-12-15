@@ -10676,6 +10676,8 @@ searchProviderManager = new SearchProviderManager({
     },
     launchAppOnDevice,
     jumpToRemoteWindow: ({ deviceId, windowId }) => jumpToRemoteWindowResult(deviceId, windowId),
+    requestRemoteLaunchPrepare: ({ deviceId, appId, title }) =>
+        interconnectBridge.requestRemoteLaunchPrepare(deviceId, appId, title),
     exec: MSysApi.exec,
     scriptRunner: {
         loadScriptModule: MUtils.loadScriptModule,
@@ -10827,7 +10829,7 @@ userRegistry.setSetCallback(`search.${localDeviceId}.select` as never, async (va
         actor: finalActor,
     });
     const selected = results[selectedIndex];
-    if (selected) await Promise.resolve().then(selected.run);
+    if (selected) await Promise.resolve().then(() => selected.run());
 });
 
 const fingerprintRegistry = installFingerprintRegistry({
@@ -12212,8 +12214,16 @@ const interconnectBridge = createInterconnectBridge({
         searchProviderSearch(uid, value) {
             return searchProviderManager?.handleSearchRequest(uid, value);
         },
-        searchProviderInvoke(uid, resultId, value) {
-            return searchProviderManager?.invokeResult(uid, resultId, value as SearchProviderInvokeValue);
+        searchProviderInvoke(uid, resultId, value, requesterDeviceId) {
+            return searchProviderManager?.invokeResult(
+                uid,
+                resultId,
+                value as SearchProviderInvokeValue,
+                requesterDeviceId,
+            );
+        },
+        remoteLaunchPrepare({ deviceId, appId, title }) {
+            createRemoteLaunchPlaceholder(deviceId, appId, title, pendingSearchLaunchSource);
         },
         searchSelection(selection) {
             applyRemoteSearchSelection(selection);
@@ -14892,7 +14902,7 @@ function createLauncher(): LauncherController {
         // 确认结果后先收起搜索栏；全局预览里由退出预览的流程恢复停靠位置
         closeSearch();
         void Promise.resolve()
-            .then(result.run)
+            .then(() => result.run())
             .catch((error) => console.warn(`[search] 执行 ${result.id} 失败:`, error))
             .finally(() => {
                 pendingSearchLaunchSource = undefined;

@@ -10,6 +10,21 @@ export interface ProviderScriptRuntime {
 
 export type ProviderExec = (program: string, args?: readonly string[], options?: ExecOptions) => Promise<ExecResult>;
 
+export interface ProviderLaunchAppOptions {
+    /** `.desktop` 的快捷动作 id */
+    actionId?: string;
+    /** 追加给应用的参数（不做字段码解释） */
+    args?: string[];
+    /** 请求端启动占位卡显示的名字；缺省用结果 title */
+    title?: string;
+}
+
+/**
+ * 在属主设备启动应用，并让发起设备准备启动占位/自动拉取；
+ * 默认等价于内置 apps provider 点击远端应用结果：属主设备启动，发起设备自动拉取窗口。
+ */
+export type ProviderLaunchApp = (app: string, options?: ProviderLaunchAppOptions) => Promise<void>;
+
 export const MAX_PROVIDER_CODE_BYTES = 64 * 1024;
 /** 自定义 provider 搜索总超时；到时会取消正在执行的 exec 并丢弃结果 */
 export const CUSTOM_PROVIDER_SEARCH_TIMEOUT_MS = 1500;
@@ -115,6 +130,41 @@ function createExecHelper(exec: ProviderExec | undefined, signal: AbortSignal | 
     };
 }
 
+function sanitizeLaunchAppOptions(value: unknown): ProviderLaunchAppOptions {
+    if (value === undefined || value === null) return {};
+    if (!isRecord(value)) throw new Error("launchapp options 必须是对象");
+    const out: ProviderLaunchAppOptions = {};
+    if (value.actionId !== undefined && value.actionId !== null) {
+        if (typeof value.actionId !== "string") throw new Error("launchapp actionId 必须是字符串");
+        if (value.actionId) out.actionId = value.actionId;
+    }
+    if (value.args !== undefined && value.args !== null) {
+        if (!Array.isArray(value.args)) throw new Error("launchapp args 必须是字符串数组");
+        const args: string[] = [];
+        for (const arg of value.args) {
+            if (typeof arg !== "string") throw new Error("launchapp args 必须是字符串数组");
+            args.push(arg);
+        }
+        out.args = args;
+    }
+    if (value.title !== undefined && value.title !== null) {
+        if (typeof value.title !== "string") throw new Error("launchapp title 必须是字符串");
+        if (value.title) out.title = value.title;
+    }
+    return out;
+}
+
+function createLaunchAppHelper(launchapp: ProviderLaunchApp | undefined, signal: AbortSignal | undefined) {
+    return async (args: unknown[]): Promise<void> => {
+        const [app, rawOptions] = args;
+        if (typeof app !== "string" || !app.trim()) throw new Error("launchapp app 必须是非空字符串");
+        if (signal?.aborted) throw new Error("脚本执行已取消");
+        const options = sanitizeLaunchAppOptions(rawOptions);
+        if (!launchapp) throw new Error("自定义 provider 未配置 launchapp 能力");
+        await launchapp(app.trim(), options);
+    };
+}
+
 function optionalString(item: Record<string, unknown>, key: string, label: string): string | undefined {
     const value = item[key];
     if (value === undefined || value === null) return undefined;
@@ -126,7 +176,7 @@ function optionalString(item: Record<string, unknown>, key: string, label: strin
  * 执行自定义 provider 的 search，并把返回值规范化为 SearchResult。
  *
  * 脚本返回的原始结果对象保存在 invoke 闭包里，只有展示/身份字段会同步到远端；
- * 额外字段留在属主设备，invoke 时原样回传给脚本。
+ * 额外字段留在属主设备，invoke 时原样回传给脚本。宿主能力统一通过输入里的 api 对象注入。
  */
 export async function searchProviderScript(options: {
     module: ScriptModule;
@@ -135,7 +185,7 @@ export async function searchProviderScript(options: {
     providerId: string;
     query: string;
     signal?: AbortSignal;
-    invoke: (raw: Record<string, unknown>, query: string) => void | Promise<void>;
+    invoke: (raw: Record<string, unknown>, query: string, requesterDeviceId?: string) => void | Promise<void>;
 }): Promise<SearchResult[]> {
     const { module, runtime, providerId, query, signal } = options;
     if (signal?.aborted) return [];
@@ -149,7 +199,7 @@ export async function searchProviderScript(options: {
             "search",
             { query },
             {
-                helpers: { exec: createExecHelper(options.exec, controller.signal) },
+                helpers: { api: { exec: createExecHelper(options.exec, controller.signal) } },
                 timeoutMs: CUSTOM_PROVIDER_SEARCH_TIMEOUT_MS,
                 ...(signal ? { signal } : {}),
             },
@@ -201,7 +251,7 @@ export async function searchProviderScript(options: {
             localId,
             ...(variant !== undefined ? { variant } : {}),
             ...(icon ? { icon: async () => icon } : {}),
-            run: () => options.invoke(rawItem, query),
+            run: (context) => options.invoke(rawItem, query, context?.requesterDeviceId),
         };
         results.push(result);
     }
@@ -213,6 +263,7 @@ export async function invokeProviderScript(options: {
     module: ScriptModule;
     runtime: ProviderScriptRuntime;
     exec?: ProviderExec;
+    launchapp?: ProviderLaunchApp;
     result: Record<string, unknown>;
     query: string;
 }): Promise<void> {
@@ -225,7 +276,12 @@ export async function invokeProviderScript(options: {
             "invoke",
             { result: options.result, query: options.query },
             {
-                helpers: { exec: createExecHelper(options.exec, controller.signal) },
+                helpers: {
+                    api: {
+                        exec: createExecHelper(options.exec, controller.signal),
+                        launchapp: createLaunchAppHelper(options.launchapp, controller.signal),
+                    },
+                },
                 timeoutMs: CUSTOM_PROVIDER_INVOKE_TIMEOUT_MS,
             },
         );

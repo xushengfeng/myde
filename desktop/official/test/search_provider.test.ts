@@ -50,6 +50,8 @@ describe("search provider registry", () => {
         let invokedB = 0;
         let preparedA: unknown;
         let launchedB: unknown;
+        let launchedA: unknown;
+        let preparedRemoteB: unknown;
         const scriptRunner = { loadScriptModule, callScriptModule };
         const execCalls: Array<{
             program: string;
@@ -122,7 +124,8 @@ describe("search provider registry", () => {
                 searchProviderUpdate: (uid, value) => managerA.applyRemoteUpdate(uid, value),
                 searchProviderDelete: (uid) => managerA.applyRemoteDelete(uid),
                 searchProviderSearch: (uid, value) => managerA.handleSearchRequest(uid, value),
-                searchProviderInvoke: (uid, resultId, value) => managerA.invokeResult(uid, resultId, value as never),
+                searchProviderInvoke: (uid, resultId, value, requester) =>
+                    managerA.invokeResult(uid, resultId, value as never, requester),
             },
         });
         const bridgeB = createInterconnectBridge({
@@ -134,7 +137,11 @@ describe("search provider registry", () => {
                 searchProviderUpdate: (uid, value) => managerB.applyRemoteUpdate(uid, value),
                 searchProviderDelete: (uid) => managerB.applyRemoteDelete(uid),
                 searchProviderSearch: (uid, value) => managerB.handleSearchRequest(uid, value),
-                searchProviderInvoke: (uid, resultId, value) => managerB.invokeResult(uid, resultId, value as never),
+                searchProviderInvoke: (uid, resultId, value, requester) =>
+                    managerB.invokeResult(uid, resultId, value as never, requester),
+                remoteLaunchPrepare: (info) => {
+                    preparedRemoteB = info;
+                },
             },
         });
         managerA = new SearchProviderManager({
@@ -147,6 +154,12 @@ describe("search provider registry", () => {
             },
             prepareRemoteLaunch: (info) => {
                 preparedA = info;
+            },
+            launchAppOnDevice: (info) => {
+                launchedA = info;
+            },
+            requestRemoteLaunchPrepare: async (info) => {
+                await bridgeA.requestRemoteLaunchPrepare(info.deviceId, info.appId, info.title);
             },
             exec: fakeExec,
             scriptRunner,
@@ -231,12 +244,13 @@ describe("search provider registry", () => {
 
         // 自定义 provider 脚本：创建、同步、本地/远端搜索、结果 invoke 与 exec 注入
         const customCode = `module.exports = {
-            async search({ query, exec }) {
-                const result = await exec("search-cmd", [query], { timeoutMs: 500, env: { MYDE_TEST: "1" } });
+            async search({ query, api }) {
+                const result = await api.exec("search-cmd", [query], { timeoutMs: 500, env: { MYDE_TEST: "1" } });
                 return JSON.parse(result.stdout);
             },
-            async invoke({ result, query, exec }) {
-                await exec("invoke-cmd", [result.localId, result.payload.path, query]);
+            async invoke({ result, query, api }) {
+                await api.launchapp("org.gnome.Nautilus.desktop", { args: [result.payload.path] });
+                await api.exec("invoke-cmd", [result.localId, result.payload.path, query]);
             },
         };`;
         expect(
@@ -275,6 +289,12 @@ describe("search provider registry", () => {
             hasSignal: true,
         });
         await localCustom!.run();
+        expect(launchedA).toEqual({
+            deviceId: "A",
+            app: "org.gnome.Nautilus.desktop",
+            args: ["/tmp/a"],
+        });
+        expect(preparedRemoteB).toBeUndefined();
         expect(execCalls.find((call) => call.program === "invoke-cmd")?.args).toEqual(["script-1", "/tmp/a", "hello"]);
 
         const remoteCustomEngine = new SearchEngine();
@@ -297,8 +317,20 @@ describe("search provider registry", () => {
         expect(remoteMeta.label).toBe("结果 hello");
         expect(remoteMeta.payload).toBeUndefined();
         const beforeInvoke = execCalls.filter((call) => call.program === "invoke-cmd").length;
+        launchedA = undefined;
         await remoteCustom!.run();
         await waitFor(() => execCalls.filter((call) => call.program === "invoke-cmd").length === beforeInvoke + 1);
+        // launchapp 在发起设备（B）准备自动拉取占位，然后在属主设备（A）启动应用
+        expect(preparedRemoteB).toEqual({
+            deviceId: "A",
+            appId: "org.gnome.Nautilus.desktop",
+            title: "结果 hello",
+        });
+        expect(launchedA).toEqual({
+            deviceId: "A",
+            app: "org.gnome.Nautilus.desktop",
+            args: ["/tmp/a"],
+        });
         expect(execCalls.filter((call) => call.program === "invoke-cmd").at(-1)?.args).toEqual([
             "script-1",
             "/tmp/a",

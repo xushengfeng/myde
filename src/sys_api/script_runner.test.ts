@@ -88,6 +88,33 @@ describe("script_runner", () => {
         ).rejects.toThrow(/boom/);
     });
 
+    it("helper 支持嵌套对象", async () => {
+        const module = loadScriptModule(
+            `module.exports = {
+                async run({ value, api }) {
+                    return { text: await api.text.echo(value), count: await api.count() };
+                },
+            };`,
+        );
+        const result = await callScriptModule(
+            module,
+            "run",
+            { value: "x" },
+            {
+                helpers: {
+                    api: {
+                        text: { echo: (args) => `${args[0]}!` },
+                        count: () => 2,
+                    },
+                },
+            },
+        );
+        expect(result).toEqual({ text: "x!", count: 2 });
+        await expect(
+            callScriptModule(module, "run", { value: "x" }, { helpers: { api: { bad: "x" as never } } }),
+        ).rejects.toThrow(/helper api\.bad/);
+    });
+
     it("每次调用使用独立上下文，不共享模块顶层状态", async () => {
         const module = loadScriptModule(`let count = 0; module.exports = { bump() { return ++count; } };`);
         await expect(callScriptModule(module, "bump", null)).resolves.toBe(1);

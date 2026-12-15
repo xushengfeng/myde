@@ -35,7 +35,8 @@ export type SearchResult = {
     iconBadge?: () => Promise<string | undefined>;
     /** 来自互联设备：图标右下角显示连接图标 */
     remote?: boolean;
-    run: () => void | Promise<void>;
+    /** 确认/触发结果；`requesterDeviceId` 是发起触发动作的设备（只对远端 provider 的 invoke 有意义） */
+    run: (context?: { requesterDeviceId?: string }) => void | Promise<void>;
 };
 
 /**

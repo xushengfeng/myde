@@ -10,6 +10,7 @@
 import {
     type AppClient,
     createAppClient,
+    fail,
     type IconValue,
     isIconRef,
     ok,
@@ -410,7 +411,14 @@ export interface InterconnectActions {
     searchProviderUpdate?(uid: string, value: unknown): void | Promise<void>;
     searchProviderDelete?(uid: string): void | Promise<void>;
     searchProviderSearch?(uid: string, value: unknown): void | Promise<void>;
-    searchProviderInvoke?(uid: string, resultId: string, value: unknown): void | Promise<void>;
+    searchProviderInvoke?(
+        uid: string,
+        resultId: string,
+        value: unknown,
+        requesterDeviceId?: string,
+    ): void | Promise<void>;
+    /** 其他设备的 provider 要启动远端应用：在本机准备启动占位并 markAutoPull */
+    remoteLaunchPrepare?(info: { deviceId: string; appId: string; title: string }): void | Promise<void>;
     /** 收到其他设备广播的搜索选择事件 */
     searchSelection?(selection: unknown): void;
 }
@@ -540,7 +548,7 @@ export class InterconnectBridge {
         this.cleanups.push(
             this.app.on<WireOp>("reg", "collection", (event) => {
                 if (!event.data) return;
-                void this.onWire(event.data).catch((error: unknown) => {
+                void this.onWire(event.data, event.from).catch((error: unknown) => {
                     console.warn("[interconnect] apply failed", error);
                 });
             }),
@@ -568,6 +576,19 @@ export class InterconnectBridge {
                 const size = Number(rq.data?.size) || 48;
                 const icon = uid ? await this.op.actions.appIcon(uid, size).catch(() => undefined) : undefined;
                 return ok({ icon: icon ?? "" });
+            }),
+        );
+        this.cleanups.push(
+            this.app.onRequest<{ appId?: string; title?: string }>("reg", "remoteLaunchPrepare", async (rq) => {
+                const appId = typeof rq.data?.appId === "string" ? rq.data.appId.trim() : "";
+                if (!appId) return fail("INVALID", "missing appId");
+                const title = typeof rq.data?.title === "string" && rq.data.title ? rq.data.title : appId;
+                try {
+                    await this.op.actions.remoteLaunchPrepare?.({ deviceId: rq.from, appId, title });
+                    return ok({});
+                } catch (error) {
+                    return fail("FAILED", error instanceof Error ? error.message : String(error));
+                }
             }),
         );
         this.cleanups.push(
@@ -636,6 +657,18 @@ export class InterconnectBridge {
         })();
         this.appIconPending.set(cacheKey, task);
         return task;
+    }
+
+    /** 请目标设备为来源设备（本机）上的应用准备启动占位并打自动拉取标记 */
+    async requestRemoteLaunchPrepare(deviceId: string, appId: string, title: string): Promise<void> {
+        const result = await this.app.request(
+            deviceId,
+            "reg",
+            "remoteLaunchPrepare",
+            { appId, title },
+            { timeout: 5000 },
+        );
+        if (!result.ok) throw new Error(result.error?.message || "远端启动准备失败");
     }
 
     /** 广播本机搜索选择事件给所有互联设备；接收端写入自己的 selection 状态 */
@@ -984,7 +1017,7 @@ export class InterconnectBridge {
         }
     }
 
-    private async onWire(wire: WireOp): Promise<void> {
+    private async onWire(wire: WireOp, from?: string): Promise<void> {
         if (this.disposed || !isSharedList(wire.list)) return;
         const adapter = ADAPTERS[wire.list];
         const parsed = parseUserId(wire.id);
@@ -1018,7 +1051,7 @@ export class InterconnectBridge {
         }
         if (wire.op === "action") {
             if (owner !== this.myId || !wire.action) return;
-            await this.applyLocalAction(adapter.key, parsed.localId, wire.action, wire.value, wire.path);
+            await this.applyLocalAction(adapter.key, parsed.localId, wire.action, wire.value, wire.path, from);
         }
     }
 
@@ -1329,6 +1362,7 @@ export class InterconnectBridge {
         action: string,
         value: unknown,
         path?: string[],
+        requesterDeviceId?: string,
     ): Promise<void> {
         if (list === "notification.list") {
             if (action === "delete") await this.op.actions.notificationDelete(uid);
@@ -1368,7 +1402,7 @@ export class InterconnectBridge {
             else if (action === "delete") await this.op.actions.searchProviderDelete?.(uid);
             else if (action === "search") await this.op.actions.searchProviderSearch?.(uid, value);
             else if (action === "invoke" && path?.[0] === "results" && path[1]) {
-                await this.op.actions.searchProviderInvoke?.(uid, path[1], value);
+                await this.op.actions.searchProviderInvoke?.(uid, path[1], value, requesterDeviceId);
             }
             return;
         }
