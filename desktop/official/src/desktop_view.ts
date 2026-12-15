@@ -84,8 +84,7 @@ export function createDesktopViewPublisher(options: DesktopViewPublisherOptions)
     const deleteRaw = (key: string) => raw.deleteData(key as never);
     const screenListKey = sharedCollectionKey("desktop.virtualScreens", deviceId);
     const windowListKey = sharedCollectionKey("desktop.windows", deviceId);
-    const screenItemKey = (globalScreenId: string) =>
-        sharedItemKey("desktop.virtualScreens", deviceId, globalScreenId);
+    const screenItemKey = (globalScreenId: string) => sharedItemKey("desktop.virtualScreens", deviceId, globalScreenId);
     const windowItemKey = (globalWindowId: string) => sharedItemKey("desktop.windows", deviceId, globalWindowId);
 
     let screenValues = new Map<string, { value: DesktopScreen; json: string }>();
@@ -147,7 +146,7 @@ export function createDesktopViewPublisher(options: DesktopViewPublisherOptions)
         if (!sameValue(screenList, nextScreenList)) rawList(screenListKey, nextScreenList);
         if (!sameValue(windowList, nextWindowList)) rawList(windowListKey, nextWindowList);
 
-        // 先更新列表再删项：互联桥按列表移除并清理远端，删 raw 项本身不再重复广播
+        // 先更新列表再删项；列表和项删除都会作为独立状态 key 转发到远端
         for (const id of screenValues.keys()) {
             if (!nextScreenValues.has(id)) deleteRaw(screenItemKey(globalId(id)));
         }

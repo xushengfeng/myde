@@ -51,6 +51,11 @@ export interface BindingSource<T> {
     set?: (value: T) => Promise<void>;
 }
 
+export interface RegistryActionContext {
+    actor: string;
+    from?: string;
+}
+
 export type RegistryActionEvent =
     | { phase: "operation"; key: string; value: unknown; actor: string }
     | { phase: "result"; key: string; value: unknown; actor: string; ok: boolean; error?: string };
@@ -62,7 +67,12 @@ export type RegistryActionEvent =
 export class Registry<T = object> {
     private data = new Map<string, unknown>();
     private subscribers = new Map<string, Set<(value: unknown) => void>>();
-    private setCallbacks = new Map<string, (value: unknown) => Promise<void>>();
+    private setCallbacks = new Map<string, (value: unknown, context: RegistryActionContext) => Promise<void> | void>();
+    private actionRouter?: (
+        pattern: string,
+    ) =>
+        | { key: string; callback: (value: unknown, context: RegistryActionContext) => Promise<void> | void }
+        | undefined;
     private pendingBinds = new Map<string, Set<(value: unknown) => void>>();
     private anySubscribers = new Set<(id: string, value: unknown) => void>();
     private actionSubscribers = new Set<(event: RegistryActionEvent) => void>();
@@ -120,15 +130,20 @@ export class Registry<T = object> {
         }
     }
 
-    private resolveAction(pattern: string): { key: string; callback: (value: unknown) => Promise<void> } | undefined {
+    private resolveAction(
+        pattern: string,
+    ): { key: string; callback: (value: unknown, context: RegistryActionContext) => Promise<void> | void } | undefined {
         if (!String(pattern).includes("*")) {
             const callback = this.setCallbacks.get(pattern);
-            return callback ? { key: pattern, callback } : undefined;
+            if (callback) return { key: pattern, callback };
+            const route = this.actionRouter?.(pattern);
+            return route ? { key: route.key, callback: route.callback } : undefined;
         }
         for (const [key, callback] of this.setCallbacks) {
             if (this.matchesPattern(pattern, key)) return { key, callback };
         }
-        return undefined;
+        const route = this.actionRouter?.(pattern);
+        return route ? { key: route.key, callback: route.callback } : undefined;
     }
 
     private notifyAction(event: RegistryActionEvent) {
@@ -151,13 +166,15 @@ export class Registry<T = object> {
      * 调用动作回调。actor 只用于事件观察，不参与分派；
      * 回调失败时发出 result 事件并返回 false，不向调用方抛出。
      */
-    invokeAction(id: string, value: unknown, actor = "user"): Promise<boolean> {
+    invokeAction(id: string, value: unknown, actor = "user", context?: { from?: string }): Promise<boolean> {
         const action = this.resolveAction(id);
         if (!action) return Promise.resolve(false);
         this.notifyAction({ phase: "operation", key: action.key, value, actor });
         let result: Promise<void>;
         try {
-            result = Promise.resolve(action.callback(value));
+            result = Promise.resolve(
+                action.callback(value, { actor, ...(context?.from ? { from: context.from } : {}) }),
+            );
         } catch (error) {
             result = Promise.reject(error);
         }
@@ -255,8 +272,25 @@ export class Registry<T = object> {
         return true;
     }
 
-    setSetCallback<K extends keyof T & string>(id: K, callback: (value: T[K]) => Promise<void>) {
-        this.setCallbacks.set(id, callback as (value: unknown) => Promise<void>);
+    setSetCallback<K extends keyof T & string>(
+        id: K,
+        callback: (value: T[K], context: RegistryActionContext) => Promise<void> | void,
+    ) {
+        this.setCallbacks.set(id, callback as (value: unknown, context: RegistryActionContext) => Promise<void> | void);
+    }
+
+    /** 没有显式注册回调的动作 key 交给路由解析（互联桥用它转发远端动作） */
+    setActionRouter(
+        router:
+            | ((pattern: string) =>
+                  | {
+                        key: string;
+                        callback: (value: unknown, context: RegistryActionContext) => Promise<void> | void;
+                    }
+                  | undefined)
+            | undefined,
+    ) {
+        this.actionRouter = router;
     }
 
     private getWildcard<T>(pattern: string): BindingSource<T> {
@@ -314,7 +348,7 @@ export class Registry<T = object> {
 
         // 如果数据已经存在，直接返回
         if (currentValue !== undefined) {
-            const setcallback = this.setCallbacks.has(id);
+            const setcallback = this.hasSetCallback(id);
             return {
                 get: () => Promise.resolve(this.data.get(id) as T[K]),
                 subscribe: (cb) => {

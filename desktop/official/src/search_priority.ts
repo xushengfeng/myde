@@ -100,7 +100,8 @@ function normalizeStoredRule(value: unknown, requireLocalId: boolean): SearchPri
         const boost = normalizeSearchPriorityBoost(value.boost);
         const enabled = value.enabled !== false;
         const createdAt = typeof value.createdAt === "number" && Number.isFinite(value.createdAt) ? value.createdAt : 0;
-        const updatedAt = typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) ? value.updatedAt : createdAt;
+        const updatedAt =
+            typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) ? value.updatedAt : createdAt;
         return { id, match, boost, enabled, createdAt, updatedAt };
     } catch {
         return undefined;
@@ -231,7 +232,8 @@ export class SearchPriorityStore {
         if (input.enabled !== undefined && typeof input.enabled !== "boolean") {
             throw new Error("enabled 必须是 bool");
         }
-        const providedId = input.id !== undefined && input.id !== "" ? normalizeSearchPriorityRuleId(input.id) : undefined;
+        const providedId =
+            input.id !== undefined && input.id !== "" ? normalizeSearchPriorityRuleId(input.id) : undefined;
         const id = providedId ?? this.generateId();
         if (this.rules.has(id)) throw new Error(`搜索优先级规则已存在: ${id}`);
         const now = this.now();
@@ -281,16 +283,6 @@ export class SearchPriorityStore {
         this.publishList();
         this.onChange?.();
         return true;
-    }
-
-    /** 互联桥在属主设备上收到远端规则动作时调用 */
-    applyRemoteUpdate(id: string, input: unknown): void {
-        if (!this.rules.has(id)) return;
-        this.update(id, input);
-    }
-
-    applyRemoteDelete(id: string): void {
-        this.delete(id);
     }
 
     /** 所有设备（本机 + 互联同步来的远端）当前生效的规则 */
@@ -361,11 +353,7 @@ export class SearchPriorityStore {
     }
 
     private userRuleBase(ruleId: string): string {
-        return sharedItemKey(
-            "search.priority",
-            this.localDeviceId,
-            makeUserId(this.localDeviceId, ruleId),
-        );
+        return sharedItemKey("search.priority", this.localDeviceId, makeUserId(this.localDeviceId, ruleId));
     }
 
     private registerCreateAction(): void {

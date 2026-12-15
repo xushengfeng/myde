@@ -1,15 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { createConnectPair, sleep, waitFor } from "../../../src/connect/test_utils";
 import { createHub, type Hub } from "../src/hub";
-import { createInterconnectBridge, type InterconnectActions } from "../src/interconnect";
+import { createInterconnectBridge, type InterconnectActions, parseIconRefId } from "../src/interconnect";
 import { type BindingSource, Registry } from "../src/registry";
 import type { RegistrySchema, UserRegistrySchema } from "../src/registry_schema";
 import {
     makeUserId,
+    type SharedSetKey,
     sharedCollectionKey,
     sharedCollectionKeys,
     sharedLocalItemKey,
-    type SharedSetKey,
 } from "../src/user_registry_keys";
 
 function userPeek<T = any>(user: Registry<UserRegistrySchema>, key: string): T | undefined {
@@ -26,9 +26,6 @@ const rawItemKey = (list: SharedSetKey, deviceId: string, localId: string) =>
 const globalId = (deviceId: string, localId: string) => makeUserId(deviceId, localId);
 
 const actions: InterconnectActions = {
-    notificationDelete() {},
-    media() {},
-    brightness() {},
     clipboardRead() {
         return undefined;
     },
@@ -37,15 +34,9 @@ const actions: InterconnectActions = {
     },
     clipboardCopy() {},
     clipboardRemove() {},
-    clipboardOrigin() {
-        return undefined;
-    },
-    appLaunch() {},
     appIcon() {
         return Promise.resolve(undefined);
     },
-    trayActivate() {},
-    trayMenuClick() {},
 };
 
 async function createPair(
@@ -124,6 +115,7 @@ describe("interconnect bridge", () => {
         });
 
         rawA.setData(rawListKey("notification.set", "A"), [] as never);
+        rawA.deleteData(rawItemKey("notification.set", "A", "1") as never);
         await waitFor(() => {
             const ids = userPeek(userB, "notification.*.set") as string[] | undefined;
             return (ids?.length ?? 0) === 0 && !userB.has(`notification.A.set.${remoteId}`);
@@ -158,10 +150,7 @@ describe("interconnect bridge", () => {
         rawB.setData(rawListKey("notification.set", "B"), [globalId("B", "2"), globalId("B", "3")] as never);
         await waitFor(() => {
             const ids = userPeek(userB, "notification.*.set") as string[] | undefined;
-            return (
-                ids?.length === 3 &&
-                ["B/2", "B/3", remoteId].every((id) => ids.includes(id))
-            );
+            return ids?.length === 3 && ["B/2", "B/3", remoteId].every((id) => ids.includes(id));
         });
         expect(rawB.peek(rawListKey("notification.set", "B"))).toEqual([globalId("B", "2"), globalId("B", "3")]);
     });
@@ -194,13 +183,10 @@ describe("interconnect bridge", () => {
 
     it("媒体 list 更新时先注册动作，UI 立刻取绑定也能控制", async () => {
         const calls: Array<{ uid: string; action: string; value: unknown }> = [];
-        const actionsA: InterconnectActions = {
-            ...actions,
-            media(uid, action, value) {
-                calls.push({ uid, action, value });
-            },
-        };
-        const { rawA, userB } = await createPair(actionsA);
+        const { rawA, userB, userA } = await createPair();
+        userA.setSetCallback(`${rawItemKey("media.set", "A", "spotify")}.play` as never, async (value: unknown) => {
+            calls.push({ uid: "spotify", action: "play", value });
+        });
         let remoteId = "";
         let play: { set?: (value: boolean) => Promise<void> } | undefined;
         // 模拟媒体面板：list 一变就同步取 play 绑定
@@ -230,15 +216,13 @@ describe("interconnect bridge", () => {
 
     it("app.set 应用和快捷动作同步，启动动作路由回属主设备", async () => {
         const launched: Array<{ uid: string; actionId?: string }> = [];
-        const actionsA: InterconnectActions = {
-            ...actions,
-            appLaunch(uid, actionId) {
-                launched.push({ uid, actionId });
-            },
-        };
-        const { rawA, userB } = await createPair(actionsA);
+        const { rawA, userB, userA } = await createPair();
         const uid = "foo.desktop";
         const remoteId = `A/${uid}`;
+        userA.setSetCallback(`${rawItemKey("app.set", "A", uid)}.launch` as never, async (value: unknown) => {
+            const actionId = typeof value === "string" ? value : undefined;
+            launched.push({ uid, actionId });
+        });
         rawA.setData(rawItemKey("app.set", "A", uid) as never, {
             id: uid,
             desktopFile: uid,
@@ -268,18 +252,16 @@ describe("interconnect bridge", () => {
 
     it("托盘图标和菜单同步，激活与菜单点击路由回属主设备", async () => {
         const calls: Array<{ kind: "activate" | "menu"; uid: string; menuId?: number }> = [];
-        const actionsA: InterconnectActions = {
-            ...actions,
-            trayActivate(uid) {
-                calls.push({ kind: "activate", uid });
-            },
-            trayMenuClick(uid, menuId) {
-                calls.push({ kind: "menu", uid, menuId });
-            },
-        };
-        const { rawA, userB } = await createPair(actionsA);
+        const { rawA, userB, userA } = await createPair();
         const uid = "org.kde.StatusNotifierItem-1";
         const remoteId = `A/${uid}`;
+        const trayKey = rawItemKey("tray.set", "A", uid);
+        userA.setSetCallback(`${trayKey}.active` as never, async () => {
+            calls.push({ kind: "activate", uid });
+        });
+        userA.setSetCallback(`${trayKey}.menuClick` as never, async (value: unknown) => {
+            calls.push({ kind: "menu", uid, menuId: Number(value) });
+        });
         rawA.setData(rawItemKey("tray.set", "A", uid) as never, {
             icon: "data:image/png;base64,AA",
             title: "Test Tray",
@@ -416,8 +398,18 @@ describe("interconnect bridge", () => {
             const icon = userPeek(userB, `tray.A.set.${remoteId}.menu` as "tray[].set[].menu")?.[0]?.icon;
             return typeof icon === "string" && icon.startsWith("blob:");
         });
-        expect(resolvedIds.some((id) => id.startsWith("tray-icon:"))).toBe(true);
-        expect(resolvedIds.some((id) => id.startsWith("tray-menu-icon:"))).toBe(true);
+        expect(
+            resolvedIds.some((id) => {
+                const ref = parseIconRefId(id);
+                return ref?.key === `tray.A.set.A/${uid}` && ref.path.join(".") === "icon";
+            }),
+        ).toBe(true);
+        expect(
+            resolvedIds.some((id) => {
+                const ref = parseIconRefId(id);
+                return ref?.key === `tray.A.set.A/${uid}.menu` && ref.path.join(".") === "0.icon";
+            }),
+        ).toBe(true);
 
         // 图标内容变化 → 引用 revision 变化 → 重新拉取并换新 URL
         rawA.setData(rawItemKey("tray.set", "A", uid) as never, {
@@ -468,9 +460,24 @@ describe("interconnect bridge", () => {
                 media?.cover.startsWith("blob:")
             );
         });
-        expect(resolvedIds.some((id) => id.startsWith("notification-app-icon:"))).toBe(true);
-        expect(resolvedIds.some((id) => id.startsWith("notification-image:"))).toBe(true);
-        expect(resolvedIds.some((id) => id.startsWith("media-cover:"))).toBe(true);
+        expect(
+            resolvedIds.some((id) => {
+                const ref = parseIconRefId(id);
+                return ref?.key === "notification.A.set.A/1" && ref.path.join(".") === "appIcon";
+            }),
+        ).toBe(true);
+        expect(
+            resolvedIds.some((id) => {
+                const ref = parseIconRefId(id);
+                return ref?.key === "notification.A.set.A/1" && ref.path.join(".") === "image";
+            }),
+        ).toBe(true);
+        expect(
+            resolvedIds.some((id) => {
+                const ref = parseIconRefId(id);
+                return ref?.key === "media.A.set.A/spotify" && ref.path.join(".") === "cover";
+            }),
+        ).toBe(true);
 
         const appIcon = await bridgeB.fetchAppIcon("A", "foo.desktop", 64);
         expect(appIcon?.startsWith("blob:")).toBe(true);
@@ -481,16 +488,13 @@ describe("interconnect bridge", () => {
 
     it("亮度 item、亮度和远端控制同步到 user", async () => {
         const calls: Array<{ uid: string; value: number }> = [];
-        const actionsA: InterconnectActions = {
-            ...actions,
-            brightness(uid, value) {
-                calls.push({ uid, value });
-            },
-        };
-        const { rawA, userB } = await createPair(actionsA);
+        const { rawA, userB, userA } = await createPair();
         const uid = "d1";
         const remoteId = `A/${uid}`;
         const localBrightness = `${rawItemKey("brightness.displays", "A", uid)}.brightness`;
+        userA.setSetCallback(localBrightness as never, async (value: unknown) => {
+            calls.push({ uid, value: Number(value) });
+        });
         const remoteBrightness = `brightness.A.displays.${remoteId}.brightness`;
 
         rawA.setData(rawItemKey("brightness.displays", "A", "d1") as never, {
@@ -504,8 +508,10 @@ describe("interconnect bridge", () => {
         await waitFor(() => userPeek(userB, remoteBrightness) === 50);
         expect(userPeek(userB, `brightness.A.displays.${remoteId}` as "brightness.displays[]")).toMatchObject({
             name: "eDP",
-            brightness: 50,
+            kind: "internal",
+            writable: true,
         });
+        expect(userPeek(userB, remoteBrightness)).toBe(50);
 
         const wildcardBrightness = `brightness.*.displays.${remoteId}.brightness`;
         const binding = userGet(userB, wildcardBrightness);
@@ -567,6 +573,7 @@ describe("interconnect bridge", () => {
         });
 
         rawA.setData(rawListKey("power.devices", "A"), [] as never);
+        rawA.deleteData(localKey as never);
         await waitFor(() => {
             const ids = userPeek(userB, "power.*.devices") as string[] | undefined;
             return !(ids?.includes(remoteKey) ?? false) && !userB.has(`power.A.devices.${remoteKey}`);
@@ -686,13 +693,10 @@ describe("interconnect bridge", () => {
 
     it("远端通知删除动作发回源设备", async () => {
         let deleted = "";
-        const actionsA: InterconnectActions = {
-            ...actions,
-            notificationDelete(uid) {
-                deleted = uid;
-            },
-        };
-        const { rawA, userB } = await createPair(actionsA);
+        const { rawA, userB, userA } = await createPair();
+        userA.setSetCallback(`${rawItemKey("notification.set", "A", "1")}.delete` as never, async () => {
+            deleted = "1";
+        });
         rawA.setData(rawItemKey("notification.set", "A", "1") as never, notification);
         rawA.setData(rawListKey("notification.set", "A"), [globalId("A", "1")] as never);
         await waitFor(() => {
@@ -784,9 +788,6 @@ describe("interconnect bridge", () => {
                 ] as never);
                 return id;
             },
-            clipboardOrigin(uid) {
-                return origins.get(uid);
-            },
         };
 
         const pair = await createPair(actionsA, actionsB);
@@ -869,10 +870,6 @@ describe("interconnect bridge", () => {
         let remoteViewState: unknown;
         const actionsA: InterconnectActions = {
             ...actions,
-            desktopWindowFocus(uid, value) {
-                focusedUid = uid;
-                focusedValue = value;
-            },
             desktopViewStateSnapshot() {
                 return viewState;
             },
@@ -884,6 +881,10 @@ describe("interconnect bridge", () => {
             },
         };
         const pair = await createPair(actionsA, actionsB);
+        pair.userA.setSetCallback("desktop.A.windows.A/win-1.focus" as never, async (value: unknown) => {
+            focusedUid = "win-1";
+            focusedValue = value;
+        });
 
         pair.rawA.setData(rawItemKey("desktop.virtualScreens", "A", "view-1") as never, {
             id: "A/view-1",

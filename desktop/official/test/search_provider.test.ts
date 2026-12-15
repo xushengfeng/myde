@@ -6,13 +6,10 @@ import { createInterconnectBridge, type InterconnectActions } from "../src/inter
 import { Registry } from "../src/registry";
 import { SearchEngine, type SearchProvider, type SearchResult } from "../src/search";
 import { SearchProviderManager } from "../src/search_provider";
-import { sharedCollectionKeys } from "../src/user_registry_keys";
 import type { ProviderExec } from "../src/search_provider_script";
+import { sharedCollectionKeys } from "../src/user_registry_keys";
 
 const baseActions: InterconnectActions = {
-    notificationDelete() {},
-    media() {},
-    brightness() {},
     clipboardRead() {
         return undefined;
     },
@@ -21,15 +18,9 @@ const baseActions: InterconnectActions = {
     },
     clipboardCopy() {},
     clipboardRemove() {},
-    clipboardOrigin() {
-        return undefined;
-    },
-    appLaunch() {},
     appIcon() {
         return Promise.resolve(undefined);
     },
-    trayActivate() {},
-    trayMenuClick() {},
 };
 
 function makeProvider(id: string, results: SearchResult[]): SearchProvider {
@@ -120,14 +111,7 @@ describe("search provider registry", () => {
             connect: a,
             hub: hubA,
             user: userA,
-            actions: {
-                ...baseActions,
-                searchProviderUpdate: (uid, value) => managerA.applyRemoteUpdate(uid, value),
-                searchProviderDelete: (uid) => managerA.applyRemoteDelete(uid),
-                searchProviderSearch: (uid, value) => managerA.handleSearchRequest(uid, value),
-                searchProviderInvoke: (uid, resultId, value, requester) =>
-                    managerA.invokeResult(uid, resultId, value as never, requester),
-            },
+            actions: baseActions,
         });
         const bridgeB = createInterconnectBridge({
             connect: b,
@@ -135,11 +119,6 @@ describe("search provider registry", () => {
             user: userB,
             actions: {
                 ...baseActions,
-                searchProviderUpdate: (uid, value) => managerB.applyRemoteUpdate(uid, value),
-                searchProviderDelete: (uid) => managerB.applyRemoteDelete(uid),
-                searchProviderSearch: (uid, value) => managerB.handleSearchRequest(uid, value),
-                searchProviderInvoke: (uid, resultId, value, requester) =>
-                    managerB.invokeResult(uid, resultId, value as never, requester),
                 remoteLaunchPrepare: (info) => {
                     preparedRemoteB = info;
                 },
@@ -225,8 +204,7 @@ describe("search provider registry", () => {
         const rawAppsBase = "search.B.provider.B/apps";
         const storedIds = rawB.peek(`${rawAppsBase}.results`) as string[];
         const storedId = storedIds.find(
-            (id) =>
-                (rawB.peek(`${rawAppsBase}.results.${id}`) as { requestId?: string }).requestId === "req_custom",
+            (id) => (rawB.peek(`${rawAppsBase}.results.${id}`) as { requestId?: string }).requestId === "req_custom",
         );
         expect(storedId).toBeTruthy();
         await managerB.invokeResult("apps", storedId!, "C");

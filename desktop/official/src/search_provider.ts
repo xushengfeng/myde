@@ -530,14 +530,6 @@ export class SearchProviderManager {
         return true;
     }
 
-    applyRemoteUpdate(id: string, input: unknown): void {
-        this.update(id, input);
-    }
-
-    applyRemoteDelete(id: string): void {
-        this.delete(id);
-    }
-
     /** 所有设备（本机 + 远端同步）的 provider 定义 */
     effectiveDefinitions(): SearchProviderEffectiveEntry[] {
         const out = new Map<string, SearchProviderEffectiveEntry>();
@@ -980,8 +972,8 @@ export class SearchProviderManager {
 
     private registerLocalResultAction(providerId: string, globalResultId: string): void {
         const key = `${this.baseFor(this.localDeviceId, providerId)}.results.${globalResultId}.invoke`;
-        this.user.setSetCallback(key as never, async (value: unknown) => {
-            await this.invokeResult(providerId, globalResultId, value as SearchProviderInvokeValue);
+        this.user.setSetCallback(key as never, async (value: unknown, context) => {
+            await this.invokeResult(providerId, globalResultId, value as SearchProviderInvokeValue, context.from);
         });
     }
 

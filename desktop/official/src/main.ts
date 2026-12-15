@@ -107,7 +107,7 @@ import {
     WHEEL_SEQUENCE_DELAY,
     WHEEL_STEP,
 } from "./input_evdev";
-import { createInterconnectBridge, parseIconTarget } from "./interconnect";
+import { createInterconnectBridge, parseAppIconId, parseIconRefId } from "./interconnect";
 import { latinVariants } from "./latin";
 import { type LaunchPositioning, type LaunchRect, resolveLaunchStart, screenRectOf } from "./launch_animation";
 import {
@@ -145,11 +145,7 @@ import { automaticScreenCastSources, chooseShareSources, type SharePickerHost } 
 import { type SearchAiHandler, SearchEngine, type SearchProvider, type SearchResult, scoreLatin } from "./search";
 import { type SearchAlias, SearchAliasStore } from "./search_alias";
 import { type SearchPriorityRule, SearchPriorityStore } from "./search_priority";
-import {
-    type SearchProviderDefinition,
-    type SearchProviderInvokeValue,
-    SearchProviderManager,
-} from "./search_provider";
+import { type SearchProviderDefinition, SearchProviderManager } from "./search_provider";
 import {
     buildSearchSelection,
     type SearchApiRequest,
@@ -11641,9 +11637,9 @@ MSysApi.notification
         const setList = () => {
             registry.setData(
                 localKey("notification[].set"),
-                Array.from(notifications.keys()).map((id) => makeUserId(localDeviceId, id)) as id<
-                    "notification[].set[]"
-                >[],
+                Array.from(notifications.keys()).map((id) =>
+                    makeUserId(localDeviceId, id),
+                ) as id<"notification[].set[]">[],
             );
         };
 
@@ -11863,18 +11859,6 @@ function trayMenuClick(menu: MenuItem[], id: number): boolean {
     return false;
 }
 
-function findTrayMenuEntry(menu: TrayMenuEntry[] | undefined, id: number): TrayMenuEntry | undefined {
-    if (!menu) return undefined;
-    for (const item of menu) {
-        if (item.id === id) return item;
-        if (item.children?.length) {
-            const found = findTrayMenuEntry(item.children, id);
-            if (found) return found;
-        }
-    }
-    return undefined;
-}
-
 /** 把本机图标字符串/名称解析成可逐块读取的文件流来源 */
 async function localIconSource(src: string | undefined): Promise<IconSource | undefined> {
     if (!src) return undefined;
@@ -11908,29 +11892,28 @@ async function localIconSource(src: string | undefined): Promise<IconSource | un
 
 /** 互联对端按 IconRef id 拉取图标：从本机 raw 对应条目取当前图标流 */
 async function resolveLocalIconSource(iconId: string): Promise<IconSource | undefined> {
-    const target = parseIconTarget(iconId);
-    if (!target) return undefined;
-    if (target.kind === "tray") {
-        const item = rawRegistry.peek(localKey("tray[].set[]", target.uid));
-        return localIconSource(item?.icon);
+    const ref = parseIconRefId(iconId);
+    if (ref) {
+        let value: unknown = (rawRegistry.peek as (id: string) => unknown)(ref.key);
+        for (const segment of ref.path) {
+            if (value === null || value === undefined) return undefined;
+            if (Array.isArray(value)) {
+                value = value[Number(segment)];
+            } else if (typeof value === "object") {
+                value = (value as Record<string, unknown>)[String(segment)];
+            } else {
+                return undefined;
+            }
+        }
+        return localIconSource(typeof value === "string" ? value : undefined);
     }
-    if (target.kind === "tray-menu") {
-        const menu = rawRegistry.peek(localKey("tray[].set[].menu", target.uid));
-        return localIconSource(findTrayMenuEntry(menu, target.menuId)?.icon);
-    }
-    if (target.kind === "notification") {
-        const item = rawRegistry.peek(localKey("notification[].set[]", target.uid));
-        return localIconSource(target.field === "appIcon" ? item?.appIcon : item?.image);
-    }
-    if (target.kind === "media") {
-        const item = rawRegistry.peek(localKey("media[].set[]", target.uid));
-        return localIconSource(item?.cover);
-    }
+    const appIcon = parseAppIconId(iconId);
+    if (!appIcon) return undefined;
     // app.set 条目只存图标名，按当前主题解析成图片
-    const app = await desktopApp(target.uid).catch(() => undefined);
+    const app = await desktopApp(appIcon.uid).catch(() => undefined);
     if (!app?.icon) return undefined;
     const src = await MSysApi.getDesktopIcon(app.icon, {
-        size: target.size,
+        size: appIcon.size,
         theme: setting.get("icon.theme"),
     }).catch(() => undefined);
     return localIconSource(src);
@@ -11991,11 +11974,17 @@ MSysApi.tray.init().then(async () => {
         item.ev.on("changed", () => {
             void updateData();
         });
+        const userId = makeUserId(localDeviceId, k);
+        userRegistry.setSetCallback(userRegistry.buildVarId("tray[].set[].active", [localDeviceId, userId]), () => {
+            item.activate();
+            return Promise.resolve();
+        });
         userRegistry.setSetCallback(
-            userRegistry.buildVarId("tray[].set[].active", [localDeviceId, makeUserId(localDeviceId, k)]),
-            () => {
-                item.activate();
-                return Promise.resolve();
+            userRegistry.buildVarId("tray[].set[].menuClick", [localDeviceId, userId]),
+            async (menuId) => {
+                const id = Number(menuId);
+                if (!Number.isFinite(id)) return;
+                trayMenuClick(await item.getMenu(), id);
             },
         );
     }
@@ -12265,28 +12254,6 @@ const interconnectBridge = createInterconnectBridge({
     hub,
     user: userRegistry,
     actions: {
-        async notificationDelete(uid) {
-            await deleteNotificationLocal?.(uid);
-        },
-        media(uid, action, value) {
-            const player = MSysApi.media.getPlayers().find((item) => item.getServerName() === uid);
-            if (!player) return;
-            if (action === "play") {
-                if (value) void player.play();
-                else void player.pause();
-            } else if (action === "next") {
-                void player.next();
-            } else if (action === "previous") {
-                void player.previous();
-            } else if (action === "currentTime" && typeof value === "number") {
-                void player.setCurrentTime(value);
-            }
-        },
-        brightness(uid, value) {
-            void MSysApi.brightness.setBrightness(uid, value).catch((error) => {
-                console.warn("[interconnect] set brightness failed", uid, error);
-            });
-        },
         clipboardRead(uid, mime) {
             return clipboard?.items.find((item) => item.id === uid)?.bytes.get(mime);
         },
@@ -12323,64 +12290,17 @@ const interconnectBridge = createInterconnectBridge({
         clipboardRemove(uid) {
             clipboard?.remove(uid);
         },
-        clipboardOrigin(uid) {
-            return clipboard?.items.find((item) => item.id === uid)?.origin;
-        },
-        appLaunch(uid, actionId, args) {
-            // 远端点图标启动本机应用：照常本地启动（本机也播自己的启动动画）
-            void launchRegisteredApp(uid, actionId, args);
-        },
         async appIcon(uid, size) {
             const app = await desktopApp(uid).catch(() => undefined);
             if (!app?.icon) return undefined;
             const src = await MSysApi.getDesktopIcon(app.icon, { size, theme: setting.get("icon.theme") });
             return src ? await transferableImage(src, size) : undefined;
         },
-        async trayActivate(uid) {
-            await MSysApi.tray.tarysService.get(uid)?.activate();
-        },
-        async trayMenuClick(uid, menuId) {
-            const item = MSysApi.tray.tarysService.get(uid);
-            if (!item) return;
-            trayMenuClick(await item.getMenu(), menuId);
-        },
-        searchPriorityUpdate(uid, value) {
-            searchPriorityStore?.applyRemoteUpdate(uid, value);
-        },
-        searchPriorityDelete(uid) {
-            searchPriorityStore?.applyRemoteDelete(uid);
-        },
-        searchAliasUpdate(uid, value) {
-            searchAliasStore?.applyRemoteUpdate(uid, value);
-        },
-        searchAliasDelete(uid) {
-            searchAliasStore?.applyRemoteDelete(uid);
-        },
-        searchProviderUpdate(uid, value) {
-            searchProviderManager?.applyRemoteUpdate(uid, value);
-        },
-        searchProviderDelete(uid) {
-            searchProviderManager?.applyRemoteDelete(uid);
-        },
-        searchProviderSearch(uid, value) {
-            return searchProviderManager?.handleSearchRequest(uid, value);
-        },
-        searchProviderInvoke(uid, resultId, value, requesterDeviceId) {
-            return searchProviderManager?.invokeResult(
-                uid,
-                resultId,
-                value as SearchProviderInvokeValue,
-                requesterDeviceId,
-            );
-        },
         remoteLaunchPrepare({ deviceId, appId, title }) {
             createRemoteLaunchPlaceholder(deviceId, appId, title, pendingSearchLaunchSource);
         },
         searchSelection(selection) {
             applyRemoteSearchSelection(selection);
-        },
-        desktopWindowFocus(uid, value) {
-            focusDesktopWindowFromRegistry(uid, value);
         },
         desktopViewState(deviceId, state) {
             applyRemoteDesktopViewState(deviceId, state);

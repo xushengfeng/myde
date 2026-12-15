@@ -196,15 +196,6 @@ export class SearchAliasStore {
         return true;
     }
 
-    applyRemoteUpdate(id: string, input: unknown): void {
-        if (!this.aliases.has(id)) return;
-        this.update(id, input);
-    }
-
-    applyRemoteDelete(id: string): void {
-        this.delete(id);
-    }
-
     effectiveAliases(): SearchAlias[] {
         if (this.effectiveCache) return this.effectiveCache;
         const out = new Map<string, SearchAlias>();
