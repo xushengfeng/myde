@@ -14053,6 +14053,12 @@ const searchSettingsIcon = (() => {
     const svg = getIconX("settings");
     return svg ? `data:image/svg+xml,${encodeURIComponent(svg)}` : undefined;
 })();
+/** 搜索无结果时的「询问 AI」选项 */
+const SEARCH_ASK_AI_ID = "ai:ask";
+const searchAskAiIcon = (() => {
+    const svg = getIconX("ai");
+    return svg ? `data:image/svg+xml,${encodeURIComponent(svg)}` : undefined;
+})();
 function appSearchVariants(app: DesktopApp) {
     let variants = searchAppVariants.get(app);
     if (!variants) {
@@ -14896,12 +14902,30 @@ function createLauncher(): LauncherController {
             currentResults = response.results;
             currentQuery = response.query;
             currentResolvedQuery = response.resolvedQuery;
-            bar.setItems(response.results.map(toSearchBarItem));
+            if (response.results.length === 0) {
+                bar.setItems([
+                    {
+                        key: SEARCH_ASK_AI_ID,
+                        id: SEARCH_ASK_AI_ID,
+                        title: "询问 AI",
+                        subtitle: `未找到匹配项，把“${response.query}”交给 AI`,
+                        badge: "AI",
+                        icon: async () => searchAskAiIcon,
+                    },
+                ]);
+            } else {
+                bar.setItems(response.results.map(toSearchBarItem));
+            }
             bar.setSelected(0);
         }, delay);
     }
 
     function activateResult(item: SearchBarItem, iconEl?: HTMLElement) {
+        if (item.id === SEARCH_ASK_AI_ID) {
+            // 和 Copilot 键一致：有输入交给 AI，无输入收起
+            copilot();
+            return;
+        }
         const result = item.data as SearchResult | undefined;
         if (!result) return;
         const foundIndex = currentResults.indexOf(result);
