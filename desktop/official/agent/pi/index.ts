@@ -15,6 +15,7 @@ import { Type } from "typebox";
 import { type AgentClient, connectAgentClient, readAgentEndpoint } from "../../src/agent_client";
 import type {
     AgentEndpoint,
+    AgentEvent,
     AgentEventsBatch,
     AgentMessageNotification,
     AgentStatusState,
@@ -23,6 +24,10 @@ import type {
 const RECONNECT_MS = 2000;
 const SYSTEM_PROMPT_MARKER = "<!-- myde-agent -->";
 const STATE_ENTRY = "myde-pi-state";
+const EVENT_FLUSH_URGENT_MS = 32;
+const EVENT_FLUSH_IDLE_MS = 120;
+const EVENT_FLUSH_BUSY_MS = 500;
+const HIGH_FREQUENCY_KEY_PATTERNS = [/^time\.[^.]+\.second$/, /^media\.[^.]+\.set\..+\.currentTime$/];
 
 interface PiMessageLike {
     role?: string;
@@ -46,20 +51,47 @@ function extractText(message: PiMessageLike | undefined): string {
     return parts.join("");
 }
 
-function formatBatch(batch: AgentEventsBatch): string {
-    const lines = batch.events.map((event) => {
+function formatEventTime(at: number): string {
+    const date = new Date(at);
+    const pad = (value: number, width = 2) => String(value).padStart(width, "0");
+    const offsetMinutes = -date.getTimezoneOffset();
+    const sign = offsetMinutes >= 0 ? "+" : "-";
+    const absOffset = Math.abs(offsetMinutes);
+    const timezone = `${sign}${pad(Math.floor(absOffset / 60))}:${pad(absOffset % 60)}`;
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}${timezone}`;
+}
+
+function isHighFrequencyKey(key: string): boolean {
+    return HIGH_FREQUENCY_KEY_PATTERNS.some((pattern) => pattern.test(key));
+}
+
+function formatBatch(events: AgentEvent[], batchIds: number[]): string {
+    let hasHighFrequency = false;
+    const lines = events.map((event) => {
+        const time = `[${formatEventTime(event.at)}]`;
         if (event.kind === "state") {
-            return `[state] key=${event.key} exists=${event.exists} value=${JSON.stringify(event.value)}`;
+            const high = isHighFrequencyKey(event.key);
+            if (high) hasHighFrequency = true;
+            return `${time}[state]${high ? "[高频]" : ""} sub=${event.subscriptionId} key=${event.key} exists=${event.exists} value=${JSON.stringify(event.value)}`;
         }
         if (event.kind === "operation") {
-            return `[operation] actor=${event.actor} key=${event.key} value=${JSON.stringify(event.value)}`;
+            return `${time}[operation] actor=${event.actor} key=${event.key} value=${JSON.stringify(event.value)}`;
         }
         if (event.kind === "result") {
-            return `[result] actor=${event.actor} key=${event.key} ok=${event.ok}${event.error ? ` error=${event.error}` : ""}`;
+            return `${time}[result] actor=${event.actor} key=${event.key} ok=${event.ok}${event.error ? ` error=${event.error}` : ""}`;
         }
-        return `[automation] ${event.text}`;
+        return `${time}[automation] ${event.text}`;
     });
-    return `myde 桌面事件批次 #${batch.batchId}（无因果关系保证，结合当前状态自行判断）：\n${lines.join("\n")}`;
+    const batchLabel =
+        batchIds.length === 0
+            ? ""
+            : batchIds.length === 1
+              ? `#${batchIds[0]}`
+              : `#${batchIds[0]}..${batchIds[batchIds.length - 1]}`;
+    const hint = hasHighFrequency
+        ? "\n提示：本次包含高频事件（time.<dev>.second 每秒更新，media...currentTime 播放时约 10Hz 更新）。若当前任务不需要持续跟踪，优先调用 hub_unsubscribe(subscriptionId) 取消对应订阅，避免后续事件不断触发回合（暂不支持策略过滤）。"
+        : "";
+    return `myde 桌面事件批次 ${batchLabel}（行首为桌面本地时间；无因果关系保证，结合当前状态自行判断）：\n${lines.join("\n")}${hint}`;
 }
 
 function systemPrompt(deviceId: string): string {
@@ -68,7 +100,9 @@ function systemPrompt(deviceId: string): string {
 - 使用工具 hub_get(key) 读取当前状态；hub_get_and_subscribe(key) 读取并订阅变化；hub_unsubscribe(subscriptionId) 取消订阅。
 - 使用工具 hub_set(key, value) 提交动作/操作。工具返回 accepted 只表示桌面收到了操作，不代表执行成功，也不保证最终状态与操作一致。
 - 事件会作为 user 触发的上下文消息到达：state 是合并后的当前状态变化（同一窗口内的中间状态已合并），operation 是用户或 AI 登记的操作，result 是动作的执行结果，automation 是自动策略运行的文字描述。
+- 每条事件行首带桌面本地时间戳 [YYYY-MM-DD HH:mm:ss.SSS±HH:MM]（含本地时区偏移）；state 事件带 sub=<subscriptionId>，可直接用于 hub_unsubscribe；高频 key 的 state 事件标记 [高频]。
 - 没有 opId，操作和结果可能不是一一对应的：result 可能是用户抢先操作、自动策略或其他操作产生的；automation 事件只是说明策略运行过，不指定它改了哪些 key。请结合上下文和状态自行判断。
+- 高频 key：time.<dev>.second（每秒更新）、media.<dev>.set.<id>.currentTime（播放时约每 100ms 更新）。订阅前确认确有需要；如果事件频繁出现且当前任务不需要持续跟踪，直接调用 hub_unsubscribe(subscriptionId) 取消对应订阅，不要被高频事件拖入重复回合或反复回复（目前没有策略过滤）。
 - key 中设备段可以用 * 只读聚合访问整个网络，例如 notification.*.set、media.*.set；* 只能用于读取/订阅，不能用 hub_set 写。
 - 只有需要回应/报告用户时才调用普通文本回复；执行桌面操作通过 hub_set，不要假定操作会立刻在状态里体现。不需要为了查 key 去读 myde 源码或调用系统命令，下面的 key 规则已经足够。
 - 必须优先使用 myde 工具（hub_get / hub_get_and_subscribe / hub_unsubscribe / hub_set）完成桌面状态读取和操作。只有这些工具确实无法完成、或缺少对应 key/能力时，才考虑底层系统能力；调用 bash/read/edit/write 等 pi 底层工具前，必须先用普通文本向用户说明需要做什么、为什么 hub 工具做不到并询问是否允许，等待用户明确同意后再调用。不要直接调用 gdbus、shell 或读取系统文件。
@@ -82,7 +116,7 @@ function systemPrompt(deviceId: string): string {
 3. 集合项的动作挂在 item key 后：<itemKey><动作后缀>，用 hub_set 传参数；动作参数语义见下方值语义。
 
 值语义（都是桌面直接提供给 UI 的当前有效值，按字面语义使用，不要自行用其他数据改写或推翻；即使认为与底层系统状态不一致，也以 hub 返回值为准；缺少所需信息时说明限制并按规则询问用户是否允许调用底层）：
-- time.<dev>.hour/minute/second（0-23/0-59/0-59）、year/month(1-12)/day/weekday(0=周日) 为本地时间，只读。
+- time.<dev>.hour/minute/second（0-23/0-59/0-59）、year/month(1-12)/day/weekday(0=周日) 为本地时间，只读；其中 time.<dev>.second 每秒变化，属于高频 key。
 - power.battery.<dev> 是主电池电量百分比 0-100；power.battery.present.<dev> 表示是否存在主电池；power.battery.charging.<dev> 表示是否正在充电（true=充电中，false=未充电，含已充满、未接电源等，与桌面电池弹窗的“充电中/未充电”一致）。
 - power.profile.<dev> 是当前性能模式 id，值见 power.profiles.<dev>（如 power-saver / balanced / performance，对应静音/平衡/性能）；hub_set 该 key 为目标模式 id。power.profiles.<dev> 返回可用模式 item id 列表，项为 {name,label}。
 - power.<dev>.devices 是设备 item id 列表；项为 {name, percentage(0-100), status(Charging/Discharging/Empty/Fully charged/Pending charge/Pending discharge/Unknown), type(Battery/Line Power/UPS 等), path, primary(是否主电池), deviceId}；非电池设备 percentage 可能为 0、status 可能为 Unknown；该列表只读。
@@ -90,7 +124,7 @@ function systemPrompt(deviceId: string): string {
 - connect.<dev>.enabled 为互联总开关 bool，hub_set 切换；connect.<dev>.id 是本机互联 id；connect.<dev>.devices 项为 {id, name, connected, remembered}，只读。
 - blue.<dev>.power 为蓝牙开关 bool，hub_set 切换；blue.<dev>.devices 项为 {address, name, connected}，只读。
 - notification.<dev>.set 项字段 title/content 文本、id 全局 id/sourceId、appName、appIcon/image 可直接显示的图片、actions 动作名列表、expireTimeout、replacesId、closed、reason（0 活动/1 超时/2 用户关闭/3 CloseNotification）、time(毫秒时间戳)；动作 .delete 传 true 关闭删除。
-- media.<dev>.set 项字段 title、artist 字符串数组、cover 图片 URL/data URL、duration 时长秒；动作 .play 传 true 播放/false 暂停，.next/.previous 传 true，.currentTime 传跳转秒数。
+- media.<dev>.set 项字段 title、artist 字符串数组、cover 图片 URL/data URL、duration 时长秒；动作 .play 传 true 播放/false 暂停，.next/.previous 传 true，.currentTime 传跳转秒数；<itemKey>.currentTime 同时是当前播放进度状态（播放时约每 100ms 更新，属于高频 key）。
 - app.<dev>.set 项字段 desktopFile/name/nameLocal/comment/commentLocal/icon/exec/env/actions 快捷动作列表；动作 .launch 传 true 启动应用本身，传字符串启动 actions 中对应 id 的动作；app.<dev>.refresh 传 true 重新扫描应用列表。
 - tray.<dev>.set 项字段 icon/title/itemIsMenu；.menu 是只读菜单项数组（id/type/label/enabled/visible/shortcut/toggleType/toggleState/children）；动作 .active 传 true 触发点击，.menuClick 传菜单项数字 id 点击该菜单项。
 - clipboard.<dev>.set 项字段 id/mimes/text/appid/seat/time/kind(clipboard 或 drag)/size/origin；动作 .copy 传 true 复制该项，.delete 传 true 删除该项；clipboard.<dev>.clear 传 clipboard/drag/all 清空对应历史。
@@ -115,6 +149,58 @@ export default function (pi: ExtensionAPI) {
     const desiredKeys = new Set<string>();
     const keyToSubscription = new Map<string, string>();
     const subscriptionToKey = new Map<string, string>();
+    /** 暂存待发送事件：state 按 (subscriptionId,key) 只留最终值，其他事件按顺序保留 */
+    let pendingEvents: AgentEvent[] = [];
+    let pendingBatchIds: number[] = [];
+    let pendingEventTimer: ReturnType<typeof setTimeout> | undefined;
+
+    function clearPendingEvents() {
+        if (pendingEventTimer !== undefined) clearTimeout(pendingEventTimer);
+        pendingEventTimer = undefined;
+        pendingEvents = [];
+        pendingBatchIds = [];
+    }
+
+    function mergePendingEvent(event: AgentEvent) {
+        if (event.kind === "state") {
+            const index = pendingEvents.findIndex(
+                (existing) =>
+                    existing.kind === "state" &&
+                    existing.subscriptionId === event.subscriptionId &&
+                    existing.key === event.key,
+            );
+            if (index >= 0) pendingEvents.splice(index, 1);
+        }
+        pendingEvents.push(event);
+    }
+
+    function flushPendingEvents() {
+        if (pendingEvents.length === 0) return;
+        const events = pendingEvents;
+        const batchIds = pendingBatchIds;
+        pendingEvents = [];
+        pendingBatchIds = [];
+        lastTrigger = "report";
+        notifyModel(formatBatch(events, batchIds));
+    }
+
+    function schedulePendingFlush() {
+        const urgent = pendingEvents.some((event) => event.kind !== "state");
+        if (pendingEventTimer !== undefined) {
+            if (!urgent) return;
+            clearTimeout(pendingEventTimer);
+            pendingEventTimer = setTimeout(() => {
+                pendingEventTimer = undefined;
+                flushPendingEvents();
+            }, EVENT_FLUSH_URGENT_MS);
+            return;
+        }
+        const delay = urgent ? EVENT_FLUSH_URGENT_MS : agentBusy ? EVENT_FLUSH_BUSY_MS : EVENT_FLUSH_IDLE_MS;
+        pendingEventTimer = setTimeout(() => {
+            pendingEventTimer = undefined;
+            flushPendingEvents();
+        }, delay);
+    }
 
     function persistState() {
         try {
@@ -170,8 +256,9 @@ export default function (pi: ExtensionAPI) {
 
     function handleEvents(batch: AgentEventsBatch) {
         if (!batch.events.length) return;
-        lastTrigger = "report";
-        notifyModel(formatBatch(batch));
+        pendingBatchIds.push(batch.batchId);
+        for (const event of batch.events) mergePendingEvent(event);
+        schedulePendingFlush();
     }
 
     function handleInput(text: string) {
@@ -210,6 +297,7 @@ export default function (pi: ExtensionAPI) {
                 if (client !== connected) return;
                 client = undefined;
                 agentBusy = false;
+                clearPendingEvents();
                 keyToSubscription.clear();
                 subscriptionToKey.clear();
                 scheduleReconnect();
@@ -313,6 +401,7 @@ export default function (pi: ExtensionAPI) {
         sessionStarted = false;
         if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
         reconnectTimer = undefined;
+        clearPendingEvents();
         keyToSubscription.clear();
         subscriptionToKey.clear();
         client?.close();
@@ -358,6 +447,7 @@ export default function (pi: ExtensionAPI) {
         promptGuidelines: [
             "需要在后台持续关注某个状态（通知、媒体、电量、Wi-Fi 等）时使用 hub_get_and_subscribe。",
             "订阅 key 支持 notification.*.set 这类跨设备聚合通配符。",
+            "避免订阅 time.<dev>.second、media.<dev>.set.<id>.currentTime 等高频 key；若必须订阅且事件频繁出现，及时用 hub_unsubscribe 取消。",
         ],
         parameters: Type.Object({
             key: Type.String({ description: "要订阅的 myde 统一 key" }),
@@ -399,7 +489,9 @@ export default function (pi: ExtensionAPI) {
         label: "MyDE Hub Unsubscribe",
         description: "取消一个 myde 状态订阅。",
         promptSnippet: "取消 myde 状态订阅",
-        promptGuidelines: ["不再需要某个状态事件时使用 hub_unsubscribe 取消订阅。"],
+        promptGuidelines: [
+            "不再需要某个状态事件时，或高频事件持续触发且当前任务不需要时，使用 hub_unsubscribe 取消订阅。",
+        ],
         parameters: Type.Object({
             subscriptionId: Type.String({ description: "hub_get_and_subscribe 返回的 subscriptionId" }),
         }),

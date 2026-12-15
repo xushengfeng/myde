@@ -33,6 +33,8 @@ pi --session-dir <固定目录> --continue \
 
 - 桌面 `input.user` 通过 `pi.sendUserMessage` 作为用户消息进入 session，pi 中可见。
 - 桌面 `events.batch` 作为 `myde-events` 自定义消息以 `display: true` 加入 session，pi 中可见，包含状态变化、用户/AI 操作、执行结果和自动化文本描述。
+- 事件行带桌面本地时间戳（含时区偏移，如 `+08:00`）、state 事件的 `sub=<subscriptionId>` 和 `[高频]` 标记；高频事件（如 `time.<dev>.second`、`media...currentTime`）会在事件消息末尾附加提醒，让模型在事件频繁且无需持续跟踪时调用 `hub_unsubscribe`。
+- 短时间到达的多个事件批次会先在 extension 内聚合再发送：`state` 按 `(subscriptionId, key)` 只保留最终值，`operation` / `result` / `automation` 按顺序不丢弃。
 - 模型文本回复、`hub_get` / `hub_set` 等工具调用及结果都在 pi 中可见；最终带文本的 assistant 消息同时通过 `message` 发回桌面。
 - 完整的会话历史保存在 `--session-dir` 下的同一个 session 文件中，重新启动 pi 后可见。
 
