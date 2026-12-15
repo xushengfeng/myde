@@ -6779,6 +6779,20 @@ function openSettingsWindow(source?: { rect?: LaunchRect; iconSrc?: string }) {
                     void setConnectEnabled(enabled);
                 },
                 getConnectId: () => connect.getId(),
+                resetConnectId: async () => {
+                    const ok = await confirm("重设本机 ID 会重新加载桌面，现有互联设备需要重新配对，继续？");
+                    if (!ok) return;
+                    try {
+                        connect.refreshId();
+                    } catch (error) {
+                        pushConnectLog({
+                            level: "error",
+                            message: `重设本机 ID 失败：${connectErrorMessage(error)}`,
+                        });
+                        throw error;
+                    }
+                    location.reload();
+                },
                 listConnectDevices,
                 forgetConnectDevice,
                 setConnectRemember: (targetId, remember) => connect.setRemember(targetId, remember),

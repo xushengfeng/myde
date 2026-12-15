@@ -138,6 +138,8 @@ export type SettingsContentOptions = {
     getConnectEnabled(): boolean;
     setConnectEnabled(enabled: boolean): void;
     getConnectId(): string;
+    /** 重设本机互联 ID；会重新加载桌面，已配对设备需要重新配对 */
+    resetConnectId(): Promise<void>;
     listConnectDevices(): ConnectConnection[];
     forgetConnectDevice(targetId: string): void;
     setConnectRemember(targetId: string, remember: boolean): void;
@@ -1933,11 +1935,35 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                 });
                 if (!op.connectAvailable) addButton.attr({ disabled: true });
 
-                renderList();
-                const offConnect = op.subscribeConnect(renderList);
+                let resettingId = false;
+                const resetIdButton = dialogButton("重设");
+                const syncResetIdButton = () => {
+                    const connected = op.listConnectDevices().some((device) => device.connected);
+                    resetIdButton.attr({ disabled: resettingId || !op.connectAvailable || connected });
+                };
+                resetIdButton.on("click", async () => {
+                    if (!op.connectAvailable || resettingId) return;
+                    resettingId = true;
+                    syncResetIdButton();
+                    try {
+                        await op.resetConnectId();
+                    } catch (error) {
+                        console.warn("connect: reset id failed", error);
+                    } finally {
+                        resettingId = false;
+                        syncResetIdButton();
+                    }
+                });
+
+                const refreshConnect = () => {
+                    renderList();
+                    syncResetIdButton();
+                };
+                refreshConnect();
+                const offConnect = op.subscribeConnect(refreshConnect);
                 const offLog = op.subscribeConnectLog(() => {
                     renderLog();
-                    renderList();
+                    refreshConnect();
                 });
                 sectionCleanup = () => {
                     offConnect();
@@ -1964,6 +1990,11 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                                 maxWidth: "260px",
                                 textAlign: "right",
                             }),
+                        ),
+                        settingRow(
+                            "重设本机 ID",
+                            "重新生成 8 位本机 ID 并重新加载桌面；已配对设备需要重新配对。连接中时不可重设。",
+                            resetIdButton,
                         ),
                         settingRow(
                             "添加设备",

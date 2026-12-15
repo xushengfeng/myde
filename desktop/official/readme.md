@@ -363,7 +363,7 @@ resize ↔ `move` / `all_scroll` / `all_resize` 过渡时优先用十字的一�
 - 输入设备：按指针设备分开设置指针速度、自适应加速度；触摸板另有双指滚动速度 `scrollGain` 和自然滚动 `naturalScroll`。设置保存在 `desktop.inputDevices`，key 是设备的 `phys`（换 USB 接口会得到新 key）；同一个 `phys` 的触摸板和伴随鼠标节点合成一项，优先显示触摸板，速度/加速度同时作用于实际给出位移的相对节点。没有单独保存过的触摸板沿用 `desktop.touchpadSpeed` / `desktop.touchpadAcceleration` / `desktop.touchpadScrollGain` / `desktop.naturalScroll`。设备按行为分成相对鼠标、触摸板、绝对定位（虚拟机平板、数位板）和触屏：绝对定位和触屏的位置直接由坐标映射，只显示设备信息，不提供速度/加速度；触摸板虽然也报绝对坐标，但桌面先换算成相对位移，所以速度/加速度作用于换算后的位移。窗口模式由宿主处理指针，只显示提示。
 - 手势：三指横滑/触摸板滚轮切屏倍率 `desktop.switchGestureGain`（1× ~ 10×，默认 4×）、切屏后重排延迟 `desktop.reorderDelay`（默认 3000ms）
 - 输入法：候选窗预编辑 `ime.panelPreedit`（`auto` / `always` / `never`）
-- 互联：启用开关、本机 ID、已配对设备列表和忘记设备；添加设备时显示本机配对 ID/PIN，输入对方配对 ID/PIN 和是否记住
+- 互联：启用开关、本机 ID、重设本机 ID、已配对设备列表和忘记设备；重设会重新生成 8 位本机 ID 并重新加载桌面，已配对设备需要重新配对，连接中时按钮禁用；添加设备时显示本机配对 ID/PIN，输入对方配对 ID/PIN 和是否记住
 - 窗口：新窗口居中，保存到 `desktop.centerWindows` 命名空间
 - 录屏：是否弹出源选择器 `desktop.screencastPicker`（默认关闭；关闭时直接整屏，`multiple=true` 时给整屏 + 所有窗口）
 - AI：实时显示桌面 agent adapter 的连接状态（未连接 / 空闲 / 忙碌）；模型、密钥和会话由用户自己的 agent 管理
