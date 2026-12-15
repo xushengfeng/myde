@@ -75,6 +75,27 @@
 - 对本机单设备标量，读取有效值时桌面合并 raw/store 镜像和覆盖，返回当前有效结果；远端聚合数据由互联写入同一 key 空间。
 - raw/store 和已有内部策略仍使用旧本地 key，由 hub 内部兼容映射到上述 user key；AI 不直接接触 raw/store。
 
+### 值语义
+
+AI 使用统一 key 时，值直接对应桌面 UI 的语义，不是对底层系统状态的二次推断。即使认为值与底层系统不一致，也应遵循 hub 返回值；缺少所需信息时说明限制并询问用户是否允许调用底层工具。
+
+- `time.<dev>.*`：本地时间数值。
+- `power.battery.<dev>` 是主电池电量百分比 0-100；`power.battery.present.<dev>` 是有无主电池；`power.battery.charging.<dev>` 是“是否正在充电”bool（true=充电中，false=未充电，含已充满、未接电源等，与桌面电池弹窗/通知一致）。
+- `power.profile.<dev>` 是当前性能模式 id（如 `power-saver` / `balanced` / `performance`，对应静音/平衡/性能），可 `hub.set` 切换；`power.profiles.<dev>` 是可用模式列表，项为 `{name,label}`。
+- `power.<dev>.devices` 是只读设备列表，项为 `{name, percentage, status, type, path, primary, deviceId}`；`status` 取 `Charging` / `Discharging` / `Empty` / `Fully charged` / `Pending charge` / `Pending discharge` / `Unknown`，非电池设备可能为 `Unknown`。
+- `wifi.<dev>.enabled` 是 Wi-Fi 开关；`wifi.<dev>.accessPoints` 是已保存/当前连接网络列表，项为 `{ssid, connected}`，只读。
+- `connect.<dev>.enabled` 是互联开关，`connect.<dev>.id` 是本机 id，`connect.<dev>.devices` 是只读 `{id, name, connected, remembered}` 列表。
+- `blue.<dev>.power` 是蓝牙开关；`blue.<dev>.devices` 是只读 `{address, name, connected}` 列表。
+- `notification.<dev>.set` 项是通知文本、图片、`actions`、关闭状态 `closed/reason`（0 活动/1 超时/2 用户关闭/3 CloseNotification）等；`.delete=true` 删除。
+- `media.<dev>.set` 项是播放器 `{title, cover, artist, duration 秒}`；`play` 传 true 播放/false 暂停，`next`/`previous` 传 true，`currentTime` 传秒数。
+- `app.<dev>.set` 项是应用条目；`launch` 传 true 启动应用本身，传字符串启动 `actions` 中对应 id 的快捷动作；`app.<dev>.refresh=true` 重新扫描。
+- `tray.<dev>.set` 项是托盘项；`menu` 是只读菜单项数组；`active=true` 触发点击，`menuClick` 传数字菜单 id。
+- `clipboard.<dev>.set` 项是剪贴板/拖拽项；`copy=true` 复制、`delete=true` 删除；`clipboard.<dev>.clear` 传 `clipboard` / `drag` / `all`。
+- `brightness.<dev>.displays` 项为 `{name, kind, writable}`；`<itemKey>.brightness` 是 0-100 当前亮度，同一 key 用 `hub.set` 传 0-100 设置。
+- `display.<dev>.screens` 项为分辨率/刷新率信息；`setMode` 传 `{width,height,refreshRate?}`，`setRefreshRate` 传 Hz。
+- `volume.<dev>.outputs/inputs/streams` 项含 `volume`（0-1 归一化）和 `muted`；`setVolume` 传 0-1，`setMuted` 传 bool。默认设备状态在 `volume.<dev>.output.default.volume/muted`、`volume.<dev>.input.default.volume/muted`，对应 `.setVolume` / `.setMuted` 动作。
+- `fingerprint.<dev>.verify` 是验证会话状态（`idle/starting/verifying/matched/failed/done/unavailable` 等）；`verify.request` / `verify.stop` 传命名空间字符串申请或释放租约，`refresh=true` 重新枚举设备。
+
 ## `hub.set` 语义
 
 - `hub.set` 是统一操作入口：key 对应已注册的动作回调时调用它，支持通配 key 匹配具体设备/条目的动作。
@@ -118,4 +139,4 @@
 
 ## 参考 adapter
 
-- pi extension：`agent/pi/index.ts`，推荐用 `agent/pi/start.sh` 启动固定 session 的单 session 模式；提供 `hub_get`、`hub_get_and_subscribe`、`hub_unsubscribe`、`hub_set` 工具，把 `input.user` 转成 pi 用户消息，把事件批次作为可见上下文消息送入会话。订阅 key 随 session 保存，重连/重启后自动恢复订阅。
+- pi extension：`agent/pi/index.ts`，推荐用 `agent/pi/start.sh` 启动固定 session 的单 session 模式；提供 `hub_get`、`hub_get_and_subscribe`、`hub_unsubscribe`、`hub_set` 工具，把 `input.user` 转成 pi 用户消息，把事件批次作为可见上下文消息送入会话。订阅 key 随 session 保存，重连/重启后自动恢复订阅。系统提示要求优先使用这些 hub 工具；只有 hub 工具无法完成时才考虑 pi 内置的 `bash`/`read`/`edit`/`write` 等底层工具，并需先通过对话向用户说明和征得同意（提示词约束，不做运行时拦截）。
