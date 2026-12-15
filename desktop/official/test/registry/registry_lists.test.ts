@@ -29,7 +29,7 @@ describe("registry 列表", () => {
         expect(screen.primary).toBe(true);
     });
 
-    run("app.list 随测试应用列表刷新", { timeout: 60000 }, async () => {
+    run("app.set 随测试应用列表刷新", { timeout: 60000 }, async () => {
         const apps = [
             {
                 name: "Test App",
@@ -64,7 +64,7 @@ describe("registry 列表", () => {
         );
     });
 
-    run("clipboard.list 是数组，fingerprint.verify 有初始状态", { timeout: 60000 }, async () => {
+    run("clipboard.set 是数组，fingerprint.verify 有初始状态", { timeout: 60000 }, async () => {
         const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
         const clipboard = await desktop.evaluate<unknown>(
             `__mydeTest.rawRegistry.peek('clipboard.${dev}.set')`,

@@ -526,6 +526,7 @@ export class SearchProviderManager {
         this.persist();
         this.clearRawResultKeys(id);
         this.publishList();
+        this.raw.deleteData(this.rawBase(id) as never);
         return true;
     }
 

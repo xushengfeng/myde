@@ -123,7 +123,7 @@ export interface HubOptions {
     raw: Registry<any>;
     user?: Registry<any>;
     store?: Registry<any>;
-    /** 把 raw 的展示键直接镜像到 user；key 已经是统一形状 */
+    /** 把 raw 键直接镜像到 user；key 已经是统一形状 */
     mirrorRaw?: {
         keys: readonly string[];
         lists: readonly string[];

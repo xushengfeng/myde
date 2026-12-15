@@ -1,7 +1,7 @@
 import type { Hub, Scope } from "./hub";
 import { buildLocalKey } from "./registry";
 
-/** 本地 raw → user 的 UI 镜像 scope；这个来源写 user 只代表展示值，不是用户操作。 */
+/** 本地 raw → user 的镜像 scope；这个来源写 user 只代表观测值镜像，不是用户操作。 */
 export const UI_MIRROR_SCOPE = "ui.mirror";
 
 /** hub 上的全部策略；新增策略直接加在这个文件里。 */

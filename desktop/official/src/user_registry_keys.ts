@@ -7,14 +7,14 @@
  * - 其他单设备命名空间在实体位置插入 `<deviceId>`，item 用设备内本地 id。
  */
 
-export type SharedListKey =
-    | "notification.list"
-    | "media.list"
-    | "clipboard.list"
+export type SharedSetKey =
+    | "notification.set"
+    | "media.set"
+    | "clipboard.set"
     | "brightness.displays"
     | "power.devices"
-    | "app.list"
-    | "tray.list"
+    | "app.set"
+    | "tray.set"
     | "search.priority"
     | "search.alias"
     | "search.provider"
@@ -23,7 +23,7 @@ export type SharedListKey =
 
 export interface SharedCollectionSpec {
     /** 互联 wire 上的集合名 */
-    key: SharedListKey;
+    key: SharedSetKey;
     /** user key 的实体前缀 */
     entity: string;
     /** user key 的集合名 */
@@ -33,11 +33,11 @@ export interface SharedCollectionSpec {
 }
 
 export const SHARED_COLLECTIONS: SharedCollectionSpec[] = [
-    { key: "notification.list", entity: "notification", name: "set", suffixes: [".delete"] },
-    { key: "media.list", entity: "media", name: "set", suffixes: [".play", ".next", ".previous", ".currentTime"] },
-    { key: "app.list", entity: "app", name: "set", suffixes: [".launch"] },
-    { key: "tray.list", entity: "tray", name: "set", suffixes: [".active", ".menu", ".menuClick"] },
-    { key: "clipboard.list", entity: "clipboard", name: "set", suffixes: [".copy", ".delete"] },
+    { key: "notification.set", entity: "notification", name: "set", suffixes: [".delete"] },
+    { key: "media.set", entity: "media", name: "set", suffixes: [".play", ".next", ".previous", ".currentTime"] },
+    { key: "app.set", entity: "app", name: "set", suffixes: [".launch"] },
+    { key: "tray.set", entity: "tray", name: "set", suffixes: [".active", ".menu", ".menuClick"] },
+    { key: "clipboard.set", entity: "clipboard", name: "set", suffixes: [".copy", ".delete"] },
     { key: "brightness.displays", entity: "brightness", name: "displays", suffixes: [".brightness"] },
     { key: "power.devices", entity: "power", name: "devices", suffixes: [] },
     { key: "desktop.virtualScreens", entity: "desktop", name: "virtualScreens", suffixes: [] },
@@ -52,7 +52,7 @@ export const SHARED_COLLECTIONS: SharedCollectionSpec[] = [
     },
 ];
 
-export const SHARED_LISTS: SharedListKey[] = SHARED_COLLECTIONS.map((spec) => spec.key);
+export const SHARED_SETS: SharedSetKey[] = SHARED_COLLECTIONS.map((spec) => spec.key);
 
 const USER_ID_SEPARATOR = "/";
 
@@ -104,4 +104,9 @@ export function sharedItemKey(key: string, deviceId: string, id: string, suffix 
 /** 本机共享集合项的 key：localId 自动转换成该设备的全局 id */
 export function sharedLocalItemKey(key: string, deviceId: string, localId: string, suffix = ""): string {
     return sharedItemKey(key, deviceId, makeUserId(deviceId, localId), suffix);
+}
+
+/** 某台设备的全部共享集合 key，用于本地 raw 集合镜像到 user */
+export function sharedCollectionKeys(deviceId: string): string[] {
+    return SHARED_SETS.map((key) => sharedCollectionKey(key, deviceId));
 }

@@ -22,11 +22,11 @@ describe("registry id 规则", () => {
     });
 
     it("共享集合 key 统一带设备 id", () => {
-        expect(sharedCollectionKey("notification.list", "devA")).toBe("notification.devA.set");
-        expect(sharedItemKey("notification.list", "devA", "devA/42", ".delete")).toBe(
+        expect(sharedCollectionKey("notification.set", "devA")).toBe("notification.devA.set");
+        expect(sharedItemKey("notification.set", "devA", "devA/42", ".delete")).toBe(
             "notification.devA.set.devA/42.delete",
         );
-        expect(sharedLocalItemKey("app.list", "devA", "foo.desktop", ".launch")).toBe(
+        expect(sharedLocalItemKey("app.set", "devA", "foo.desktop", ".launch")).toBe(
             "app.devA.set.devA/foo.desktop.launch",
         );
         expect(sharedCollectionKey("power.devices", "devA")).toBe("power.devA.devices");

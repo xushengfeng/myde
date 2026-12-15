@@ -6,6 +6,7 @@ import { createInterconnectBridge, type InterconnectActions } from "../src/inter
 import { Registry } from "../src/registry";
 import { SearchEngine, type SearchProvider, type SearchResult } from "../src/search";
 import { SearchProviderManager } from "../src/search_provider";
+import { sharedCollectionKeys } from "../src/user_registry_keys";
 import type { ProviderExec } from "../src/search_provider_script";
 
 const baseActions: InterconnectActions = {
@@ -42,8 +43,8 @@ describe("search provider registry", () => {
         const rawB = new Registry<any>();
         const userA = new Registry<any>();
         const userB = new Registry<any>();
-        const hubA = createHub({ raw: rawA, user: userA });
-        const hubB = createHub({ raw: rawB, user: userB });
+        const hubA = createHub({ raw: rawA, user: userA, mirrorRaw: { lists: sharedCollectionKeys("A") } });
+        const hubB = createHub({ raw: rawB, user: userB, mirrorRaw: { lists: sharedCollectionKeys("B") } });
 
         let savedA: unknown[] = [];
         let savedB: unknown[] = [];

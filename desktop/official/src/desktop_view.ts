@@ -73,7 +73,7 @@ export function parseDesktopState(deviceId: string, value: unknown): DesktopStat
 }
 
 /**
- * 把 ViewData 快照发布成 raw 集合（由互联桥同步到 user 并转发动作），
+ * 把 ViewData 快照发布成 raw 集合（由 hub 镜像到 user，互联桥同步到其他设备并转发动作），
  * 导航状态直接写本机 user key 并广播。
  */
 export function createDesktopViewPublisher(options: DesktopViewPublisherOptions): DesktopViewPublisher {

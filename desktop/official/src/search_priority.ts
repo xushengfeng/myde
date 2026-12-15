@@ -311,7 +311,7 @@ export class SearchPriorityStore {
                 if (rule) out.set(itemKey, rule);
             }
         }
-        // 互联桥尚未把本机规则镜像到 user 时也保证本机规则生效
+        // 本机规则兜底，避免 user 镜像尚未写入时失效
         for (const rule of this.rules.values()) {
             const globalId = makeUserId(this.localDeviceId, rule.id);
             const itemKey = `search.${this.localDeviceId}.priority.${globalId}`;

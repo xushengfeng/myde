@@ -202,7 +202,7 @@ import {
     uSystemMenu,
     vVolume,
 } from "./ui";
-import { makeUserId, parseUserId, sharedItemKey, userIdOwner } from "./user_registry_keys";
+import { makeUserId, parseUserId, sharedCollectionKeys, sharedItemKey, userIdOwner } from "./user_registry_keys";
 import {
     createAsciiKeyboard,
     createFullKeyboard,
@@ -429,7 +429,7 @@ async function launchAppOnDevice(info: { deviceId: string; app: string; actionId
         return;
     }
     const globalAppId = makeUserId(info.deviceId, info.app);
-    const key = sharedItemKey("app.list", info.deviceId, globalAppId, ".launch");
+    const key = sharedItemKey("app.set", info.deviceId, globalAppId, ".launch");
     if (!userRegistry.hasSetCallback(key as never)) {
         throw new Error(`目标设备 ${info.deviceId} 没有已同步的应用: ${info.app}`);
     }
@@ -10717,6 +10717,7 @@ const UI_MIRROR_LISTS = [
     localKey("wifi[].accessPoints"),
     localKey("connect[].devices"),
     localKey("blue[].devices"),
+    ...sharedCollectionKeys(localDeviceId),
 ] as const;
 
 // 只记录 lid/profile 的 raw 事件，避免 time.second 之类刷满历史
@@ -11339,6 +11340,7 @@ MSysApi.power
             deviceNames.delete(path);
             await updateBattery();
             await updateDeviceList();
+            registry.deleteData(localKey("power[].devices[]", makeUserId(localDeviceId, path)));
         });
 
         for (const device of power.getDevices()) {
@@ -11671,6 +11673,7 @@ MSysApi.notification
             const key = String(id);
             if (!notifications.delete(key)) return;
             setList();
+            registry.deleteData(localKey("notification[].set[]", makeUserId(localDeviceId, key)));
         };
 
         deleteNotificationLocal = async (key) => {
@@ -11781,7 +11784,7 @@ MSysApi.media
                 ]);
                 const portableCover = await transferableCover(cover);
                 // 元数据读取较慢时可能已经被更新的曲目覆盖，旧结果直接丢弃
-                if (version !== dataVersion) return;
+                if (version !== dataVersion || !mediaControl.has(serverName)) return;
                 registry.setData(itemKey, {
                     artist,
                     cover: portableCover ?? "",
@@ -11796,16 +11799,19 @@ MSysApi.media
             });
 
             const paused = await p.paused();
+            if (!mediaControl.has(serverName)) return;
             mediaPlaying.set(serverName, !paused);
             registry.setData(playKey, !paused);
             p.onStatusChange(async () => {
                 const paused = await p.paused();
+                if (!mediaControl.has(serverName)) return;
                 mediaPlaying.set(serverName, !paused);
                 registry.setData(playKey, !paused);
             });
 
             const timer = setInterval(() => {
                 p.getCurrentTime().then((v) => {
+                    if (!mediaControl.has(serverName)) return;
                     registry.setData(currentTimeKey, v);
                 });
             }, 100);
@@ -11819,6 +11825,10 @@ MSysApi.media
             mediaControl.delete(name);
             mediaPlaying.delete(name);
             registry.setData(localKey("media[].set"), mediaListIds());
+            const userId = makeUserId(localDeviceId, name);
+            registry.deleteData(localKey("media[].set[]", userId));
+            registry.deleteData(localKey("media[].set[].play", userId));
+            registry.deleteData(localKey("media[].set[].currentTime", userId));
         });
     })
     .catch((e) => console.error("media player init error", e));
@@ -11916,7 +11926,7 @@ async function resolveLocalIconSource(iconId: string): Promise<IconSource | unde
         const item = rawRegistry.peek(localKey("media[].set[]", target.uid));
         return localIconSource(item?.cover);
     }
-    // app.list 条目只存图标名，按当前主题解析成图片
+    // app.set 条目只存图标名，按当前主题解析成图片
     const app = await desktopApp(target.uid).catch(() => undefined);
     if (!app?.icon) return undefined;
     const src = await MSysApi.getDesktopIcon(app.icon, {
@@ -11936,8 +11946,11 @@ MSysApi.tray.init().then(async () => {
         rawRegistry.setData(localKey("tray[].set"), trayListIds());
         bindData(k);
     });
-    tray.ev.on("remove", () => {
+    tray.ev.on("remove", (k) => {
         rawRegistry.setData(localKey("tray[].set"), trayListIds());
+        const userId = makeUserId(localDeviceId, k);
+        rawRegistry.deleteData(localKey("tray[].set[]", userId));
+        rawRegistry.deleteData(localKey("tray[].set[].menu", userId));
     });
     async function bindData(k: string) {
         const item = tray.tarysService.get(k);
@@ -11954,7 +11967,7 @@ MSysApi.tray.init().then(async () => {
             const title = await item.title();
             const itemIsMenu = await item.itemIsMenu();
             // 图标解析和 DBus 读取较慢时可能已经有更新的状态，旧结果不再写入
-            if (version !== dataVersion) return;
+            if (version !== dataVersion || tray.tarysService.get(k) !== item) return;
             rawRegistry.setData(localKey("tray[].set[]", makeUserId(localDeviceId, k)), {
                 icon: icon ?? "",
                 title,
@@ -11968,7 +11981,7 @@ MSysApi.tray.init().then(async () => {
             const menu = await item.getMenu();
             const entries = await trayMenuEntries(menu, setting.get("icon.theme"));
             // 菜单更新可能并发，旧结果不覆盖新结果
-            if (version !== menuVersion) return;
+            if (version !== menuVersion || tray.tarysService.get(k) !== item) return;
             rawRegistry.setData(localKey("tray[].set[].menu", makeUserId(localDeviceId, k)), entries);
         };
         void updateMenu().catch((error) => console.warn("tray menu init error", error));
@@ -12196,12 +12209,15 @@ const brightnessTargets = new Map<string, number>();
 MSysApi.brightness
     .init()
     .then(() => {
+        const knownDisplayIds = new Set<string>();
         const syncDisplays = () => {
             const ids: id<"brightness[].displays[]">[] = [];
+            const alive = new Set<string>();
             for (const display of MSysApi.brightness.getDisplays()) {
                 const userId = makeUserId(localDeviceId, display.id);
                 const itemId = localKey("brightness[].displays[]", userId);
                 const brightnessId = localKey("brightness[].displays[].brightness", userId);
+                alive.add(display.id);
                 rawRegistry.setData(itemId, {
                     name: display.name,
                     kind: display.kind,
@@ -12218,6 +12234,14 @@ MSysApi.brightness
                 ids.push(userId as id<"brightness[].displays[]">);
             }
             rawRegistry.setData(localKey("brightness[].displays"), ids);
+            for (const id of knownDisplayIds) {
+                if (alive.has(id)) continue;
+                const userId = makeUserId(localDeviceId, id);
+                rawRegistry.deleteData(localKey("brightness[].displays[]", userId));
+                rawRegistry.deleteData(localKey("brightness[].displays[].brightness", userId));
+            }
+            knownDisplayIds.clear();
+            for (const id of alive) knownDisplayIds.add(id);
             console.log("[brightness] ready, displays =", MSysApi.brightness.getDisplays());
         };
 
@@ -12714,7 +12738,7 @@ function syncPendingRemoteMasks(): void {
 }
 
 // ── 远程图标启动 ─────────────────────────────────────────────────────────────────────────────
-// 启动台/开始菜单/搜索里的远端应用（互联桥同步的 app.list 条目）：点击后打 launch 自动拉取
+// 启动台/开始菜单/搜索里的远端应用（互联桥同步的 app.set 条目）：点击后打 launch 自动拉取
 // 标记、启动占位卡从图标位起飞（和本地图标启动同一套 launch 动画），并通知属主设备启动。
 // 首个匹配窗口到达时占位卡原地替换成镜像（走待拉取 mask 的替换路径），后续窗口由 pull
 // 标记接力自动拉取。
