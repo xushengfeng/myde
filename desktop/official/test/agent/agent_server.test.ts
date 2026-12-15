@@ -174,7 +174,7 @@ describe("agent server", () => {
         await expect(client.hubGet("notification.*.set")).resolves.toEqual({ exists: false });
     });
 
-    it("hub.set 调动作，事件里操作与结果分开到达且不带 opId", async () => {
+    it("hub.set 成功只发操作事件，不重复发 result，也不带 opId", async () => {
         const fixture = await createFixture();
         const calls: unknown[] = [];
         fixture.user.setSetCallback("app.devA.refresh" as never, async (value) => {
@@ -187,18 +187,12 @@ describe("agent server", () => {
 
         const batch = await queue.next();
         expect(calls).toEqual([true]);
-        expect(batch.events.map((event) => event.kind)).toEqual(["operation", "result"]);
+        expect(batch.events.map((event) => event.kind)).toEqual(["operation"]);
         expect(batch.events[0]).toMatchObject({
             kind: "operation",
             actor: "ai",
             key: "app.devA.refresh",
             value: true,
-        });
-        expect(batch.events[1]).toMatchObject({
-            kind: "result",
-            actor: "ai",
-            key: "app.devA.refresh",
-            ok: true,
         });
         expect(batch.events.some((event) => "opId" in event)).toBe(false);
     });
@@ -232,17 +226,11 @@ describe("agent server", () => {
 
         await fixture.user.get(key).set?.(true as never);
         const userBatch = await queue.next();
-        expect(userBatch.events).toMatchObject([
-            { kind: "operation", actor: "user", key },
-            { kind: "result", actor: "user", key, ok: true },
-        ]);
+        expect(userBatch.events).toMatchObject([{ kind: "operation", actor: "user", key }]);
 
         await client.hubSet("notification.*.set.devA/1.delete", false);
         const aiBatch = await queue.next();
-        expect(aiBatch.events).toMatchObject([
-            { kind: "operation", actor: "ai", key },
-            { kind: "result", actor: "ai", key, ok: true },
-        ]);
+        expect(aiBatch.events).toMatchObject([{ kind: "operation", actor: "ai", key }]);
         expect(deleted).toEqual([true, false]);
     });
 
@@ -345,7 +333,7 @@ describe("agent server", () => {
         await expect(queue.next(100)).rejects.toThrow(/超时/);
     });
 
-    it("自动化文本事件和状态合并共用同一批次，操作/结果不合并", async () => {
+    it("自动化文本事件和状态合并共用同一批次，操作不合并", async () => {
         const fixture = await createFixture({ batchWindowMs: 40 });
         fixture.user.setSetCallback("app.devA.refresh" as never, async () => {});
         fixture.user.setData("wifi.devA.enabled" as never, true as never);
@@ -361,7 +349,7 @@ describe("agent server", () => {
         const kinds = batch.events.map((event) => event.kind);
         expect(kinds).toContain("automation");
         expect(kinds).toContain("operation");
-        expect(kinds).toContain("result");
+        expect(kinds).not.toContain("result");
         expect(kinds).not.toContain("state");
     });
 

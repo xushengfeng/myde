@@ -52,7 +52,7 @@
 | --- | --- | --- |
 | `state` | `subscriptionId, key, exists, value?, seq, at` | 已订阅 key 的有效值变化。`state` 只说明当前是什么，不说明为什么。 |
 | `operation` | `actor, key, value?, seq, at` | 用户或 AI 调用了一个动作回调。`actor` 为 `"user"` 或 `"ai"`。 |
-| `result` | `actor, key, ok, error?, seq, at` | 某次动作回调执行完成的结果。没有 opId，可能与操作不是一一对应，可能属于用户抢先操作、AI 操作或自动策略产生的动作。 |
+| `result` | `actor, key, ok, error?, seq, at` | 动作回调失败时的结果（`ok: false` 和错误文本）。成功动作的效果通过 `state` 事件或 `hub.get` 观察，不单独发送成功 `result`。没有 opId，可能与操作不是一一对应。 |
 | `automation` | `text, seq, at` | 自动策略运行过的纯文本描述，不指定它改了哪些数据 key。 |
 
 状态订阅语义：
@@ -60,7 +60,7 @@
 - `hub.getAndSubscribe` 的响应给出当前值；之后只在有效值实际变化时产生 `state` 事件，值相等不推。
 - 桌面按短时间窗口（默认约 32ms）累积事件后批量发送：
   - `state` 按 `(subscriptionId, key)` 合并，只保留窗口结束时的最终有效值；窗口内变化回到上次发送值时抵消，不产生事件；通配 key 按最终状态重新计算聚合值。
-  - `operation`、`result`、`automation` 不合并、不丢弃，保留发生顺序。
+  - `operation`、失败 `result`、`automation` 不合并、不丢弃，保留发生顺序。
 - 每个事件带 `at`（Unix 毫秒时间戳）；adapter 展示给模型时可格式化为带时区的本地时间（如 `2026-12-15 14:23:05.123+08:00`）。
 - 高频 key 例如 `time.<deviceId>.second`（每秒更新）和 `media.<deviceId>.set.<id>.currentTime`（播放时约每 100ms 更新）。adapter 应在事件上下文中标出高频事件，并提醒模型事件频繁时先 `hub.unsubscribe` 取消订阅；暂无策略过滤。
 - 桌面不主动推送全量状态；没订阅不推。重连不重放历史事件。
@@ -101,7 +101,7 @@ AI 使用统一 key 时，值直接对应桌面 UI 的语义，不是对底层�
 ## `hub.set` 语义
 
 - `hub.set` 是统一操作入口：key 对应已注册的动作回调时调用它，支持通配 key 匹配具体设备/条目的动作。
-- 动作回调开始时产生 `operation` 事件，结束时产生 `result` 事件（成功/失败和错误文本）；AI 自己的操作会收到自己 actor 的事件，但没有 opId 配对。
+- 动作回调开始时产生 `operation` 事件；成功不额外发 `result`（由状态变化体现），失败时产生 `result` 事件（`ok: false` 和错误文本）。AI 自己的操作会收到自己 actor 的事件，但没有 opId 配对。
 - 请求响应 `{ accepted: true }` 只确认操作被提交/进入执行，不等待动作完成，也不保证最终状态。动作可能异步完成或被其他操作/策略影响。
 - 系统观测值或其他没有动作回调的 key 不能通过 `hub.set` 伪造，桌面返回 `error.data.code = "read-only"` 的错误。
 - 跨设备动作由互联转发到属主设备执行；AI 只使用统一 key，不需要知道远程细节。
@@ -122,13 +122,13 @@ AI 使用统一 key 时，值直接对应桌面 UI 的语义，不是对底层�
 
 ## 场景举例
 
-控制是异步的：`hub.set` 只确认桌面接受了动作；最终结果通过后续 `result`/`state` 事件观察。
+控制是异步的：`hub.set` 只确认桌面接受了动作；成功效果通过后续 `state` 事件或 `hub.get` 观察，失败通过 `result` 事件观察。
 
 ### 通知聚合与分析
 
 1. 多台互联设备的通知在桌面上聚合为一个统一集合视图，同时作为 hub key 暴露。adapter 按需 `hub.get` 或 `hub.getAndSubscribe("notification.*.set")`，通知新增、关闭、远端变化通过合并后的 `state` 事件到达。
 2. AI 收到通知后可以在后台分析，期间桌面状态为 `busy`，UI 照常交互，不展示思考和工作流程。
-3. 分析完成后，AI 通过 `hub.set` 对具体通知执行动作，例如 `notification.*.set.<id>.delete`；桌面执行变更并通过互联广播到其他设备，状态变化再通过 `events.batch` 回来。结果事件可能和其他操作的结果混在一起，AI 结合上下文判断。
+3. 分析完成后，AI 通过 `hub.set` 对具体通知执行动作，例如 `notification.*.set.<id>.delete`；桌面执行变更并通过互联广播到其他设备，成功效果通过 `state` 事件回来，失败则通过 `result` 事件回来；可能和其他事件混在一起，AI 结合上下文判断。
 4. 跨设备删除/新增可能需要路由到属主设备执行，生效时间不在 `hub.set` 响应里保证；目标设备离线或动作失败时可能由互联/执行层产生失败结果或保留原状态。最终一致性以状态订阅为准。
 5. 如果 AI 需要让用户知道处理结果，再发送 `message(kind: "report")`；通知本身的删除直接通过状态体现，不需要过程消息。
 
@@ -141,4 +141,4 @@ AI 使用统一 key 时，值直接对应桌面 UI 的语义，不是对底层�
 
 ## 参考 adapter
 
-- pi extension：`agent/pi/index.ts`，推荐用 `agent/pi/start.sh` 启动固定 session 的单 session 模式；提供 `hub_get`、`hub_get_and_subscribe`、`hub_unsubscribe`、`hub_set` 工具，把 `input.user` 转成 pi 用户消息，把事件批次作为可见上下文消息送入会话。事件行带本地时间戳、`sub=<subscriptionId>` 和高频标记 `[高频]`，并提示 AI 在事件频繁时先取消订阅。extension 会把短时间到达的多个事件批次再聚合：`state` 按 `(subscriptionId,key)` 只保留最终值，`operation`/`result`/`automation` 按顺序保留，再作为一条上下文消息发给模型。订阅 key 随 session 保存，重连/重启后自动恢复订阅。系统提示要求优先使用这些 hub 工具；只有 hub 工具无法完成时才考虑 pi 内置的 `bash`/`read`/`edit`/`write` 等底层工具，并需先通过对话向用户说明和征得同意（提示词约束，不做运行时拦截）。
+- pi extension：`agent/pi/index.ts`，推荐用 `agent/pi/start.sh` 启动固定 session 的单 session 模式；提供 `hub_get`、`hub_get_and_subscribe`、`hub_unsubscribe`、`hub_set` 工具，把 `input.user` 转成 pi 用户消息，把事件批次作为可见上下文消息送入会话。事件行带本地时间戳、`sub=<subscriptionId>` 和高频标记 `[高频]`，并提示 AI 在事件频繁时先取消订阅。extension 会把短时间到达的多个事件批次再聚合：`state` 按 `(subscriptionId,key)` 只保留最终值，`operation`/失败 `result`/`automation` 按顺序保留，再作为一条上下文消息发给模型。订阅 key 随 session 保存，重连/重启后自动恢复订阅。系统提示要求优先使用这些 hub 工具；只有 hub 工具无法完成时才考虑 pi 内置的 `bash`/`read`/`edit`/`write` 等底层工具，并需先通过对话向用户说明和征得同意（提示词约束，不做运行时拦截）。

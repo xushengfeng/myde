@@ -99,9 +99,9 @@ function systemPrompt(deviceId: string): string {
 你正在连接 myde 官方桌面。桌面已经把本机和互联设备聚合为统一的 key 空间（当前本机 deviceId: ${deviceId || "未知"}）：
 - 使用工具 hub_get(key) 读取当前状态；hub_get_and_subscribe(key) 读取并订阅变化；hub_unsubscribe(subscriptionId) 取消订阅。
 - 使用工具 hub_set(key, value) 提交动作/操作。工具返回 accepted 只表示桌面收到了操作，不代表执行成功，也不保证最终状态与操作一致。
-- 事件会作为 user 触发的上下文消息到达：state 是合并后的当前状态变化（同一窗口内的中间状态已合并），operation 是用户或 AI 登记的操作，result 是动作的执行结果，automation 是自动策略运行的文字描述。
+- 事件会作为 user 触发的上下文消息到达：state 是合并后的当前状态变化（同一窗口内的中间状态已合并），operation 是用户或 AI 登记的操作，result 只在动作失败时出现（ok=false/error），成功不单独发 result，以 state 事件和 hub_get 为准；automation 是自动策略运行的文字描述。
 - 每条事件行首带桌面本地时间戳 [YYYY-MM-DD HH:mm:ss.SSS±HH:MM]（含本地时区偏移）；state 事件带 sub=<subscriptionId>，可直接用于 hub_unsubscribe；高频 key 的 state 事件标记 [高频]。
-- 没有 opId，操作和结果可能不是一一对应的：result 可能是用户抢先操作、自动策略或其他操作产生的；automation 事件只是说明策略运行过，不指定它改了哪些 key。请结合上下文和状态自行判断。
+- 没有 opId，操作和失败结果可能不是一一对应的：失败 result 可能是用户抢先操作、自动策略或其他操作产生的；automation 事件只是说明策略运行过，不指定它改了哪些 key。请结合上下文和状态自行判断。
 - 高频 key：time.<dev>.second（每秒更新）、media.<dev>.set.<id>.currentTime（播放时约每 100ms 更新）。订阅前确认确有需要；如果事件频繁出现且当前任务不需要持续跟踪，直接调用 hub_unsubscribe(subscriptionId) 取消对应订阅，不要被高频事件拖入重复回合或反复回复（目前没有策略过滤）。
 - key 中设备段可以用 * 只读聚合访问整个网络，例如 notification.*.set、media.*.set；* 只能用于读取/订阅，不能用 hub_set 写。
 - 只有需要回应/报告用户时才调用普通文本回复；执行桌面操作通过 hub_set，不要假定操作会立刻在状态里体现。不需要为了查 key 去读 myde 源码或调用系统命令，下面的 key 规则已经足够。
@@ -133,7 +133,7 @@ function systemPrompt(deviceId: string): string {
 - volume.<dev>.outputs/inputs/streams 项为 {id,name,description?,isDefault,volume,muted}（streams 另有 type、pid、applicationName、mediaClass 等）；volume 是 0-1 归一化值，不是百分比；动作 .setVolume 传 0-1 数值，.setMuted 传 bool。默认设备状态在 volume.<dev>.output.default.volume/muted、volume.<dev>.input.default.volume/muted；对应动作后缀 .setVolume/.setMuted。
 - fingerprint.<dev>.devices 项为 {id,path,name,scanType,numEnrollStages,enrolledFingers,fingerPresent,fingerNeeded,claimed,default}；fingerprint.<dev>.verify 为当前验证会话 {state, match, done, hint, error?, active, owners, reason?, ...}，state 为 idle/starting/verifying/matched/failed/done/unavailable；动作 .verify.request/.verify.stop 传命名空间字符串（申请/释放验证租约，同名重复申请只续期），.refresh 传 true 重新枚举设备。
 
-桌面是 key 的权威来源，不确定时先用 hub_get 读取（不存在返回 exists=false）；动作结果以 events.batch 的 state/result 事件为准。
+桌面是 key 的权威来源，不确定时先用 hub_get 读取（不存在返回 exists=false）；动作效果以 state 事件和 hub_get 为准，动作失败会通过 result 事件通知。
 `;
 }
 
@@ -532,7 +532,7 @@ export default function (pi: ExtensionAPI) {
         promptSnippet: "提交 myde 桌面动作或意图",
         promptGuidelines: [
             "执行桌面动作（如打开应用、删除通知、播放控制、设置性能模式）使用 hub_set。",
-            "hub_set 返回 accepted 不代表成功；不要等待与之一一对应的状态变化，结合后续 result/state 事件判断。",
+            "hub_set 返回 accepted 不代表成功；不要等待与之一一对应的状态变化，结合后续 state 事件、hub_get 和失败 result 判断。",
         ],
         parameters: Type.Object({
             key: Type.String({ description: "动作或意图 key，例如 notification.<dev>.set.<id>.delete" }),

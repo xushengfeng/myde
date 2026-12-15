@@ -81,14 +81,9 @@ describe("官方桌面 agent 接入", () => {
                     actor: "ai",
                     key: `clipboard.${deviceId}.clear`,
                 }),
-                expect.objectContaining({
-                    kind: "result",
-                    actor: "ai",
-                    key: `clipboard.${deviceId}.clear`,
-                    ok: true,
-                }),
             ]),
         );
+        expect(batch.events.some((event) => event.kind === "result")).toBe(false);
 
         const userBatch = nextBatch();
         await desktop.evaluate(`__mydeTest.userRegistry.get('app.${deviceId}.refresh').set?.(true)`);
@@ -96,9 +91,9 @@ describe("官方桌面 agent 接入", () => {
         expect(userEvents.events).toEqual(
             expect.arrayContaining([
                 expect.objectContaining({ kind: "operation", actor: "user", key: `app.${deviceId}.refresh` }),
-                expect.objectContaining({ kind: "result", actor: "user", key: `app.${deviceId}.refresh` }),
             ]),
         );
+        expect(userEvents.events.some((event) => event.kind === "result")).toBe(false);
 
         const automationBatch = nextBatch();
         await desktop.evaluate(`__mydeTest.agent.emitAutomation("测试自动化运行")`);

@@ -505,12 +505,13 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
                 key: event.key,
                 ...(event.value !== undefined ? { value: jsonClone(event.value) } : {}),
             });
-        } else {
+        } else if (!event.ok) {
+            // 成功动作的效果由 state 事件体现；result 只在失败时发送错误信息
             enqueueEvent({
                 kind: "result",
                 actor: event.actor,
                 key: event.key,
-                ok: event.ok,
+                ok: false,
                 ...(event.error !== undefined ? { error: event.error } : {}),
             });
         }
