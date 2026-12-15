@@ -31,7 +31,6 @@ import {
 import { HubSubscriptions } from "./subscriptions";
 
 const RECONNECT_MS = 2000;
-const SYSTEM_PROMPT_MARKER = "<!-- myde-agent -->";
 const STATE_ENTRY = "myde-pi-state";
 const EVENT_FLUSH_URGENT_MS = 32;
 const EVENT_FLUSH_IDLE_MS = 120;
@@ -104,8 +103,7 @@ function formatBatch(events: AgentEvent[], batchIds: number[]): string {
 }
 
 function systemPrompt(deviceId: string): string {
-    return `${SYSTEM_PROMPT_MARKER}
-你正在连接 myde 官方桌面。桌面已经把本机和互联设备聚合为统一的 key 空间（当前本机 deviceId: ${deviceId || "未知"}）：
+    return `你正在连接 myde 官方桌面。桌面已经把本机和互联设备聚合为统一的 key 空间（当前本机 deviceId: ${deviceId || "未知"}）：
 - 使用工具 hub_get(key) 读取当前状态；hub_get_and_subscribe(key) 读取并订阅变化；hub_unsubscribe(subscriptionId) 取消订阅。
 - 使用工具 hub_set(key, value) 提交动作/操作。工具返回 accepted 只表示桌面收到了操作，不代表执行成功，也不保证最终状态与操作一致。
 - 事件会作为 user 触发的上下文消息到达：state 是合并后的当前状态变化（同一窗口内的中间状态已合并），operation 是用户或 AI 登记的操作，result 只在动作失败时出现（ok=false/error），成功不单独发 result，以 state 事件和 hub_get 为准；automation 是自动策略运行的文字描述。
@@ -425,9 +423,9 @@ export default function (pi: ExtensionAPI) {
     });
 
     pi.on("before_agent_start", async (event) => {
-        if (event.systemPrompt.includes(SYSTEM_PROMPT_MARKER)) return;
         const deviceId = client?.registration.desktop.deviceId ?? endpoint?.deviceId ?? "";
-        return { systemPrompt: `${event.systemPrompt}\n\n${systemPrompt(deviceId)}` };
+        // 放进独立结构化 section：pi 按 section 做 diff 并追加 system 补丁，改提示词不会重写整段前缀
+        event.systemPromptOptions.sections.myde = systemPrompt(deviceId);
     });
 
     pi.on("agent_start", () => {
