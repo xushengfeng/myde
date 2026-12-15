@@ -480,8 +480,9 @@ export function addMockPowerDevice(
     state = "Charging",
     type = "Battery",
     model = "mock-battery",
+    online = type === "Line Power",
 ) {
-    const device = new MockPowerDevice(path, percentage, state, false, type, model);
+    const device = new MockPowerDevice(path, percentage, state, false, type, model, 0, 0, online);
     powerManager.addDevice(device);
     return device;
 }

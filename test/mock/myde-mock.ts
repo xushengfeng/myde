@@ -1079,6 +1079,7 @@ export class MockPowerDevice extends EventEmitter<PowerDeviceEvents> {
     private model: string;
     private energyRate: number;
     private energy: number;
+    private online: boolean;
 
     constructor(
         path: string,
@@ -1089,6 +1090,7 @@ export class MockPowerDevice extends EventEmitter<PowerDeviceEvents> {
         model = "mock-battery",
         energyRate = 0,
         energy = 0,
+        online = false,
     ) {
         super();
         this.path = path;
@@ -1099,6 +1101,7 @@ export class MockPowerDevice extends EventEmitter<PowerDeviceEvents> {
         this.model = model;
         this.energyRate = energyRate;
         this.energy = energy;
+        this.online = online;
     }
 
     async init() {}
@@ -1113,6 +1116,9 @@ export class MockPowerDevice extends EventEmitter<PowerDeviceEvents> {
     }
     async getState() {
         return this.state;
+    }
+    async getOnline() {
+        return this.online;
     }
     async getPowerSupply() {
         return this.powerSupply;
@@ -1143,6 +1149,10 @@ export class MockPowerDevice extends EventEmitter<PowerDeviceEvents> {
     setState(state: string) {
         this.state = state;
         this.emit("changed", { State: state });
+    }
+    setOnline(online: boolean) {
+        this.online = online;
+        this.emit("changed", { Online: online });
     }
     setType(type: string) {
         this.type = type;

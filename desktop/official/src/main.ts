@@ -10866,6 +10866,7 @@ MSysApi.power
             deviceNames.set(device.path, name);
             const percentage = await device.getPercentage().catch(() => 0);
             const status = await device.getState().catch(() => "Unknown" as const);
+            const online = type === "Line Power" ? await device.getOnline().catch(() => undefined) : undefined;
 
             const id = `power.devices.${device.path}` as "power.devices[]";
             registry.setData(id, {
@@ -10873,6 +10874,7 @@ MSysApi.power
                 percentage,
                 status,
                 type,
+                ...(online !== undefined ? { online } : {}),
                 path: device.path,
                 primary: device.path === batteryPath,
                 deviceId: connect.getId(),
@@ -15361,16 +15363,47 @@ tools.registerTool(
             knownPowerPaths.delete(path);
         });
 
-        // 充电状态变化：插拔电源、充满后停止充电
-        let lastCharging: boolean | undefined;
-        userRegistry
-            .get(userRegistry.buildVarId("power.battery.charging[]", [localDeviceId]))
-            .getAndSubscribe((charging) => {
-                const changed = lastCharging !== undefined && lastCharging !== charging;
-                lastCharging = charging;
-                if (!changed) return;
-                notify(charging ? "正在充电" : "已停止充电", `${Math.round(batteryPercentage)}%`);
-            });
+        // 插拔电源：监听本机 Line Power 设备的 online，而不是电池是否正在充电
+        let lastLinePowerOnline: boolean | undefined;
+        let linePowerIds: string[] = [];
+        const linePowerOnline = new Map<string, boolean>();
+        const linePowerUnsubs = new Map<string, () => void>();
+        const updateLinePowerOnline = () => {
+            const values = linePowerIds
+                .map((id) => linePowerOnline.get(id))
+                .filter((value): value is boolean => typeof value === "boolean");
+            if (values.length === 0) {
+                lastLinePowerOnline = undefined;
+                return;
+            }
+            const online = values.some(Boolean);
+            if (lastLinePowerOnline !== undefined && lastLinePowerOnline !== online) {
+                notify(online ? "电源已接入" : "电源已断开", `${Math.round(batteryPercentage)}%`);
+            }
+            lastLinePowerOnline = online;
+        };
+        userRegistry.get(userRegistry.buildVarId("power[].devices", [localDeviceId])).getAndSubscribe((ids) => {
+            linePowerIds = ids ?? [];
+            const next = new Set(linePowerIds);
+            for (const [id, unsubscribe] of linePowerUnsubs) {
+                if (next.has(id)) continue;
+                unsubscribe();
+                linePowerUnsubs.delete(id);
+                linePowerOnline.delete(id);
+            }
+            for (const id of linePowerIds) {
+                if (linePowerUnsubs.has(id)) continue;
+                const key = userRegistry.buildVarId("power[].devices[]", [localDeviceId, id]);
+                const unsubscribe = userRegistry.get(key).getAndSubscribe((value) => {
+                    if (!value) return;
+                    if (value.type !== "Line Power" || typeof value.online !== "boolean") return;
+                    linePowerOnline.set(id, value.online);
+                    updateLinePowerOnline();
+                });
+                linePowerUnsubs.set(id, unsubscribe);
+            }
+            updateLinePowerOnline();
+        });
 
         el.on("click", () => {
             showTip({ state: "show", anchorEl: el.el });

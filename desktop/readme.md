@@ -527,7 +527,7 @@ fprintd 没有设备热插拔信号，插入指纹仪后调用 `refreshDevices()
 
 监听 UPower 的 `PropertiesChanged` 和 `DeviceAdded`/`DeviceRemoved`：设备属性变化时 `powerDevice` 发出 `changed`，设备增减时 `power` 发出 `device-added`/`device-removed`，桌面可据此实时刷新电量
 
-`powerDevice.isCharging()` 返回是否正在充电
+`powerDevice.isCharging()` 返回是否正在充电；`powerDevice.getOnline()` 读取 UPower `Online`，对 `Line Power` 设备表示是否接通市电（其他类型没有接入供电语义）
 
 `powerDevice.getEnergyRate()` 返回 UPower 的 `EnergyRate`（W），`EnergyRate` 变化时发出 `energy-rate-changed`；`getEnergy()` 返回 `Energy`（Wh）。插电、非电池设备或设备不报告时可能为 0
 

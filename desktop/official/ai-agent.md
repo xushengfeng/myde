@@ -84,7 +84,7 @@ AI 使用统一 key 时，值直接对应桌面 UI 的语义，不是对底层�
 - `time.<dev>.*`：本地时间数值。
 - `power.battery.<dev>` 是主电池电量百分比 0-100；`power.battery.present.<dev>` 是有无主电池；`power.battery.charging.<dev>` 是“是否正在充电”bool（true=充电中，false=未充电，含已充满、未接电源等，与桌面电池弹窗/通知一致）。
 - `power.profile.<dev>` 是当前性能模式 id（如 `power-saver` / `balanced` / `performance`，对应静音/平衡/性能），可 `hub.set` 切换；`power.profiles.<dev>` 是可用模式列表，项为 `{name,label}`。
-- `power.<dev>.devices` 是只读设备列表，项为 `{name, percentage, status, type, path, primary, deviceId}`；`status` 取 `Charging` / `Discharging` / `Empty` / `Fully charged` / `Pending charge` / `Pending discharge` / `Unknown`，非电池设备可能为 `Unknown`。
+- `power.<dev>.devices` 是只读设备列表，项为 `{name, percentage, status, type, online?, path, primary, deviceId}`；`status` 取 `Charging` / `Discharging` / `Empty` / `Fully charged` / `Pending charge` / `Pending discharge` / `Unknown`，非电池设备可能为 `Unknown`；`online` 仅对 `Line Power` 提供，表示是否接通市电。
 - `wifi.<dev>.enabled` 是 Wi-Fi 开关；`wifi.<dev>.accessPoints` 是已保存/当前连接网络列表，项为 `{ssid, connected}`，只读。
 - `connect.<dev>.enabled` 是互联开关，`connect.<dev>.id` 是本机 id，`connect.<dev>.devices` 是只读 `{id, name, connected, remembered}` 列表。
 - `blue.<dev>.power` 是蓝牙开关；`blue.<dev>.devices` 是只读 `{address, name, connected}` 列表。

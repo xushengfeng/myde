@@ -119,7 +119,7 @@ function systemPrompt(deviceId: string): string {
 - time.<dev>.hour/minute/second（0-23/0-59/0-59）、year/month(1-12)/day/weekday(0=周日) 为本地时间，只读；其中 time.<dev>.second 每秒变化，属于高频 key。
 - power.battery.<dev> 是主电池电量百分比 0-100；power.battery.present.<dev> 表示是否存在主电池；power.battery.charging.<dev> 表示是否正在充电（true=充电中，false=未充电，含已充满、未接电源等，与桌面电池弹窗的“充电中/未充电”一致）。
 - power.profile.<dev> 是当前性能模式 id，值见 power.profiles.<dev>（如 power-saver / balanced / performance，对应静音/平衡/性能）；hub_set 该 key 为目标模式 id。power.profiles.<dev> 返回可用模式 item id 列表，项为 {name,label}。
-- power.<dev>.devices 是设备 item id 列表；项为 {name, percentage(0-100), status(Charging/Discharging/Empty/Fully charged/Pending charge/Pending discharge/Unknown), type(Battery/Line Power/UPS 等), path, primary(是否主电池), deviceId}；非电池设备 percentage 可能为 0、status 可能为 Unknown；该列表只读。
+- power.<dev>.devices 是设备 item id 列表；项为 {name, percentage(0-100), status(Charging/Discharging/Empty/Fully charged/Pending charge/Pending discharge/Unknown), type(Battery/Line Power/UPS 等), online(仅 Line Power：是否接通市电), path, primary(是否主电池), deviceId}；非电池设备 percentage 可能为 0、status 可能为 Unknown；该列表只读。
 - wifi.<dev>.enabled 为 Wi-Fi 开关 bool，hub_set bool 切换；wifi.<dev>.accessPoints 为已保存/当前连接的网络 item id 列表，项为 {ssid, connected}，只读。
 - connect.<dev>.enabled 为互联总开关 bool，hub_set 切换；connect.<dev>.id 是本机互联 id；connect.<dev>.devices 项为 {id, name, connected, remembered}，只读。
 - blue.<dev>.power 为蓝牙开关 bool，hub_set 切换；blue.<dev>.devices 项为 {address, name, connected}，只读。

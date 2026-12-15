@@ -37,6 +37,8 @@ export interface RegistrySchema {
             | "Unknown";
         /** UPower 设备类型；UI 层据此过滤 */
         type?: string;
+        /** Line Power 是否接通市电（UPower Online）；其他类型不提供 */
+        online?: boolean;
         /** 设备 path；本地唯一定位 */
         path?: string;
         /** 是否是本机主电池；UI 层决定是否在设备列表里重复显示 */

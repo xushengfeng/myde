@@ -137,6 +137,11 @@ export class powerDevice extends EventEmitter<PowerDeviceEvents> {
     async isCharging() {
         return (await this.getState()) === "Charging";
     }
+    /** UPower `Online`：Line Power 是否接通市电；其他类型设备该值没有接入供电语义 */
+    async getOnline() {
+        const [online] = await this.infc.get<"b">("Online");
+        return online;
+    }
     async getPowerSupply() {
         const powerSupply = await this.infc.get<"b">("PowerSupply");
         return powerSupply[0];
