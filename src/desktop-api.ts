@@ -40,6 +40,7 @@ import type { power, powerProfiles } from "./sys_api/power";
 import { server } from "./sys_api/run";
 import type { screencast } from "./sys_api/screencast";
 import type { screenshot } from "./sys_api/screenshot";
+import { callScriptModule, loadScriptModule } from "./sys_api/script_runner";
 import type { secretStorage } from "./sys_api/secret_storage";
 import type { SessionApi } from "./sys_api/session_remote";
 import type { temperature } from "./sys_api/temperature";
@@ -109,6 +110,8 @@ export const _myde = {
         renderToolsHtmlEl,
         throttle,
         createAgentHost,
+        loadScriptModule,
+        callScriptModule,
     },
     MSetting: undefined as unknown as setting<nowConfig>,
     MConnect: undefined as unknown as () => Connect,
@@ -183,6 +186,7 @@ export type {
     fingerprintVerifySession,
 } from "./sys_api/fingerprint";
 export type { PowerDeviceEvents, PowerEvents, PowerProfile, PowerProfilesEvents } from "./sys_api/power";
+export type { CallScriptOptions, LoadScriptOptions, ScriptModule } from "./sys_api/script_runner";
 export type { SessionApi } from "./sys_api/session_remote";
 export type {
     TemperatureEvents,

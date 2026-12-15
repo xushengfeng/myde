@@ -956,6 +956,11 @@ resource.Release(false)
 
 ## MUtils
 
+### 脚本运行器
+
+`MUtils.loadScriptModule(code)` 编译 CommonJS 沙箱脚本并返回模块句柄（检查语法和 `module.exports`），`MUtils.callScriptModule(module, name, input, { helpers?, timeoutMs?, syncTimeoutMs?, signal? })` 每次调用在独立 `node:vm` 上下文重新加载模块并 await 导出函数。输入/输出及 helper 通过 JSON 字符串交换，脚本拿不到宿主对象引用；`helpers` 会合并进输入对象（如 `ctx.exec`）。官方桌面自定义搜索 provider 用它执行用户脚本。
+
+
 ### renderToolsHtmlEl
 
 myde不处理DOM，需要DOM渲染器帮忙，这是为了方便测试或者在纯nodejs环境使用

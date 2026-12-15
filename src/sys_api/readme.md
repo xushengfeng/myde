@@ -24,6 +24,8 @@ fprintd 没有设备热插拔信号，用 `refreshDevices()` 重新枚举。`fin
 
 `network_secret_agent.ts` 是 NetworkManager secret agent：在系统总线实现 `org.freedesktop.NetworkManager.SecretAgent`，通过 `AgentManager.Register` 注册，不申请总线名（系统总线也不允许普通用户占名字）。`GetSecrets` 把 NM 的连接设置映射到 Secret Service item，沿用 KDE plasma-nm 的 `org.qt.keychain` 属性（`server=Network Management`、`user={uuid};{setting}`），从而兼容已有 KWallet 数据；没有已保存密码且 NM 允许交互时调用桌面设置的回调，保存后再返回。`SaveSecrets` / `DeleteSecrets` 负责其它程序修改密码和删除连接时的同步。
 
+`script_runner.ts` 提供 `node:vm` 脚本沙箱：`loadScriptModule(code)` 编译 CommonJS 模块并检查导出/语法；`callScriptModule(module, name, input, options)` 每次调用创建独立上下文执行导出函数，输入/输出走 JSON，helper 也通过 JSON 字符串交换参数和返回值，支持总超时/同步执行超时和 AbortSignal。它通过 `MUtils.loadScriptModule` / `MUtils.callScriptModule` 暴露给桌面（renderer 内没有 node:vm），供自定义搜索 provider 等脚本运行时使用。
+
 `exec.ts` 提供一次性命令执行：`MSysApi.exec(program, args, options)` 直接以参数数组启动、不经过 shell，收集 UTF-8 的 stdout/stderr 和退出状态。`options` 支持 `cwd`（缺省 HOME，支持 `~`）、`env`（合并到会话环境，值为 undefined 表示删除）、`input`（写入 stdin 后关闭）、`timeoutMs`（默认 10 秒，0 不限时）、`maxOutputBytes`（每个输出流默认保留 1 MiB，超出继续读取但丢弃并标记 truncated）和 `signal`（AbortSignal）。非零退出码、超时、取消通过 `ExecResult` 返回（`code`/`signal`/`stdout`/`stderr`/`stdoutTruncated`/`stderrTruncated`/`timedOut`/`aborted`/`ok`/`durationMs`）；超时或取消时先 SIGTERM，250ms 后 SIGKILL 整个进程组。只有参数非法或进程无法启动时 reject。
 
 `run.ts` 负责启动应用。桌面模式下 `runApp()`/`runAppArgs()` 优先让 session helper 代启动（应用留在登录会话里，polkit 会话级 agent 才能接住它派生的 systemctl 等），helper 不可用时本地 spawn。应用输出必须被读取（否则写满 64 KiB 后应用阻塞），写到 `$XDG_STATE_HOME/myde/logs/apps/`；helper 代启动时由 helper 写。`runAppArgs(program, args, { env })` 以参数数组启动、不经过 shell，`runApp(exec, { env })` 兼容旧的命令字符串；`env` 可以把应用自带的环境变量合并进子进程环境（最后合并，优先级最高）。子进程会拿到 `USER`/`LOGNAME`/`HOME`；启动身份取桌面进程自身，不依赖启动环境里的 `USER`（应用内再启动的桌面可能没有这个变量，按 `USER` 兜底会变成 root 并 `spawn EPERM`）。

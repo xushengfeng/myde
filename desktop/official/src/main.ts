@@ -10676,6 +10676,11 @@ searchProviderManager = new SearchProviderManager({
     },
     launchAppOnDevice,
     jumpToRemoteWindow: ({ deviceId, windowId }) => jumpToRemoteWindowResult(deviceId, windowId),
+    exec: MSysApi.exec,
+    scriptRunner: {
+        loadScriptModule: MUtils.loadScriptModule,
+        callScriptModule: MUtils.callScriptModule,
+    },
 });
 searchProviderManager.registerRuntime("apps", "应用", createAppSearchProvider(), {
     description: "本机安装的应用、快捷动作和设置",

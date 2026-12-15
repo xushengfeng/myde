@@ -12,8 +12,17 @@
  *   search.<owner>.provider.<owner>/<id>.results.<owner>/<sid>.invoke
  */
 
+import type { ScriptModule } from "../../../src/sys_api/script_runner";
 import type { Registry } from "./registry";
 import type { SearchItemRef, SearchProvider, SearchResult } from "./search";
+import {
+    invokeProviderScript,
+    loadProviderScript,
+    type ProviderExec,
+    type ProviderScriptRuntime,
+    searchProviderScript,
+    validateProviderCode,
+} from "./search_provider_script";
 import { makeUserId, parseUserId, sharedItemKey, userIdLocal } from "./user_registry_keys";
 
 export const SEARCH_PROVIDER_LEGACY_KEY = "search.provider";
@@ -28,6 +37,8 @@ export interface SearchProviderDefinition {
     enabled: boolean;
     order?: number;
     limit?: number;
+    /** 自定义 provider 的 CommonJS 脚本（只在属主设备执行） */
+    code?: string;
     createdAt: number;
     updatedAt: number;
 }
@@ -40,6 +51,8 @@ export interface SearchProviderInput {
     enabled?: boolean;
     order?: number;
     limit?: number;
+    /** 自定义 provider 的 CommonJS 脚本；必须导出 search，可选导出 invoke */
+    code?: string;
 }
 
 export interface SearchProviderPatch {
@@ -48,6 +61,7 @@ export interface SearchProviderPatch {
     enabled?: boolean;
     order?: number;
     limit?: number;
+    code?: string;
 }
 
 export interface SearchProviderSearchRequest {
@@ -100,6 +114,10 @@ export interface SearchProviderManagerOptions {
     }) => void | Promise<void>;
     /** 点击远端窗口结果：在本地虚拟屏里跳到对应的镜像/待拉取窗口；无本地窗口时返回 false */
     jumpToRemoteWindow?: (info: { deviceId: string; windowId: string }) => boolean;
+    /** 自定义 provider 脚本可调用的命令执行能力 */
+    exec?: ProviderExec;
+    /** 自定义 provider 脚本 vm 运行时（由桌面加载器提供） */
+    scriptRunner?: ProviderScriptRuntime;
     now?: () => number;
 }
 
@@ -186,6 +204,7 @@ function normalizeStoredDefinition(value: unknown, forcedId?: string): SearchPro
         const description = normalizeDescription(value.description);
         const order = normalizeOptionalNumber(value.order, "order");
         const limit = normalizeLimit(value.limit);
+        const code = kind === "custom" && value.code !== undefined ? validateProviderCode(value.code) : undefined;
         const createdAt = typeof value.createdAt === "number" && Number.isFinite(value.createdAt) ? value.createdAt : 0;
         const updatedAt =
             typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) ? value.updatedAt : createdAt;
@@ -197,6 +216,7 @@ function normalizeStoredDefinition(value: unknown, forcedId?: string): SearchPro
             enabled,
             ...(order !== undefined ? { order } : {}),
             ...(limit !== undefined ? { limit } : {}),
+            ...(code !== undefined ? { code } : {}),
             createdAt,
             updatedAt,
         };
@@ -216,6 +236,7 @@ function normalizeUpdate(input: unknown): SearchProviderPatch {
     }
     if ("order" in input) patch.order = normalizeOptionalNumber(input.order, "order");
     if ("limit" in input) patch.limit = normalizeLimit(input.limit);
+    if ("code" in input) patch.code = validateProviderCode(input.code);
     return patch;
 }
 
@@ -273,11 +294,13 @@ export class SearchProviderManager {
     private readonly save: (definitions: SearchProviderDefinition[]) => void;
     private readonly deps: Pick<
         SearchProviderManagerOptions,
-        "toPortableIcon" | "prepareRemoteLaunch" | "launchAppOnDevice" | "jumpToRemoteWindow"
+        "toPortableIcon" | "prepareRemoteLaunch" | "launchAppOnDevice" | "jumpToRemoteWindow" | "exec"
     >;
+    private readonly scriptRunner?: ProviderScriptRuntime;
     private readonly now: () => number;
     private readonly runtimes = new Map<string, RuntimeEntry>();
     private readonly definitions = new Map<string, SearchProviderDefinition>();
+    private readonly compiledScripts = new Map<string, { code: string; module: ScriptModule }>();
     private readonly activeRequests = new Map<string, Map<string, RequestState>>();
     private readonly storedResults = new Map<string, StoredResult>();
     private nextSeq = 1;
@@ -294,7 +317,9 @@ export class SearchProviderManager {
             prepareRemoteLaunch: options.prepareRemoteLaunch,
             launchAppOnDevice: options.launchAppOnDevice,
             jumpToRemoteWindow: options.jumpToRemoteWindow,
+            exec: options.exec,
         };
+        this.scriptRunner = options.scriptRunner;
         this.now = options.now ?? Date.now;
     }
 
@@ -374,6 +399,8 @@ export class SearchProviderManager {
         if (input.enabled !== undefined && typeof input.enabled !== "boolean") throw new Error("enabled 必须是 bool");
         const order = normalizeOptionalNumber(input.order, "order");
         const limit = normalizeLimit(input.limit);
+        const code = input.code !== undefined ? validateProviderCode(input.code) : undefined;
+        const module = code !== undefined ? this.compileCustomScript(providedId, code) : undefined;
         const now = this.now();
         const definition: SearchProviderDefinition = {
             id: providedId,
@@ -383,10 +410,12 @@ export class SearchProviderManager {
             enabled: input.enabled !== false,
             ...(order !== undefined ? { order } : {}),
             ...(limit !== undefined ? { limit } : {}),
+            ...(code !== undefined ? { code } : {}),
             createdAt: now,
             updatedAt: now,
         };
         this.definitions.set(providedId, definition);
+        if (code !== undefined && module) this.compiledScripts.set(providedId, { code, module });
         this.persist();
         this.registerDefinitionActions(providedId);
         this.writeRawDefinition(definition);
@@ -398,6 +427,10 @@ export class SearchProviderManager {
         const existing = this.definitions.get(id);
         if (!existing) throw new Error(`搜索 provider 不存在: ${id}`);
         const patch = normalizeUpdate(input);
+        if (patch.code !== undefined && existing.kind !== "custom") {
+            throw new Error(`内置搜索 provider 不支持 code: ${id}`);
+        }
+        const module = patch.code !== undefined ? this.compileCustomScript(id, patch.code) : undefined;
         const next: SearchProviderDefinition = {
             ...existing,
             ...(patch.name !== undefined ? { name: patch.name } : {}),
@@ -405,9 +438,11 @@ export class SearchProviderManager {
             ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
             ...(patch.order !== undefined ? { order: patch.order } : {}),
             ...(patch.limit !== undefined ? { limit: patch.limit } : {}),
+            ...(patch.code !== undefined ? { code: patch.code } : {}),
             updatedAt: this.now(),
         };
         this.definitions.set(id, next);
+        if (patch.code !== undefined && module) this.compiledScripts.set(id, { code: patch.code, module });
         this.persist();
         this.writeRawDefinition(next);
         return next;
@@ -418,6 +453,7 @@ export class SearchProviderManager {
         if (!existing) return false;
         if (existing.kind === "builtin") throw new Error(`内置搜索 provider 不能删除: ${id}`);
         this.definitions.delete(id);
+        this.compiledScripts.delete(id);
         this.persist();
         this.clearRawResultKeys(id);
         this.publishList();
@@ -479,6 +515,10 @@ export class SearchProviderManager {
                 },
             });
         }
+        for (const definition of this.definitions.values()) {
+            if (this.runtimes.has(definition.id) || definition.kind !== "custom") continue;
+            local.push(this.customEngineProvider(definition.id));
+        }
         const remote: SearchProvider[] = [];
         for (const entry of this.effectiveDefinitions()) {
             const { deviceId, definition } = entry;
@@ -499,18 +539,23 @@ export class SearchProviderManager {
         const request = parseSearchRequest(value);
         const query = request.query;
         const requestId = request.requestId || this.generateRequestId();
-        const runtime = this.runtimes.get(providerId);
         const definition = this.definitions.get(providerId);
         if (!definition) throw new Error(`搜索 provider 不存在: ${providerId}`);
-        if (!runtime || !definition.enabled) {
+        if (!definition.enabled) {
             this.writeRequestState(providerId, requestId, query, []);
             return;
         }
-        const limit = definition.limit ?? runtime.defaultLimit;
+        const runtime = this.runtimes.get(providerId);
+        const limit = definition.limit ?? runtime?.defaultLimit ?? 8;
         let results: SearchResult[] = [];
         try {
             const abort = new AbortController();
-            results = (await runtime.provider.search(query, abort.signal)).slice(0, limit);
+            if (runtime) {
+                results = await runtime.provider.search(query, abort.signal);
+            } else if (definition.kind === "custom") {
+                results = await this.searchCustomProvider(definition, query, abort.signal);
+            }
+            results = results.slice(0, limit);
         } catch (error) {
             console.warn(`[search] provider ${providerId} 搜索失败:`, error);
             results = [];
@@ -537,6 +582,80 @@ export class SearchProviderManager {
             return;
         }
         await Promise.resolve().then(result.run);
+    }
+
+    private customEngineProvider(id: string): SearchProvider {
+        const manager = this;
+        return {
+            id,
+            get order() {
+                return manager.definitions.get(id)?.order ?? 100;
+            },
+            get limit() {
+                return manager.definitions.get(id)?.limit ?? 8;
+            },
+            search(query: string, signal: AbortSignal) {
+                const def = manager.definitions.get(id);
+                if (!def?.enabled || def.kind !== "custom") return [];
+                return manager.searchCustomProvider(def, query, signal);
+            },
+        };
+    }
+
+    private compileCustomScript(providerId: string, code: string): ScriptModule {
+        return loadProviderScript(code, `search-provider-${providerId}.js`, this.scriptRunner);
+    }
+
+    private getCustomScript(definition: SearchProviderDefinition): ScriptModule {
+        if (!definition.code) throw new Error(`自定义搜索 provider 缺少 code: ${definition.id}`);
+        const cached = this.compiledScripts.get(definition.id);
+        if (cached && cached.code === definition.code) return cached.module;
+        const module = this.compileCustomScript(definition.id, definition.code);
+        this.compiledScripts.set(definition.id, { code: definition.code, module });
+        return module;
+    }
+
+    private async searchCustomProvider(
+        definition: SearchProviderDefinition,
+        query: string,
+        signal: AbortSignal,
+    ): Promise<SearchResult[]> {
+        if (!definition.code) return [];
+        if (signal.aborted) return [];
+        const runtime = this.scriptRunner;
+        if (!runtime) throw new Error("当前环境未提供自定义 provider 脚本运行时");
+        const module = this.getCustomScript(definition);
+        return await searchProviderScript({
+            module,
+            runtime,
+            exec: this.deps.exec,
+            providerId: definition.id,
+            query,
+            signal,
+            invoke: (raw, invokeQuery) => this.runCustomInvoke(definition.id, raw, invokeQuery),
+        });
+    }
+
+    private async runCustomInvoke(
+        providerId: string,
+        rawResult: Record<string, unknown>,
+        query: string,
+    ): Promise<void> {
+        const definition = this.definitions.get(providerId);
+        if (!definition) throw new Error(`搜索 provider 不存在: ${providerId}`);
+        if (definition.kind !== "custom" || !definition.code) {
+            throw new Error(`搜索 provider 没有可执行脚本: ${providerId}`);
+        }
+        const runtime = this.scriptRunner;
+        if (!runtime) throw new Error("当前环境未提供自定义 provider 脚本运行时");
+        const module = this.getCustomScript(definition);
+        await invokeProviderScript({
+            module,
+            runtime,
+            exec: this.deps.exec,
+            result: rawResult,
+            query,
+        });
     }
 
     private writeRequestState(providerId: string, requestId: string, query: string, results: SearchResult[]): void {

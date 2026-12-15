@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { createConnectPair, sleep, waitFor } from "../../../src/connect/test_utils";
+import { callScriptModule, loadScriptModule } from "../../../src/sys_api/script_runner";
 import { createHub } from "../src/hub";
 import { createInterconnectBridge, type InterconnectActions } from "../src/interconnect";
 import { Registry } from "../src/registry";
 import { SearchEngine, type SearchProvider, type SearchResult } from "../src/search";
 import { SearchProviderManager } from "../src/search_provider";
+import type { ProviderExec } from "../src/search_provider_script";
 
 const baseActions: InterconnectActions = {
     notificationDelete() {},
@@ -48,6 +50,54 @@ describe("search provider registry", () => {
         let invokedB = 0;
         let preparedA: unknown;
         let launchedB: unknown;
+        const scriptRunner = { loadScriptModule, callScriptModule };
+        const execCalls: Array<{
+            program: string;
+            args: string[];
+            options?: { timeoutMs?: number; env?: Record<string, string | undefined>; hasSignal?: boolean };
+        }> = [];
+        const fakeExec: ProviderExec = async (program, args = [], options) => {
+            execCalls.push({
+                program,
+                args: [...args],
+                ...(options
+                    ? {
+                          options: {
+                              timeoutMs: options.timeoutMs,
+                              env: options.env,
+                              hasSignal: !!options.signal,
+                          },
+                      }
+                    : {}),
+            });
+            const stdout =
+                program === "search-cmd"
+                    ? JSON.stringify([
+                          {
+                              title: `结果 ${args[0]}`,
+                              subtitle: "脚本结果",
+                              badge: "脚本",
+                              score: 1100,
+                              localId: "script-1",
+                              variant: "v1",
+                              icon: "data:image/png;base64,BBBB",
+                              payload: { path: "/tmp/a", query: args[0] },
+                          },
+                      ])
+                    : "";
+            return {
+                code: 0,
+                signal: null,
+                stdout,
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                timedOut: false,
+                aborted: false,
+                ok: true,
+                durationMs: 1,
+            };
+        };
         const resultB: SearchResult = {
             id: "file:1",
             title: "B 的文件",
@@ -98,6 +148,8 @@ describe("search provider registry", () => {
             prepareRemoteLaunch: (info) => {
                 preparedA = info;
             },
+            exec: fakeExec,
+            scriptRunner,
         });
         managerA.registerRuntime("test", "测试", makeProvider("test", []), { order: 10, limit: 8 });
         managerB = new SearchProviderManager({
@@ -112,6 +164,8 @@ describe("search provider registry", () => {
             launchAppOnDevice: (info) => {
                 launchedB = info;
             },
+            exec: fakeExec,
+            scriptRunner,
         });
         managerB.registerRuntime("apps", "应用", makeProvider("apps", [resultB]), { order: 10, limit: 8 });
         managerA.init();
@@ -174,6 +228,91 @@ describe("search provider registry", () => {
         await waitFor(() => (userB.peek("search.A.provider") as unknown[] | undefined)?.includes("A/custom") ?? false);
         await userA.invokeAction(`${base}.update` as never, { enabled: false });
         await waitFor(() => (userB.peek(`${base}`) as { enabled?: boolean } | undefined)?.enabled === false);
+
+        // 自定义 provider 脚本：创建、同步、本地/远端搜索、结果 invoke 与 exec 注入
+        const customCode = `module.exports = {
+            async search({ query, exec }) {
+                const result = await exec("search-cmd", [query], { timeoutMs: 500, env: { MYDE_TEST: "1" } });
+                return JSON.parse(result.stdout);
+            },
+            async invoke({ result, query, exec }) {
+                await exec("invoke-cmd", [result.localId, result.payload.path, query]);
+            },
+        };`;
+        expect(
+            await userA.invokeAction("search.A.provider.create" as never, {
+                id: "custom_script",
+                name: "脚本",
+                description: "测试 exec 注入",
+                order: 15,
+                limit: 3,
+                code: customCode,
+            }),
+        ).toBe(true);
+        await waitFor(() =>
+            ((userB.peek("search.A.provider") as unknown[] | undefined) ?? []).includes("A/custom_script"),
+        );
+        expect((userB.peek("search.A.provider.A/custom_script") as { code?: string }).code).toBe(customCode);
+
+        const localCustomEngine = new SearchEngine();
+        localCustomEngine.setLocalDeviceIdProvider(() => "A");
+        localCustomEngine.setProviderLoader(() => managerA.engineProviders());
+        const localResponse = await localCustomEngine.search("hello");
+        const localCustom = localResponse?.results.find((item) => item.ref?.provider === "custom_script");
+        expect(localCustom?.title).toBe("结果 hello");
+        expect(localCustom?.ref).toEqual({
+            provider: "custom_script",
+            device: "A",
+            localId: "script-1",
+            variant: "v1",
+        });
+        expect(localCustom?.score).toBe(1100);
+        expect(await localCustom?.icon?.()).toBe("data:image/png;base64,BBBB");
+        expect(execCalls.find((call) => call.program === "search-cmd")?.args).toEqual(["hello"]);
+        expect(execCalls.find((call) => call.program === "search-cmd")?.options).toMatchObject({
+            timeoutMs: 500,
+            env: { MYDE_TEST: "1" },
+            hasSignal: true,
+        });
+        await localCustom!.run();
+        expect(execCalls.find((call) => call.program === "invoke-cmd")?.args).toEqual(["script-1", "/tmp/a", "hello"]);
+
+        const remoteCustomEngine = new SearchEngine();
+        remoteCustomEngine.setLocalDeviceIdProvider(() => "B");
+        remoteCustomEngine.setProviderLoader(() => managerB.engineProviders());
+        const remoteResponse = await remoteCustomEngine.search("hello");
+        const remoteCustom = remoteResponse?.results.find((item) => item.ref?.provider === "custom_script");
+        expect(remoteCustom?.title).toBe("结果 hello");
+        expect(remoteCustom?.ref).toEqual({
+            provider: "custom_script",
+            device: "A",
+            localId: "script-1",
+            variant: "v1",
+        });
+        expect(await remoteCustom?.icon?.()).toBe("data:image/png;base64,BBBB");
+        const remoteBase = "search.A.provider.A/custom_script";
+        const remoteIds = userB.peek(`${remoteBase}.results`) as string[];
+        expect(remoteIds?.length).toBeGreaterThan(0);
+        const remoteMeta = userB.peek(`${remoteBase}.results.${remoteIds[0]}`) as Record<string, unknown>;
+        expect(remoteMeta.label).toBe("结果 hello");
+        expect(remoteMeta.payload).toBeUndefined();
+        const beforeInvoke = execCalls.filter((call) => call.program === "invoke-cmd").length;
+        await remoteCustom!.run();
+        await waitFor(() => execCalls.filter((call) => call.program === "invoke-cmd").length === beforeInvoke + 1);
+        expect(execCalls.filter((call) => call.program === "invoke-cmd").at(-1)?.args).toEqual([
+            "script-1",
+            "/tmp/a",
+            "hello",
+        ]);
+
+        // 脚本必须导出 search，编译失败不能创建
+        expect(
+            await userA.invokeAction("search.A.provider.create" as never, {
+                id: "bad_script",
+                name: "坏脚本",
+                code: "module.exports = {};",
+            }),
+        ).toBe(false);
 
         bridgeA.dispose();
         bridgeB.dispose();

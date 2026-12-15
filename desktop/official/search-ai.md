@@ -17,7 +17,7 @@
 
 - 搜索栏的日常输入仍由本地搜索提供器处理，不因每次输入触发模型。
 - AI 只在用户显式触发（AI 键）时分析本次搜索请求，并修改搜索配置。
-- 当前已实现优先级规则、搜索别名、provider 注册表与跨设备聚合、结果动态子键/invoke、selection 事件默认订阅、搜索 API 和命令执行 API（`MSysApi.exec`）；自定义搜索提供器的脚本/命令运行时后续再做。
+- 当前已实现优先级规则、搜索别名、provider 注册表与跨设备聚合、结果动态子键/invoke、selection 事件默认订阅、搜索 API、命令执行 API（`MSysApi.exec`）和 AI 创建自定义搜索 provider 的脚本运行时。
 
 ## 已接入的搜索配置与事件
 
@@ -25,11 +25,14 @@
 - **优先级规则**：共享集合 `search.<dev>.priority`，项字段 `{id, match:{provider?,device?,localId?,variant?}, boost, enabled, createdAt, updatedAt}`；支持 `device: "$local"`、`*` 通配、`localId` 通配；多条命中规则 `boost` 相加。AI 用 `search.<dev>.priority.create`、规则项 `.update` / `.delete` 修改；本机规则保存在桌面设置并随互联同步，远端修改转发回属主设备。
 - **别名**：共享集合 `search.<dev>.alias`，项字段 `{id, match, replace, enabled, createdAt, updatedAt}`；AI 用 `search.<dev>.alias.create`、项 `.update` / `.delete` 修改；搜索前完全匹配 `match` 时替换为 `replace`。
 - **selection 事件**：写入 `search.<dev>.selection` 并随互联广播，包含手写 `actor` 字符串、`query/resolvedQuery`、`selected` 和从首项到选择项的 `results` 摘要（超长截断但 `selected` 始终保留）。用户选择和 AI 触发都会产生事件；桌面 pi adapter 默认订阅 selection 和 `search.<dev>.results`，分别作为 `[selection]` / `[search-results]` 上下文事件送给 AI。
-- **provider 注册表**：共享集合 `search.<dev>.provider`，项字段 `{id, name, description?, kind, enabled, order?, limit?, createdAt, updatedAt}`；内置 `apps`/`windows`/`screens` 只搜本机数据，provider 在属主设备本地执行；项动作 `.search` 传 `{requestId, query}`。项下动态子键：`.results` 是结果 id 列表（`<ownerDev>/<sid>`），`.results.<ownerDev>/<sid>` 是 meta（`label/subtitle/badge/score/localId/variant`），`.results.<ownerDev>/<sid>.icon` 是图标，`.results.<ownerDev>/<sid>.invoke` 是触发动作（值 `devid` 或 `true`（结果所属设备），具体行为由 provider 内部处理）。
+- **provider 注册表**：共享集合 `search.<dev>.provider`，项字段 `{id, name, description?, kind, enabled, order?, limit?, code?, createdAt, updatedAt}`；内置 `apps`/`windows`/`screens` 只搜本机数据，provider 在属主设备本地执行；项动作 `.search` 传 `{requestId, query}`。项下动态子键：`.results` 是结果 id 列表（`<ownerDev>/<sid>`），`.results.<ownerDev>/<sid>` 是 meta（`label/subtitle/badge/score/localId/variant`），`.results.<ownerDev>/<sid>.icon` 是图标，`.results.<ownerDev>/<sid>.invoke` 是触发动作（值 `devid` 或 `true`（结果所属设备），具体行为由 provider 内部处理）。
+- **自定义 provider 脚本**：AI 用 `search.<dev>.provider.create` 创建（传 `code`），或对 provider 项 `.update` 更新 `code`。`code` 支持 CommonJS（`module.exports`）或简单 ESM 导出（`export function/const`、`export default { search, invoke }`，不支持 `import`/re-export），创建/更新时立即编译校验，必须导出 `search(ctx)`，可选导出 `invoke(ctx)`；每次调用使用独立 `node:vm` 上下文重新加载模块，脚本不能访问 `require`/`window`/`process`/`fs`/网络，需要执行命令时使用注入的 `ctx.exec(program, args?, options?)`（等价于 `MSysApi.exec`）。
+  - `search({ query, exec })` 可同步或 async，返回结果数组；每项 `{title, subtitle?, badge?, score?, localId?, variant?, icon?, ...自定义字段}`，`title` 必填，`localId` 省略时用 `id` 或下标；展示/身份字段会进入结果 meta 并随互联同步，额外字段只保留在属主设备，`invoke` 时通过 `ctx.result` 原样回传。
+  - `invoke({ result, query, exec })` 可同步或 async，处理启动应用、打开目录、复制文本等具体动作；没有导出 `invoke` 时点击结果为只读。自定义 provider 收到非本机 devid 的 invoke 会报错。
+  - 搜索总超时 1500ms，超时会取消本次正在执行的 `exec` 并丢弃结果；invoke 总超时 10000ms。实例：`module.exports = { async search({ query, exec }) { const r = await exec("z", ["-l", query]); return r.stdout.trim().split("\n").filter(Boolean).map((p, i) => ({ title: p, subtitle: "目录", badge: "目录", score: 700, localId: p, path: p })); }, async invoke({ result }) { await exec("xdg-open", [result.path]); } };`
 - **搜索 API**：`search.<dev>.search` 接收自定义字符串或 `{content, actor?}`，用独立搜索引擎聚合并写入本机 `search.<dev>.results`（不互联广播）；用户搜索栏输入只在 UI 内部显示，不写/广播 results，只有 selection 会发给 AI 和广播。`search.<dev>.select` 按下标/ref/id 触发上次 API 搜索结果，产生 selection 事件；`actor` 均为调用方手写的任意字符串。
 
-## 后续待补充（自定义提供器）
+## 后续待补充
 
-- 自定义搜索提供器的脚本/命令运行时及执行隔离/权限；注册表定义、创建/更新/删除、结果动态子键和 invoke 入口已接入。
-- 自定义提供器可用的底层能力已补齐 `MSysApi.exec`、`runAppArgs` 与 `.desktop` `Exec` 字段码展开；后续接入 provider 运行时和提供器结果动作时复用即可。
+- 自定义 provider 的持久化状态、细粒度权限/确认策略（当前与 AI 其他桌面操作一样由模型判断，脚本侧只做 vm 沙箱和 exec 注入隔离）。
 - AI 键发送搜索现场上下文（搜索上下文）如后续需要可在 `input.user` 中补充。

@@ -2445,6 +2445,12 @@ export function createMockMyde(config: MockConfig = {}): DesktopApi {
         MSysApi: { ...defaultSysApi, ...sysApiOverrides },
         MInputMap: { ...defaultInputMap, ...inputMapOverrides },
         MUtils: {
+            loadScriptModule: () => {
+                throw new Error("mock 未实现自定义脚本运行时");
+            },
+            callScriptModule: async () => {
+                throw new Error("mock 未实现自定义脚本运行时");
+            },
             renderToolsHtmlEl: class {
                 constructor() {
                     if (globalRenderTools) {
@@ -2459,7 +2465,7 @@ export function createMockMyde(config: MockConfig = {}): DesktopApi {
         },
         MSetting: settingOverride || defaultSetting,
         MConnect: connectOverride || defaultConnect,
-    } as DesktopApi;
+    } as unknown as DesktopApi;
 }
 
 export function setupMydeMock(config: MockConfig = {}): void {
