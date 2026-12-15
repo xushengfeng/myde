@@ -17,7 +17,7 @@
 
 - 搜索栏的日常输入仍由本地搜索提供器处理，不因每次输入触发模型。
 - AI 只在用户显式触发（AI 键）时分析本次搜索请求，并修改搜索配置。
-- 当前已实现优先级规则、搜索别名、selection 事件默认订阅、搜索 API；自定义搜索提供器及其运行时后续再做。
+- 当前已实现优先级规则、搜索别名、provider 注册表与跨设备聚合、结果动态子键/invoke、selection 事件默认订阅、搜索 API；自定义搜索提供器的脚本/命令运行时后续再做。
 
 ## 已接入的搜索配置与事件
 
@@ -25,13 +25,11 @@
 - **优先级规则**：共享集合 `search.<dev>.priority`，项字段 `{id, match:{provider?,device?,localId?,variant?}, boost, enabled, createdAt, updatedAt}`；支持 `device: "$local"`、`*` 通配、`localId` 通配；多条命中规则 `boost` 相加。AI 用 `search.<dev>.priority.create`、规则项 `.update` / `.delete` 修改；本机规则保存在桌面设置并随互联同步，远端修改转发回属主设备。
 - **别名**：共享集合 `search.<dev>.alias`，项字段 `{id, match, replace, enabled, createdAt, updatedAt}`；AI 用 `search.<dev>.alias.create`、项 `.update` / `.delete` 修改；搜索前完全匹配 `match` 时替换为 `replace`。
 - **selection 事件**：写入 `search.<dev>.selection` 并随互联广播，包含手写 `actor` 字符串、`query/resolvedQuery`、`selected` 和从首项到选择项的 `results` 摘要（超长截断但 `selected` 始终保留）。用户选择和 AI 触发都会产生事件；桌面 pi adapter 默认订阅 selection 和 `search.<dev>.results`，分别作为 `[selection]` / `[search-results]` 上下文事件送给 AI。
-- **搜索 API**：`search.<dev>.search` 接收自定义字符串或 `{content, actor?}`，用独立搜索引擎执行并写入本机 `search.<dev>.results`（不互联广播）；用户搜索栏输入只在 UI 内部显示，不写/广播 results，只有 selection 会发给 AI 和广播。`search.<dev>.select` 按下标/ref/id 触发上次 API 搜索结果，产生 selection 事件；`actor` 均为调用方手写的任意字符串。
+- **provider 注册表**：共享集合 `search.<dev>.provider`，项字段 `{id, name, description?, kind, enabled, order?, limit?, createdAt, updatedAt}`；内置 `apps`/`windows`/`screens` 只搜本机数据，provider 在属主设备本地执行；项动作 `.search` 传 `{requestId, query}`。项下动态子键：`.results` 是结果 id 列表（`<ownerDev>/<sid>`），`.results.<ownerDev>/<sid>` 是 meta（`label/subtitle/badge/score/localId/variant`），`.results.<ownerDev>/<sid>.icon` 是图标，`.results.<ownerDev>/<sid>.invoke` 是触发动作（值 `devid` 或 `true`（结果所属设备），具体行为由 provider 内部处理）。
+- **搜索 API**：`search.<dev>.search` 接收自定义字符串或 `{content, actor?}`，用独立搜索引擎聚合并写入本机 `search.<dev>.results`（不互联广播）；用户搜索栏输入只在 UI 内部显示，不写/广播 results，只有 selection 会发给 AI 和广播。`search.<dev>.select` 按下标/ref/id 触发上次 API 搜索结果，产生 selection 事件；`actor` 均为调用方手写的任意字符串。
 
 ## 后续待补充（自定义提供器）
 
-- 自定义搜索提供器的持久化、脚本/命令运行时、AI 创建更新接口。
-- 自定义提供器结果执行“用指定软件打开路径”等动作需要底层能力：
-  - 受控执行命令并捕获输出（`program + args`，无 shell 拼接，超时/取消/输出限制）。
-  - 以参数数组启动应用，并在 `.desktop` 的 `Exec` 中支持 `%f/%u/%F/%U` 目标参数。
-  - 提供器结果使用声明式动作描述（打开路径、启动应用、复制文本等），不直接操作桌面。
+- 自定义搜索提供器的脚本/命令运行时及执行隔离/权限；注册表定义、创建/更新/删除、结果动态子键和 invoke 入口已接入。
+- 自定义提供器可用的底层能力已补齐 exec API 之外的 `runAppArgs` 与 `.desktop` `Exec` 字段码展开；后续接入 provider 运行时和提供器结果动作时复用即可。
 - AI 键发送搜索现场上下文（搜索上下文）如后续需要可在 `input.user` 中补充。

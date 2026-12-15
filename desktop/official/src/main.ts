@@ -138,6 +138,11 @@ import { type SearchAiHandler, SearchEngine, type SearchProvider, type SearchRes
 import { type SearchAlias, SearchAliasStore } from "./search_alias";
 import { type SearchPriorityRule, SearchPriorityStore } from "./search_priority";
 import {
+    type SearchProviderDefinition,
+    type SearchProviderInvokeValue,
+    SearchProviderManager,
+} from "./search_provider";
+import {
     buildSearchSelection,
     type SearchApiRequest,
     type SearchSelectionEvent,
@@ -189,7 +194,7 @@ import {
     uSystemMenu,
     vVolume,
 } from "./ui";
-import { createUserKeyMapper, makeUserId, parseUserId, userIdOwner } from "./user_registry_keys";
+import { createUserKeyMapper, makeUserId, parseUserId, sharedItemKey, userIdOwner } from "./user_registry_keys";
 import {
     createAsciiKeyboard,
     createFullKeyboard,
@@ -264,6 +269,8 @@ let perfLog: PerfLog | undefined;
 let searchPriorityStore: SearchPriorityStore | undefined;
 /** 搜索别名；Registry 建立后初始化 */
 let searchAliasStore: SearchAliasStore | undefined;
+/** 搜索 provider 注册表与远端聚合 */
+let searchProviderManager: SearchProviderManager | undefined;
 /** 最近一次搜索 API 查询，供 AI 触发结果 */
 let lastSearchApi:
     | {
@@ -350,8 +357,8 @@ function publishApps(apps: DesktopApp[]) {
         userRegistry.setSetCallback(
             userRegistry.buildVarId("app[].set[].launch", [localDeviceId, userId]),
             async (value) => {
-                if (value === true) await launchRegisteredApp(itemId);
-                else if (typeof value === "string") await launchRegisteredApp(itemId, value);
+                const parsed = parseAppLaunchValue(value);
+                await launchRegisteredApp(itemId, parsed.actionId, parsed.args);
             },
         );
         ids.push(itemId as id<"app.list[]">);
@@ -370,7 +377,21 @@ function refreshAppList() {
         .catch((error) => console.warn("[app] 读取应用列表失败", error));
 }
 
-async function launchRegisteredApp(id: string, actionId?: string) {
+function parseAppLaunchValue(value: unknown): { actionId?: string; args?: string[] } {
+    if (typeof value === "string") return { actionId: value };
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+        const data = value as { actionId?: unknown; args?: unknown };
+        return {
+            ...(typeof data.actionId === "string" ? { actionId: data.actionId } : {}),
+            ...(Array.isArray(data.args)
+                ? { args: data.args.filter((item): item is string => typeof item === "string") }
+                : {}),
+        };
+    }
+    return {};
+}
+
+async function launchRegisteredApp(id: string, actionId?: string, args?: string[]) {
     let app = rawRegistry.peek(`app.list.${id}` as "app.list[]");
     if (!app) {
         await refreshAppList();
@@ -380,7 +401,7 @@ async function launchRegisteredApp(id: string, actionId?: string) {
     // 远端请求启动某个 Action：exec/env/名字都取动作自己的
     const action = actionId ? app.actions?.find((item) => item.id === actionId) : undefined;
     if (actionId && !action) return;
-    const command = expandDesktopCommand(app, action ?? app);
+    const command = expandDesktopCommand(app, action ?? app, args?.length ? { extraArgs: args } : undefined);
     launchApp({
         exec: command.exec,
         args: command.args,
@@ -389,6 +410,27 @@ async function launchRegisteredApp(id: string, actionId?: string) {
         appid: app.desktopFile,
         icon: searchIcon(action?.icon || app.icon),
     });
+}
+
+async function launchAppOnDevice(info: { deviceId: string; app: string; actionId?: string; args?: string[] }) {
+    if (!info.deviceId || info.deviceId === localDeviceId) {
+        await launchRegisteredApp(info.app, info.actionId, info.args);
+        return;
+    }
+    const globalAppId = makeUserId(info.deviceId, info.app);
+    const key = sharedItemKey("app.list", info.deviceId, globalAppId, ".launch");
+    if (!userRegistry.hasSetCallback(key as never)) {
+        throw new Error(`目标设备 ${info.deviceId} 没有已同步的应用: ${info.app}`);
+    }
+    const payload =
+        info.actionId || info.args?.length
+            ? {
+                  ...(info.actionId ? { actionId: info.actionId } : {}),
+                  ...(info.args?.length ? { args: info.args } : {}),
+              }
+            : true;
+    const accepted = await userRegistry.invokeAction(key as never, payload, "user");
+    if (!accepted) throw new Error("远程启动应用失败");
 }
 
 /** registry 里的图标转成对端可直接显示的 data URL。 */
@@ -6014,6 +6056,19 @@ function jump2Win(winid: MWinId) {
     viewData.jumpToWin(winid);
 }
 
+/** 远端窗口结果在点击设备本地跳转：优先已有镜像，否则跳到待拉取窗口 */
+function jumpToRemoteWindowResult(deviceId: string, windowId: string): boolean {
+    const key = `${deviceId}/${windowId}`;
+    const handles = new Set(viewData.listWindows().map((win) => win.handle));
+    for (const handle of [`remote-window:${key}`, `remote-pending:${key}`]) {
+        if (handles.has(handle)) {
+            jump2Win(handle);
+            return true;
+        }
+    }
+    return false;
+}
+
 // ── 桌面自己的 DOM 窗口 ────────────────────────────────────────────────────────────────────────
 // 设置窗口、文件选择器不是 Wayland 客户端，但参与虚拟桌面、总览、聚焦和关闭，
 // 与客户端窗口走同一套 ViewData / WindowCenterManager 逻辑；带 parent 的内部窗口
@@ -8239,6 +8294,8 @@ const desktopSetting = MSetting.init({
         searchPriorityRules: [] as SearchPriorityRule[],
         /** 本机拥有的搜索别名；远端别名由互联同步 */
         searchAliases: [] as SearchAlias[],
+        /** 本机搜索 provider 定义；内置 provider 也会在这里保存启用/排序覆盖 */
+        searchProviders: [] as SearchProviderDefinition[],
     },
 });
 
@@ -10607,6 +10664,36 @@ searchAliasStore = new SearchAliasStore({
 });
 searchAliasStore.init();
 
+searchProviderManager = new SearchProviderManager({
+    localDeviceId,
+    raw: rawRegistry,
+    user: userRegistry,
+    load: () => desktopSetting.nget("searchProviders"),
+    save: (definitions) => desktopSetting.nset("searchProviders", definitions),
+    toPortableIcon: async (src) => (await transferableImage(src, 48)) ?? undefined,
+    prepareRemoteLaunch: ({ deviceId, appId, title }) => {
+        createRemoteLaunchPlaceholder(deviceId, appId, title, pendingSearchLaunchSource);
+    },
+    launchAppOnDevice,
+    jumpToRemoteWindow: ({ deviceId, windowId }) => jumpToRemoteWindowResult(deviceId, windowId),
+});
+searchProviderManager.registerRuntime("apps", "应用", createAppSearchProvider(), {
+    description: "本机安装的应用、快捷动作和设置",
+    order: 10,
+    limit: 8,
+});
+searchProviderManager.registerRuntime("windows", "窗口", createWindowSearchProvider(), {
+    description: "本机打开的窗口",
+    order: 20,
+    limit: 6,
+});
+searchProviderManager.registerRuntime("screens", "虚拟屏", createScreenSearchProvider(), {
+    description: "本机空桌面和启动台",
+    order: 30,
+    limit: 2,
+});
+searchProviderManager.init();
+
 function recordLocalSearchSelection(input: {
     results: SearchResult[];
     selectedIndex: number;
@@ -12081,9 +12168,9 @@ const interconnectBridge = createInterconnectBridge({
         clipboardOrigin(uid) {
             return clipboard?.items.find((item) => item.id === uid)?.origin;
         },
-        appLaunch(uid, actionId) {
+        appLaunch(uid, actionId, args) {
             // 远端点图标启动本机应用：照常本地启动（本机也播自己的启动动画）
-            void launchRegisteredApp(uid, actionId);
+            void launchRegisteredApp(uid, actionId, args);
         },
         async appIcon(uid, size) {
             const app = await desktopApp(uid).catch(() => undefined);
@@ -12110,6 +12197,18 @@ const interconnectBridge = createInterconnectBridge({
         },
         searchAliasDelete(uid) {
             searchAliasStore?.applyRemoteDelete(uid);
+        },
+        searchProviderUpdate(uid, value) {
+            searchProviderManager?.applyRemoteUpdate(uid, value);
+        },
+        searchProviderDelete(uid) {
+            searchProviderManager?.applyRemoteDelete(uid);
+        },
+        searchProviderSearch(uid, value) {
+            return searchProviderManager?.handleSearchRequest(uid, value);
+        },
+        searchProviderInvoke(uid, resultId, value) {
+            return searchProviderManager?.invokeResult(uid, resultId, value as SearchProviderInvokeValue);
         },
         searchSelection(selection) {
             applyRemoteSearchSelection(selection);
@@ -12606,33 +12705,33 @@ function whenLaunchSettled(winid: MWinId, cb: () => void): void {
  * 窗口到达后占位卡原地替换成镜像（见 onAutoPull），失败/超时占位卡随标记回收。
  * `actionId` 是 `.desktop` 快捷动作：属主设备执行对应 Exec，占位和自动拉取仍按应用算。
  */
-function launchRemoteApp(
-    entry: RemoteAppEntry,
+function createRemoteLaunchPlaceholder(
+    deviceId: string,
+    appId: string,
+    name: string,
     source?: { rect?: LaunchRect; iconSrc?: string },
-    actionId?: string,
-): void {
-    const pkey = launchPlaceholderKey(entry.deviceId, entry.uid);
+): boolean {
+    const pkey = launchPlaceholderKey(deviceId, appId);
     // 重复点击：旧占位换新（第二次点击表达"再启动一次"）
     closeLaunchPlaceholder(pkey);
     const rect = source?.rect;
     const cancelMark = windowShare.markAutoPull({
-        deviceId: entry.deviceId,
-        appId: entry.uid,
+        deviceId,
+        appId,
         source: "launch",
         ...(rect ? { origin: rect } : {}),
     });
-    const name = entry.item.nameLocal || entry.item.name;
     const remote: RemoteWindow = {
-        key: `${entry.deviceId}/launch:${++launchPlaceholderSeq}`,
-        deviceId: entry.deviceId,
-        deviceName: deviceNameOf(entry.deviceId),
+        key: `${deviceId}/launch:${++launchPlaceholderSeq}`,
+        deviceId,
+        deviceName: deviceNameOf(deviceId),
         window: {
             id: `launch:${launchPlaceholderSeq}`,
             clientId: "",
             parent: "",
             modal: false,
             title: name,
-            appid: entry.uid,
+            appid: appId,
             decorated: true,
             width: DEFAULT_WINDOW_WIDTH,
             height: DEFAULT_WINDOW_HEIGHT,
@@ -12647,7 +12746,7 @@ function launchRemoteApp(
     });
     if (!mask) {
         cancelMark();
-        return;
+        return false;
     }
     // 出场和本地图标启动同一套 launch 动画：从图标位起飞、落点=占位卡的居中盒；
     // 内容（启动卡）一开始就完整，不盖 launch 白 mask
@@ -12656,7 +12755,7 @@ function launchRemoteApp(
     if (frame && screen) {
         beginTopLevelLaunch(frame, {
             name,
-            appid: entry.uid,
+            appid: appId,
             content: { width: mask.normalBox.width, height: mask.normalBox.height },
             screen,
             to: mask.normalBox,
@@ -12671,6 +12770,21 @@ function launchRemoteApp(
         cancelMark,
         timer: setTimeout(() => closeLaunchPlaceholder(pkey), LAUNCH_PLACEHOLDER_TIMEOUT),
     });
+    return true;
+}
+
+/**
+ * 远程图标启动：打 launch 自动拉取标记 → 启动占位卡从图标位起飞 → 通知属主设备启动。
+ * 窗口到达后占位卡原地替换成镜像（见 onAutoPull），失败/超时占位卡随标记回收。
+ * `actionId` 是 `.desktop` 快捷动作：属主设备执行对应 Exec，占位和自动拉取仍按应用算。
+ */
+function launchRemoteApp(
+    entry: RemoteAppEntry,
+    source?: { rect?: LaunchRect; iconSrc?: string },
+    actionId?: string,
+): void {
+    const name = entry.item.nameLocal || entry.item.name;
+    if (!createRemoteLaunchPlaceholder(entry.deviceId, entry.uid, name, source)) return;
     // 通知属主设备启动该应用（或它的某个快捷动作）；窗口到达后由 launch 标记接走
     void userRegistry.get(userRegistry.buildVarId("app[].set[].launch", ["*", entry.id])).set?.(actionId ?? true);
 }
@@ -14059,65 +14173,6 @@ function createAppSearchProvider(): SearchProvider {
                     });
                 }
             }
-            // 远端应用（互联同步）：和本地应用一样可搜索，点击走远程图标启动
-            for (const entry of listRemoteApps()) {
-                const remoteScore = scoreLatin(query, latinVariants(entry.item.name, entry.item.nameLocal));
-                const remoteEntry = entry;
-                const appIcon = remoteAppSearchIcon(remoteEntry);
-                if (remoteScore !== -Infinity) {
-                    scored.push({
-                        score: remoteScore,
-                        result: {
-                            id: `remote-app:${entry.id}`,
-                            score: remoteScore,
-                            device: entry.deviceId,
-                            localId: entry.uid,
-                            title: entry.item.nameLocal || entry.item.name,
-                            subtitle:
-                                entry.item.nameLocal && entry.item.nameLocal !== entry.item.name
-                                    ? entry.item.name
-                                    : undefined,
-                            badge: "远程应用",
-                            icon: appIcon,
-                            remote: true,
-                            run: () => {
-                                launchRemoteApp(remoteEntry, pendingSearchLaunchSource);
-                            },
-                        },
-                    });
-                }
-                // 远端动作和本地动作一样各自成为搜索项，执行时把动作 id 带回属主设备
-                for (const action of entry.item.actions ?? []) {
-                    const actionScore = scoreLatin(query, actionSearchVariants(action));
-                    if (actionScore === -Infinity) continue;
-                    // 动作图标加载失败时退回远端应用图标，和本地动作的角标规则一致
-                    const actionIcon = action.icon
-                        ? async () =>
-                              (await MSysApi.getDesktopIcon(action.icon, {
-                                  theme: setting.get("icon.theme"),
-                              }).catch(() => undefined)) || appIcon()
-                        : undefined;
-                    scored.push({
-                        score: actionScore,
-                        result: {
-                            id: `remote-action:${entry.id}:${action.id}`,
-                            score: actionScore,
-                            device: entry.deviceId,
-                            localId: entry.uid,
-                            variant: action.id,
-                            title: action.nameLocal || action.name || action.id,
-                            subtitle: entry.item.nameLocal || entry.item.name,
-                            badge: "远程动作",
-                            icon: actionIcon ?? appIcon,
-                            iconBadge: actionIcon ? appIcon : undefined,
-                            remote: true,
-                            run: () => {
-                                launchRemoteApp(remoteEntry, pendingSearchLaunchSource, action.id);
-                            },
-                        },
-                    });
-                }
-            }
             const settingsScore = scoreLatin(query, searchSettingsVariants);
             if (settingsScore !== -Infinity) {
                 scored.push({
@@ -14148,23 +14203,20 @@ function createWindowSearchProvider(): SearchProvider {
         search(query) {
             const scored: ScoredSearchResult[] = [];
             for (const win of viewData.listWindows()) {
+                if (win.remote) continue;
                 const score = scoreLatin(query, latinVariants(win.title, win.appid));
                 if (score === -Infinity) continue;
-                const device = win.remote
-                    ? (/^remote-(?:window|pending):([^/]+)\//.exec(win.handle)?.[1] ?? localDeviceId)
-                    : localDeviceId;
                 scored.push({
                     score,
                     result: {
                         id: `window:${win.handle}`,
                         score,
-                        device,
+                        device: localDeviceId,
                         localId: win.handle,
                         title: win.title,
                         subtitle: win.current ? `${win.appid || "窗口"} · 当前` : win.appid || undefined,
                         badge: "窗口",
                         icon: searchIconByWindow(win),
-                        remote: win.remote,
                         run: () => jump2Win(win.handle),
                     },
                 });
@@ -14191,9 +14243,7 @@ function createConfiguredSearchEngine(): SearchEngine {
               )
             : 0,
     );
-    search.register(createAppSearchProvider());
-    search.register(createWindowSearchProvider());
-    search.register(createScreenSearchProvider());
+    search.setProviderLoader(() => searchProviderManager?.engineProviders() ?? []);
     return search;
 }
 

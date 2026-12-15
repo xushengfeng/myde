@@ -162,7 +162,8 @@ function systemPrompt(deviceId: string): string {
 - match 省略或 "*" 匹配任意；device 支持 "$local"（搜索时解析为当前设备）、"*" 或具体 deviceId；provider/localId/variant 支持精确值或 "*" 通配（如 localId: "org.mozilla.*"）。boost 为可正可负的加权分，最终结果分 = 原始匹配分 + 所有命中规则 boost 之和，可叠加多条规则。
 - 例：优先当前设备的应用用 {device:"$local"}；无论在哪台设备都优先 devB 上的 QQ 用 {device:"devB", localId:"qq.desktop"}。
 - 搜索别名同样是互联共享集合 search.<dev>.alias，项字段 {id, match, replace, enabled, createdAt, updatedAt}；创建用 search.<dev>.alias.create 传 {id?, match, replace, enabled?}，更新/删除规则项 .update/.delete。搜索前输入完全匹配 match 时替换为 replace 再搜索。
-- 搜索 API：hub_set("search.<dev>.search", {content, actor?}) 或直接传字符串，执行搜索并把结果摘要写到 search.<dev>.results（字段 {query, resolvedQuery?, actor, at, results}），结果会作为 [search-results] 自动送达；hub_set("search.<dev>.select", {index?/ref?/id?, actor?}) 触发上次 API 搜索中的某一项并产生 selection 事件，actor 是调用方任意字符串。AI 自己触发的 selection 事件也会默认送达，属于预期行为。
+- 搜索提供器定义是共享集合 search.<dev>.provider，项字段 {id, name, description?, kind("builtin"|"custom"), enabled, order?, limit?, createdAt, updatedAt}；本机创建用 search.<dev>.provider.create，修改/删除项用 .update/.delete（内置项不能删除）。项下动态结果 key：...provider.<id>.results 是结果 id 列表（<dev>/<sid>），...results.<dev>/<sid> 是结果 meta（label/subtitle/badge/score/localId/variant），...results.<dev>/<sid>.icon 是图标，...results.<dev>/<sid>.invoke 是触发动作，传目标设备 id（devid）或 true（结果所属设备），具体行为由 provider 内部处理。
+- 搜索 API：hub_set("search.<dev>.search", {content, actor?}) 或直接传字符串，执行搜索（聚合本机和远端 provider 结果）并把本机结果摘要写到 search.<dev>.results（字段 {query, resolvedQuery?, actor, at, results}），结果会作为 [search-results] 自动送达；hub_set("search.<dev>.select", {index?/ref?/id?, actor?}) 触发上次 API 搜索中的某一项并产生 selection 事件，actor 是调用方任意字符串。AI 自己触发的 selection 事件也会默认送达，属于预期行为。
 
 过滤规则（长期/复杂条件监控）：
 - 需要长期监听阈值、边沿或跨 key 条件时，使用 filter_write 创建规则，不要用 hub_get_and_subscribe 直接盯频繁变化的 key。规则在 adapter 本地运行，原始 state 事件不会进入上下文；只有 handle 返回 emit 时才会作为 myde-filter 消息送达并触发回合。
@@ -333,9 +334,7 @@ export default function (pi: ExtensionAPI) {
         const active = client;
         if (!active || !sessionStarted) return;
         const deviceId = active.registration.desktop.deviceId || endpoint?.deviceId || "";
-        subscriptions.setDefaultKeys(
-            deviceId ? [`search.${deviceId}.selection`, `search.${deviceId}.results`] : [],
-        );
+        subscriptions.setDefaultKeys(deviceId ? [`search.${deviceId}.selection`, `search.${deviceId}.results`] : []);
         subscriptions.setModelKeys(desiredKeys);
         await syncRuleWatches();
         if (client !== active) return;
@@ -838,10 +837,11 @@ export default function (pi: ExtensionAPI) {
     pi.registerTool({
         name: "filter_test",
         label: "MyDE Filter Test",
-        description:
-            "用当前已订阅值或提供的事件序列 dry-run 一段过滤规则脚本，不保存规则、不改变状态、不触发消息。",
+        description: "用当前已订阅值或提供的事件序列 dry-run 一段过滤规则脚本，不保存规则、不改变状态、不触发消息。",
         promptSnippet: "试运行 myde 过滤规则",
-        promptGuidelines: ["写完或修改规则后可用 filter_test 验证脚本逻辑和 emit 结果；不提供 events 时用 watch key 的当前值发 initial 事件。"],
+        promptGuidelines: [
+            "写完或修改规则后可用 filter_test 验证脚本逻辑和 emit 结果；不提供 events 时用 watch key 的当前值发 initial 事件。",
+        ],
         parameters: Type.Object({
             watch: Type.Array(Type.String(), { description: "模拟监听的 hub key 列表" }),
             code: Type.String({ description: "要测试的 CommonJS 规则脚本" }),
@@ -850,7 +850,9 @@ export default function (pi: ExtensionAPI) {
                 Type.Array(
                     Type.Object({
                         key: Type.String({ description: "事件对应的 watch key" }),
-                        exists: Type.Optional(Type.Boolean({ description: "value 是否存在，默认 value 非 undefined 时 true" })),
+                        exists: Type.Optional(
+                            Type.Boolean({ description: "value 是否存在，默认 value 非 undefined 时 true" }),
+                        ),
                         value: Type.Optional(Type.Any({ description: "事件值" })),
                         initial: Type.Optional(Type.Boolean({ description: "是否为订阅初始事件" })),
                         at: Type.Optional(Type.Number({ description: "事件时间戳毫秒，默认当前时间" })),

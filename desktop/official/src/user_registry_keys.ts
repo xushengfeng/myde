@@ -36,6 +36,12 @@ export const SHARED_COLLECTIONS: SharedCollectionSpec[] = [
     { legacy: "power.devices", entity: "power", name: "devices", suffixes: [] },
     { legacy: "search.priority", entity: "search", name: "priority", suffixes: [".update", ".delete"] },
     { legacy: "search.alias", entity: "search", name: "alias", suffixes: [".update", ".delete"] },
+    {
+        legacy: "search.provider",
+        entity: "search",
+        name: "provider",
+        suffixes: [".update", ".delete", ".search"],
+    },
 ];
 
 const USER_ID_SEPARATOR = "/";

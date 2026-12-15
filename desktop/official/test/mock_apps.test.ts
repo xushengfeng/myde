@@ -297,15 +297,45 @@ describe("mock 应用", () => {
             });
         `);
 
-        // 搜索：远端动作名作为独立搜索结果
+        // 远端 provider：搜索结果由属主设备的 provider 返回，再通过 invoke 动作回属主执行
+        await desktop.evaluate(`
+            const base = "search.dev.provider.dev/apps";
+            window.__remoteInvokeValues = [];
+            __mydeTest.userRegistry.setData("search.dev.provider", ["dev/apps"]);
+            __mydeTest.userRegistry.setData(base, {
+                id: "dev/apps", name: "Remote Apps", kind: "builtin", enabled: true,
+                order: 10, limit: 8, createdAt: 1, updatedAt: 1,
+            });
+            __mydeTest.userRegistry.setSetCallback(base + ".search", async (value) => {
+                const req = value || {};
+                const gids = [];
+                if (String(req.query ?? "").toLowerCase().includes("new window")) {
+                    const gid = "dev/s_remote_action";
+                    gids.push(gid);
+                    const rbase = base + ".results." + gid;
+                    __mydeTest.userRegistry.setData(rbase, {
+                        label: "新建远程窗口", subtitle: "Mock Remote App", badge: "远程动作", score: 900,
+                        localId: "remote-editor.desktop", variant: "new-window", requestId: req.requestId,
+                    });
+                    __mydeTest.userRegistry.setSetCallback(rbase + ".invoke", async (invokeValue) => {
+                        window.__remoteInvokeValues.push(invokeValue);
+                    });
+                }
+                __mydeTest.userRegistry.setData(base + ".results", gids);
+                __mydeTest.userRegistry.setData(base + ".requests." + req.requestId, {
+                    query: req.query, at: Date.now(), count: gids.length,
+                });
+            });
+        `);
+        // 搜索：远端 provider 结果按 id 出现在搜索栏
         await desktop.key("Space", { modifiers: 1 });
         await desktop.waitFor("__mydeTest.state().launcher?.focused === true", 10000);
         await desktop.text("new window");
-        const resultSelector = `[data-search-result='remote-action:${remoteId}:new-window']`;
+        const resultSelector = `[data-search-result='dev/s_remote_action']`;
         await desktop.waitFor(
             `document.querySelector("${resultSelector}") !== null`,
             10000,
-            "远端动作名应作为搜索结果出现",
+            "远端 provider 结果应出现在搜索栏",
         );
         const rowText = await desktop.evaluate<string>(
             `document.querySelector("${resultSelector}")?.textContent ?? ""`,
@@ -314,7 +344,7 @@ describe("mock 应用", () => {
         expect(rowText).toContain("Mock Remote App");
         expect(rowText).toContain("远程动作");
 
-        // 执行搜索结果：动作 id 带回属主设备（点这一行，避免回车选中排在前面的本地动作）
+        // 执行搜索结果：通过 provider 的动态 invoke 动作回到属主设备
         const resultPoint = await desktop.evaluate<{ x: number; y: number } | null>(`
             (() => {
                 const el = document.querySelector("${resultSelector}");
@@ -327,9 +357,9 @@ describe("mock 应用", () => {
         if (!resultPoint) return;
         await desktop.click(resultPoint.x, resultPoint.y);
         await desktop.waitFor(
-            `window.__remoteLaunchValues?.includes("new-window") === true`,
+            `window.__remoteInvokeValues?.includes(true) === true`,
             10000,
-            "搜索执行动作应写回动作 id",
+            "搜索执行动作应写回 provider invoke",
         );
         await desktop.evaluate(`
             [...document.querySelectorAll("button")].find((el) => el.textContent?.trim() === "取消启动")?.click();
@@ -377,11 +407,11 @@ describe("mock 应用", () => {
         if (!rowPoint) return;
         await desktop.click(rowPoint.x, rowPoint.y);
         await desktop.waitFor(
-            `window.__remoteLaunchValues?.length === 2`,
+            `window.__remoteLaunchValues?.length === 1`,
             10000,
             "菜单执行动作也应该把 id 写回属主设备",
         );
-        expect(await desktop.evaluate(`window.__remoteLaunchValues`)).toEqual(["new-window", "new-window"]);
+        expect(await desktop.evaluate(`window.__remoteLaunchValues`)).toEqual(["new-window"]);
         // 收掉远程启动占位卡，避免影响后续用例
         await desktop.evaluate(`
             [...document.querySelectorAll("button")].find((el) => el.textContent?.trim() === "取消启动")?.click();
@@ -390,6 +420,12 @@ describe("mock 应用", () => {
             `document.querySelectorAll("[data-internal-window^='remote-pending:']").length === 0`,
             10000,
         );
-        await desktop.evaluate(`__mydeTest.userRegistry.deleteData("app.dev.set.${remoteId}")`);
+        await desktop.evaluate(`
+            __mydeTest.userRegistry.deleteData("app.dev.set.${remoteId}");
+            __mydeTest.userRegistry.deleteData("search.dev.provider");
+            __mydeTest.userRegistry.deleteData("search.dev.provider.dev/apps");
+            __mydeTest.userRegistry.deleteData("search.dev.provider.dev/apps.results");
+            __mydeTest.userRegistry.deleteData("search.dev.provider.dev/apps.results.dev/s_remote_action");
+        `);
     });
 });

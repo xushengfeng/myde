@@ -145,6 +145,7 @@ export class SearchEngine {
     private scoreAdjustment?: (result: SearchResult, providerId: string) => number;
     private aliasResolver?: (query: string) => string | undefined;
     private getLocalDeviceId?: () => string;
+    private providerLoader?: () => SearchProvider[];
     private seq = 0;
     private abort?: AbortController;
 
@@ -155,6 +156,11 @@ export class SearchEngine {
         return () => {
             this.providers = this.providers.filter((p) => p !== provider);
         };
+    }
+
+    /** 每次搜索时动态取得 provider（用于注册表里的本机和远端 provider） */
+    setProviderLoader(loader: (() => SearchProvider[]) | undefined) {
+        this.providerLoader = loader;
     }
 
     /** 注册 AI 处理器；参数为 undefined 时撤销 */
@@ -195,7 +201,9 @@ export class SearchEngine {
 
         const alias = this.aliasResolver?.(trimmed)?.trim();
         const effectiveQuery = alias || trimmed;
-        const providers = this.providers;
+        const providers = [...this.providers, ...(this.providerLoader?.() ?? [])].sort(
+            (a, b) => (a.order ?? 100) - (b.order ?? 100),
+        );
         const scoreAdjustment = this.scoreAdjustment;
         const localDeviceId = this.getLocalDeviceId?.() ?? "";
         const batches = await Promise.all(
@@ -203,21 +211,19 @@ export class SearchEngine {
                 if (abort.signal.aborted) return [];
                 try {
                     const results = await provider.search(effectiveQuery, abort.signal);
-                    return results
-                        .slice(0, provider.limit ?? DEFAULT_PROVIDER_LIMIT)
-                        .map((result, resultIndex) => {
-                            const ref: SearchItemRef = result.ref ?? {
-                                provider: provider.id,
-                                device: result.device ?? localDeviceId,
-                                localId: result.localId ?? result.id,
-                                ...(result.variant !== undefined ? { variant: result.variant } : {}),
-                            };
-                            const enriched: SearchResult = { ...result, ref };
-                            const baseScore = enriched.score;
-                            const boost = scoreAdjustment ? scoreAdjustment(enriched, provider.id) : 0;
-                            const sortScore = baseScore === undefined ? undefined : baseScore + boost;
-                            return { providerIndex, resultIndex, result: enriched, sortScore };
-                        });
+                    return results.slice(0, provider.limit ?? DEFAULT_PROVIDER_LIMIT).map((result, resultIndex) => {
+                        const ref: SearchItemRef = result.ref ?? {
+                            provider: provider.id,
+                            device: result.device ?? localDeviceId,
+                            localId: result.localId ?? result.id,
+                            ...(result.variant !== undefined ? { variant: result.variant } : {}),
+                        };
+                        const enriched: SearchResult = { ...result, ref };
+                        const baseScore = enriched.score;
+                        const boost = scoreAdjustment ? scoreAdjustment(enriched, provider.id) : 0;
+                        const sortScore = baseScore === undefined ? undefined : baseScore + boost;
+                        return { providerIndex, resultIndex, result: enriched, sortScore };
+                    });
                 } catch (error) {
                     if (!abort.signal.aborted) console.warn(`[search] ${provider.id} 搜索失败:`, error);
                     return [];

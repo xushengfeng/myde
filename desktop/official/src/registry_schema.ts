@@ -1,6 +1,12 @@
 import type { MenuItem } from "../../../src/sys_api/menu";
 import type { SearchAlias, SearchAliasInput, SearchAliasPatch } from "./search_alias";
 import type { SearchPriorityRule, SearchPriorityRuleInput, SearchPriorityRulePatch } from "./search_priority";
+import type {
+    SearchProviderDefinition,
+    SearchProviderInput,
+    SearchProviderPatch,
+    SearchProviderSearchRequest,
+} from "./search_provider";
 import type { SearchApiRequest, SearchApiResult, SearchSelectionEvent, SearchSelectRequest } from "./search_selection";
 
 /** 特殊 id 类型，表示可以用 registry.get 获取 */
@@ -196,8 +202,8 @@ export interface RegistrySchema {
             env?: Record<string, string>;
         }[];
     };
-    /** user 动作：true 启动应用，字符串启动对应 Action id */
-    "app.list[].launch": boolean | string;
+    /** user 动作：true 启动应用，字符串启动对应 Action id；对象可带启动参数 */
+    "app.list[].launch": boolean | string | { actionId?: string; args?: string[] };
     /** user 动作：重新扫描 .desktop */
     "app.refresh": boolean;
     "display.screens": id<"display.screens[]">[];
@@ -288,6 +294,8 @@ export interface RegistrySchema {
     "search.priority[]": SearchPriorityRule;
     "search.alias": id<"search.alias[]">[];
     "search.alias[]": SearchAlias;
+    "search.provider": id<"search.provider[]">[];
+    "search.provider[]": SearchProviderDefinition;
     "search.selection": SearchSelectionEvent;
     "search.results": SearchApiResult;
 }
@@ -372,7 +380,7 @@ export interface UserRegistrySchema {
 
     "app[].set": id<"app[].set[]">[];
     "app[].set[]": RegistrySchema["app.list[]"];
-    "app[].set[].launch": boolean | string;
+    "app[].set[].launch": boolean | string | { actionId?: string; args?: string[] };
     "app[].refresh": boolean;
 
     "display[].screens": id<"display[].screens[]">[];
@@ -408,6 +416,13 @@ export interface UserRegistrySchema {
     "search[].alias[].update": SearchAliasPatch;
     "search[].alias[].delete": boolean;
     "search[].alias.create": SearchAliasInput;
+
+    "search[].provider": id<"search[].provider[]">[];
+    "search[].provider[]": SearchProviderDefinition;
+    "search[].provider[].update": SearchProviderPatch;
+    "search[].provider[].delete": boolean;
+    "search[].provider[].search": SearchProviderSearchRequest;
+    "search[].provider.create": SearchProviderInput;
 
     "search[].selection": SearchSelectionEvent;
     "search[].results": SearchApiResult;

@@ -30,7 +30,8 @@ export type SharedListKey =
     | "app.list"
     | "tray.list"
     | "search.priority"
-    | "search.alias";
+    | "search.alias"
+    | "search.provider";
 
 export const SHARED_LISTS: SharedListKey[] = [
     "notification.list",
@@ -42,18 +43,27 @@ export const SHARED_LISTS: SharedListKey[] = [
     "tray.list",
     "search.priority",
     "search.alias",
+    "search.provider",
 ];
 
 const CLIPBOARD_CHUNK = 256 * 1024;
 
 const SHARED_KEY =
-    /^raw\.(notification\.list|media\.list|clipboard\.list|brightness\.displays|power\.devices|app\.list|tray\.list|search\.priority|search\.alias)(\..*)?$/;
+    /^raw\.(notification\.list|media\.list|clipboard\.list|brightness\.displays|power\.devices|app\.list|tray\.list|search\.priority|search\.alias|search\.provider)(\..*)?$/;
 
 export interface CollectionCompanion {
     field: string;
     /** item key 后缀，如 `.play` */
     suffix: string;
     delay: number;
+}
+
+export interface CollectionDynamicMatch {
+    uid: string;
+    /** 相对集合项的动态路径段，例如 ["results", "dev/sid", "icon"] */
+    path: string[];
+    /** 存在时表示这是动作叶子，不存状态 */
+    action?: string;
 }
 
 export interface CollectionAdapter {
@@ -68,6 +78,10 @@ export interface CollectionAdapter {
     matchItem(key: string): string | undefined;
     /** companion key → uid 和延迟；不是 companion 时返回 undefined */
     matchCompanion(key: string): { uid: string; field: string; delay: number } | undefined;
+    /** 集合项下的动态子键（状态或动作） */
+    matchDynamic?(key: string): CollectionDynamicMatch | undefined;
+    /** 某个动态状态路径下需要暴露的动作 key */
+    dynamicActionsFor?(path: string[]): Array<{ path: string[]; action: string }>;
     /** 随 item 一起同步的伴随键 */
     companions: CollectionCompanion[];
     /** 排名/时间字段 */
@@ -85,6 +99,10 @@ function createAdapter(config: {
     companions?: CollectionCompanion[];
     /** 只用于动作、不随 item 同步的后缀 */
     actions?: string[];
+    dynamic?: {
+        match(key: string): CollectionDynamicMatch | undefined;
+        actionsFor?(path: string[]): Array<{ path: string[]; action: string }>;
+    };
     toWire?(value: unknown, uid: string): unknown;
     iconRefs?: boolean;
 }): CollectionAdapter {
@@ -102,6 +120,7 @@ function createAdapter(config: {
         itemKey: (uid) => `${prefix}${uid}`,
         matchItem(key) {
             if (!key.startsWith(prefix)) return undefined;
+            if (config.dynamic?.match(key)) return undefined;
             const uid = key.slice(prefix.length);
             if (!uid) return undefined;
             for (const suffix of actionSuffixes) {
@@ -118,6 +137,8 @@ function createAdapter(config: {
             return undefined;
         },
         companions,
+        matchDynamic: config.dynamic?.match,
+        dynamicActionsFor: config.dynamic?.actionsFor,
         order(value) {
             const time = valueObject(value).time;
             return typeof time === "number" ? time : undefined;
@@ -294,6 +315,43 @@ export const ADAPTERS: Record<SharedListKey, CollectionAdapter> = {
         key: "search.alias",
         actions: [".update", ".delete"],
     }),
+    // 搜索提供器：定义同步给对端，项下的 results/requests 动态子键和 invoke 动作通用转发
+    "search.provider": createAdapter({
+        key: "search.provider",
+        actions: [".update", ".delete", ".search"],
+        dynamic: {
+            match(key) {
+                const prefix = "search.provider.";
+                if (!key.startsWith(prefix)) return undefined;
+                const rest = key.slice(prefix.length);
+                const dot = rest.indexOf(".");
+                if (dot <= 0) return undefined;
+                const uid = rest.slice(0, dot);
+                const parts = rest.slice(dot + 1).split(".");
+                if (parts[0] === "results") {
+                    if (parts.length === 1) return { uid, path: ["results"] };
+                    if (parts.length === 2 && parts[1]) return { uid, path: ["results", parts[1]] };
+                    if (parts.length === 3 && parts[2] === "icon" && parts[1]) {
+                        return { uid, path: ["results", parts[1], "icon"] };
+                    }
+                    if (parts.length === 3 && parts[2] === "invoke" && parts[1]) {
+                        return { uid, path: ["results", parts[1]], action: "invoke" };
+                    }
+                    return undefined;
+                }
+                if (parts[0] === "requests" && parts.length === 2 && parts[1]) {
+                    return { uid, path: ["requests", parts[1]] };
+                }
+                return undefined;
+            },
+            actionsFor(path) {
+                if (path.length >= 2 && path[0] === "results" && path[1]) {
+                    return [{ path: ["results", path[1]], action: "invoke" }];
+                }
+                return [];
+            },
+        },
+    }),
     // 托盘：图标、标题和菜单同步给对端，激活/菜单点击路由回属主设备
     "tray.list": createAdapter({
         key: "tray.list",
@@ -333,7 +391,7 @@ export interface InterconnectActions {
     clipboardOrigin(uid: string): string | undefined;
 
     /** 远端点图标启动本机应用（uid = desktopFile）；`actionId` 是 `.desktop` 的快捷动作 */
-    appLaunch(uid: string, actionId?: string): void | Promise<void>;
+    appLaunch(uid: string, actionId?: string, args?: string[]): void | Promise<void>;
     /** 本机应用图标的可传输形式（data URL）；解析不到返回 undefined */
     appIcon(uid: string, size: number): Promise<string | undefined>;
 
@@ -348,15 +406,28 @@ export interface InterconnectActions {
     /** 搜索别名 */
     searchAliasUpdate?(uid: string, value: unknown): void | Promise<void>;
     searchAliasDelete?(uid: string): void | Promise<void>;
+    /** 搜索 provider 定义与动态动作 */
+    searchProviderUpdate?(uid: string, value: unknown): void | Promise<void>;
+    searchProviderDelete?(uid: string): void | Promise<void>;
+    searchProviderSearch?(uid: string, value: unknown): void | Promise<void>;
+    searchProviderInvoke?(uid: string, resultId: string, value: unknown): void | Promise<void>;
     /** 收到其他设备广播的搜索选择事件 */
     searchSelection?(selection: unknown): void;
 }
 
 type WireOp =
-    | { op: "add"; list: SharedListKey; id: string; value: unknown; order?: number; ts: number }
-    | { op: "remove"; list: SharedListKey; id: string; ts: number }
-    | { op: "update"; list: SharedListKey; id: string; value: unknown; ts: number }
-    | { op: "action"; list: SharedListKey; id: string; action: string; value?: unknown; ts: number };
+    | { op: "add"; list: SharedListKey; id: string; value: unknown; order?: number; ts: number; path?: string[] }
+    | { op: "remove"; list: SharedListKey; id: string; ts: number; path?: string[] }
+    | { op: "update"; list: SharedListKey; id: string; value: unknown; ts: number; path?: string[] }
+    | {
+          op: "action";
+          list: SharedListKey;
+          id: string;
+          action: string;
+          path?: string[];
+          value?: unknown;
+          ts: number;
+      };
 
 type RemoteMeta = { order?: number; seq: number };
 
@@ -613,6 +684,11 @@ export class InterconnectBridge {
 
     private onLocalKey(adapter: CollectionAdapter, key: string, value: unknown): void {
         if (this.disposed) return;
+        const dynamic = adapter.matchDynamic?.(key);
+        if (dynamic) {
+            this.onLocalDynamic(adapter, dynamic, value);
+            return;
+        }
         const companion = adapter.matchCompanion(key);
         if (companion) {
             this.onLocalCompanion(adapter, companion, value);
@@ -620,6 +696,36 @@ export class InterconnectBridge {
         }
         const uid = adapter.matchItem(key);
         if (uid !== undefined) this.onLocalItem(adapter, uid, value);
+    }
+
+    private onLocalDynamic(
+        adapter: CollectionAdapter,
+        match: { uid: string; path: string[]; action?: string },
+        value: unknown,
+    ): void {
+        if (match.action) return;
+        const id = this.globalId(match.uid);
+        const key = `${this.userItemKey(adapter, id)}.${match.path.join(".")}`;
+        if (value === undefined) {
+            this.deleteUser(key);
+            this.broadcast({
+                op: "remove",
+                list: adapter.key,
+                id,
+                path: match.path,
+                ts: Date.now(),
+            });
+            return;
+        }
+        this.setUser(key, value);
+        this.broadcast({
+            op: "update",
+            list: adapter.key,
+            id,
+            path: match.path,
+            value,
+            ts: Date.now(),
+        });
     }
 
     private onLocalList(adapter: CollectionAdapter, value: unknown): void {
@@ -648,6 +754,7 @@ export class InterconnectBridge {
             const id = this.globalId(uid);
             this.deleteUser(this.userItemKey(adapter, id));
             this.deleteUserCompanions(adapter, id);
+            this.deleteUserChildren(adapter, id);
             this.broadcastRemove(adapter, uid);
         }
 
@@ -663,6 +770,7 @@ export class InterconnectBridge {
         if (value === undefined) {
             this.deleteUser(this.userItemKey(adapter, id));
             this.deleteUserCompanions(adapter, id);
+            this.deleteUserChildren(adapter, id);
             if (!local.has(uid)) return;
             this.removeLocalUid(adapter, uid);
             announced.delete(uid);
@@ -811,6 +919,13 @@ export class InterconnectBridge {
         }
     }
 
+    private deleteUserChildren(adapter: CollectionAdapter, id: string): void {
+        const prefix = `${this.userItemKey(adapter, id)}.`;
+        for (const key of [...this.op.user.keys()]) {
+            if (key.startsWith(prefix)) this.deleteUser(key);
+        }
+    }
+
     private companionSuffix(adapter: CollectionAdapter, field: string): string {
         return adapter.companions.find((item) => item.field === field)?.suffix ?? `.${field}`;
     }
@@ -842,6 +957,24 @@ export class InterconnectBridge {
                         ts: Date.now(),
                     } satisfies WireOp);
                 }
+                if (adapter.matchDynamic) {
+                    for (const rawKey of this.op.hub.raw.keys()) {
+                        const dynamic = adapter.matchDynamic(rawKey);
+                        if (!dynamic || dynamic.action) continue;
+                        const uid = dynamic.uid;
+                        if (!snapshot.includes(uid) || this.isSuppressedLocal(adapter.key, uid)) continue;
+                        const value = this.peekRaw(rawKey);
+                        if (value === undefined) continue;
+                        await this.app.send(targetId, "reg", "collection", {
+                            op: "update",
+                            list: adapter.key,
+                            id: this.globalId(uid),
+                            path: dynamic.path,
+                            value,
+                            ts: Date.now(),
+                        } satisfies WireOp);
+                    }
+                }
             }
             if (this.op.connect.isConnected(targetId)) this.synced.add(targetId);
         } catch (error) {
@@ -860,16 +993,22 @@ export class InterconnectBridge {
 
         if (wire.op === "add") {
             if (owner === this.myId) return;
-            this.applyRemoteAdd(adapter, wire.id, wire.value);
+            if (wire.path?.length) this.applyRemoteChild(adapter, wire.id, wire.path, wire.value);
+            else this.applyRemoteAdd(adapter, wire.id, wire.value);
             if (adapter.key === "clipboard.list") void this.materializeRemoteClipboard(wire.id);
             return;
         }
         if (wire.op === "update") {
             if (owner === this.myId) return;
-            this.applyRemoteUpdate(adapter, wire.id, wire.value);
+            if (wire.path?.length) this.applyRemoteChild(adapter, wire.id, wire.path, wire.value);
+            else this.applyRemoteUpdate(adapter, wire.id, wire.value);
             return;
         }
         if (wire.op === "remove") {
+            if (wire.path?.length) {
+                if (owner !== this.myId) this.applyRemoteChild(adapter, wire.id, wire.path, undefined);
+                return;
+            }
             if (owner === this.myId) {
                 await this.applyLocalRemove(adapter.key, parsed.localId);
             } else {
@@ -879,7 +1018,36 @@ export class InterconnectBridge {
         }
         if (wire.op === "action") {
             if (owner !== this.myId || !wire.action) return;
-            await this.applyLocalAction(adapter.key, parsed.localId, wire.action, wire.value);
+            await this.applyLocalAction(adapter.key, parsed.localId, wire.action, wire.value, wire.path);
+        }
+    }
+
+    private applyRemoteChild(adapter: CollectionAdapter, id: string, path: string[], value: unknown): void {
+        const key = `${this.userItemKey(adapter, id)}.${path.join(".")}`;
+        if (value === undefined) {
+            this.deleteUser(key);
+            return;
+        }
+        this.setUser(key, value);
+        this.registerDynamicActions(adapter, id, path);
+        if (Array.isArray(value) && path.length === 1) {
+            for (const item of value) {
+                if (typeof item === "string") this.registerDynamicActions(adapter, id, [...path, item]);
+            }
+        }
+    }
+
+    private registerDynamicActions(adapter: CollectionAdapter, id: string, path: string[]): void {
+        if (!adapter.dynamicActionsFor) return;
+        const base = this.userItemKey(adapter, id);
+        for (let len = path.length; len >= 1; len--) {
+            const actions = adapter.dynamicActionsFor(path.slice(0, len)) ?? [];
+            for (const action of actions) {
+                const actionKey = `${base}.${action.path.join(".")}.${action.action}`;
+                this.op.user.setSetCallback(actionKey as never, (value) =>
+                    this.sendAction(adapter.key, id, action.action, value, action.path),
+                );
+            }
         }
     }
 
@@ -1077,6 +1245,7 @@ export class InterconnectBridge {
             this.remotePayloads.delete(id);
             this.clearPayloadIcons(id);
         }
+        this.deleteUserChildren(adapter, id);
         if (adapter.key === "clipboard.list") {
             const localId = this.remoteClipboardLocal.get(id);
             if (localId) {
@@ -1154,7 +1323,13 @@ export class InterconnectBridge {
         // media / brightness / power 不接受远端删除本机条目
     }
 
-    private async applyLocalAction(list: SharedListKey, uid: string, action: string, value: unknown): Promise<void> {
+    private async applyLocalAction(
+        list: SharedListKey,
+        uid: string,
+        action: string,
+        value: unknown,
+        path?: string[],
+    ): Promise<void> {
         if (list === "notification.list") {
             if (action === "delete") await this.op.actions.notificationDelete(uid);
             return;
@@ -1166,7 +1341,15 @@ export class InterconnectBridge {
         if (list === "app.list") {
             // 远端点图标：本机照常启动（本机也播自己的启动动画）；字符串值是快捷动作 id
             if (action === "launch") {
-                await this.op.actions.appLaunch(uid, typeof value === "string" ? value : undefined);
+                let actionId = typeof value === "string" ? value : undefined;
+                let args: string[] | undefined;
+                if (value && typeof value === "object" && !Array.isArray(value)) {
+                    const data = valueObject(value);
+                    if (typeof data.actionId === "string") actionId = data.actionId;
+                    if (Array.isArray(data.args))
+                        args = data.args.filter((item): item is string => typeof item === "string");
+                }
+                await this.op.actions.appLaunch(uid, actionId, args);
             }
             return;
         }
@@ -1178,6 +1361,15 @@ export class InterconnectBridge {
         if (list === "search.alias") {
             if (action === "update") await this.op.actions.searchAliasUpdate?.(uid, value);
             else if (action === "delete") await this.op.actions.searchAliasDelete?.(uid);
+            return;
+        }
+        if (list === "search.provider") {
+            if (action === "update") await this.op.actions.searchProviderUpdate?.(uid, value);
+            else if (action === "delete") await this.op.actions.searchProviderDelete?.(uid);
+            else if (action === "search") await this.op.actions.searchProviderSearch?.(uid, value);
+            else if (action === "invoke" && path?.[0] === "results" && path[1]) {
+                await this.op.actions.searchProviderInvoke?.(uid, path[1], value);
+            }
             return;
         }
         if (list === "media.list") {
@@ -1209,21 +1401,30 @@ export class InterconnectBridge {
         }
     }
 
+    private sendAction(
+        list: SharedListKey,
+        id: string,
+        action: string,
+        value?: unknown,
+        path?: string[],
+    ): Promise<void> {
+        const parsed = parseUserId(id);
+        if (!parsed) return Promise.resolve();
+        return this.app
+            .send(parsed.deviceId, "reg", "collection", {
+                op: "action",
+                list,
+                id,
+                action,
+                ...(path?.length ? { path } : {}),
+                value,
+                ts: Date.now(),
+            } satisfies WireOp)
+            .catch((error: unknown) => console.warn("[interconnect] action failed", error));
+    }
+
     private registerActions(adapter: CollectionAdapter, id: string): void {
-        const send = (action: string, value?: unknown) => {
-            const parsed = parseUserId(id);
-            if (!parsed) return Promise.resolve();
-            return this.app
-                .send(parsed.deviceId, "reg", "collection", {
-                    op: "action",
-                    list: adapter.key,
-                    id,
-                    action,
-                    value,
-                    ts: Date.now(),
-                } satisfies WireOp)
-                .catch((error: unknown) => console.warn("[interconnect] action failed", error));
-        };
+        const send = (action: string, value?: unknown) => this.sendAction(adapter.key, id, action, value);
         const base = this.userItemKey(adapter, id);
 
         if (adapter.key === "notification.list") {
@@ -1245,6 +1446,12 @@ export class InterconnectBridge {
         if (adapter.key === "search.priority" || adapter.key === "search.alias") {
             this.op.user.setSetCallback(`${base}.update` as never, (value) => send("update", value));
             this.op.user.setSetCallback(`${base}.delete` as never, () => send("delete"));
+            return;
+        }
+        if (adapter.key === "search.provider") {
+            this.op.user.setSetCallback(`${base}.update` as never, (value) => send("update", value));
+            this.op.user.setSetCallback(`${base}.delete` as never, () => send("delete"));
+            this.op.user.setSetCallback(`${base}.search` as never, (value) => send("search", value));
             return;
         }
         if (adapter.key === "media.list") {
