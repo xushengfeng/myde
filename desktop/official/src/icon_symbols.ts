@@ -2539,6 +2539,35 @@ export const iconsName: Record<string, (env: { color: string; data?: Record<stri
             ],
         };
     },
+    ai: (env) => {
+        const { size } = buildZb(256);
+        return {
+            size,
+            layout: [
+                {
+                    name: "base",
+                    shapes: [
+                        {
+                            type: "raw",
+                            data: {
+                                pathStr:
+                                    "M 128 16 C 140 88 168 116 240 128 C 168 140 140 168 128 240 C 116 168 88 140 16 128 C 88 116 116 88 128 16 Z",
+                                color: env.color,
+                            },
+                        },
+                        {
+                            type: "raw",
+                            data: {
+                                pathStr:
+                                    "M 196 20 C 200 40 212 52 232 56 C 212 60 200 72 196 92 C 192 72 180 60 160 56 C 180 52 192 40 196 20 Z",
+                                color: env.color,
+                            },
+                        },
+                    ],
+                },
+            ],
+        };
+    },
     search: (env) => {
         const { size } = buildZb(256);
         const r = 88;

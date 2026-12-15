@@ -27,6 +27,7 @@ import { createRemoteInputRouter } from "../../../src/sys_api/remote";
 import { MouseAccelerator, normalizePointerSpeed } from "../../../src/utils/pointer_accel";
 import { TouchpadInput } from "../../../src/utils/touchpad";
 import type { CursorState, DragStartInfo, GestureCommand, TextInputState, WindowInfo } from "../../../src/wayland";
+import type { AgentMessageNotification, AgentStatusState } from "./agent_protocol";
 import { createAgentServer } from "./agent_server";
 import { type ClipboardItem, type ClipboardStation, initClipboard } from "./clipboard";
 import { clipboardPreview, clipboardTime, createClipboardStationTool } from "./clipboard_tool";
@@ -3666,6 +3667,7 @@ const planteData: Plant[] = [
             { id: "showAllView" },
             { id: "search" },
             { id: "launchpad" },
+            { id: "ai" },
             { id: "blank" },
             { id: "mediaControl" },
             { id: "tray" },
@@ -10497,9 +10499,15 @@ const agentServer = createAgentServer({
 });
 void agentServer.start().catch((error) => console.warn("[agent] 启动失败", error));
 launcher.setAiHandler(({ text }) => agentServer.submitUserInput(text, "search"));
+/** AI 工具弹窗创建后接管消息提示，让 OSD 绑定到工具栏 AI 按钮 */
+let showAgentMessageToast: ((message: AgentMessageNotification) => void) | undefined;
 agentServer.onMessage((message) => {
+    if (showAgentMessageToast) {
+        showAgentMessageToast(message);
+        return;
+    }
     const detail = message.text.length > 240 ? `${message.text.slice(0, 240)}…` : message.text;
-    tools.showToastGlobal(uStatusToast({ icon: "search", title: "AI", detail }), {
+    tools.showToastGlobal(uStatusToast({ icon: "ai", title: "AI", detail }), {
         duration: 8000,
         key: "agent-message",
     });
@@ -15409,6 +15417,128 @@ tools.registerTool(
             showTip({ state: "show", anchorEl: el.el });
         });
 
+        return el;
+    },
+    { selfBackground: true },
+);
+
+tools.registerTool(
+    "ai",
+    ({ tipEl, showTip, showToast, onTipVisibleChange }) => {
+        const el = button(getIconXEl("ai", { size: 20, width: 24, height: 24 })).on("click", () => {
+            showTip();
+        });
+        el.data({ "ai-tool": "1" });
+
+        const statusMeta: Record<AgentStatusState | "offline", { label: string; color: string; desc: string }> = {
+            offline: { label: "未连接", color: "#8e8e93", desc: "没有 agent adapter 连接桌面" },
+            idle: { label: "空闲", color: "#34c759", desc: "已连接桌面，等待输入或事件" },
+            busy: { label: "忙碌", color: "#ff9f0a", desc: "正在处理请求或事件" },
+        };
+        const dot = view().style({
+            width: "8px",
+            height: "8px",
+            borderRadius: "50%",
+            flexShrink: "0",
+        });
+        const statusLabel = txt("").style({ ...gTextStyle.strong, color: gTextStyle.color.primary });
+        const statusDesc = txt("").style({ ...gTextStyle.caption, color: gTextStyle.color.secondary });
+        const statusRow = ui
+            .barItem()
+            .style({
+                height: px(sSize(1.5)),
+                display: "flex",
+                alignItems: "center",
+                gap: px(sSize2.paddingx),
+                padding: `0 ${px(sSize2.paddingx)}`,
+                boxSizing: "border-box",
+            })
+            .add([dot, view("y").style({ gap: "1px", minWidth: "0", flexGrow: "1" }).add([statusLabel, statusDesc])]);
+
+        const history = view("y").style({
+            width: "100%",
+            height: px(sSize(6)),
+            boxSizing: "border-box",
+            padding: px(sSize2.paddingx),
+            gap: px(sSize2.paddingx),
+            borderRadius: px(gRadius.item),
+            background: gGlassStyle.itemInBg.backgroundColor,
+            overflowY: "auto",
+            overflowX: "hidden",
+        });
+
+        const renderStatus = () => {
+            const status = agentServer.status();
+            const meta = statusMeta[status] ?? statusMeta.offline;
+            dot.style({ background: meta.color });
+            statusLabel.sv(meta.label);
+            statusDesc.sv(meta.desc);
+            el.el.dataset.aiStatus = status;
+        };
+
+        const renderHistory = () => {
+            const entries = [
+                ...agentServer.inputs().map((input) => ({ role: "user" as const, text: input.text, at: input.at })),
+                ...agentServer.messages().map((message) => ({
+                    role: "assistant" as const,
+                    text: message.text,
+                    at: message.at,
+                })),
+            ].sort((a, b) => a.at - b.at);
+            history.clear();
+            if (entries.length === 0) {
+                history.add(
+                    view("x")
+                        .style({ flexGrow: "1", alignItems: "center", justifyContent: "center" })
+                        .add(txt("暂无对话").style({ ...gTextStyle.body, color: gTextStyle.color.secondary })),
+                );
+                return;
+            }
+            for (const entry of entries) {
+                const bubble = view("y").style({
+                    maxWidth: "85%",
+                    width: "fit-content",
+                    alignSelf: entry.role === "user" ? "flex-end" : "flex-start",
+                    padding: `${px(6)} ${px(10)}`,
+                    borderRadius: px(12),
+                    boxSizing: "border-box",
+                    background: entry.role === "user" ? "#007aff" : "#ffffffcc",
+                    color: entry.role === "user" ? "#ffffff" : gTextStyle.color.primary,
+                    ...gTextStyle.body,
+                    whiteSpace: "pre-wrap",
+                    wordBreak: "break-word",
+                    userSelect: "text",
+                });
+                bubble.el.dataset.aiRole = entry.role;
+                bubble.add(txt(entry.text));
+                history.add(bubble);
+            }
+            requestAnimationFrame(() => {
+                history.el.scrollTop = history.el.scrollHeight;
+            });
+        };
+
+        renderStatus();
+        renderHistory();
+        agentServer.onStatus(renderStatus);
+        agentServer.onMessage(renderHistory);
+        agentServer.onInput(renderHistory);
+        onTipVisibleChange((visible) => {
+            if (visible) renderHistory();
+        });
+
+        showAgentMessageToast = (message) => {
+            const detail = message.text.length > 240 ? `${message.text.slice(0, 240)}…` : message.text;
+            showToast(uStatusToast({ icon: "ai", title: "AI", detail }), {
+                duration: 8000,
+                key: "agent-message",
+            });
+        };
+
+        const panel = ui.bar([statusRow, history]);
+        panel.el.style({ width: px(sSize(8)) });
+        panel.el.addInto(tipEl);
+        panel.el.data({ "ai-panel": "1" });
         return el;
     },
     { selfBackground: true },

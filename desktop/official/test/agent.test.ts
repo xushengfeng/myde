@@ -62,6 +62,15 @@ describe("官方桌面 agent 接入", () => {
         client.message({ kind: "reply", text: "测试回复" });
         await desktop.waitFor("__mydeTest.agent.messages().some((item) => item.text === '测试回复')", 5000);
 
+        const aiButton = `document.querySelector('[data-ai-tool="1"]')`;
+        await desktop.waitFor(`${aiButton} !== null`, 5000);
+        await desktop.evaluate(`(${aiButton})?.click()`);
+        const aiPanel = `document.querySelector('[data-ai-panel="1"]')`;
+        await desktop.waitFor(`${aiPanel}?.innerText.includes("空闲")`, 5000);
+        await desktop.waitFor(`${aiPanel}?.innerText.includes("你好")`, 5000);
+        await desktop.waitFor(`${aiPanel}?.innerText.includes("测试回复")`, 5000);
+        await desktop.evaluate(`(${aiButton})?.click()`);
+
         const actionBatch = nextBatch();
         await client.hubSet(`clipboard.${deviceId}.clear`, "clipboard");
         const batch = await actionBatch;

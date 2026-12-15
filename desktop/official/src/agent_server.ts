@@ -65,6 +65,7 @@ export interface AgentServer {
     messages(): readonly AgentMessageNotification[];
     inputs(): readonly AgentInputUser[];
     onMessage(callback: (message: AgentMessageNotification) => void): () => void;
+    onInput(callback: (input: AgentInputUser) => void): () => void;
     onStatus(callback: (status: AgentStatusState | "offline") => void): () => void;
 }
 
@@ -156,6 +157,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
     const messageHistory: AgentMessageNotification[] = [];
     const inputHistory: AgentInputUser[] = [];
     const messageListeners = new Set<(message: AgentMessageNotification) => void>();
+    const inputListeners = new Set<(input: AgentInputUser) => void>();
     const statusListeners = new Set<(status: AgentStatusState | "offline") => void>();
 
     const readState: AgentStateReader = (key) => {
@@ -563,6 +565,13 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
             };
             inputHistory.push(input);
             if (inputHistory.length > MAX_HISTORY) inputHistory.shift();
+            for (const callback of [...inputListeners]) {
+                try {
+                    callback(input);
+                } catch (error) {
+                    console.error("agent: input listener failed", error);
+                }
+            }
             sendNotification("input.user", input);
             return true;
         },
@@ -575,6 +584,10 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
         onMessage(callback) {
             messageListeners.add(callback);
             return () => messageListeners.delete(callback);
+        },
+        onInput(callback) {
+            inputListeners.add(callback);
+            return () => inputListeners.delete(callback);
         },
         onStatus(callback) {
             statusListeners.add(callback);
