@@ -1,5 +1,5 @@
 import type { Registry } from "./registry";
-import { makeUserId, userIdOwner } from "./user_registry_keys";
+import { makeUserId, sharedCollectionKey, sharedItemKey, userIdOwner } from "./user_registry_keys";
 
 export type DesktopScreenKind = "workspace" | "empty" | "launchpad" | "pinned";
 export type DesktopWindowKind = "wayland" | "internal" | "remote" | "pending-remote";
@@ -82,8 +82,11 @@ export function createDesktopViewPublisher(options: DesktopViewPublisherOptions)
     const rawList = (key: string, value: unknown) => (raw.setData as (id: string, value: unknown) => void)(key, value);
     const rawItem = (key: string, value: unknown) => (raw.setData as (id: string, value: unknown) => void)(key, value);
     const deleteRaw = (key: string) => raw.deleteData(key as never);
-    const screenPrefix = "desktop.virtualScreens.";
-    const windowPrefix = "desktop.windows.";
+    const screenListKey = sharedCollectionKey("desktop.virtualScreens", deviceId);
+    const windowListKey = sharedCollectionKey("desktop.windows", deviceId);
+    const screenItemKey = (globalScreenId: string) =>
+        sharedItemKey("desktop.virtualScreens", deviceId, globalScreenId);
+    const windowItemKey = (globalWindowId: string) => sharedItemKey("desktop.windows", deviceId, globalWindowId);
 
     let screenValues = new Map<string, { value: DesktopScreen; json: string }>();
     let windowValues = new Map<string, { value: DesktopWindow; json: string }>();
@@ -121,9 +124,9 @@ export function createDesktopViewPublisher(options: DesktopViewPublisherOptions)
 
         const nextScreenValues = new Map(screens.map((screen) => [screen.localId, screen]));
         const nextWindowValues = new Map(windows.map((window) => [window.localId, window]));
-        const nextScreenList = screens.map((screen) => screen.localId);
+        const nextScreenList = screens.map((screen) => globalId(screen.localId));
         // 窗口集合只表示成员，顺序无意义；稳定排序避免切屏时产生无意义的列表更新
-        const nextWindowList = windows.map((window) => window.localId).sort();
+        const nextWindowList = windows.map((window) => globalId(window.localId)).sort();
         const nextGlobalWindows = new Set(windows.map((window) => globalId(window.localId)));
 
         for (const window of windows) {
@@ -134,22 +137,22 @@ export function createDesktopViewPublisher(options: DesktopViewPublisherOptions)
             }
         }
         for (const screen of screens) {
-            const key = screenPrefix + screen.localId;
+            const key = screenItemKey(globalId(screen.localId));
             if (screenValues.get(screen.localId)?.json !== screen.json) rawItem(key, screen.value);
         }
         for (const window of windows) {
-            const key = windowPrefix + window.localId;
+            const key = windowItemKey(globalId(window.localId));
             if (windowValues.get(window.localId)?.json !== window.json) rawItem(key, window.value);
         }
-        if (!sameValue(screenList, nextScreenList)) rawList("desktop.virtualScreens", nextScreenList);
-        if (!sameValue(windowList, nextWindowList)) rawList("desktop.windows", nextWindowList);
+        if (!sameValue(screenList, nextScreenList)) rawList(screenListKey, nextScreenList);
+        if (!sameValue(windowList, nextWindowList)) rawList(windowListKey, nextWindowList);
 
         // 先更新列表再删项：互联桥按列表移除并清理远端，删 raw 项本身不再重复广播
         for (const id of screenValues.keys()) {
-            if (!nextScreenValues.has(id)) deleteRaw(screenPrefix + id);
+            if (!nextScreenValues.has(id)) deleteRaw(screenItemKey(globalId(id)));
         }
         for (const id of windowValues.keys()) {
-            if (!nextWindowValues.has(id)) deleteRaw(windowPrefix + id);
+            if (!nextWindowValues.has(id)) deleteRaw(windowItemKey(globalId(id)));
         }
         screenValues = new Map(screens.map((screen) => [screen.localId, screen]));
         windowValues = new Map(windows.map((window) => [window.localId, window]));

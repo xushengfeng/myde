@@ -22,7 +22,6 @@ import type {
 import type { Hub } from "./hub";
 import type { Registry } from "./registry";
 import type { UserRegistrySchema } from "./registry_schema";
-import { createUserKeyMapper, type UserKeyMapper } from "./user_registry_keys";
 
 const MAX_MESSAGE_LENGTH = 100_000;
 const MAX_HISTORY = 200;
@@ -47,7 +46,6 @@ export interface AgentServerOptions {
     hub: Hub;
     user: Registry<UserRegistrySchema>;
     deviceId: string;
-    keyMapper?: UserKeyMapper;
     batchWindowMs?: number;
     maxBatchEvents?: number;
     maxMessageLength?: number;
@@ -132,7 +130,6 @@ class RpcFailure extends Error {
 
 export function createAgentServer(options: AgentServerOptions): AgentServer {
     const now = options.now ?? Date.now;
-    const keyMapper = options.keyMapper ?? createUserKeyMapper(options.deviceId);
     const batchWindowMs = Math.max(0, options.batchWindowMs ?? DEFAULT_BATCH_WINDOW_MS);
     const maxBatchEvents = Math.max(1, options.maxBatchEvents ?? DEFAULT_MAX_BATCH_EVENTS);
     const maxMessageLength = options.maxMessageLength ?? MAX_MESSAGE_LENGTH;
@@ -163,12 +160,9 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
     const readState: AgentStateReader = (key) => {
         try {
             if (!key.includes("*")) {
-                const legacy = keyMapper.fromUserKey(key);
-                if (legacy !== undefined) {
-                    const explain = options.hub.explain(legacy);
-                    const exists = explain.raw.has || explain.user.has || explain.store.has;
-                    return stateResult(explain.effective, exists);
-                }
+                const explain = options.hub.explain(key);
+                const exists = explain.raw.has || explain.user.has || explain.store.has;
+                return stateResult(explain.effective, exists);
             }
             if (!options.user.has(key)) return { exists: false };
             return stateResult(options.user.peek(key as never), true);

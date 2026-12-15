@@ -1,7 +1,7 @@
 /**
  * 搜索提供器注册表与远端聚合。
  *
- * provider 定义是共享集合 `search.provider`：本机发布自己的 provider，
+ * provider 定义是共享集合 `search.<dev>.provider`：本机发布自己的 provider，
  * 互联桥把定义同步给其他设备并把远端修改/动作转发回属主设备。
  * provider 的搜索代码、结果对象和 invoke 行为都留在属主设备；
  * 结果列表和每个结果的数据通过 provider 项下的动态子键同步：
@@ -23,9 +23,7 @@ import {
     searchProviderScript,
     validateProviderCode,
 } from "./search_provider_script";
-import { makeUserId, parseUserId, sharedItemKey, userIdLocal } from "./user_registry_keys";
-
-export const SEARCH_PROVIDER_LEGACY_KEY = "search.provider";
+import { makeUserId, parseUserId, sharedCollectionKey, sharedItemKey, userIdLocal } from "./user_registry_keys";
 
 export type SearchProviderKind = "builtin" | "custom";
 
@@ -951,11 +949,15 @@ export class SearchProviderManager {
     }
 
     private baseFor(deviceId: string, providerId: string): string {
-        return sharedItemKey(SEARCH_PROVIDER_LEGACY_KEY, deviceId, makeUserId(deviceId, providerId));
+        return sharedItemKey("search.provider", deviceId, makeUserId(deviceId, providerId));
+    }
+
+    private rawListKey(): string {
+        return sharedCollectionKey("search.provider", this.localDeviceId);
     }
 
     private rawBase(providerId: string): string {
-        return `${SEARCH_PROVIDER_LEGACY_KEY}.${providerId}`;
+        return sharedItemKey("search.provider", this.localDeviceId, makeUserId(this.localDeviceId, providerId));
     }
 
     private storedKeyFor(providerId: string, globalId: string): string {
@@ -983,11 +985,14 @@ export class SearchProviderManager {
     }
 
     private writeRawDefinition(definition: SearchProviderDefinition): void {
-        this.raw.setData(`${SEARCH_PROVIDER_LEGACY_KEY}.${definition.id}` as never, { ...definition } as never);
+        this.raw.setData(this.rawBase(definition.id) as never, { ...definition } as never);
     }
 
     private publishList(): void {
-        this.raw.setData(SEARCH_PROVIDER_LEGACY_KEY as never, [...this.definitions.keys()] as never);
+        this.raw.setData(
+            this.rawListKey() as never,
+            [...this.definitions.keys()].map((id) => makeUserId(this.localDeviceId, id)) as never,
+        );
     }
 
     private persist(): void {

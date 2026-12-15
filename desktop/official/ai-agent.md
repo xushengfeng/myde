@@ -75,7 +75,7 @@
 - `*` 作为设备段可只读聚合访问：`notification.*.set` 合并所有设备集合；`notification.*.set.devA/42`、`notification.*.set.devA/42.delete` 匹配具体设备的 item 和动作。`*` 禁止直接写状态。
 - 单设备命名空间把 `<deviceId>` 放在实体位置，子项不重复带 `<deviceId>/` 前缀：`power.profile.<deviceId>`、`power.battery.<deviceId>`、`wifi.<deviceId>.enabled`、`wifi.<deviceId>.accessPoints.<ssid>`。
 - 对本机单设备标量，读取有效值时桌面合并 raw/store 镜像和覆盖，返回当前有效结果；远端聚合数据由互联写入同一 key 空间。
-- raw/store 和已有内部策略仍使用旧本地 key，由 hub 内部兼容映射到上述 user key；AI 不直接接触 raw/store。
+- raw/user/store 使用同一套带设备 id 的 key 形状；AI 不直接接触 raw/store。
 
 ### 值语义
 

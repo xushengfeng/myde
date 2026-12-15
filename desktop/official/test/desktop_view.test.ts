@@ -34,15 +34,15 @@ describe("desktop view registry", () => {
         await flush();
 
         expect(actions).toEqual(["devA/win-1"]);
-        expect(peek(raw, "desktop.virtualScreens")).toEqual(["view-1"]);
-        expect(peek(raw, "desktop.virtualScreens.view-1")).toEqual({
+        expect(peek(raw, "desktop.devA.virtualScreens")).toEqual(["devA/view-1"]);
+        expect(peek(raw, "desktop.devA.virtualScreens.devA/view-1")).toEqual({
             id: "devA/view-1",
             index: 0,
             kind: "workspace",
             windowIds: ["devA/win-1"],
         });
-        expect(peek(raw, "desktop.windows")).toEqual(["win-1"]);
-        expect(peek(raw, "desktop.windows.win-1")).toEqual({
+        expect(peek(raw, "desktop.devA.windows")).toEqual(["devA/win-1"]);
+        expect(peek(raw, "desktop.devA.windows.devA/win-1")).toEqual({
             id: "devA/win-1",
             title: "终端",
             appId: "foot",
@@ -65,9 +65,9 @@ describe("desktop view registry", () => {
         publisher.schedule();
         await flush();
 
-        expect(peek(raw, "desktop.virtualScreens")).toEqual(["view-2", "view-1"]);
-        expect(peek(raw, "desktop.virtualScreens.view-1")).toMatchObject({ index: 1 });
-        expect(peek(raw, "desktop.windows.win-1")).toMatchObject({ title: "编辑器" });
+        expect(peek(raw, "desktop.devA.virtualScreens")).toEqual(["devA/view-2", "devA/view-1"]);
+        expect(peek(raw, "desktop.devA.virtualScreens.devA/view-1")).toMatchObject({ index: 1 });
+        expect(peek(raw, "desktop.devA.windows.devA/win-1")).toMatchObject({ title: "编辑器" });
         expect(peek(user, "desktop.devA.state")).toEqual({
             currentScreen: "devA/view-2",
             focusedWindow: null,
@@ -105,9 +105,9 @@ describe("desktop view registry", () => {
         publisher.schedule();
         await flush();
 
-        expect(peek(raw, "desktop.windows")).toEqual([]);
-        expect(peek(raw, "desktop.windows.win-1")).toBeUndefined();
-        expect(peek(raw, "desktop.virtualScreens.view-1")).toMatchObject({ windowIds: [] });
+        expect(peek(raw, "desktop.devA.windows")).toEqual([]);
+        expect(peek(raw, "desktop.devA.windows.devA/win-1")).toBeUndefined();
+        expect(peek(raw, "desktop.devA.virtualScreens.devA/view-1")).toMatchObject({ windowIds: [] });
         publisher.dispose();
     });
 

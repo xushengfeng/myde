@@ -20,9 +20,10 @@ describe("registry 列表", () => {
     });
 
     run("display.screens 写入 registry", { timeout: 60000 }, async () => {
-        await desktop.waitFor("__mydeTest.rawRegistry.peek('display.screens')?.length === 1", 10000);
+        const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
+        await desktop.waitFor(`__mydeTest.rawRegistry.peek('display.${dev}.screens')?.length === 1`, 10000);
         const screen = await desktop.evaluate<{ id?: string; primary?: boolean }>(
-            "__mydeTest.rawRegistry.peek('display.screens.0')",
+            `__mydeTest.rawRegistry.peek('display.${dev}.screens.0')`,
         );
         expect(screen.id).toBe("0");
         expect(screen.primary).toBe(true);
@@ -50,13 +51,13 @@ describe("registry 列表", () => {
             },
         ];
         await desktop.evaluate(`__mydeTest.setApps(${JSON.stringify(apps)})`);
-        await desktop.waitFor("__mydeTest.rawRegistry.peek('app.list')?.length === 2", 10000);
-        const app = await desktop.evaluate<{ id?: string; name?: string }>(
-            "__mydeTest.rawRegistry.peek('app.list.test-app')",
-        );
-        expect(app.id).toBe("test-app");
-        expect(app.name).toBe("Test App");
         const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
+        await desktop.waitFor(`__mydeTest.rawRegistry.peek('app.${dev}.set')?.length === 2`, 10000);
+        const app = await desktop.evaluate<{ id?: string; name?: string }>(
+            `__mydeTest.rawRegistry.peek('app.${dev}.set.${dev}/test-app')`,
+        );
+        expect(app.id).toBe(`${dev}/test-app`);
+        expect(app.name).toBe("Test App");
         await desktop.waitFor(
             `__mydeTest.userRegistry.peek('app.${dev}.set.${dev}/test-app')?.id === '${dev}/test-app'`,
             10000,
@@ -64,21 +65,25 @@ describe("registry 列表", () => {
     });
 
     run("clipboard.list 是数组，fingerprint.verify 有初始状态", { timeout: 60000 }, async () => {
-        const clipboard = await desktop.evaluate<unknown>("__mydeTest.rawRegistry.peek('clipboard.list')");
+        const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
+        const clipboard = await desktop.evaluate<unknown>(
+            `__mydeTest.rawRegistry.peek('clipboard.${dev}.set')`,
+        );
         expect(Array.isArray(clipboard)).toBe(true);
         const verify = await desktop.evaluate<{ state?: string; match?: boolean }>(
-            "__mydeTest.rawRegistry.peek('fingerprint.verify')",
+            `__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify')`,
         );
         expect(typeof verify.state).toBe("string");
         expect(verify.match).toBe(false);
     });
 
     run("同步 collection 从 raw 镜像到 user", { timeout: 60000 }, async () => {
+        const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
         await desktop.waitFor("__mydeTest.userRegistry.peek('clipboard.*.set') !== undefined", 10000);
         const clipboard = await desktop.evaluate<unknown>("__mydeTest.userRegistry.peek('clipboard.*.set')");
         expect(Array.isArray(clipboard)).toBe(true);
         expect(await desktop.evaluate("__mydeTest.userRegistry.peek('clipboard.*.set').length")).toBe(
-            await desktop.evaluate("__mydeTest.rawRegistry.peek('clipboard.list').length"),
+            await desktop.evaluate(`__mydeTest.rawRegistry.peek('clipboard.${dev}.set').length`),
         );
     });
 
@@ -86,11 +91,11 @@ describe("registry 列表", () => {
         await desktop.waitFor("typeof __mydeTest.deviceId === 'string'", 10000);
         const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
         await desktop.waitFor(
-            `__mydeTest.userRegistry.peek('time.${dev}.hour') === __mydeTest.rawRegistry.peek('time.hour')`,
+            `__mydeTest.userRegistry.peek('time.${dev}.hour') === __mydeTest.rawRegistry.peek('time.${dev}.hour')`,
             10000,
         );
         expect(await desktop.evaluate(`__mydeTest.userRegistry.peek('connect.${dev}.enabled')`)).toBe(
-            await desktop.evaluate("__mydeTest.rawRegistry.peek('connect.enabled')"),
+            await desktop.evaluate(`__mydeTest.rawRegistry.peek('connect.${dev}.enabled')`),
         );
     });
 
@@ -100,25 +105,25 @@ describe("registry 列表", () => {
         await desktop.evaluate(`__mydeTest.userRegistry.get('display.${dev}.screens.0.setRefreshRate').set?.(60)`);
         await desktop.evaluate(`__mydeTest.userRegistry.get('fingerprint.${dev}.verify.request').set?.('test')`);
         await desktop.waitFor(
-            "__mydeTest.rawRegistry.peek('fingerprint.verify')?.owners?.includes('test') === true",
+            `__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify')?.owners?.includes('test') === true`,
             5000,
         );
         await desktop.evaluate(`__mydeTest.userRegistry.get('fingerprint.${dev}.verify.stop').set?.('test')`);
-        await desktop.waitFor("__mydeTest.rawRegistry.peek('fingerprint.verify')?.active === false", 5000);
+        await desktop.waitFor(`__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify')?.active === false`, 5000);
     });
 
     run("fingerprint request/stop 按命名空间隔离", { timeout: 60000 }, async () => {
         const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
         await desktop.evaluate(`__mydeTest.userRegistry.get('fingerprint.${dev}.verify.request').set?.('a')`);
         await desktop.evaluate(`__mydeTest.userRegistry.get('fingerprint.${dev}.verify.request').set?.('b')`);
-        await desktop.waitFor("__mydeTest.rawRegistry.peek('fingerprint.verify')?.owners?.join(',') === 'a,b'", 5000);
+        await desktop.waitFor(`__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify')?.owners?.join(',') === 'a,b'`, 5000);
 
         await desktop.evaluate(`__mydeTest.userRegistry.get('fingerprint.${dev}.verify.stop').set?.('a')`);
-        await desktop.waitFor("__mydeTest.rawRegistry.peek('fingerprint.verify')?.owners?.join(',') === 'b'", 5000);
-        expect(await desktop.evaluate("__mydeTest.rawRegistry.peek('fingerprint.verify').active")).toBe(true);
+        await desktop.waitFor(`__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify')?.owners?.join(',') === 'b'`, 5000);
+        expect(await desktop.evaluate(`__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify').active`)).toBe(true);
 
         await desktop.evaluate(`__mydeTest.userRegistry.get('fingerprint.${dev}.verify.stop').set?.('b')`);
-        await desktop.waitFor("__mydeTest.rawRegistry.peek('fingerprint.verify')?.active === false", 5000);
+        await desktop.waitFor(`__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify')?.active === false`, 5000);
     });
 
     run("fingerprint 命名空间租约超时后发布 timeout", { timeout: 60000 }, async () => {
@@ -128,13 +133,13 @@ describe("registry 列表", () => {
             `__mydeTest.userRegistry.get('fingerprint.${dev}.verify.request').set?.('timeout-test')`,
         );
         await desktop.waitFor(
-            "__mydeTest.rawRegistry.peek('fingerprint.verify')?.owners?.includes('timeout-test') === true",
+            `__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify')?.owners?.includes('timeout-test') === true`,
             5000,
         );
         await desktop.waitFor(
-            "__mydeTest.rawRegistry.peek('fingerprint.verify')?.reason === 'timeout' && " +
-                "__mydeTest.rawRegistry.peek('fingerprint.verify')?.endedOwner === 'timeout-test' && " +
-                "__mydeTest.rawRegistry.peek('fingerprint.verify')?.active === false",
+            `__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify')?.reason === 'timeout' && ` +
+                `__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify')?.endedOwner === 'timeout-test' && ` +
+                `__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify')?.active === false`,
             5000,
         );
     });

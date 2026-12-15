@@ -1,7 +1,7 @@
 /**
  * 互联桥：raw（本地观测）→ hub（diff、广播、远端应用）→ user（UI 统一读取）。
  *
- * 本地 publisher 只写 raw，远端条目只写 user：
+ * raw/user/store 使用同一套带 deviceId 的 key 形状：
  * - raw 里永远没有远端设备条目；
  * - user 的同步列表是「本地列表 + 远端条目」的合并结果；
  * - 每个 collection 的 id 约定集中在 adapter 里，桥不再判断具体列表。
@@ -20,41 +20,21 @@ import { AnyTarget, type Connect } from "../../../src/connect/connect";
 import type { Hub } from "./hub";
 import type { Registry } from "./registry";
 import type { UserRegistrySchema } from "./registry_schema";
-import { makeUserId, parseUserId, sharedCollectionKey, sharedItemKey, userIdOwner } from "./user_registry_keys";
-
-export type SharedListKey =
-    | "notification.list"
-    | "media.list"
-    | "clipboard.list"
-    | "brightness.displays"
-    | "power.devices"
-    | "app.list"
-    | "tray.list"
-    | "search.priority"
-    | "search.alias"
-    | "search.provider"
-    | "desktop.virtualScreens"
-    | "desktop.windows";
-
-export const SHARED_LISTS: SharedListKey[] = [
-    "notification.list",
-    "media.list",
-    "clipboard.list",
-    "brightness.displays",
-    "power.devices",
-    "app.list",
-    "tray.list",
-    "search.priority",
-    "search.alias",
-    "search.provider",
-    "desktop.virtualScreens",
-    "desktop.windows",
-];
+import {
+    SHARED_COLLECTIONS,
+    SHARED_LISTS,
+    type SharedListKey,
+    parseUserId,
+    sharedCollectionKey,
+    sharedItemKey,
+    userIdOwner,
+} from "./user_registry_keys";
 
 const CLIPBOARD_CHUNK = 256 * 1024;
 
-const SHARED_KEY =
-    /^raw\.(notification\.list|media\.list|clipboard\.list|brightness\.displays|power\.devices|app\.list|tray\.list|search\.priority|search\.alias|search\.provider|desktop\.virtualScreens|desktop\.windows)(\..*)?$/;
+const SHARED_KEY = new RegExp(
+    `^raw\\.(${SHARED_COLLECTIONS.map((spec) => `${spec.entity}\\.[^.]+\\.${spec.name}`).join("|")})(\\..*)?$`,
+);
 
 export interface CollectionCompanion {
     field: string;
@@ -73,17 +53,11 @@ export interface CollectionDynamicMatch {
 
 export interface CollectionAdapter {
     key: SharedListKey;
-    /** 本地 list 项 → uid */
-    uidOf(entry: string): string;
-    /** 本地 uid → list 项 */
-    entryOf(uid: string): string;
-    /** uid → item key */
-    itemKey(uid: string): string;
-    /** item key → uid；不是本 collection item 时返回 undefined */
+    /** 集合前缀之后的相对路径 → item 全局 id；不是 item 时返回 undefined */
     matchItem(key: string): string | undefined;
-    /** companion key → uid 和延迟；不是 companion 时返回 undefined */
+    /** 集合前缀之后的相对路径 → companion 的 uid、字段和延迟 */
     matchCompanion(key: string): { uid: string; field: string; delay: number } | undefined;
-    /** 集合项下的动态子键（状态或动作） */
+    /** 共享集合项下的动态子键（状态或动作），key 是集合前缀之后的相对路径 */
     matchDynamic?(key: string): CollectionDynamicMatch | undefined;
     /** 某个动态状态路径下需要暴露的动作 key */
     dynamicActionsFor?(path: string[]): Array<{ path: string[]; action: string }>;
@@ -99,8 +73,6 @@ export interface CollectionAdapter {
 
 function createAdapter(config: {
     key: SharedListKey;
-    /** power.devices 的 list 项是完整 item key */
-    fullEntry?: boolean;
     companions?: CollectionCompanion[];
     /** 只用于动作、不随 item 同步的后缀 */
     actions?: string[];
@@ -112,39 +84,29 @@ function createAdapter(config: {
     toWire?(value: unknown, uid: string): unknown;
     iconRefs?: boolean;
 }): CollectionAdapter {
-    const prefix = `${config.key}.`;
     const companions = config.companions ?? [];
     const actionSuffixes = [...(config.actions ?? []), ...companions.map((item) => item.suffix)];
-    const uidOf = (entry: string) => {
-        if (!config.fullEntry) return entry;
-        return entry.startsWith(prefix) ? entry.slice(prefix.length) : entry;
-    };
     return {
         key: config.key,
-        uidOf,
-        entryOf: (uid) => (config.fullEntry ? `${prefix}${uid}` : uid),
-        itemKey: (uid) => `${prefix}${uid}`,
         matchItem(key) {
-            if (!key.startsWith(prefix)) return undefined;
+            if (!key) return undefined;
             if (config.dynamic?.match(key)) return undefined;
-            const uid = key.slice(prefix.length);
-            if (!uid) return undefined;
             for (const suffix of actionSuffixes) {
-                if (uid.endsWith(suffix)) return undefined;
+                if (key.endsWith(suffix)) return undefined;
             }
-            return uid;
+            return key;
         },
         matchCompanion(key) {
             for (const companion of companions) {
-                if (!key.startsWith(prefix) || !key.endsWith(companion.suffix)) continue;
-                const uid = key.slice(prefix.length, -companion.suffix.length);
+                if (!key.endsWith(companion.suffix)) continue;
+                const uid = key.slice(0, -companion.suffix.length);
                 if (uid) return { uid, field: companion.field, delay: companion.delay };
             }
             return undefined;
         },
-        companions,
         matchDynamic: config.dynamic?.match,
         dynamicActionsFor: config.dynamic?.actionsFor,
+        companions,
         order(value) {
             if (config.order) return config.order(value);
             const time = valueObject(value).time;
@@ -306,7 +268,6 @@ export const ADAPTERS: Record<SharedListKey, CollectionAdapter> = {
     }),
     "power.devices": createAdapter({
         key: "power.devices",
-        fullEntry: true,
     }),
     // 桌面布局：屏按 index 排序，窗口按集合同步；聚焦动作路由回属主设备
     "desktop.virtualScreens": createAdapter({
@@ -340,13 +301,10 @@ export const ADAPTERS: Record<SharedListKey, CollectionAdapter> = {
         actions: [".update", ".delete", ".search"],
         dynamic: {
             match(key) {
-                const prefix = "search.provider.";
-                if (!key.startsWith(prefix)) return undefined;
-                const rest = key.slice(prefix.length);
-                const dot = rest.indexOf(".");
+                const dot = key.indexOf(".");
                 if (dot <= 0) return undefined;
-                const uid = rest.slice(0, dot);
-                const parts = rest.slice(dot + 1).split(".");
+                const uid = key.slice(0, dot);
+                const parts = key.slice(dot + 1).split(".");
                 if (parts[0] === "results") {
                     if (parts.length === 1) return { uid, path: ["results"] };
                     if (parts.length === 2 && parts[1]) return { uid, path: ["results", parts[1]] };
@@ -502,7 +460,7 @@ function concat(parts: Uint8Array[]): Uint8Array {
 
 /**
  * 桥的读写：
- * - 读 raw（本地观测，旧本地 key）；
+ * - 读 raw（本地观测，统一 shape 的本地 key）；
  * - 写 user：共享集合按设备放在顶层（`notification.<dev>.set`），item 用全局 id
  *   （`notification.devA.set.devA/42`），UI 通过 `*` 聚合访问；
  * - 动作回调按具体设备 key 注册在 user 上。
@@ -558,13 +516,14 @@ export class InterconnectBridge {
         }
 
         for (const adapter of SHARED_LISTS.map((key) => ADAPTERS[key])) {
+            const listKey = this.rawListKey(adapter);
             this.cleanups.push(
-                this.scope.on(`raw.${adapter.key}`, (value) => {
+                this.scope.on(`raw.${listKey}`, (value) => {
                     this.onLocalList(adapter, value);
                 }),
             );
             this.cleanups.push(
-                this.scope.on(`raw.${adapter.key}.*`, (value, event) => {
+                this.scope.on(`raw.${listKey}.*`, (value, event) => {
                     this.onLocalKey(adapter, event.key, value);
                 }),
             );
@@ -748,9 +707,9 @@ export class InterconnectBridge {
     // ========== 本地 raw → user ==========
 
     private seedLocal(adapter: CollectionAdapter): void {
-        const entries = this.peekRawList(adapter.key);
+        const entries = this.peekRawList(adapter);
         this.localEntries.set(adapter.key, [...entries]);
-        const uids = new Set(entries.map((entry) => adapter.uidOf(entry)));
+        const uids = new Set(entries);
         this.local.set(adapter.key, uids);
         this.announced.set(adapter.key, new Set(uids));
         for (const uid of uids) {
@@ -760,8 +719,10 @@ export class InterconnectBridge {
         this.refreshUserList(adapter);
     }
 
-    private onLocalKey(adapter: CollectionAdapter, key: string, value: unknown): void {
+    private onLocalKey(adapter: CollectionAdapter, fullKey: string, value: unknown): void {
         if (this.disposed) return;
+        const prefix = `${this.rawListKey(adapter)}.`;
+        const key = fullKey.startsWith(prefix) ? fullKey.slice(prefix.length) : fullKey;
         const dynamic = adapter.matchDynamic?.(key);
         if (dynamic) {
             this.onLocalDynamic(adapter, dynamic, value);
@@ -782,7 +743,7 @@ export class InterconnectBridge {
         value: unknown,
     ): void {
         if (match.action) return;
-        const id = this.globalId(match.uid);
+        const id = match.uid;
         const key = `${this.userItemKey(adapter, id)}.${match.path.join(".")}`;
         if (value === undefined) {
             this.deleteUser(key);
@@ -809,7 +770,7 @@ export class InterconnectBridge {
     private onLocalList(adapter: CollectionAdapter, value: unknown): void {
         if (this.disposed) return;
         const entries = Array.isArray(value) ? (value as string[]) : [];
-        const next = new Set(entries.map((entry) => adapter.uidOf(entry)));
+        const next = new Set(entries);
         const prev = this.local.get(adapter.key) ?? new Set<string>();
         const announced = this.announced.get(adapter.key) ?? new Set<string>();
 
@@ -820,7 +781,7 @@ export class InterconnectBridge {
             if (prev.has(uid)) continue;
             this.mirrorLocalItem(adapter, uid);
             this.mirrorLocalCompanions(adapter, uid);
-            const item = this.peekRaw(adapter.itemKey(uid));
+            const item = this.peekRaw(this.rawItemKey(adapter, uid));
             if (item === undefined) continue;
             announced.add(uid);
             this.broadcastAdd(adapter, uid, this.collectItem(adapter, uid, item));
@@ -829,7 +790,7 @@ export class InterconnectBridge {
         for (const uid of prev) {
             if (next.has(uid)) continue;
             announced.delete(uid);
-            const id = this.globalId(uid);
+            const id = uid;
             this.deleteUser(this.userItemKey(adapter, id));
             this.deleteUserCompanions(adapter, id);
             this.deleteUserChildren(adapter, id);
@@ -843,7 +804,7 @@ export class InterconnectBridge {
         if (this.disposed) return;
         const local = this.local.get(adapter.key) ?? new Set<string>();
         const announced = this.announced.get(adapter.key) ?? new Set<string>();
-        const id = this.globalId(uid);
+        const id = uid;
 
         if (value === undefined) {
             this.deleteUser(this.userItemKey(adapter, id));
@@ -873,7 +834,7 @@ export class InterconnectBridge {
         value: unknown,
     ): void {
         if (this.disposed) return;
-        const id = this.globalId(companion.uid);
+        const id = companion.uid;
         const key = `${this.userItemKey(adapter, id)}${this.companionSuffix(adapter, companion.field)}`;
         if (value === undefined) this.deleteUser(key);
         else this.setUser(key, value);
@@ -885,15 +846,15 @@ export class InterconnectBridge {
     }
 
     private mirrorLocalItem(adapter: CollectionAdapter, uid: string): void {
-        const value = this.peekRaw(adapter.itemKey(uid));
-        if (value !== undefined) this.setUserItem(adapter, this.globalId(uid), value);
+        const value = this.peekRaw(this.rawItemKey(adapter, uid));
+        if (value !== undefined) this.setUserItem(adapter, uid, value);
     }
 
     private mirrorLocalCompanions(adapter: CollectionAdapter, uid: string): void {
-        const id = this.globalId(uid);
+        const id = uid;
         for (const companion of adapter.companions) {
             const key = `${this.userItemKey(adapter, id)}${companion.suffix}`;
-            const value = this.peekRaw(`${adapter.key}.${uid}${companion.suffix}`);
+            const value = this.peekRaw(`${this.rawItemKey(adapter, uid)}${companion.suffix}`);
             if (value === undefined) {
                 this.deleteUser(key);
                 continue;
@@ -909,7 +870,7 @@ export class InterconnectBridge {
         if (entries) {
             this.localEntries.set(
                 adapter.key,
-                entries.filter((entry) => adapter.uidOf(entry) !== uid),
+                entries.filter((entry) => entry !== uid),
             );
         }
         this.refreshUserList(adapter);
@@ -918,7 +879,7 @@ export class InterconnectBridge {
     // ========== user 合并与写入 ==========
 
     private refreshUserList(adapter: CollectionAdapter): void {
-        const entries = (this.localEntries.get(adapter.key) ?? []).map((entry) => this.globalId(adapter.uidOf(entry)));
+        const entries = [...(this.localEntries.get(adapter.key) ?? [])];
         const key = this.userSetKey(adapter, this.myId);
         const previous = (this.op.user.peek as (id: string) => unknown)(key) as string[] | undefined;
         if (sameList(previous, entries)) return;
@@ -968,10 +929,6 @@ export class InterconnectBridge {
         return sharedItemKey(list, owner, id);
     }
 
-    private globalId(uid: string): string {
-        return makeUserId(this.myId, uid);
-    }
-
     private userItemValue(adapter: CollectionAdapter, id: string, value: unknown): unknown {
         const data = { ...valueObject(value) };
         if (adapter.key === "notification.list") {
@@ -1017,7 +974,7 @@ export class InterconnectBridge {
             await this.app.ensurePeer(targetId);
             if (!this.app.supports(targetId, "reg")) return;
             for (const adapter of SHARED_LISTS.map((key) => ADAPTERS[key])) {
-                const uids = this.peekRawList(adapter.key).map((entry) => adapter.uidOf(entry));
+                const uids = this.peekRawList(adapter);
                 const snapshot =
                     adapter.key === "clipboard.list"
                         ? uids.filter((uid) => !this.isSuppressedLocal(adapter.key, uid)).slice(0, 1)
@@ -1029,7 +986,7 @@ export class InterconnectBridge {
                     await this.app.send(targetId, "reg", "collection", {
                         op: "add",
                         list: adapter.key,
-                        id: this.globalId(uid),
+                        id: uid,
                         value,
                         order: adapter.order(value),
                         ts: Date.now(),
@@ -1046,7 +1003,7 @@ export class InterconnectBridge {
                         await this.app.send(targetId, "reg", "collection", {
                             op: "update",
                             list: adapter.key,
-                            id: this.globalId(uid),
+                            id: uid,
                             path: dynamic.path,
                             value,
                             ts: Date.now(),
@@ -1679,17 +1636,17 @@ export class InterconnectBridge {
     }
 
     private isSuppressedLocal(list: SharedListKey, uid: string): boolean {
-        return list === "clipboard.list" && !!this.op.actions.clipboardOrigin(uid);
+        return list === "clipboard.list" && !!this.op.actions.clipboardOrigin(parseUserId(uid)?.localId ?? uid);
     }
 
     // ========== 广播 ==========
 
     private collectItem(adapter: CollectionAdapter, uid: string, base?: unknown): unknown {
-        const value = base ?? this.peekRaw(adapter.itemKey(uid));
+        const value = base ?? this.peekRaw(this.rawItemKey(adapter, uid));
         if (value === undefined) return undefined;
         const data = { ...valueObject(value) };
         for (const companion of adapter.companions) {
-            const field = this.peekRaw(`${adapter.key}.${uid}${companion.suffix}`);
+            const field = this.peekRaw(`${this.rawItemKey(adapter, uid)}${companion.suffix}`);
             if (field !== undefined) data[companion.field] = field;
         }
         if (adapter.key === "clipboard.list" && typeof data.text === "string") {
@@ -1703,7 +1660,7 @@ export class InterconnectBridge {
         this.broadcast({
             op: "add",
             list: adapter.key,
-            id: this.globalId(uid),
+            id: uid,
             value,
             order: adapter.order(value),
             ts: Date.now(),
@@ -1717,14 +1674,14 @@ export class InterconnectBridge {
         this.broadcast({
             op: "update",
             list: adapter.key,
-            id: this.globalId(uid),
+            id: uid,
             value,
             ts: Date.now(),
         });
     }
 
     private broadcastRemove(adapter: CollectionAdapter, uid: string): void {
-        this.broadcast({ op: "remove", list: adapter.key, id: this.globalId(uid), ts: Date.now() });
+        this.broadcast({ op: "remove", list: adapter.key, id: uid, ts: Date.now() });
     }
 
     private broadcast(wire: WireOp): void {
@@ -1747,8 +1704,16 @@ export class InterconnectBridge {
 
     // ========== 读写辅助 ==========
 
-    private peekRawList(list: SharedListKey): string[] {
-        const value = this.peekRaw(list);
+    private rawListKey(adapter: CollectionAdapter): string {
+        return sharedCollectionKey(adapter.key, this.myId);
+    }
+
+    private rawItemKey(adapter: CollectionAdapter, uid: string): string {
+        return `${this.rawListKey(adapter)}.${uid}`;
+    }
+
+    private peekRawList(adapter: CollectionAdapter): string[] {
+        const value = this.peekRaw(this.rawListKey(adapter));
         return Array.isArray(value) ? (value as string[]) : [];
     }
 

@@ -63,8 +63,11 @@ export function installFingerprintRegistry(op: FingerprintRegistryOptions): Fing
     let leaseTimeout = DEFAULT_LEASE_TIMEOUT;
     let lastDevice: string | undefined;
 
+    const verifyKey = op.raw.buildVarId("fingerprint[].verify", [op.deviceId]);
+    const devicesKey = op.raw.buildVarId("fingerprint[].devices", [op.deviceId]);
+
     function publish(state: FingerprintVerifyState) {
-        op.raw.setData("fingerprint.verify", {
+        op.raw.setData(verifyKey, {
             state: state.state,
             device: state.device,
             result: state.rawResult,
@@ -99,7 +102,7 @@ export function installFingerprintRegistry(op: FingerprintRegistryOptions): Fing
         } catch {
             // 没有默认设备
         }
-        const ids: id<"fingerprint.devices[]">[] = [];
+        const ids: id<"fingerprint[].devices[]">[] = [];
         const alive = new Set<string>();
         for (const device of api.getDevices()) {
             const path = device.getPath();
@@ -112,7 +115,7 @@ export function installFingerprintRegistry(op: FingerprintRegistryOptions): Fing
                 device.isFingerPresent().catch(() => false),
                 device.isFingerNeeded().catch(() => false),
             ]);
-            op.raw.setData(op.raw.buildVarId("fingerprint.devices[]", [path]), {
+            op.raw.setData(op.raw.buildVarId("fingerprint[].devices[]", [op.deviceId, path]), {
                 id: path,
                 path,
                 name,
@@ -124,14 +127,14 @@ export function installFingerprintRegistry(op: FingerprintRegistryOptions): Fing
                 claimed: device.isClaimed(),
                 default: path === defaultPath,
             });
-            ids.push(path as id<"fingerprint.devices[]">);
+            ids.push(path as id<"fingerprint[].devices[]">);
         }
         for (const path of knownPaths) {
-            if (!alive.has(path)) op.raw.deleteData(`fingerprint.devices.${path}`);
+            if (!alive.has(path)) op.raw.deleteData(op.raw.buildVarId("fingerprint[].devices[]", [op.deviceId, path]));
         }
         knownPaths.clear();
         for (const path of alive) knownPaths.add(path);
-        op.raw.setData("fingerprint.devices", ids);
+        op.raw.setData(devicesKey, ids);
     }
 
     const requestKey = op.user.buildVarId("fingerprint[].verify.request", [op.deviceId]);
@@ -148,14 +151,14 @@ export function installFingerprintRegistry(op: FingerprintRegistryOptions): Fing
     op.user.setSetCallback(refreshKey, async (value) => {
         if (!value) return;
         if (op.testMode) {
-            op.raw.setData("fingerprint.devices", []);
+            op.raw.setData(devicesKey, []);
             return;
         }
         await session?.refresh();
         await publishDevices();
     });
 
-    op.raw.setData("fingerprint.devices", []);
+    op.raw.setData(devicesKey, []);
     if (session) {
         session.on("state", applyState);
         applyState(session.getState());

@@ -1,6 +1,6 @@
 import type { ElType } from "dkh-ui";
 import type { BindingSource, Registry } from "./registry";
-import type { RegistrySchema, UserRegistrySchema } from "./registry_schema";
+import type { UserRegistrySchema } from "./registry_schema";
 import { sSize, uBatteryInfo, uBatteryRow, uChoiceRow, uScrollList, uSegmented, uSwitch } from "./ui";
 
 /** registry 驱动的一个工具控件；toggle 供整行点击等场景切换 */
@@ -24,11 +24,11 @@ export function createToggle<K extends keyof UserRegistrySchema & string>(
 
 export interface ToolPoolOptions {
     /** 点击互联设备行的动作；main.ts 接真实 connect，预览里改成修改 mock 数据 */
-    toggleConnectDevice?: (device: RegistrySchema["connect.devices[]"]) => Promise<void>;
+    toggleConnectDevice?: (device: UserRegistrySchema["connect[].devices[]"]) => Promise<void>;
     /** 点击 Wi-Fi 接入点行的动作：已连接时断开，否则连接该 SSID */
-    toggleWifiAccessPoint?: (ap: RegistrySchema["wifi.accessPoints[]"]) => Promise<void>;
+    toggleWifiAccessPoint?: (ap: UserRegistrySchema["wifi[].accessPoints[]"]) => Promise<void>;
     /** 点击蓝牙设备行的动作：已连接时断开，否则连接 */
-    toggleBlueDevice?: (device: RegistrySchema["blue.devices[]"]) => Promise<void>;
+    toggleBlueDevice?: (device: UserRegistrySchema["blue[].devices[]"]) => Promise<void>;
     /** 本机设备 id；电量列表用它区分本机主电池和远端电池 */
     localDeviceId?: string;
 }

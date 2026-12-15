@@ -1,6 +1,6 @@
 import type { NativeFsNamespace, SystemSnapshot } from "../../../src/desktop-api";
 import type { WaylandServer } from "../../../src/wayland";
-import type { Registry } from "./registry";
+import { type Registry, buildLocalKey } from "./registry";
 import type { RegistrySchema } from "./registry_schema";
 
 const PERF_DIR = "perf";
@@ -115,6 +115,7 @@ export type PerfLogOptions = {
     namespace: NativeFsNamespace;
     watchSystem: WatchSystem;
     registry: Registry<RegistrySchema>;
+    deviceId: string;
     server: WaylandServer;
     getScreen: () => PerfScreen;
     getForeground: () => PerfForeground;
@@ -492,16 +493,19 @@ export class PerfLog {
     }
 
     private isRelevantKey(id: string): boolean {
+        const deviceId = this.op.deviceId;
+        const wifiList = buildLocalKey(deviceId, "wifi[].accessPoints");
+        const blueList = buildLocalKey(deviceId, "blue[].devices");
         return (
-            id === "power.battery" ||
-            id === "power.battery.charging" ||
-            id === "power.battery.present" ||
-            id === "power.lidClosed" ||
-            id === "power.profile" ||
-            id === "wifi.accessPoints" ||
-            id.startsWith("wifi.accessPoints.") ||
-            id === "blue.devices" ||
-            id.startsWith("blue.devices.")
+            id === buildLocalKey(deviceId, "power.battery[]") ||
+            id === buildLocalKey(deviceId, "power.battery.charging[]") ||
+            id === buildLocalKey(deviceId, "power.battery.present[]") ||
+            id === buildLocalKey(deviceId, "power[].lidClosed") ||
+            id === buildLocalKey(deviceId, "power.profile[]") ||
+            id === wifiList ||
+            id.startsWith(`${wifiList}.`) ||
+            id === blueList ||
+            id.startsWith(`${blueList}.`)
         );
     }
 
@@ -516,31 +520,32 @@ export class PerfLog {
 
     private syncFromRegistry(): void {
         const registry = this.op.registry;
+        const deviceId = this.op.deviceId;
 
-        const present = registry.peek("power.battery.present");
+        const present = registry.peek(buildLocalKey(deviceId, "power.battery.present[]"));
         if (present === false) {
             this.setField("battery", null);
         } else {
-            const percentage = registry.peek("power.battery");
+            const percentage = registry.peek(buildLocalKey(deviceId, "power.battery[]"));
             if (typeof percentage === "number") {
                 this.setField("battery", {
                     percent: percentage,
-                    charging: registry.peek("power.battery.charging") === true,
+                    charging: registry.peek(buildLocalKey(deviceId, "power.battery.charging[]")) === true,
                 });
             }
         }
 
-        const lid = registry.peek("power.lidClosed");
+        const lid = registry.peek(buildLocalKey(deviceId, "power[].lidClosed"));
         if (typeof lid === "boolean") this.setField("lid", lid);
 
-        const profile = registry.peek("power.profile");
+        const profile = registry.peek(buildLocalKey(deviceId, "power.profile[]"));
         if (typeof profile === "string") this.setField("profile", profile || null);
 
-        const accessPoints = registry.peek("wifi.accessPoints");
+        const accessPoints = registry.peek(buildLocalKey(deviceId, "wifi[].accessPoints"));
         if (accessPoints) {
             let connected: { ssid: string } | null = null;
             for (const id of accessPoints) {
-                const ap = registry.peek(id as unknown as "wifi.accessPoints[]");
+                const ap = registry.peek(buildLocalKey(deviceId, "wifi[].accessPoints[]", id));
                 if (ap?.connected) {
                     connected = { ssid: ap.ssid };
                     break;
@@ -549,11 +554,11 @@ export class PerfLog {
             this.setField("wifi", connected);
         }
 
-        const devices = registry.peek("blue.devices");
+        const devices = registry.peek(buildLocalKey(deviceId, "blue[].devices"));
         if (devices) {
             const connected: { address: string; name: string }[] = [];
             for (const id of devices) {
-                const device = registry.peek(id as unknown as "blue.devices[]");
+                const device = registry.peek(buildLocalKey(deviceId, "blue[].devices[]", id));
                 if (device?.connected) connected.push({ address: device.address, name: device.name });
             }
             connected.sort((a, b) => a.address.localeCompare(b.address));

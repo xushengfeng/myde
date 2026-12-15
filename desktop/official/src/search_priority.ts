@@ -1,15 +1,13 @@
 /**
  * 搜索优先级规则。
  *
- * 规则是共享集合 `search.priority`：本机负责持久化自己创建的规则，互联桥把规则
+ * 规则是共享集合 `search.<dev>.priority`：本机负责持久化自己创建的规则，互联桥把规则
  * 同步给其他设备；每条规则按 provider / device / localId / variant 匹配搜索结果并
  * 给结果匹配分加 boost。`device: "$local"` 在搜索时解析为当前设备 id。
  */
 
 import type { Registry } from "./registry";
-import { makeUserId, sharedItemKey } from "./user_registry_keys";
-
-export const SEARCH_PRIORITY_LEGACY_KEY = "search.priority";
+import { makeUserId, sharedCollectionKey, sharedItemKey } from "./user_registry_keys";
 
 export interface SearchPriorityMatch {
     provider?: string;
@@ -182,7 +180,7 @@ export interface SearchPriorityStoreOptions {
 /**
  * 本机搜索优先级规则的持久化与共享集合桥接。
  *
- * raw 里保存本机拥有的规则（本地 id），互联桥镜像/广播到 user 的统一 key；
+ * raw 里保存本机拥有的规则（全局 item id），互联桥广播到对端；
  * 其他设备的规则由互联桥写入 user，effectiveRules() 扫描 user 上的全部规则用于匹配。
  */
 export class SearchPriorityStore {
@@ -279,7 +277,7 @@ export class SearchPriorityStore {
         this.rules.delete(id);
         this.effectiveCache = undefined;
         this.persist();
-        this.raw.deleteData(`${SEARCH_PRIORITY_LEGACY_KEY}.${id}` as never);
+        this.raw.deleteData(this.rawItemKey(id) as never);
         this.publishList();
         this.onChange?.();
         return true;
@@ -339,12 +337,23 @@ export class SearchPriorityStore {
         this.save([...this.rules.values()].map((rule) => ({ ...rule, match: { ...rule.match } })));
     }
 
+    private rawListKey(): string {
+        return sharedCollectionKey("search.priority", this.localDeviceId);
+    }
+
+    private rawItemKey(ruleId: string): string {
+        return sharedItemKey("search.priority", this.localDeviceId, makeUserId(this.localDeviceId, ruleId));
+    }
+
     private writeRawRule(rule: SearchPriorityRule): void {
-        this.raw.setData(`${SEARCH_PRIORITY_LEGACY_KEY}.${rule.id}` as never, { ...rule } as never);
+        this.raw.setData(this.rawItemKey(rule.id) as never, { ...rule } as never);
     }
 
     private publishList(): void {
-        this.raw.setData(SEARCH_PRIORITY_LEGACY_KEY as never, [...this.rules.keys()] as never);
+        this.raw.setData(
+            this.rawListKey() as never,
+            [...this.rules.keys()].map((id) => makeUserId(this.localDeviceId, id)) as never,
+        );
     }
 
     private userCreateKey(): string {
@@ -353,7 +362,7 @@ export class SearchPriorityStore {
 
     private userRuleBase(ruleId: string): string {
         return sharedItemKey(
-            SEARCH_PRIORITY_LEGACY_KEY,
+            "search.priority",
             this.localDeviceId,
             makeUserId(this.localDeviceId, ruleId),
         );

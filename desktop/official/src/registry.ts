@@ -11,6 +11,31 @@ function notify<Args extends unknown[]>(callback: (...args: Args) => void, ...ar
     }
 }
 
+function buildVarId<T extends string>(idTemp: T, ids: string[]): T {
+    let r = idTemp as string;
+    let offset = 0;
+    let iids = ids;
+    for (let i = 0; i < idTemp.length; i++) {
+        const index = r.indexOf("[]", offset);
+        if (index === -1) {
+            return r as T;
+        }
+        offset = index + 2;
+        const id = iids.at(0);
+        if (id === undefined) {
+            return idTemp;
+        }
+        iids = iids.slice(1);
+        r = `${r.slice(0, index)}.${id}${r.slice(index + 2)}`;
+    }
+    return r as T;
+}
+
+/** 用设备 id 填入模板第一个 `[]`，后续 ids 依次填入剩余占位符 */
+export function buildLocalKey<K extends string>(deviceId: string, template: K, ...ids: string[]): K {
+    return buildVarId(template, [deviceId, ...ids]);
+}
+
 function patternToRegExp(pattern: string) {
     const escaped = pattern
         .split("*")
@@ -353,22 +378,6 @@ export class Registry<T = object> {
         };
     }
     buildVarId<K extends keyof T & string>(idTemp: K, ids: string[]) {
-        let r = idTemp as string;
-        let offset = 0;
-        let iids = ids;
-        for (let i = 0; i < idTemp.length; i++) {
-            const index = r.indexOf("[]", offset);
-            if (index === -1) {
-                return r as K;
-            }
-            offset = index + 2;
-            const id = iids.at(0);
-            if (id === undefined) {
-                return idTemp;
-            }
-            iids = iids.slice(1);
-            r = `${r.slice(0, index)}.${id}${r.slice(index + 2)}`;
-        }
-        return r as K;
+        return buildVarId(idTemp, ids);
     }
 }

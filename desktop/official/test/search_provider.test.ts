@@ -191,7 +191,7 @@ describe("search provider registry", () => {
         const localEngine = new SearchEngine();
         localEngine.setProviderLoader(() => managerA.engineProviders());
         await localEngine.search("x");
-        expect([...rawA.keys()].some((key) => key.startsWith("search.test.results"))).toBe(false);
+        expect([...rawA.keys()].some((key) => key.startsWith("search.A.provider.A/test.results"))).toBe(false);
 
         // A 通过 provider 项的 .search 动作请求 B 本地搜索
         const engine = new SearchEngine();
@@ -221,10 +221,11 @@ describe("search provider registry", () => {
 
         // 属主设备收到带 dev 的 invoke 时选择目标设备启动
         await managerB.handleSearchRequest("apps", { requestId: "req_custom", query: "文件" });
-        const storedIds = rawB.peek("search.provider.apps.results") as string[];
+        const rawAppsBase = "search.B.provider.B/apps";
+        const storedIds = rawB.peek(`${rawAppsBase}.results`) as string[];
         const storedId = storedIds.find(
             (id) =>
-                (rawB.peek(`search.provider.apps.results.${id}`) as { requestId?: string }).requestId === "req_custom",
+                (rawB.peek(`${rawAppsBase}.results.${id}`) as { requestId?: string }).requestId === "req_custom",
         );
         expect(storedId).toBeTruthy();
         await managerB.invokeResult("apps", storedId!, "C");
@@ -380,7 +381,7 @@ describe("search provider registry", () => {
         const beforeDirectFilter = filterCount();
         await managerA.handleSearchRequest("filtered", { requestId: "filter_miss", query: "hello" });
         expect(filterCount()).toBe(beforeDirectFilter);
-        expect(rawA.peek("search.provider.filtered.requests.filter_miss")).toMatchObject({ count: 0 });
+        expect(rawA.peek("search.A.provider.A/filtered.requests.filter_miss")).toMatchObject({ count: 0 });
 
         const filteredBase = "search.A.provider.A/filtered";
         expect(await userA.invokeAction(`${filteredBase}.update` as never, { filter: { pattern: "[" } })).toBe(false);

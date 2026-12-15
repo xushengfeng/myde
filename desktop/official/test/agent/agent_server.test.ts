@@ -9,7 +9,6 @@ import { type AgentServer, createAgentServer } from "../../src/agent_server";
 import { createHub, type Hub } from "../../src/hub";
 import { Registry } from "../../src/registry";
 import type { RegistrySchema, UserRegistrySchema } from "../../src/registry_schema";
-import { createUserKeyMapper, type UserKeyMapper } from "../../src/user_registry_keys";
 
 interface BatchWaiter {
     resolve: (batch: AgentEventsBatch) => void;
@@ -60,7 +59,6 @@ interface Fixture {
     user: Registry<UserRegistrySchema>;
     store: Registry<RegistrySchema>;
     hub: Hub;
-    mapper: UserKeyMapper;
     server: AgentServer;
 }
 
@@ -71,24 +69,13 @@ async function createFixture(options: { batchWindowMs?: number } = {}): Promise<
     const raw = new Registry<RegistrySchema>();
     const user = new Registry<UserRegistrySchema>();
     const store = new Registry<RegistrySchema>();
-    const mapper = createUserKeyMapper("devA");
-    const hub = createHub({
-        raw,
-        user,
-        store,
-        userCompat: {
-            toUserKey: mapper.toUserKey,
-            fromUserKey: mapper.fromUserKey,
-            mirrorRaw: { keys: ["power.profile", "wifi.enabled"], lists: [] },
-        },
-    });
+    const hub = createHub({ raw, user, store });
     const host = createAgentHost({ deviceId: "devA", dir });
     const server = createAgentServer({
         host,
         hub,
         user,
         deviceId: "devA",
-        keyMapper: mapper,
         batchWindowMs: options.batchWindowMs ?? 16,
     });
     cleanups.push(async () => {
@@ -97,7 +84,7 @@ async function createFixture(options: { batchWindowMs?: number } = {}): Promise<
         fs.rmSync(dir, { recursive: true, force: true });
     });
     await server.start();
-    return { dir, raw, user, store, hub, mapper, server };
+    return { dir, raw, user, store, hub, server };
 }
 
 async function connect(fixture: Fixture, name = "fake"): Promise<{ client: AgentClient; queue: BatchQueue }> {
@@ -151,15 +138,15 @@ describe("agent server", () => {
 
     it("hub.get 读取经过镜像和 store 覆盖的有效值", async () => {
         const fixture = await createFixture();
-        fixture.raw.setData("power.profile", "balanced");
+        fixture.raw.setData("power.profile.devA", "balanced");
         const { client } = await connect(fixture);
         await expect(client.hubGet("power.profile.devA")).resolves.toEqual({
             exists: true,
             value: "balanced",
         });
 
-        const policy = fixture.hub.scope("policy.test", { writes: ["store.power.profile"] });
-        policy.set("power.profile", "power-saver");
+        const policy = fixture.hub.scope("policy.test", { writes: ["store.power.profile.devA"] });
+        policy.set("power.profile.devA", "power-saver");
         expect(policy).toBeDefined();
         await expect(client.hubGet("power.profile.devA")).resolves.toEqual({
             exists: true,

@@ -1,14 +1,12 @@
 /**
  * 搜索输入别名。
  *
- * 与优先级规则一样是互联共享集合 `search.alias`：本机持久化自己的规则，
+ * 与优先级规则一样是互联共享集合 `search.<dev>.alias`：本机持久化自己的规则，
  * 互联桥同步其他设备的规则；搜索前把完全匹配的输入替换成规范搜索词。
  */
 
 import type { Registry } from "./registry";
-import { makeUserId, sharedItemKey } from "./user_registry_keys";
-
-export const SEARCH_ALIAS_LEGACY_KEY = "search.alias";
+import { makeUserId, sharedCollectionKey, sharedItemKey } from "./user_registry_keys";
 
 export interface SearchAlias {
     id: string;
@@ -192,7 +190,7 @@ export class SearchAliasStore {
         this.aliases.delete(id);
         this.effectiveCache = undefined;
         this.persist();
-        this.raw.deleteData(`${SEARCH_ALIAS_LEGACY_KEY}.${id}` as never);
+        this.raw.deleteData(this.rawItemKey(id) as never);
         this.publishList();
         this.onChange?.();
         return true;
@@ -253,16 +251,27 @@ export class SearchAliasStore {
         this.save([...this.aliases.values()].map((alias) => ({ ...alias })));
     }
 
+    private rawListKey(): string {
+        return sharedCollectionKey("search.alias", this.localDeviceId);
+    }
+
+    private rawItemKey(aliasId: string): string {
+        return sharedItemKey("search.alias", this.localDeviceId, makeUserId(this.localDeviceId, aliasId));
+    }
+
     private writeRawAlias(alias: SearchAlias): void {
-        this.raw.setData(`${SEARCH_ALIAS_LEGACY_KEY}.${alias.id}` as never, { ...alias } as never);
+        this.raw.setData(this.rawItemKey(alias.id) as never, { ...alias } as never);
     }
 
     private publishList(): void {
-        this.raw.setData(SEARCH_ALIAS_LEGACY_KEY as never, [...this.aliases.keys()] as never);
+        this.raw.setData(
+            this.rawListKey() as never,
+            [...this.aliases.keys()].map((id) => makeUserId(this.localDeviceId, id)) as never,
+        );
     }
 
     private userRuleBase(aliasId: string): string {
-        return sharedItemKey(SEARCH_ALIAS_LEGACY_KEY, this.localDeviceId, makeUserId(this.localDeviceId, aliasId));
+        return sharedItemKey("search.alias", this.localDeviceId, makeUserId(this.localDeviceId, aliasId));
     }
 
     private registerCreateAction(): void {

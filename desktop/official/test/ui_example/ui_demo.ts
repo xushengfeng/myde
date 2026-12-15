@@ -4,7 +4,7 @@ import { createClipboardStationTool } from "../../src/clipboard_tool";
 import { getIconXEl } from "../../src/icon";
 import { type PanelPreeditMode, resolveImePreedit } from "../../src/ime/ime";
 import { type BindingSource, Registry } from "../../src/registry";
-import type { RegistrySchema, UserRegistrySchema } from "../../src/registry_schema";
+import type { UserRegistrySchema } from "../../src/registry_schema";
 import { carousel, dynamicScrollList } from "../../src/scroll-list";
 import {
     createBluePanel,
@@ -1020,7 +1020,7 @@ demoRegistry.setSetCallback(demoKey("power.battery.charging[]", DEMO_DEVICE), as
 });
 
 /** 模拟点击接入点：连接时只保留一个，点已连接的就断开 */
-async function mockToggleWifi(ap: RegistrySchema["wifi.accessPoints[]"]) {
+async function mockToggleWifi(ap: UserRegistrySchema["wifi[].accessPoints[]"]) {
     const connect = !ap.connected;
     for (const id of wifiAccessPointIds) {
         const key = wifiAccessPointKey(id);
@@ -1030,7 +1030,7 @@ async function mockToggleWifi(ap: RegistrySchema["wifi.accessPoints[]"]) {
 }
 
 /** 模拟点击蓝牙设备：切换它自己的连接状态 */
-async function mockToggleBlue(device: RegistrySchema["blue.devices[]"]) {
+async function mockToggleBlue(device: UserRegistrySchema["blue[].devices[]"]) {
     for (const id of blueDeviceIds) {
         const key = blueDeviceKey(id);
         const item = await demoRegistry.get(key).get();
