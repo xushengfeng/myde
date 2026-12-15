@@ -105,6 +105,59 @@ describe("搜索与全局模式", () => {
         expect(closed.launcher?.visible).toBe(false);
     });
 
+    run("搜索框支持光标移动、选区和替换", { timeout: 30000 }, async () => {
+        await openSearch();
+        await desktop.text("abc");
+        await desktop.waitFor(`document.querySelector("[data-desktop-input-proxy]")?.value === "abc"`, 5000);
+
+        await desktop.key("ArrowLeft");
+        await desktop.key("ArrowLeft");
+        await desktop.key("ArrowRight", { modifiers: 8 });
+        await desktop.key("x");
+        await desktop.waitFor(`document.querySelector("[data-desktop-input-proxy]")?.value === "axc"`, 5000);
+
+        await desktop.key("a", { modifiers: 2 });
+        await desktop.key("Backspace");
+        await desktop.waitFor(`document.querySelector("[data-desktop-input-proxy]")?.value === ""`, 5000);
+    });
+
+    run("搜索框支持鼠标点击定位光标和拖拽选区", { timeout: 30000 }, async () => {
+        const charCenters = () =>
+            desktop.evaluate<{ x: number; y: number }[]>(
+                `[...document.querySelectorAll("[data-desktop-input] span")].filter((s) => s.textContent).map((s) => {
+                    const r = s.getBoundingClientRect();
+                    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+                })`,
+            );
+        const value = () =>
+            desktop.evaluate<string>(`document.querySelector("[data-desktop-input-proxy]")?.value ?? ""`);
+
+        await openSearch();
+        await desktop.text("abcdef");
+        await desktop.waitFor(`document.querySelector("[data-desktop-input-proxy]")?.value === "abcdef"`, 5000);
+        const centers = await charCenters();
+        const c = centers[2];
+        if (!c) throw new Error("缺少字符坐标");
+        await desktop.click(c.x, c.y);
+        await desktop.key("x");
+        await desktop.waitFor(`document.querySelector("[data-desktop-input-proxy]")?.value === "abxcdef"`, 5000);
+
+        await desktop.key("a", { modifiers: 2 });
+        await desktop.key("Backspace");
+        await desktop.text("abcdef");
+        await desktop.waitFor(`document.querySelector("[data-desktop-input-proxy]")?.value === "abcdef"`, 5000);
+        const centers2 = await charCenters();
+        const b = centers2[1];
+        const d = centers2[3];
+        if (!b || !d) throw new Error("缺少选区坐标");
+        await desktop.mouse({ type: "down", x: b.x, y: b.y });
+        await desktop.mouse({ type: "move", x: d.x, y: d.y });
+        await desktop.mouse({ type: "up", x: d.x, y: d.y });
+        await desktop.key("y");
+        await desktop.waitFor(`document.querySelector("[data-desktop-input-proxy]")?.value === "aydef"`, 5000);
+        expect(await value()).toBe("aydef");
+    });
+
     run("搜索中 Super+Tab 走 N-T 直连，退出回到 1/3 搜索", { timeout: 30000 }, async () => {
         await openSearch();
         const entered = await enterOverview();
@@ -173,7 +226,7 @@ describe("搜索与全局模式", () => {
         await openSearch();
         await desktop.text("search-a");
         await desktop.waitFor(
-            `document.querySelector("[data-launcher-input]")?.textContent.includes("search-a")`,
+            `[...document.querySelectorAll("[data-search-result]")].some((el) => el.textContent?.includes("search-a"))`,
             10000,
         );
         await desktop.key("Enter");
@@ -199,7 +252,10 @@ describe("搜索与全局模式", () => {
         if (!launchpad || !empty) return;
 
         await desktop.text("launchpad");
-        await desktop.waitFor(`document.querySelector("[data-launcher-input]")?.textContent.includes("启动台")`, 10000);
+        await desktop.waitFor(
+            `[...document.querySelectorAll("[data-search-result]")].some((el) => el.textContent?.includes("启动台"))`,
+            10000,
+        );
         await desktop.key("Enter");
         await waitState(
             desktop,
@@ -213,7 +269,10 @@ describe("搜索与全局模式", () => {
         const openedAgain = await openSearch();
         expect(openedAgain.current).toBe(launchpad.id);
         await desktop.text("empty desktop");
-        await desktop.waitFor(`document.querySelector("[data-launcher-input]")?.textContent.includes("空桌面")`, 10000);
+        await desktop.waitFor(
+            `[...document.querySelectorAll("[data-search-result]")].some((el) => el.textContent?.includes("空桌面"))`,
+            10000,
+        );
         await desktop.key("Enter");
         const switched = await waitState(
             desktop,

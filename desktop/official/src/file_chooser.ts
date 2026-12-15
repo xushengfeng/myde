@@ -1,7 +1,8 @@
-import { button, type ElType, input, textarea, txt, view } from "dkh-ui";
+import { button, type ElType, txt, view } from "dkh-ui";
 import type { FileChooserRequest, NativeFsEntry, PortalChoice, PortalFilter } from "../../../src/desktop-api";
 import { matchFilter } from "../../../src/sys_api/xdg_desktop_portal/filters";
 import { createDropdown } from "./dropdown";
+import { isInputEventComposing, uInput } from "./input";
 import { aLineText, gGlassStyle, gTextStyle, px, sSize2 } from "./ui";
 
 export type FileChooserPlace = {
@@ -161,7 +162,7 @@ function errorText(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
-function fieldStyle<T extends HTMLElement>(el: ElType<T>, width?: string): ElType<T> {
+function fieldStyle(el: ElType<HTMLElement>, width?: string) {
     return el.style({
         width: width ?? "100%",
         height: "32px",
@@ -447,15 +448,16 @@ export function createFileChooserContent(op: FileChooserContentOptions): FileCho
         boxSizing: "border-box",
     });
 
-    let filenameInput: ElType<HTMLInputElement> | undefined;
-    let filenameArea: ElType<HTMLTextAreaElement> | undefined;
+    let filenameInput: ElType<HTMLElement> | undefined;
+    let filenameArea: ElType<HTMLElement> | undefined;
     if (mode === "save") {
-        filenameInput = fieldStyle(input("text").sv(initialName), "100%");
-        filenameInput.style({ flexGrow: "1", flexShrink: "1", minWidth: "0", width: "auto" });
-        filenameInput.on("input", () => {
+        const inputEl = fieldStyle(uInput({ value: initialName }), "100%");
+        inputEl.style({ flexGrow: "1", flexShrink: "1", minWidth: "0", width: "auto" });
+        inputEl.on("input", () => {
             actionError = "";
             updateAcceptState();
         });
+        filenameInput = inputEl;
         footer.add(
             view("x")
                 .style({ alignItems: "center", gap: "8px" })
@@ -467,12 +469,16 @@ export function createFileChooserContent(op: FileChooserContentOptions): FileCho
                         flexShrink: "0",
                         whiteSpace: "nowrap",
                     }),
-                    filenameInput,
+                    inputEl,
                 ]),
         );
     } else if (mode === "save-many") {
-        filenameArea = textarea("每行一个文件名");
-        filenameArea.sv(req.files.length > 0 ? req.files.join("\n") : initialName).style({
+        const area = uInput({
+            multiline: true,
+            placeholder: "每行一个文件名",
+            value: req.files.length > 0 ? req.files.join("\n") : initialName,
+        });
+        area.style({
             width: "100%",
             height: "68px",
             padding: "7px 9px",
@@ -485,14 +491,15 @@ export function createFileChooserContent(op: FileChooserContentOptions): FileCho
             color: "#111",
             lineHeight: "1.45",
         });
-        filenameArea.on("input", () => {
+        area.on("input", () => {
             actionError = "";
             updateAcceptState();
         });
+        filenameArea = area;
         footer.add(
             view("y")
                 .style({ gap: "4px" })
-                .add([txt("文件名").style({ fontSize: "12px", opacity: "0.65" }), filenameArea]),
+                .add([txt("文件名").style({ fontSize: "12px", opacity: "0.65" }), area]),
         );
     }
 
@@ -1106,10 +1113,10 @@ export function createFileChooserContent(op: FileChooserContentOptions): FileCho
     }
 
     function onKeyDown(event: KeyboardEvent): void {
-        if (event.isComposing) return;
+        if (isInputEventComposing(event)) return;
         const target = event.target as HTMLElement | null;
-        const inField = !!target?.closest("input, textarea, select");
-        const filenameFocused = mode === "save" && !!filenameInput && filenameInput.el === target;
+        const inField = !!target?.closest("input, textarea, select, [data-desktop-input]");
+        const filenameFocused = mode === "save" && !!filenameInput && !!target && filenameInput.el.contains(target);
         if (event.key === "Escape") {
             event.preventDefault();
             void req.cancel();

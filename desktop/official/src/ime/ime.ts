@@ -7,6 +7,7 @@ import type {
     inputMethod,
     inputMethodContext,
 } from "../../../../src/sys_api/input_method";
+import type { InputImeTarget } from "../input";
 import { imeCandidatePopup } from "../ui";
 import type { VkbComposeState } from "../virtual_keyboard/keyboard";
 import { keyEventToIme } from "./keysym";
@@ -64,6 +65,9 @@ type KeyKind = "ime" | "client" | "shortcut";
 /** 纯修饰键组合松开时执行的动作 */
 type ModifierChord = { action: "toggle" } | { action: "step"; dir: 1 | -1 };
 
+/** 输入法当前服务的焦点目标：Wayland 客户端窗口或桌面输入框组件 */
+type ImeFocusTarget = { kind: "wayland"; handle: WinHandle } | { kind: "dom"; dom: InputImeTarget };
+
 const EMPTY_TEXT_INPUT: TextInputState = { supported: false, enabled: false, cursorRect: null };
 
 /** 按键热路径上缓存状态的最长使用时间；超过后先从 fcitx 同步一次 */
@@ -117,6 +121,9 @@ export class ImeController {
     private error: string | undefined;
 
     private focusHandle: WinHandle | undefined;
+    private domTarget: InputImeTarget | undefined;
+    /** 已请求聚焦、还没在队列里处理完的桌面输入框；同一 tick 里随后 blur 会把它作废 */
+    private requestedDomTarget: InputImeTarget | undefined;
     private state: ImState = 0;
     private current: ImEntry | undefined;
     private group: ImGroupInfo | undefined;
@@ -171,9 +178,13 @@ export class ImeController {
                 this.available = true;
                 await this.refresh();
                 this.emitStatus();
-                // 初始化期间可能已经有窗口获得焦点，补一次 FocusIn
-                const handle = this.deps.getFocus();
-                if (handle !== undefined) await this.doFocus(handle);
+                // 初始化期间可能已经有窗口/输入框获得焦点，补一次 FocusIn
+                const domTarget = this.domTarget;
+                if (domTarget !== undefined) await this.doFocusDom(domTarget);
+                else {
+                    const handle = this.deps.getFocus();
+                    if (handle !== undefined) await this.doFocus(handle);
+                }
                 ok = true;
             } catch (e) {
                 this.error = e instanceof Error ? e.message : String(e);
@@ -210,10 +221,14 @@ export class ImeController {
         try {
             await this.im?.init();
             const ctx = await this.openContext();
-            const handle = this.focusHandle ?? this.deps.getFocus();
-            if (handle !== undefined) {
-                this.focusHandle = handle;
+            if (this.domTarget !== undefined) {
                 await ctx.focus();
+            } else {
+                const handle = this.focusHandle ?? this.deps.getFocus();
+                if (handle !== undefined) {
+                    this.focusHandle = handle;
+                    await ctx.focus();
+                }
             }
             this.available = true;
             this.invalidateTextInput();
@@ -264,10 +279,9 @@ export class ImeController {
             return;
         }
         const state = this.lastCompose;
-        const handle = this.focusHandle;
-        if (!state || handle === undefined) return;
+        if (!state || !this.hasFocusTarget()) return;
         const { panel } = this.splitPreedit(state);
-        this.candidate.setAnchor(this.anchorFor(handle));
+        this.candidate.setAnchor(this.anchorForCurrent());
         this.candidate.update({ ...state, preedit: panel });
     }
 
@@ -313,8 +327,13 @@ export class ImeController {
         return run;
     }
 
+    private hasFocusTarget() {
+        return this.focusHandle !== undefined || this.domTarget !== undefined;
+    }
+
     /** 窗口获得焦点；和按键串行，返回时 fcitx 已经切好焦点 */
     async focus(handle: WinHandle) {
+        this.requestedDomTarget = undefined;
         await this.enqueue(() => this.doFocus(handle));
     }
 
@@ -324,20 +343,59 @@ export class ImeController {
             await this.doBlur();
             return;
         }
-        if (this.focusHandle === handle && this.ctx) {
+        if (this.focusHandle === handle && this.domTarget === undefined && this.ctx) {
             // 同一窗口再次聚焦也可能已经被别的输入法客户端/配置重载抢走焦点：
             // 不重置合成，只重新声明一次焦点并同步状态，否则会一直发不出合成
             await this.reassertFocus();
             return;
         }
         this.clearPreedit();
+        this.domTarget = undefined;
         this.focusHandle = handle;
+        this.awaitTextInputEnable = undefined;
+        await this.restartFocus();
+        await this.queryFocusTextInput(handle);
+        await this.refresh();
+    }
+
+    /** 桌面输入框组件获得焦点（原生模式也经过同一个 fcitx 上下文） */
+    async focusDom(target: InputImeTarget) {
+        this.requestedDomTarget = target;
+        await this.enqueue(() => this.doFocusDom(target));
+    }
+
+    private async doFocusDom(target: InputImeTarget) {
+        if (this.requestedDomTarget !== target) return;
+        if (!this.deps.isNormal()) {
+            await this.doBlurDom(target);
+            return;
+        }
+        if (!this.available) {
+            // 输入法还在初始化：先记住目标，init 完成后会补 FocusIn
+            this.focusHandle = undefined;
+            this.domTarget = target;
+            return;
+        }
+        if (this.domTarget === target && this.focusHandle === undefined && this.ctx) {
+            if (!(await this.reassertFocus())) return;
+            return;
+        }
+        this.clearPreedit();
+        this.focusHandle = undefined;
+        this.domTarget = target;
+        this.awaitTextInputEnable = undefined;
+        this.invalidateTextInput();
+        await this.restartFocus();
+        await this.refresh();
+    }
+
+    /** 清空按键/合成状态并重新声明 fcitx 焦点；失败时重建上下文 */
+    private async restartFocus() {
         this.pressKinds.clear();
         this.resetModifierChord();
         this.candidate.hide();
         this.setCompose(undefined);
         this.invalidateTextInput();
-        this.awaitTextInputEnable = undefined;
         try {
             await this.ctx?.reset();
             await this.ctx?.focus();
@@ -345,14 +403,8 @@ export class ImeController {
             if (!(await this.recreateContext())) {
                 this.setError(e);
                 await this.refresh();
-                return;
             }
-            await this.queryFocusTextInput(handle);
-            await this.refresh();
-            return;
         }
-        await this.queryFocusTextInput(handle);
-        await this.refresh();
     }
 
     /**
@@ -375,12 +427,24 @@ export class ImeController {
     }
 
     async blur() {
+        this.requestedDomTarget = undefined;
         await this.enqueue(() => this.doBlur());
+    }
+
+    async blurDom(target: InputImeTarget) {
+        if (this.requestedDomTarget === target) this.requestedDomTarget = undefined;
+        await this.enqueue(() => this.doBlurDom(target));
+    }
+
+    private async doBlurDom(target: InputImeTarget) {
+        if (this.domTarget !== target) return;
+        await this.doBlur();
     }
 
     private async doBlur() {
         this.clearPreedit();
         this.focusHandle = undefined;
+        this.domTarget = undefined;
         this.pressKinds.clear();
         this.resetModifierChord();
         this.candidate.hide();
@@ -403,9 +467,11 @@ export class ImeController {
 
     private async doResume() {
         if (!this.available) return;
-        const handle = this.deps.getFocus();
-        if (handle === undefined) return;
-        this.focusHandle = handle;
+        if (this.domTarget === undefined) {
+            const handle = this.deps.getFocus();
+            if (handle === undefined) return;
+            this.focusHandle = handle;
+        }
         try {
             await this.ctx?.focus();
         } catch (e) {
@@ -448,10 +514,24 @@ export class ImeController {
         });
     }
 
+    pointerDownDom(target: InputImeTarget) {
+        void this.enqueue(async () => {
+            if (this.domTarget !== target) return;
+            this.clearPreedit();
+            this.invalidateTextInput();
+            this.candidate.hide();
+            this.setCompose(undefined);
+            this.pressKinds.clear();
+            this.resetModifierChord();
+            await this.ctx?.reset().catch(() => {});
+        });
+    }
+
     /** 主动清掉客户端里的内联预编辑；切换焦点/失焦/点击时不能留下半截拼音 */
     private clearPreedit() {
-        if (this.focusHandle !== undefined && this.lastPreedit) {
-            this.deps.sendText(this.focusHandle, "", true);
+        if (this.lastPreedit) {
+            if (this.domTarget !== undefined) this.domTarget.setPreedit("");
+            else if (this.focusHandle !== undefined) this.deps.sendText(this.focusHandle, "", true);
         }
         this.lastPreedit = "";
     }
@@ -464,7 +544,7 @@ export class ImeController {
         if (isEditableTarget(e.target)) return false;
         const handle = this.deps.getFocus();
         if (handle === undefined) return false;
-        this.enqueue(() => this.onKeyDown(e, handle));
+        this.enqueue(() => this.onKeyDown(e, { kind: "wayland", handle }));
         return true;
     }
 
@@ -473,31 +553,71 @@ export class ImeController {
         if (isEditableTarget(e.target)) return false;
         const handle = this.deps.getFocus();
         if (handle === undefined) return false;
-        this.enqueue(() => this.onKeyUp(e, handle));
+        this.enqueue(() => this.onKeyUp(e, { kind: "wayland", handle }));
         return true;
     }
 
-    private async onKeyDown(e: KeyboardEvent, handle: WinHandle) {
+    /**
+     * 桌面输入框组件的按键入口。返回 composing 让组件在合成中吞掉冒泡，
+     * 避免 Enter/Esc 同时触发搜索、关闭对话框等外层快捷键。
+     */
+    handleDomKeyDown(e: KeyboardEvent, target: InputImeTarget): { handled: boolean; composing: boolean } {
+        if (
+            !this.available ||
+            !this.deps.isNormal() ||
+            !target.imeEnabled() ||
+            (this.domTarget !== target && this.requestedDomTarget !== target)
+        ) {
+            return { handled: false, composing: false };
+        }
+        const composing = this.isComposingDom(target);
+        this.enqueue(() => this.onKeyDown(e, { kind: "dom", dom: target }));
+        return { handled: true, composing };
+    }
+
+    handleDomKeyUp(e: KeyboardEvent, target: InputImeTarget): boolean {
+        if (
+            !this.available ||
+            !this.deps.isNormal() ||
+            !target.imeEnabled() ||
+            (this.domTarget !== target && this.requestedDomTarget !== target)
+        ) {
+            return false;
+        }
+        this.enqueue(() => this.onKeyUp(e, { kind: "dom", dom: target }));
+        return true;
+    }
+
+    isComposingDom(target: InputImeTarget): boolean {
+        if (this.domTarget !== target) return false;
+        const state = this.lastCompose;
+        return !!state && (state.preedit.length > 0 || state.candidates.length > 0 || state.auxiliary.length > 0);
+    }
+
+    private async onKeyDown(e: KeyboardEvent, target: ImeFocusTarget) {
         const repeat = e.repeat;
         const prev = this.pressKinds.get(e.code);
 
         if (repeat) {
             if (prev === "shortcut") return;
             if (prev === "client") {
-                this.forward(e, handle);
+                this.forward(e, target);
                 return;
             }
             if (prev === "ime") {
-                await this.feedKey(e, handle);
+                await this.feedKey(e, target);
                 return;
             }
         }
 
-        const ti = await this.ensureTextInput(handle);
+        const ti: TextInputState =
+            target.kind === "wayland"
+                ? await this.ensureTextInput(target.handle)
+                : { supported: true, enabled: target.dom.imeEnabled(), cursorRect: null };
         if (!ti.supported) {
             // 客户端没有 text-input：不启用输入法，按键完全按旧路径走
             this.pressKinds.set(e.code, "client");
-            this.forward(e, handle);
+            this.forward(e, target);
             return;
         }
 
@@ -523,21 +643,21 @@ export class ImeController {
         // keyboard-us / 停用状态：直接走客户端，不经过 fcitx，行为与 KDE 的键盘布局一致
         if (!ti.enabled) {
             this.pressKinds.set(e.code, "client");
-            this.forward(e, handle);
+            this.forward(e, target);
             return;
         }
         // 缓存的状态可能被外部改掉（fcitx 托盘/快捷键、别的程序、rime 重新部署），
         // 停下一段时间后的第一个按键先同步一次，避免一直按旧状态转发
         if (!(await this.composingActive())) {
             this.pressKinds.set(e.code, "client");
-            this.forward(e, handle);
+            this.forward(e, target);
             return;
         }
 
         const key = keyEventToIme(e);
         if (!key) {
             this.pressKinds.set(e.code, "client");
-            this.forward(e, handle);
+            this.forward(e, target);
             return;
         }
 
@@ -554,7 +674,7 @@ export class ImeController {
                 }
             }
             if (!r?.handled) this.pressKinds.set(e.code, "client");
-            if (!r?.handled) this.forward(e, handle);
+            if (!r?.handled) this.forward(e, target);
         } catch (err) {
             // 输入法进程重启后旧上下文失效：重建后重送一次
             if (isContextGone(err) && (await this.recreateContext())) {
@@ -568,7 +688,7 @@ export class ImeController {
                 this.setError(err);
             }
             this.pressKinds.set(e.code, "client");
-            this.forward(e, handle);
+            this.forward(e, target);
         }
     }
 
@@ -597,7 +717,7 @@ export class ImeController {
         this.emitStatus();
     }
 
-    private async onKeyUp(e: KeyboardEvent, handle: WinHandle) {
+    private async onKeyUp(e: KeyboardEvent, target: ImeFocusTarget) {
         const kind = this.pressKinds.get(e.code);
         this.pressKinds.delete(e.code);
 
@@ -620,8 +740,10 @@ export class ImeController {
             }
             return;
         }
+        // DOM 输入框只需要按下事件编辑；抬起不转发
+        if (target.kind === "dom") return;
         // kind === "client" 或没有记录：抬起照旧转发
-        this.forward(e, handle);
+        this.forward(e, target);
     }
 
     private resetModifierChord() {
@@ -677,7 +799,7 @@ export class ImeController {
         return fired;
     }
 
-    private async feedKey(e: KeyboardEvent, handle: WinHandle) {
+    private async feedKey(e: KeyboardEvent, target: ImeFocusTarget) {
         const key = keyEventToIme(e);
         if (!key) return;
         try {
@@ -688,24 +810,31 @@ export class ImeController {
             });
             if (!r?.handled) {
                 this.pressKinds.set(e.code, "client");
-                this.forward(e, handle);
+                this.forward(e, target);
             }
         } catch (err) {
             this.setError(err);
             this.pressKinds.set(e.code, "client");
-            this.forward(e, handle);
+            this.forward(e, target);
         }
     }
 
-    private forward(e: KeyboardEvent, handle: WinHandle) {
-        this.deps.sendKey(handle, myde.MInputMap.mapKeyCode(e.code), e.type === "keydown" ? "pressed" : "released");
+    private forward(e: KeyboardEvent, target: ImeFocusTarget) {
+        if (target.kind === "dom") {
+            if (e.type === "keydown") target.dom.fallbackKey(e);
+            return;
+        }
+        this.deps.sendKey(
+            target.handle,
+            myde.MInputMap.mapKeyCode(e.code),
+            e.type === "keydown" ? "pressed" : "released",
+        );
     }
 
     // ───────────── 合成状态 ─────────────
 
     private onUpdate(state: ImComposeState) {
-        const handle = this.focusHandle;
-        if (handle === undefined || !this.deps.isNormal()) {
+        if (!this.hasFocusTarget() || !this.deps.isNormal()) {
             this.candidate.hide();
             this.setCompose(undefined);
             return;
@@ -715,26 +844,29 @@ export class ImeController {
         if (!composing) {
             this.candidate.hide();
             this.setCompose(undefined);
-            this.sendPreedit(handle, "");
+            this.sendPreeditCurrent("");
             return;
         }
 
         const { inline, panel } = this.splitPreedit(state);
-        if (inline !== this.lastPreedit) this.sendPreedit(handle, inline);
+        if (inline !== this.lastPreedit) this.sendPreeditCurrent(inline);
         this.setCompose(state);
 
         const seq = ++this.caretSeq;
         if (this.candidatesInKeyboard) {
             this.candidate.hide();
         } else {
-            this.candidate.setAnchor(this.anchorFor(handle));
+            this.candidate.setAnchor(this.anchorForCurrent());
             this.candidate.update({ ...state, preedit: panel });
         }
 
+        if (this.domTarget !== undefined) return;
+        const handle = this.focusHandle;
+        if (handle === undefined) return;
         // 光标可能刚移动，异步刷新后再校正一次位置；旧请求不覆盖新状态
         void this.queryTextInput(handle)
             .then(() => {
-                if (seq === this.caretSeq) this.candidate.setAnchor(this.anchorFor(handle));
+                if (seq === this.caretSeq) this.candidate.setAnchor(this.anchorForCurrent());
             })
             .catch(() => {});
     }
@@ -749,17 +881,35 @@ export class ImeController {
     }
 
     private onCommit(text: string) {
-        const handle = this.focusHandle;
-        if (handle === undefined) return;
+        if (!this.hasFocusTarget()) return;
         this.lastPreedit = "";
         this.setCompose(undefined);
-        this.deps.sendText(handle, text, false);
+        if (this.domTarget !== undefined) {
+            this.domTarget.commit(text);
+            return;
+        }
+        if (this.focusHandle !== undefined) this.deps.sendText(this.focusHandle, text, false);
     }
 
-    private sendPreedit(handle: WinHandle, text: string) {
+    private sendPreeditCurrent(text: string) {
         if (text === this.lastPreedit) return;
         this.lastPreedit = text;
-        this.deps.sendText(handle, text, true);
+        if (this.domTarget !== undefined) {
+            this.domTarget.setPreedit(text);
+            return;
+        }
+        if (this.focusHandle !== undefined) this.deps.sendText(this.focusHandle, text, true);
+    }
+
+    private anchorForCurrent() {
+        if (this.domTarget !== undefined) {
+            const rect = this.domTarget.caretRect();
+            if (rect) return rect;
+        } else if (this.focusHandle !== undefined) {
+            return this.anchorFor(this.focusHandle);
+        }
+        const p = this.deps.getPointer();
+        return { x: p.x, y: p.y, w: 0, h: 0 };
     }
 
     private anchorFor(handle: WinHandle) {
@@ -797,15 +947,15 @@ export class ImeController {
     }
 
     private applyState(s: ImComposeState) {
-        if (this.focusHandle === undefined) return;
+        if (!this.hasFocusTarget()) return;
         const { inline, panel } = this.splitPreedit(s);
-        if (inline !== this.lastPreedit) this.sendPreedit(this.focusHandle, inline);
+        if (inline !== this.lastPreedit) this.sendPreeditCurrent(inline);
         this.setCompose(s);
         if (this.candidatesInKeyboard) {
             this.candidate.hide();
             return;
         }
-        this.candidate.setAnchor(this.anchorFor(this.focusHandle));
+        this.candidate.setAnchor(this.anchorForCurrent());
         if (panel || s.candidates.length > 0 || s.auxiliary) this.candidate.update({ ...s, preedit: panel });
         else this.candidate.hide();
     }
@@ -949,6 +1099,8 @@ export class ImeController {
 function isEditableTarget(target: EventTarget | null): boolean {
     const el = target as HTMLElement | null;
     if (!el || typeof el.closest !== "function") return false;
+    // 桌面输入框组件自己通过 InputImeBridge 接管输入法，代理输入框不算原生可编辑目标
+    if (el.closest("[data-desktop-input]")) return false;
     return !!el.closest("input, textarea, select, [contenteditable='true']");
 }
 

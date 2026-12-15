@@ -82,6 +82,7 @@ import { getIconX, getIconXEl } from "./icon";
 import { ImeController, type ImeWindowFrame } from "./ime/ime";
 import { DEFAULT_IME_BINDINGS, type KeyBinding, matchBindings } from "./ime/shortcut";
 import { createImeTool } from "./ime/tool";
+import { setInputImeBridge } from "./input";
 import {
     BTN_TO_BUTTON,
     canKey,
@@ -10228,6 +10229,20 @@ ime = new ImeController({
     }),
 });
 ime.setUiScale(uiScale);
+// 桌面输入框组件（搜索栏、设置、文件选择器）也接同一个 fcitx 上下文；
+// 组件自己画光标/选区，按键交给输入法决定合成还是退回编辑
+setInputImeBridge({
+    focus: (target) => {
+        void ime?.focusDom(target);
+    },
+    blur: (target) => {
+        void ime?.blurDom(target);
+    },
+    keyDown: (e, target) => ime?.handleDomKeyDown(e, target) ?? { handled: false, composing: false },
+    keyUp: (e, target) => ime?.handleDomKeyUp(e, target) ?? false,
+    pointerDown: (target) => ime?.pointerDownDom(target),
+    isComposing: (target) => ime?.isComposingDom(target) ?? false,
+});
 /** 虚拟键盘输出：DOM 输入框走 inputSim，Wayland 客户端走输入法/文本通道 */
 function vkbDomEditable(): HTMLElement | undefined {
     const active = document.activeElement;
@@ -10291,7 +10306,8 @@ function vkbSendDomKey(target: HTMLElement, press: VkbKeyPress) {
     emit("up", press.code, press.key);
     for (const [code, key] of [...modifiers].reverse()) emit("up", code, key);
     // 单行 input 的 Enter 交给页面自己处理；textarea 需要补换行
-    if (press.code === "Enter" && target instanceof HTMLTextAreaElement) {
+    // 桌面输入框组件的 Enter 已经由组件 keydown 处理，不能重复插入
+    if (press.code === "Enter" && target instanceof HTMLTextAreaElement && !target.closest("[data-desktop-input]")) {
         vkbInsertDomText(target, "\n");
     }
 }
@@ -14815,9 +14831,12 @@ function createLauncher(): LauncherController {
         // 只在“刚变成完全可见”时抢焦点；布局每帧都会调 setLevel，不能反复把焦点夺回来
         const fullyVisible = opacity >= 1;
         if (fullyVisible && !wasFullyVisible) {
-            if (document.activeElement !== bar.fieldEl) bar.focus();
-            // 搜索栏接管键盘：客户端全部失焦，core 在 leave 前把按住的键补成 release
+            // 先失焦客户端再聚焦搜索框：beginOverlayKeyboard 会触发 ime.blur()，
+            // 顺序反过来会把搜索框刚登记的输入法焦点立刻清掉（有 fcitx 时按键全被吞）。
+            const wasFocused = bar.isFocused();
             viewData.beginOverlayKeyboard();
+            if (wasFocused) bar.refreshImeFocus();
+            else bar.focus();
         } else if (opacity <= 0.001) {
             blurInput();
             // 回到常规：补回客户端焦点，防止搜索栏/总览收起后没人有焦点
@@ -14945,12 +14964,8 @@ function createLauncher(): LauncherController {
     /** 把按键文字接进搜索框：全局预览里搜索框没聚焦时，其它按键也交给搜索 */
     function insertText(text: string) {
         openSearch();
-        const el = bar.fieldEl;
-        el.focus({ preventScroll: true });
-        const start = el.selectionStart ?? el.value.length;
-        const end = el.selectionEnd ?? start;
-        el.setRangeText(text, start, end, "end");
-        el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+        bar.focus();
+        bar.insertText(text);
     }
 
     async function handToAi(text: string) {

@@ -14,6 +14,7 @@ import type { AgentStatusState } from "./agent_protocol";
 import { createBatteryChart } from "./battery_chart";
 import { createDropdown } from "./dropdown";
 import { createFrameChart } from "./frame_chart";
+import { uInput } from "./input";
 import type { BatteryReport } from "./perf_log";
 import type { ShareExport } from "./share_fs";
 import { aLineText, gGlassStyle, gRadius, gTextStyle, px, rRange, sSize, sSize2 } from "./ui";
@@ -399,7 +400,7 @@ function describeColorDisplay(display: ColorDisplay): string | undefined {
     return parts.length > 0 ? `支持：${parts.join(" / ")}` : undefined;
 }
 
-function dialogField(control: ElType<HTMLInputElement>) {
+function dialogField(control: ElType<HTMLElement>) {
     return control.style({
         width: "100%",
         height: "30px",
@@ -519,8 +520,8 @@ function openConnectDialog(op: SettingsContentOptions, onDone: () => void) {
         letterSpacing: "4px",
         userSelect: "text",
     });
-    const remoteIdInput = dialogField(input("text").attr({ placeholder: "对方设备 ID" }));
-    const remotePinInput = dialogField(input("text").attr({ placeholder: "对方 PIN", maxLength: 6 }));
+    const remoteIdInput = dialogField(uInput({ placeholder: "对方设备 ID" }));
+    const remotePinInput = dialogField(uInput({ placeholder: "对方 PIN", maxLength: 6 }));
     const remember = input("checkbox").attr({ checked: true });
     const status = txt("").style({ fontSize: "11px", color: "#c33", minHeight: "14px" });
 
@@ -1005,7 +1006,7 @@ function openFileShareDialog(op: SettingsContentOptions) {
                 render();
             });
 
-            const remote = fieldStyle(input("text").sv(item.remotePath));
+            const remote = fieldStyle(uInput({ value: item.remotePath }));
             remote.style({ width: "150px" });
             remote.on("input", () => {
                 const value = remote.gv;
@@ -1262,7 +1263,7 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
             id: "appearance",
             name: "外观",
             build: () => {
-                const themeInput = fieldStyle(input("text").sv(op.getIconTheme()));
+                const themeInput = fieldStyle(uInput({ value: op.getIconTheme() }));
                 let saveTimer: number | undefined;
                 const saveTheme = () => {
                     const theme = themeInput.gv.trim();

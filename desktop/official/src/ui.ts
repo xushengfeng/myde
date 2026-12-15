@@ -1,8 +1,9 @@
-import { button, type ElType, image, input, pack, spacer, trackPoint, txt, view } from "dkh-ui";
+import { button, type ElType, image, pack, spacer, trackPoint, txt, view } from "dkh-ui";
 import { AnimationGear, timingFunction } from "myde-ui";
 import type { ImComposeState } from "../../../src/sys_api/input_method";
 import { throttle } from "../../../src/utils/throttle";
 import { getIconXEl } from "./icon";
+import { isInputEventComposing, uInput } from "./input";
 import type { BindingSource } from "./registry";
 import type { TrayMenuEntry } from "./registry_schema";
 import { carousel, dynamicScrollList, type ScrollListSize } from "./scroll-list";
@@ -640,19 +641,20 @@ export function uSearchBar(op: {
         alignItems: "center",
         flexShrink: "0",
     });
-    const field = input("text")
-        .style({
-            width: "100%",
-            height: "100%",
-            border: "none",
-            outline: "none",
-            background: "transparent",
-            padding: "0",
-            ...gTextStyle.title,
-            fontWeight: gTextStyle.weight.regular,
-            color: gTextStyle.color.primary,
-        })
-        .attr({ placeholder: op.placeholder ?? "搜索应用或窗口" });
+    const field = uInput({
+        placeholder: op.placeholder ?? "搜索应用或窗口",
+    });
+    field.style({
+        width: "100%",
+        height: "100%",
+        border: "none",
+        outline: "none",
+        background: "transparent",
+        padding: "0",
+        ...gTextStyle.title,
+        fontWeight: gTextStyle.weight.regular,
+        color: gTextStyle.color.primary,
+    });
     inputPanel.add(field);
 
     const resultsPanel = ui.barItem().style({
@@ -834,7 +836,7 @@ export function uSearchBar(op: {
 
     field.on("input", () => op.onInput(field.gv));
     field.on("keydown", (e) => {
-        if (e.isComposing) return;
+        if (isInputEventComposing(e)) return;
         if (e.code === "ArrowDown" || e.code === "ArrowUp") {
             if (rows.length === 0) return;
             e.preventDefault();
@@ -867,9 +869,12 @@ export function uSearchBar(op: {
         text: () => field.gv.trim(),
         hasText: () => field.gv.trim().length > 0,
         setText: (value: string) => field.sv(value),
-        focus: () => field.el.focus({ preventScroll: true }),
+        insertText: (text: string) => field.insertText(text),
+        isFocused: () => field.isFocused(),
+        refreshImeFocus: () => field.refreshImeFocus(),
+        focus: () => field.focus({ preventScroll: true }),
         blur: () => {
-            if (document.activeElement === field.el) field.el.blur();
+            if (field.isFocused()) field.blur();
         },
     };
 }
