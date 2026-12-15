@@ -10,6 +10,7 @@
  * 订阅的 key 随 session 保存，断线重连或重启后自动恢复订阅。
  */
 
+import * as path from "node:path";
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { Type } from "typebox";
 import { type AgentClient, connectAgentClient, readAgentEndpoint } from "../../src/agent_client";
@@ -20,6 +21,14 @@ import type {
     AgentMessageNotification,
     AgentStatusState,
 } from "../../src/agent_protocol";
+import {
+    FilterEngine,
+    type FilterRule,
+    type FilterTestInput,
+    type FilterTrigger,
+    type FilterWriteInput,
+} from "./filter_engine";
+import { HubSubscriptions } from "./subscriptions";
 
 const RECONNECT_MS = 2000;
 const SYSTEM_PROMPT_MARKER = "<!-- myde-agent -->";
@@ -89,7 +98,7 @@ function formatBatch(events: AgentEvent[], batchIds: number[]): string {
               ? `#${batchIds[0]}`
               : `#${batchIds[0]}..${batchIds[batchIds.length - 1]}`;
     const hint = hasHighFrequency
-        ? "\n提示：本次包含高频事件（time.<dev>.second 每秒更新，media...currentTime 播放时约 10Hz 更新）。若当前任务不需要持续跟踪，优先调用 hub_unsubscribe(subscriptionId) 取消对应订阅，避免后续事件不断触发回合（暂不支持策略过滤）。"
+        ? "\n提示：本次包含高频事件（time.<dev>.second 每秒更新，media...currentTime 播放时约 10Hz 更新）。若当前任务不需要持续跟踪，优先调用 hub_unsubscribe(subscriptionId) 取消对应订阅；需要长期监控阈值或跨 key 条件时，改用 filter_write 创建过滤规则。"
         : "";
     return `myde 桌面事件批次 ${batchLabel}（行首为桌面本地时间；无因果关系保证，结合当前状态自行判断）：\n${lines.join("\n")}${hint}`;
 }
@@ -102,7 +111,7 @@ function systemPrompt(deviceId: string): string {
 - 事件会作为 user 触发的上下文消息到达：state 是合并后的当前状态变化（同一窗口内的中间状态已合并），operation 是用户或 AI 登记的操作，result 只在动作失败时出现（ok=false/error），成功不单独发 result，以 state 事件和 hub_get 为准；automation 是自动策略运行的文字描述。
 - 每条事件行首带桌面本地时间戳 [YYYY-MM-DD HH:mm:ss.SSS±HH:MM]（含本地时区偏移）；state 事件带 sub=<subscriptionId>，可直接用于 hub_unsubscribe；高频 key 的 state 事件标记 [高频]。
 - 没有 opId，操作和失败结果可能不是一一对应的：失败 result 可能是用户抢先操作、自动策略或其他操作产生的；automation 事件只是说明策略运行过，不指定它改了哪些 key。请结合上下文和状态自行判断。
-- 高频 key：time.<dev>.second（每秒更新）、media.<dev>.set.<id>.currentTime（播放时约每 100ms 更新）。订阅前确认确有需要；如果事件频繁出现且当前任务不需要持续跟踪，直接调用 hub_unsubscribe(subscriptionId) 取消对应订阅，不要被高频事件拖入重复回合或反复回复（目前没有策略过滤）。
+- 高频 key：time.<dev>.second（每秒更新）、media.<dev>.set.<id>.currentTime（播放时约每 100ms 更新）。订阅前确认确有需要；如果事件频繁出现且当前任务不需要持续跟踪，直接调用 hub_unsubscribe(subscriptionId) 取消对应订阅，不要被高频事件拖入重复回合或反复回复。需要长期监控阈值或跨 key 条件（如电量降到某值且未充电）时，用 filter_* 工具创建过滤规则，由规则在 adapter 本地筛选后只把命中结果发给你，不要直接订阅每秒/每 1% 变化的 key 来自己判断。
 - key 中设备段可以用 * 只读聚合访问整个网络，例如 notification.*.set、media.*.set；* 只能用于读取/订阅，不能用 hub_set 写。
 - 只有需要回应/报告用户时才调用普通文本回复；执行桌面操作通过 hub_set，不要假定操作会立刻在状态里体现。不需要为了查 key 去读 myde 源码或调用系统命令，下面的 key 规则已经足够。
 - 必须优先使用 myde 工具（hub_get / hub_get_and_subscribe / hub_unsubscribe / hub_set）完成桌面状态读取和操作。只有这些工具确实无法完成、或缺少对应 key/能力时，才考虑底层系统能力；调用 bash/read/edit/write 等 pi 底层工具前，必须先用普通文本向用户说明需要做什么、为什么 hub 工具做不到并询问是否允许，等待用户明确同意后再调用。不要直接调用 gdbus、shell 或读取系统文件。
@@ -133,6 +142,14 @@ function systemPrompt(deviceId: string): string {
 - volume.<dev>.outputs/inputs/streams 项为 {id,name,description?,isDefault,volume,muted}（streams 另有 type、pid、applicationName、mediaClass 等）；volume 是 0-1 归一化值，不是百分比；动作 .setVolume 传 0-1 数值，.setMuted 传 bool。默认设备状态在 volume.<dev>.output.default.volume/muted、volume.<dev>.input.default.volume/muted；对应动作后缀 .setVolume/.setMuted。
 - fingerprint.<dev>.devices 项为 {id,path,name,scanType,numEnrollStages,enrolledFingers,fingerPresent,fingerNeeded,claimed,default}；fingerprint.<dev>.verify 为当前验证会话 {state, match, done, hint, error?, active, owners, reason?, ...}，state 为 idle/starting/verifying/matched/failed/done/unavailable；动作 .verify.request/.verify.stop 传命名空间字符串（申请/释放验证租约，同名重复申请只续期），.refresh 传 true 重新枚举设备。
 
+过滤规则（长期/复杂条件监控）：
+- 需要长期监听阈值、边沿或跨 key 条件时，使用 filter_write 创建规则，不要用 hub_get_and_subscribe 直接盯频繁变化的 key。规则在 adapter 本地运行，原始 state 事件不会进入上下文；只有 handle 返回 emit 时才会作为 myde-filter 消息送达并触发回合。
+- filter_write 参数：name、description?、watch（要监听的 hub key 列表，支持 hub 支持的 * 设备通配）、code、cooldownMs?（命中后最短触发间隔毫秒）、enabled?、resetState?。更新已有规则时传 id。
+- code 是 CommonJS 模块，必须导出 { handle({ event, values, state, now }) { ... } }。handle 必须是同步纯计算，不能使用 require、异步 Promise、定时器、网络或文件系统。event 是本次发生的状态事件 { key, exists, value, at, initial? }；values 是 watch 中各 key 当前值快照（不存在或尚未订阅为 null）；state 是该规则上次保存的 JSON（初始 {}）；now 是事件时间戳毫秒。返回 { state?, emit?: { text, data? } }，state 必须 JSON 可序列化且不超过 64KB，emit.text 是简短说明。用 state 记录边沿/迟滞，避免同一条件反复触发。
+- 首次订阅或重连会以 initial:true 用当前值调用 handle；不希望在创建规则时立即触发就忽略 initial 事件或先建立基线。
+- filter_list / filter_get 查看规则、订阅、状态和错误；filter_test 用当前值或 events 数组 dry-run；filter_delete 删除不需要的规则。规则运行错误会自动停用并发出一条错误消息，修正后用 filter_write 更新（默认保留 state，resetState=true 重置）。
+- 规则只看到 watch key 的 state 变化，不接收 operation/result/automation，也不能在脚本里调用 hub 工具；需要其他 key 时加入 watch，需要执行动作时在收到触发后自己调用 hub_set。
+
 桌面是 key 的权威来源，不确定时先用 hub_get 读取（不存在返回 exists=false）；动作效果以 state 事件和 hub_get 为准，动作失败会通过 result 事件通知。
 `;
 }
@@ -147,12 +164,92 @@ export default function (pi: ExtensionAPI) {
     let sessionStarted = false;
     /** 模型要求订阅的 key；按 session 持久化，重连/重启后自动恢复 */
     const desiredKeys = new Set<string>();
-    const keyToSubscription = new Map<string, string>();
-    const subscriptionToKey = new Map<string, string>();
     /** 暂存待发送事件：state 按 (subscriptionId,key) 只留最终值，其他事件按顺序保留 */
     let pendingEvents: AgentEvent[] = [];
     let pendingBatchIds: number[] = [];
     let pendingEventTimer: ReturnType<typeof setTimeout> | undefined;
+    let pendingFilterTriggers: FilterTrigger[] = [];
+    let filterTriggerTimer: ReturnType<typeof setTimeout> | undefined;
+    let filterEngine: FilterEngine | undefined;
+    const subscriptions = new HubSubscriptions(() => client, {
+        onInitial: (key, result, ruleIds) => {
+            filterEngine?.handleInitial(key, result.exists, result.value, Date.now(), ruleIds);
+        },
+    });
+
+    function defaultSessionDir(): string {
+        const configured = process.env.MYDE_PI_SESSION_DIR;
+        if (configured) return configured;
+        const stateHome = process.env.XDG_STATE_HOME || path.join(process.env.HOME || ".", ".local/state");
+        return path.join(stateHome, "myde", "agent", "pi-session");
+    }
+
+    function initFilters(dir: string) {
+        if (filterEngine) return;
+        filterEngine = new FilterEngine({
+            dir,
+            onTrigger: (trigger) => queueFilterTrigger(trigger),
+            onError: (rule, error) => handleFilterError(rule, error),
+        });
+        filterEngine.load();
+    }
+
+    function getFilterEngine(): FilterEngine {
+        if (!filterEngine) initFilters(path.join(defaultSessionDir(), "filters"));
+        return filterEngine as FilterEngine;
+    }
+
+    async function syncRuleWatches(): Promise<Array<{ key: string; error: string }>> {
+        const engine = filterEngine;
+        if (!engine) return [];
+        const errors = await subscriptions.syncRuleWatches(engine.activeWatches());
+        if (client) {
+            for (const item of errors) {
+                console.warn(`[myde-pi] 过滤规则订阅 ${item.key} 失败: ${item.error}`);
+            }
+        }
+        return errors;
+    }
+
+    function clearPendingFilterTriggers() {
+        if (filterTriggerTimer !== undefined) clearTimeout(filterTriggerTimer);
+        filterTriggerTimer = undefined;
+        pendingFilterTriggers = [];
+    }
+
+    function flushFilterTriggers() {
+        if (pendingFilterTriggers.length === 0) return;
+        const triggers = pendingFilterTriggers;
+        pendingFilterTriggers = [];
+        const lines = triggers.map((trigger) => {
+            const time = `[${formatEventTime(trigger.at)}]`;
+            const data = trigger.data !== undefined ? ` data=${JSON.stringify(trigger.data)}` : "";
+            return `${time}[filter] rule=${trigger.ruleId} name=${JSON.stringify(trigger.ruleName)} text=${JSON.stringify(trigger.text)}${data} values=${JSON.stringify(trigger.values)}`;
+        });
+        lastTrigger = "report";
+        notifyModel(
+            `myde 过滤规则触发（无因果关系保证，结合当前状态和 hub_get 判断）：\n${lines.join("\n")}`,
+            "myde-filter",
+        );
+    }
+
+    function queueFilterTrigger(trigger: FilterTrigger) {
+        pendingFilterTriggers.push(trigger);
+        if (filterTriggerTimer !== undefined) return;
+        filterTriggerTimer = setTimeout(() => {
+            filterTriggerTimer = undefined;
+            flushFilterTriggers();
+        }, EVENT_FLUSH_URGENT_MS);
+    }
+
+    function handleFilterError(rule: FilterRule, error: string) {
+        void syncRuleWatches();
+        lastTrigger = "report";
+        notifyModel(
+            `myde 过滤规则失败并已自动停用：rule=${rule.id} name=${JSON.stringify(rule.name)} error=${JSON.stringify(error)}`,
+            "myde-filter",
+        );
+    }
 
     function clearPendingEvents() {
         if (pendingEventTimer !== undefined) clearTimeout(pendingEventTimer);
@@ -212,20 +309,10 @@ export default function (pi: ExtensionAPI) {
 
     async function resubscribeAll() {
         const active = client;
-        if (!active || !sessionStarted || desiredKeys.size === 0) return;
-        keyToSubscription.clear();
-        subscriptionToKey.clear();
-        for (const key of desiredKeys) {
-            if (client !== active) return;
-            try {
-                const result = await active.hubGetAndSubscribe(key);
-                if (client !== active) return;
-                keyToSubscription.set(key, result.subscriptionId);
-                subscriptionToKey.set(result.subscriptionId, key);
-            } catch (error) {
-                console.warn(`[myde-pi] 恢复订阅 ${key} 失败:`, error instanceof Error ? error.message : String(error));
-            }
-        }
+        if (!active || !sessionStarted) return;
+        subscriptions.setModelKeys(desiredKeys);
+        await syncRuleWatches();
+        if (client !== active) return;
     }
 
     function snapshot(): AgentClient | undefined {
@@ -235,12 +322,12 @@ export default function (pi: ExtensionAPI) {
         return client;
     }
 
-    function notifyModel(text: string) {
+    function notifyModel(text: string, customType = "myde-events") {
         if (!client) return;
         try {
             pi.sendMessage(
                 {
-                    customType: "myde-events",
+                    customType,
                     content: text,
                     display: true,
                 },
@@ -256,8 +343,20 @@ export default function (pi: ExtensionAPI) {
 
     function handleEvents(batch: AgentEventsBatch) {
         if (!batch.events.length) return;
+        const modelEvents: AgentEvent[] = [];
+        for (const event of batch.events) {
+            if (event.kind === "state") {
+                const routed = subscriptions.handleStateEvent(event);
+                if (!routed) continue;
+                // 规则在模型事件聚合之前消费每个桌面 state 事件，避免忙时合并吞掉穿越阈值的变化
+                filterEngine?.handleValue(routed.key, event.exists, event.value, event.at, false);
+                if (!routed.model) continue;
+            }
+            modelEvents.push(event);
+        }
+        if (modelEvents.length === 0) return;
         pendingBatchIds.push(batch.batchId);
-        for (const event of batch.events) mergePendingEvent(event);
+        for (const event of modelEvents) mergePendingEvent(event);
         schedulePendingFlush();
     }
 
@@ -298,8 +397,8 @@ export default function (pi: ExtensionAPI) {
                 client = undefined;
                 agentBusy = false;
                 clearPendingEvents();
-                keyToSubscription.clear();
-                subscriptionToKey.clear();
+                clearPendingFilterTriggers();
+                subscriptions.disconnect();
                 scheduleReconnect();
             });
             connected.status(agentBusy ? "busy" : "idle");
@@ -359,6 +458,7 @@ export default function (pi: ExtensionAPI) {
 
     pi.on("session_start", (_event, ctx) => {
         sessionStarted = true;
+        initFilters(path.join(ctx.sessionManager.getSessionDir(), "filters"));
         const entries = ctx.sessionManager.getEntries() as Array<{
             type?: string;
             customType?: string;
@@ -402,8 +502,10 @@ export default function (pi: ExtensionAPI) {
         if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
         reconnectTimer = undefined;
         clearPendingEvents();
-        keyToSubscription.clear();
-        subscriptionToKey.clear();
+        clearPendingFilterTriggers();
+        subscriptions.dispose();
+        filterEngine?.close();
+        filterEngine = undefined;
         client?.close();
         client = undefined;
     });
@@ -445,7 +547,7 @@ export default function (pi: ExtensionAPI) {
         description: "读取 myde 桌面 key 当前值并订阅后续状态变化；变化会以事件上下文消息送达。",
         promptSnippet: "订阅 myde 桌面状态 key 的变化",
         promptGuidelines: [
-            "需要在后台持续关注某个状态（通知、媒体、电量、Wi-Fi 等）时使用 hub_get_and_subscribe。",
+            "需要短期接收某个状态的原始变化事件时使用 hub_get_and_subscribe；长期阈值/跨 key 条件监控使用 filter_write 创建过滤规则。",
             "订阅 key 支持 notification.*.set 这类跨设备聚合通配符。",
             "避免订阅 time.<dev>.second、media.<dev>.set.<id>.currentTime 等高频 key；若必须订阅且事件频繁出现，及时用 hub_unsubscribe 取消。",
         ],
@@ -458,16 +560,8 @@ export default function (pi: ExtensionAPI) {
                 return { content: [{ type: "text", text: "未连接 myde 桌面" }], details: { ok: false } };
             }
             try {
-                const oldId = keyToSubscription.get(params.key);
-                if (oldId) {
-                    await active.hubUnsubscribe(oldId).catch(() => {});
-                    keyToSubscription.delete(params.key);
-                    subscriptionToKey.delete(oldId);
-                }
-                const result = await active.hubGetAndSubscribe(params.key);
+                const result = await subscriptions.subscribeModel(params.key);
                 desiredKeys.add(params.key);
-                keyToSubscription.set(params.key, result.subscriptionId);
-                subscriptionToKey.set(result.subscriptionId, params.key);
                 persistState();
                 return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
             } catch (error) {
@@ -490,7 +584,7 @@ export default function (pi: ExtensionAPI) {
         description: "取消一个 myde 状态订阅。",
         promptSnippet: "取消 myde 状态订阅",
         promptGuidelines: [
-            "不再需要某个状态事件时，或高频事件持续触发且当前任务不需要时，使用 hub_unsubscribe 取消订阅。",
+            "不再需要某个状态事件时，或高频事件持续触发且当前任务不需要时，使用 hub_unsubscribe 取消订阅；不再需要的长期规则用 filter_delete 删除。",
         ],
         parameters: Type.Object({
             subscriptionId: Type.String({ description: "hub_get_and_subscribe 返回的 subscriptionId" }),
@@ -501,11 +595,8 @@ export default function (pi: ExtensionAPI) {
                 return { content: [{ type: "text", text: "未连接 myde 桌面" }], details: { ok: false } };
             }
             try {
-                await active.hubUnsubscribe(params.subscriptionId);
-                const key = subscriptionToKey.get(params.subscriptionId);
+                const key = await subscriptions.unsubscribeModel(params.subscriptionId);
                 if (key) {
-                    subscriptionToKey.delete(params.subscriptionId);
-                    keyToSubscription.delete(key);
                     desiredKeys.delete(key);
                     persistState();
                 }
@@ -552,6 +643,212 @@ export default function (pi: ExtensionAPI) {
                         {
                             type: "text",
                             text: `hub_set 失败：${error instanceof Error ? error.message : String(error)}`,
+                        },
+                    ],
+                    details: { ok: false },
+                };
+            }
+        },
+    });
+
+    pi.registerTool({
+        name: "filter_list",
+        label: "MyDE Filter List",
+        description: "列出在 adapter 本地运行的 myde 过滤规则及其状态摘要。",
+        promptSnippet: "列出 myde 过滤规则",
+        promptGuidelines: ["查看已创建的长期监控规则时使用 filter_list；需要代码和内部状态用 filter_get。"],
+        parameters: Type.Object({}),
+        async execute() {
+            try {
+                const rules = getFilterEngine().list();
+                return { content: [{ type: "text", text: JSON.stringify({ rules }) }], details: { rules } };
+            } catch (error) {
+                return {
+                    content: [
+                        {
+                            type: "text",
+                            text: `filter_list 失败：${error instanceof Error ? error.message : String(error)}`,
+                        },
+                    ],
+                    details: { ok: false },
+                };
+            }
+        },
+    });
+
+    pi.registerTool({
+        name: "filter_get",
+        label: "MyDE Filter Get",
+        description: "读取单条过滤规则的完整定义（包含 code）和脚本内部状态。",
+        promptSnippet: "读取 myde 过滤规则详情",
+        promptGuidelines: ["调试或修改过滤规则前，用 filter_get 查看当前 code 和 state。"],
+        parameters: Type.Object({
+            id: Type.String({ description: "规则 id，来自 filter_list 或 filter_write 返回值" }),
+        }),
+        async execute(_toolCallId, params) {
+            try {
+                const rule = getFilterEngine().get(params.id);
+                if (!rule) {
+                    return {
+                        content: [{ type: "text", text: `filter_get 失败：过滤规则不存在: ${params.id}` }],
+                        details: { ok: false },
+                    };
+                }
+                return { content: [{ type: "text", text: JSON.stringify(rule) }], details: rule };
+            } catch (error) {
+                return {
+                    content: [
+                        {
+                            type: "text",
+                            text: `filter_get 失败：${error instanceof Error ? error.message : String(error)}`,
+                        },
+                    ],
+                    details: { ok: false },
+                };
+            }
+        },
+    });
+
+    pi.registerTool({
+        name: "filter_write",
+        label: "MyDE Filter Write",
+        description:
+            "创建或更新一条本地过滤规则。规则只监听 watch 中 key 的 state 变化，脚本同步返回 state 和可选 emit；只有 emit 会作为消息通知模型，原始 state 事件不进入上下文。",
+        promptSnippet: "创建或更新 myde 过滤规则",
+        promptGuidelines: [
+            "长期监控阈值/跨 key 条件使用 filter_write，不要直接订阅频繁变化的 key。",
+            "code 是 CommonJS 模块，导出 { handle({ event, values, state, now }) }，同步纯计算，返回 { state?, emit?: { text, data? } }。",
+            "首次订阅/重连会以 initial:true 调用 handle；用 state 做边沿/迟滞，避免同一条件重复提醒。cooldownMs 是命中后的最短触发间隔。",
+            "更新已有规则传 id；默认保留上次 state 和 lastFiredAt，resetState=true 才重置。",
+        ],
+        parameters: Type.Object({
+            id: Type.Optional(Type.String({ description: "更新已有规则时传规则 id；不传则新建" })),
+            name: Type.String({ description: "规则名称" }),
+            description: Type.Optional(Type.String({ description: "规则用途说明" })),
+            enabled: Type.Optional(Type.Boolean({ description: "是否启用，默认 true" })),
+            watch: Type.Array(Type.String(), {
+                description: "监听的 hub key 列表，支持 * 设备通配，例如 power.battery.<deviceId>",
+            }),
+            cooldownMs: Type.Optional(Type.Number({ description: "命中后的最短触发间隔毫秒，默认 0" })),
+            code: Type.String({ description: "CommonJS 规则脚本，导出 { handle({ event, values, state, now }) }" }),
+            resetState: Type.Optional(Type.Boolean({ description: "更新时重置脚本状态和上次触发时间" })),
+        }),
+        async execute(_toolCallId, params) {
+            const engine = getFilterEngine();
+            try {
+                const input: FilterWriteInput = {
+                    name: params.name,
+                    watch: params.watch,
+                    code: params.code,
+                    ...(params.id !== undefined ? { id: params.id } : {}),
+                    ...(params.description !== undefined ? { description: params.description } : {}),
+                    ...(params.enabled !== undefined ? { enabled: params.enabled } : {}),
+                    ...(params.cooldownMs !== undefined ? { cooldownMs: params.cooldownMs } : {}),
+                    ...(params.resetState !== undefined ? { resetState: params.resetState } : {}),
+                };
+                const rule = engine.writeRule(input);
+                const subscriptionErrors = await syncRuleWatches();
+                const result = {
+                    ok: true,
+                    rule: {
+                        id: rule.id,
+                        name: rule.name,
+                        enabled: rule.enabled,
+                        watch: rule.watch,
+                        cooldownMs: rule.cooldownMs,
+                    },
+                    subscriptionErrors,
+                };
+                return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+            } catch (error) {
+                return {
+                    content: [
+                        {
+                            type: "text",
+                            text: `filter_write 失败：${error instanceof Error ? error.message : String(error)}`,
+                        },
+                    ],
+                    details: { ok: false },
+                };
+            }
+        },
+    });
+
+    pi.registerTool({
+        name: "filter_delete",
+        label: "MyDE Filter Delete",
+        description: "删除一条过滤规则并释放它独占的桌面订阅。",
+        promptSnippet: "删除 myde 过滤规则",
+        promptGuidelines: ["不再需要的长期监控规则及时用 filter_delete 删除。"],
+        parameters: Type.Object({
+            id: Type.String({ description: "要删除的规则 id" }),
+        }),
+        async execute(_toolCallId, params) {
+            const engine = getFilterEngine();
+            try {
+                if (!engine.deleteRule(params.id)) {
+                    return {
+                        content: [{ type: "text", text: `filter_delete 失败：过滤规则不存在: ${params.id}` }],
+                        details: { ok: false },
+                    };
+                }
+                const subscriptionErrors = await syncRuleWatches();
+                const result = { ok: true, id: params.id, subscriptionErrors };
+                return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+            } catch (error) {
+                return {
+                    content: [
+                        {
+                            type: "text",
+                            text: `filter_delete 失败：${error instanceof Error ? error.message : String(error)}`,
+                        },
+                    ],
+                    details: { ok: false },
+                };
+            }
+        },
+    });
+
+    pi.registerTool({
+        name: "filter_test",
+        label: "MyDE Filter Test",
+        description:
+            "用当前已订阅值或提供的事件序列 dry-run 一段过滤规则脚本，不保存规则、不改变状态、不触发消息。",
+        promptSnippet: "试运行 myde 过滤规则",
+        promptGuidelines: ["写完或修改规则后可用 filter_test 验证脚本逻辑和 emit 结果；不提供 events 时用 watch key 的当前值发 initial 事件。"],
+        parameters: Type.Object({
+            watch: Type.Array(Type.String(), { description: "模拟监听的 hub key 列表" }),
+            code: Type.String({ description: "要测试的 CommonJS 规则脚本" }),
+            state: Type.Optional(Type.Any({ description: "初始规则状态，默认 {}" })),
+            events: Type.Optional(
+                Type.Array(
+                    Type.Object({
+                        key: Type.String({ description: "事件对应的 watch key" }),
+                        exists: Type.Optional(Type.Boolean({ description: "value 是否存在，默认 value 非 undefined 时 true" })),
+                        value: Type.Optional(Type.Any({ description: "事件值" })),
+                        initial: Type.Optional(Type.Boolean({ description: "是否为订阅初始事件" })),
+                        at: Type.Optional(Type.Number({ description: "事件时间戳毫秒，默认当前时间" })),
+                    }),
+                ),
+            ),
+        }),
+        async execute(_toolCallId, params) {
+            try {
+                const input: FilterTestInput = {
+                    watch: params.watch,
+                    code: params.code,
+                    ...(params.state !== undefined ? { state: params.state } : {}),
+                    ...(params.events !== undefined ? { events: params.events } : {}),
+                };
+                const result = getFilterEngine().testRule(input);
+                const details = { ok: true, ...result };
+                return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+            } catch (error) {
+                return {
+                    content: [
+                        {
+                            type: "text",
+                            text: `filter_test 失败：${error instanceof Error ? error.message : String(error)}`,
                         },
                     ],
                     details: { ok: false },

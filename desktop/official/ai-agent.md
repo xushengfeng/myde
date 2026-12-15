@@ -62,7 +62,7 @@
   - `state` 按 `(subscriptionId, key)` 合并，只保留窗口结束时的最终有效值；窗口内变化回到上次发送值时抵消，不产生事件；通配 key 按最终状态重新计算聚合值。
   - `operation`、失败 `result`、`automation` 不合并、不丢弃，保留发生顺序。
 - 每个事件带 `at`（Unix 毫秒时间戳）；adapter 展示给模型时可格式化为带时区的本地时间（如 `2026-12-15 14:23:05.123+08:00`）。
-- 高频 key 例如 `time.<deviceId>.second`（每秒更新）和 `media.<deviceId>.set.<id>.currentTime`（播放时约每 100ms 更新）。adapter 应在事件上下文中标出高频事件，并提醒模型事件频繁时先 `hub.unsubscribe` 取消订阅；暂无策略过滤。
+- 高频 key 例如 `time.<deviceId>.second`（每秒更新）和 `media.<deviceId>.set.<id>.currentTime`（播放时约每 100ms 更新）。adapter 应在事件上下文中标出高频事件，并提醒模型事件频繁时先 `hub.unsubscribe` 取消订阅。长期阈值/跨 key 条件监控由 adapter 本地过滤规则负责：原始 state 事件只进入规则脚本，只有规则命中 emit 时才作为 adapter 给模型的触发消息（pi adapter 使用 `myde-filter`）进入上下文，桌面不参与规则执行，也不感知规则定义。
 - 桌面不主动推送全量状态；没订阅不推。重连不重放历史事件。
 - AI 需要结合当前状态（`hub.get`）和收到的事件自行判断操作与结果之间的关系。
 
@@ -142,3 +142,4 @@ AI 使用统一 key 时，值直接对应桌面 UI 的语义，不是对底层�
 ## 参考 adapter
 
 - pi extension：`agent/pi/index.ts`，推荐用 `agent/pi/start.sh` 启动固定 session 的单 session 模式；提供 `hub_get`、`hub_get_and_subscribe`、`hub_unsubscribe`、`hub_set` 工具，把 `input.user` 转成 pi 用户消息，把事件批次作为可见上下文消息送入会话。事件行带本地时间戳、`sub=<subscriptionId>` 和高频标记 `[高频]`，并提示 AI 在事件频繁时先取消订阅。extension 会把短时间到达的多个事件批次再聚合：`state` 按 `(subscriptionId,key)` 只保留最终值，`operation`/失败 `result`/`automation` 按顺序保留，再作为一条上下文消息发给模型。订阅 key 随 session 保存，重连/重启后自动恢复订阅。系统提示要求优先使用这些 hub 工具；只有 hub 工具无法完成时才考虑 pi 内置的 `bash`/`read`/`edit`/`write` 等底层工具，并需先通过对话向用户说明和征得同意（提示词约束，不做运行时拦截）。
+  - 本地过滤规则：`agent/pi/filter_engine.ts` + `agent/pi/subscriptions.ts`。模型通过 `filter_list`、`filter_get`、`filter_write`、`filter_test`、`filter_delete` 管理规则；规则定义和脚本状态保存在固定 session 目录的 `filters/<ruleId>.json`。规则用 CommonJS 脚本导出同步纯函数 `handle({ event, values, state, now })`，返回 `{ state?, emit?: { text, data? } }`，在 `node:vm` 中带超时执行；只接收 watch key 的 `state` 事件，不接收 operation/result/automation。命中 emit 才作为 `myde-filter` 消息触发模型；桌面订阅按 key 引用计数，模型直接订阅和规则监听共享同一订阅，重连后重新订阅并用当前值发 `initial` 事件。规则状态在触发前立即落盘，普通变化防抖写盘；运行错误自动停用规则并发出错误消息。
