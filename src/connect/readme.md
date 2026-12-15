@@ -38,7 +38,7 @@ interface ConnectStorage {
 - node 测试可使用 `FileConnectStorage(path)`，内容为明文 JSON key-value，仅用于测试或受信任环境。
 - 不传 `storage` 时使用进程内实现，重启后不保留。
 
-本机 id 由 `Connect` 内部管理：存储中没有时自动生成并保存，可通过 `getId()` 读取，`refreshId()` 重新生成。刷新 id 要求当前没有活动连接。
+本机 id 由 `Connect` 内部管理：存储中没有时自动生成 8 位小写字母数字（`[a-z0-9]`）并保存，可通过 `getId()` 读取，`refreshId()` 重新生成。刷新 id 要求当前没有活动连接。
 
 断开单个设备时保留同一条 `SConnect` 和信令连接，重连复用同一个 Peer ID，不会重新申请 ID。信令服务器返回 `unavailable-id` 时，`SConnect.init()` 会给出 `ID_TAKEN` 错误和可操作提示；通常是另一个实例还占用同一个配对连接，关闭旧实例后重试，或在互联设置里移除该设备并重新配对。
 

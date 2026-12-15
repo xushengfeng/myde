@@ -168,12 +168,13 @@ describe("持久化", () => {
         };
         const a = new Connect({ adapter, storage });
         const id = a.getId();
-        expect(id).toBeTruthy();
+        expect(id).toMatch(/^[a-z0-9]{8}$/);
 
         const b = new Connect({ adapter, storage });
         expect(b.getId()).toBe(id);
 
         const newId = b.refreshId();
+        expect(newId).toMatch(/^[a-z0-9]{8}$/);
         expect(newId).not.toBe(id);
         const c = new Connect({ adapter, storage });
         expect(c.getId()).toBe(newId);

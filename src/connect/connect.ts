@@ -235,6 +235,23 @@ type PersistedConnectState = {
 
 const STORAGE_VERSION = 1;
 const STORAGE_KEY = "myde-connect";
+const DEVICE_ID_LENGTH = 8;
+const DEVICE_ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+function generateDeviceId(): string {
+    const limit = 256 - (256 % DEVICE_ID_ALPHABET.length);
+    const bytes = new Uint8Array(DEVICE_ID_LENGTH);
+    let id = "";
+    while (id.length < DEVICE_ID_LENGTH) {
+        crypto.getRandomValues(bytes);
+        for (const byte of bytes) {
+            if (byte >= limit) continue;
+            id += DEVICE_ID_ALPHABET[byte % DEVICE_ID_ALPHABET.length];
+            if (id.length === DEVICE_ID_LENGTH) break;
+        }
+    }
+    return id;
+}
 
 function encodeBase64(data: Uint8Array): string {
     let text = "";
@@ -288,7 +305,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
 
     private globalMapHint = new ConnectMap();
 
-    private myId: PointDeviceId;
+    private myId: PointDeviceId = "" as PointDeviceId;
     private initialized = false;
     private runtimeActive = false;
     /** 同一目标被动端的创建/注册进行中任务；单飞，避免同一个 Peer ID 并发注册 */
@@ -338,8 +355,21 @@ export class Connect extends EventEmitter<ConnectEvents> {
             baseDelayMs: op.retry?.baseDelayMs ?? 1000,
             maxDelayMs: op.retry?.maxDelayMs ?? 30000,
         };
-        this.myId = (op.id ?? crypto.randomUUID()) as PointDeviceId;
         this.loadState(op.id);
+    }
+
+    private generateUniqueDeviceId(): PointDeviceId {
+        const used = new Set<string>();
+        if (this.myId) used.add(this.myId);
+        for (const [targetId, config] of this.connectionConfig) {
+            used.add(targetId);
+            used.add(config.from);
+            used.add(config.to);
+        }
+        for (const peer of this.globalMapHint.getNeighbors(this.myId)) used.add(peer);
+        let id = generateDeviceId();
+        while (used.has(id)) id = generateDeviceId();
+        return id as PointDeviceId;
     }
 
     static pointDeviceId(id: string): PointDeviceId {
@@ -590,7 +620,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
         for (const peer of this.globalMapHint.getNeighbors(this.myId)) {
             this.globalMapHint.destroyPair(this.myId, peer);
         }
-        this.myId = crypto.randomUUID() as PointDeviceId;
+        this.myId = this.generateUniqueDeviceId();
         this.saveState();
         this.emit("id-changed", this.myId);
         return this.myId;
@@ -633,7 +663,7 @@ export class Connect extends EventEmitter<ConnectEvents> {
         }
 
         const id = overrideId ?? state?.id;
-        if (id) this.myId = id as PointDeviceId;
+        this.myId = id ? (id as PointDeviceId) : this.generateUniqueDeviceId();
         if (!state || state.id !== this.myId) this.saveState();
     }
 
