@@ -337,6 +337,69 @@ describe("search provider registry", () => {
             "hello",
         ]);
 
+        // provider 过滤：只有搜索词匹配正则才触发，远端请求也在两端检查
+        const filteredCode = `module.exports = {
+            async search({ query, api }) {
+                await api.exec("filter-cmd", [query]);
+                return [{ title: "过滤 " + query }];
+            },
+        };`;
+        expect(
+            await userA.invokeAction("search.A.provider.create" as never, {
+                id: "filtered",
+                name: "过滤",
+                filter: "^@",
+                code: filteredCode,
+            }),
+        ).toBe(true);
+        await waitFor(() => ((userB.peek("search.A.provider") as unknown[] | undefined) ?? []).includes("A/filtered"));
+        const filterCount = () => execCalls.filter((call) => call.program === "filter-cmd").length;
+        const localFilterEngine = new SearchEngine();
+        localFilterEngine.setLocalDeviceIdProvider(() => "A");
+        localFilterEngine.setProviderLoader(() => managerA.engineProviders());
+        const beforeFilter = filterCount();
+        const missed = await localFilterEngine.search("hello");
+        expect(missed?.results.some((item) => item.ref?.provider === "filtered")).toBe(false);
+        expect(filterCount()).toBe(beforeFilter);
+        const hit = await localFilterEngine.search("@dir");
+        expect(hit?.results.find((item) => item.ref?.provider === "filtered")?.title).toBe("过滤 @dir");
+        expect(filterCount()).toBe(beforeFilter + 1);
+
+        const remoteFilterEngine = new SearchEngine();
+        remoteFilterEngine.setLocalDeviceIdProvider(() => "B");
+        remoteFilterEngine.setProviderLoader(() => managerB.engineProviders());
+        const beforeRemoteFilter = filterCount();
+        const remoteMissed = await remoteFilterEngine.search("hello");
+        expect(remoteMissed?.results.some((item) => item.ref?.provider === "filtered")).toBe(false);
+        expect(filterCount()).toBe(beforeRemoteFilter);
+        const remoteHit = await remoteFilterEngine.search("@remote");
+        expect(remoteHit?.results.find((item) => item.ref?.provider === "filtered")?.title).toBe("过滤 @remote");
+        expect(filterCount()).toBe(beforeRemoteFilter + 1);
+
+        // 属主收到不匹配的 .search 也不执行脚本，直接写空完成状态
+        const beforeDirectFilter = filterCount();
+        await managerA.handleSearchRequest("filtered", { requestId: "filter_miss", query: "hello" });
+        expect(filterCount()).toBe(beforeDirectFilter);
+        expect(rawA.peek("search.provider.filtered.requests.filter_miss")).toMatchObject({ count: 0 });
+
+        const filteredBase = "search.A.provider.A/filtered";
+        expect(await userA.invokeAction(`${filteredBase}.update` as never, { filter: { pattern: "[" } })).toBe(false);
+        expect(
+            await userA.invokeAction(`${filteredBase}.update` as never, { filter: { pattern: "^hi", flags: "i" } }),
+        ).toBe(true);
+        const caseHit = await localFilterEngine.search("HI there");
+        expect(caseHit?.results.some((item) => item.ref?.provider === "filtered")).toBe(true);
+        expect(await userA.invokeAction(`${filteredBase}.update` as never, { filter: null })).toBe(true);
+        const cleared = await localFilterEngine.search("anything");
+        expect(cleared?.results.some((item) => item.ref?.provider === "filtered")).toBe(true);
+        expect(
+            await userA.invokeAction("search.A.provider.create" as never, {
+                id: "bad_filter",
+                name: "坏过滤",
+                filter: "[",
+            }),
+        ).toBe(false);
+
         // 脚本必须导出 search，编译失败不能创建
         expect(
             await userA.invokeAction("search.A.provider.create" as never, {

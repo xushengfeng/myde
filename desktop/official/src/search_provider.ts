@@ -29,6 +29,12 @@ export const SEARCH_PROVIDER_LEGACY_KEY = "search.provider";
 
 export type SearchProviderKind = "builtin" | "custom";
 
+/**
+ * provider 的输入过滤规则：对最终搜索词（别名替换后）执行正则匹配，不匹配就不运行该 provider。
+ * 字符串是正则源码简写，也可以传 `{pattern, flags?}` 指定 flags（不支持 g/y）。
+ */
+export type SearchProviderFilter = string | { pattern: string; flags?: string };
+
 export interface SearchProviderDefinition {
     id: string;
     name: string;
@@ -37,6 +43,8 @@ export interface SearchProviderDefinition {
     enabled: boolean;
     order?: number;
     limit?: number;
+    /** 只有搜索词匹配该正则时才触发该 provider；省略表示所有搜索词都触发 */
+    filter?: SearchProviderFilter;
     /** 自定义 provider 的 CommonJS 脚本（只在属主设备执行） */
     code?: string;
     createdAt: number;
@@ -51,6 +59,7 @@ export interface SearchProviderInput {
     enabled?: boolean;
     order?: number;
     limit?: number;
+    filter?: SearchProviderFilter | null;
     /** 自定义 provider 的 CommonJS 脚本；必须导出 search，可选导出 invoke */
     code?: string;
 }
@@ -61,6 +70,8 @@ export interface SearchProviderPatch {
     enabled?: boolean;
     order?: number;
     limit?: number;
+    /** 传 null 或空字符串清除过滤 */
+    filter?: SearchProviderFilter | null;
     code?: string;
 }
 
@@ -150,6 +161,7 @@ const PROVIDER_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const SAFE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_NAME_LENGTH = 100;
 const MAX_DESCRIPTION_LENGTH = 500;
+const MAX_FILTER_PATTERN_LENGTH = 256;
 const MAX_ACTIVE_REQUESTS = 8;
 const REMOTE_SEARCH_TIMEOUT_MS = 700;
 const REMOTE_ICON_TIMEOUT_MS = 500;
@@ -189,6 +201,50 @@ function normalizeLimit(value: unknown): number | undefined {
     return limit;
 }
 
+function normalizeFilter(value: unknown): SearchProviderFilter | undefined {
+    if (value === undefined || value === null) return undefined;
+    let pattern: string;
+    let flags = "";
+    let isString = false;
+    if (typeof value === "string") {
+        pattern = value;
+        isString = true;
+    } else if (isRecord(value)) {
+        if (typeof value.pattern !== "string") throw new Error("filter.pattern 必须是字符串");
+        pattern = value.pattern;
+        if (value.flags !== undefined && value.flags !== null) {
+            if (typeof value.flags !== "string") throw new Error("filter.flags 必须是字符串");
+            flags = value.flags;
+        }
+    } else {
+        throw new Error("filter 必须是正则表达式字符串或 {pattern, flags?}");
+    }
+    if (!pattern) return undefined;
+    if (pattern.length > MAX_FILTER_PATTERN_LENGTH) {
+        throw new Error(`filter.pattern 超过 ${MAX_FILTER_PATTERN_LENGTH} 字符`);
+    }
+    if (!/^[imsdu]*$/.test(flags)) throw new Error("filter.flags 只支持 i/m/s/d/u，且不能重复");
+    try {
+        new RegExp(pattern, flags);
+    } catch (error) {
+        throw new Error(`filter 正则无效：${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (isString) return pattern;
+    return { pattern, ...(flags ? { flags } : {}) };
+}
+
+/** 判断搜索词是否触发该 provider；未设置 filter 总是触发 */
+export function matchesSearchProviderFilter(filter: SearchProviderFilter | undefined, query: string): boolean {
+    if (!filter) return true;
+    const pattern = typeof filter === "string" ? filter : filter.pattern;
+    const flags = typeof filter === "string" ? "" : (filter.flags ?? "");
+    try {
+        return new RegExp(pattern, flags).test(query);
+    } catch {
+        return false;
+    }
+}
+
 function normalizeProviderId(value: unknown): string {
     if (typeof value !== "string" || !PROVIDER_ID_PATTERN.test(value)) {
         throw new Error("provider id 必须是 1-64 位字母、数字、下划线或连字符");
@@ -206,6 +262,7 @@ function normalizeStoredDefinition(value: unknown, forcedId?: string): SearchPro
         const description = normalizeDescription(value.description);
         const order = normalizeOptionalNumber(value.order, "order");
         const limit = normalizeLimit(value.limit);
+        const filter = normalizeFilter(value.filter);
         const code = kind === "custom" && value.code !== undefined ? validateProviderCode(value.code) : undefined;
         const createdAt = typeof value.createdAt === "number" && Number.isFinite(value.createdAt) ? value.createdAt : 0;
         const updatedAt =
@@ -218,6 +275,7 @@ function normalizeStoredDefinition(value: unknown, forcedId?: string): SearchPro
             enabled,
             ...(order !== undefined ? { order } : {}),
             ...(limit !== undefined ? { limit } : {}),
+            ...(filter !== undefined ? { filter } : {}),
             ...(code !== undefined ? { code } : {}),
             createdAt,
             updatedAt,
@@ -238,6 +296,7 @@ function normalizeUpdate(input: unknown): SearchProviderPatch {
     }
     if ("order" in input) patch.order = normalizeOptionalNumber(input.order, "order");
     if ("limit" in input) patch.limit = normalizeLimit(input.limit);
+    if ("filter" in input) patch.filter = normalizeFilter(input.filter) ?? null;
     if ("code" in input) patch.code = validateProviderCode(input.code);
     return patch;
 }
@@ -407,6 +466,7 @@ export class SearchProviderManager {
         if (input.enabled !== undefined && typeof input.enabled !== "boolean") throw new Error("enabled 必须是 bool");
         const order = normalizeOptionalNumber(input.order, "order");
         const limit = normalizeLimit(input.limit);
+        const filter = normalizeFilter(input.filter);
         const code = input.code !== undefined ? validateProviderCode(input.code) : undefined;
         const module = code !== undefined ? this.compileCustomScript(providedId, code) : undefined;
         const now = this.now();
@@ -418,6 +478,7 @@ export class SearchProviderManager {
             enabled: input.enabled !== false,
             ...(order !== undefined ? { order } : {}),
             ...(limit !== undefined ? { limit } : {}),
+            ...(filter !== undefined ? { filter } : {}),
             ...(code !== undefined ? { code } : {}),
             createdAt: now,
             updatedAt: now,
@@ -449,6 +510,8 @@ export class SearchProviderManager {
             ...(patch.code !== undefined ? { code: patch.code } : {}),
             updatedAt: this.now(),
         };
+        if (patch.filter === null) delete next.filter;
+        else if (patch.filter !== undefined) next.filter = patch.filter;
         this.definitions.set(id, next);
         if (patch.code !== undefined && module) this.compiledScripts.set(id, { code: patch.code, module });
         this.persist();
@@ -518,7 +581,7 @@ export class SearchProviderManager {
                 },
                 search(query: string, signal: AbortSignal) {
                     const def = manager.definitions.get(id);
-                    if (!def?.enabled) return [];
+                    if (!def?.enabled || !matchesSearchProviderFilter(def.filter, query)) return [];
                     return runtime.provider.search(query, signal);
                 },
             });
@@ -536,7 +599,10 @@ export class SearchProviderManager {
                 id: `remote:${deviceId}:${definition.id}`,
                 order: definition.order ?? 100,
                 limit,
-                search: (query, signal) => this.searchRemoteProvider(deviceId, definition.id, query, signal, limit),
+                search: (query, signal) =>
+                    matchesSearchProviderFilter(definition.filter, query)
+                        ? this.searchRemoteProvider(deviceId, definition.id, query, signal, limit)
+                        : [],
             });
         }
         return [...local, ...remote];
@@ -549,7 +615,7 @@ export class SearchProviderManager {
         const requestId = request.requestId || this.generateRequestId();
         const definition = this.definitions.get(providerId);
         if (!definition) throw new Error(`搜索 provider 不存在: ${providerId}`);
-        if (!definition.enabled) {
+        if (!definition.enabled || !matchesSearchProviderFilter(definition.filter, query)) {
             this.writeRequestState(providerId, requestId, query, []);
             return;
         }
@@ -609,7 +675,8 @@ export class SearchProviderManager {
             },
             search(query: string, signal: AbortSignal) {
                 const def = manager.definitions.get(id);
-                if (!def?.enabled || def.kind !== "custom") return [];
+                if (!def?.enabled || def.kind !== "custom" || !matchesSearchProviderFilter(def.filter, query))
+                    return [];
                 return manager.searchCustomProvider(def, query, signal);
             },
         };
