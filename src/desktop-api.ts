@@ -4,6 +4,7 @@ import { absPosMapping, absRange, absRatio } from "./input_map/abs";
 import { mapKeyCode } from "./input_map/web2x";
 import type { nowConfig } from "./setting/config";
 import type { setting } from "./setting/setting";
+import { createAgentHost } from "./sys_api/agent_host";
 import {
     getAffinity,
     getCpuTopology,
@@ -105,6 +106,7 @@ export const _myde = {
     MUtils: {
         renderToolsHtmlEl,
         throttle,
+        createAgentHost,
     },
     MSetting: undefined as unknown as setting<nowConfig>,
     MConnect: undefined as unknown as () => Connect,
@@ -120,6 +122,7 @@ export type {
     ConnectTransportStats,
     PairingSession,
 } from "./connect/connect";
+export type { AgentHost, AgentHostEndpoint, AgentHostOptions } from "./sys_api/agent_host";
 export type {
     CpuBreakdown,
     CpuCoreInfo,

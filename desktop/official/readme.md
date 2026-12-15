@@ -10,7 +10,7 @@
 
 尝试只有鼠标、键盘、触控任何一个都能操作桌面，点击和输入是基本操作，允许右键、拖动等丰富操作，但必须至少能被基本操作触发
 
-关于系统api，比如操作和更新，通过`registry`推送订阅器来实现，它通过key统一不同myde api接口，rawRegistry把数据连接到hub中。hub可以通过自动化策略实现自动化行为、数据过滤等；可以通过互联推送和接收数据并聚合；可以提供给ai和ai操作（待开发）。最终hub数据传递给userReg最终呈现在ui上。
+关于系统api，比如操作和更新，通过`registry`推送订阅器来实现，它通过key统一不同myde api接口，rawRegistry把数据连接到hub中。hub可以通过自动化策略实现自动化行为、数据过滤等；可以通过互联推送和接收数据并聚合；通过 agent socket 提供给 AI 读取和操作（协议见 [AI agent 接入协议](ai-agent.md)，pi adapter 见 `agent/pi/`）。最终hub数据传递给userReg最终呈现在ui上。Agent socket 会按时间窗口合并状态变化、单独保留用户/AI 操作、动作结果和自动策略文本事件，不提供 opId 或因果配对。
 
 userReg 按 id 绑定，raw/store 和内部策略仍用旧本地 key，由 hub 内部做兼容映射：跨设备共享集合按设备放在顶层（`notification.<dev>.set`、`media.<dev>.set`、`app.<dev>.set`、`tray.<dev>.set`、`clipboard.<dev>.set`、`brightness.<dev>.displays`、`power.<dev>.devices`），集合项 id 为全网唯一 `<deviceId>/<localId>`，所以 item/action key 设备段重复（如 `notification.devA.set.devA/42`）；UI 用 `notification.*.set`、`notification.*.set.devA/42` 这类 `*` 设备段只读聚合访问，顺序由 UI 自己决定。单设备命名空间在实体位置插入 deviceId（如 `power.profile.<dev>`、`power.battery.<dev>`、`wifi.<dev>.enabled`、`wifi.<dev>.accessPoints.<ssid>`），子项不再重复带前缀。
 
@@ -234,7 +234,7 @@ todo：启动器的 h/n/t 与状态空间的 level 并不完全对应，当前�
 - 处理器：应用（启动 `exec`）、应用快捷动作（每个 `Actions` 名称单独作为结果，按动作名匹配，启动动作自己的 `Exec`/`env`）、窗口（跳到对应虚拟屏并聚焦窗口，含设置/文件选择器等桌面内部窗口）、虚拟屏（空桌面、启动台和应用屏都可以切过去）
 - 异步：每次输入递增序号并 abort 上一次搜索；处理器返回时如果输入已变化就丢弃；跨处理器按每条结果的得分统一排序。应用列表由 `MSysApi.getDesktopEntries` 缓存，结果图标在行创建后再异步加载，过期回调不再写 DOM。结果图标使用白底圆角槽位；动作有自己的图标时把所属应用图标叠到右上角，动作没有图标就显示应用图标；来自互联设备的结果在槽位右下角显示连接图标
 - Copilot 键：Windows 键盘的 `Shift+Super+F23` 组合和只发 `F23` 的固件都能识别。搜索栏隐藏时打开并聚焦输入；已展开且有输入时把文字交给 AI；有输入但没有注册 AI 处理器时显示「AI 未接入」
-- 接入：`SearchEngine.register(provider)` 增加处理器，`SearchProvider.search(query, signal)` 可以同步或异步返回结果；`launcher.setAiHandler(handler)` 注册 AI 处理器，不接 AI 时接口保留但不执行
+- 接入：`SearchEngine.register(provider)` 增加处理器，`SearchProvider.search(query, signal)` 可以同步或异步返回结果；`launcher.setAiHandler(handler)` 注册 AI 处理器，不接 AI 时接口保留但不执行。官方桌面把 handler 接到 agent socket 的 `input.user`；没有适配器连接时返回未接入提示
 
 ## 自动策略
 
@@ -364,6 +364,7 @@ resize ↔ `move` / `all_scroll` / `all_resize` 过渡时优先用十字的一�
 - 互联：启用开关、本机 ID、已配对设备列表和忘记设备；添加设备时显示本机配对 ID/PIN，输入对方配对 ID/PIN 和是否记住
 - 窗口：新窗口居中，保存到 `desktop.centerWindows` 命名空间
 - 录屏：是否弹出源选择器 `desktop.screencastPicker`（默认关闭；关闭时直接整屏，`multiple=true` 时给整屏 + 所有窗口）
+- AI：实时显示桌面 agent adapter 的连接状态（未连接 / 空闲 / 忙碌）；模型、密钥和会话由用户自己的 agent 管理
 - 关于：重启桌面，重新载入桌面界面（会关闭正在运行的窗口）；不会重启 myde 进程
 
 关闭互联会销毁所有 Peer、信令连接和临时配对通道，等同于关闭 MyDE 的网络运行时；重新开启时按已保存配置重建并自动连接。网络变化由 SConnect/PeerJS 适配器在底层处理，必要时重建信令注册；握手期间网络变化无法安全继续时由 SConnect 断开，桌面只负责后续重连。单设备“断开”只断数据并保留 PeerJS 注册，同时清空该设备同步到本机的条目（电源、媒体、通知等）；“忘记”才彻底释放。

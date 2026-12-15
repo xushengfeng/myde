@@ -10,6 +10,8 @@ export interface LidPowerPolicyOptions {
     profile?: string;
     /** scope id，测试或多实例时覆盖 */
     id?: string;
+    /** 自动化实际执行动作时的文本描述，供外部观察（如 AI 事件流） */
+    onRun?: (description: string) => void;
 }
 
 export interface LidPowerPolicyHandle {
@@ -45,6 +47,7 @@ export function createLidPowerPolicy(hub: Hub, options: LidPowerPolicyOptions = 
         mem.set("active", true);
         mem.set("restore", restore);
         scope.set("power.profile", profile);
+        options.onRun?.(`合盖电源策略运行：切换性能模式到 ${profile}`);
     };
 
     const open = () => {
@@ -58,6 +61,7 @@ export function createLidPowerPolicy(hub: Hub, options: LidPowerPolicyOptions = 
         const current = hub.get<string>("store.power.profile");
         if (current !== undefined && current !== profile) return;
         scope.set("power.profile", restore);
+        options.onRun?.(`开盖电源策略运行：恢复性能模式 ${restore}`);
     };
 
     scope.on("raw.power.lidClosed", (closed) => {

@@ -4,19 +4,22 @@
 
 角色划分：
 
-- **桌面**：提供系统状态、桌面动作执行和 IM 式的消息界面。桌面不管理对话上下文，不决定是否调用模型。状态和动作范围不限于本机，互联设备的聚合状态与操作也通过同一套 hub key 暴露。
-- **adapter**：运行在用户的 agent 内部的插件或桥接进程（例如 opencode、dsh、hermes 等），由一个桌面同时只接受一个 adapter 连接。adapter 管理原生会话、上下文、记忆、模型、触发策略和状态订阅/过滤。
+- **桌面**：提供统一状态视图、动作执行、用户操作/自动化/执行结果的事件观察和 IM 式消息界面。桌面不管理对话上下文，不决定是否调用模型。
+- **adapter**：运行在用户的 agent 内部的插件或桥接进程（例如 pi、opencode、dsh、hermes 等）。adapter 管理原生会话、上下文、记忆、模型、触发策略和状态订阅/过滤。
+- **全局只有一个活跃 AI**：整个互联网络同时只有一个 adapter 连接某个桌面；这个桌面通过互联同步网络状态、转发操作，对 AI 呈现为一套统一设备/key 空间。AI 不需要感知本地/远程、配对或路由。
 - 桌面不负责启动 agent；用户启动 agent 后，adapter 连接桌面。
 
 ## 连接
 
 - 传输：Unix domain socket，NDJSON，每行一个 JSON-RPC 2.0 消息；请求与响应通过 JSON-RPC id 配对。
-- 桌面在 `$XDG_RUNTIME_DIR/myde/agent/` 下创建 socket 并写入 `endpoint.json`（socket 路径、token、协议版本、pid），文件权限 0600。adapter 读取 endpoint 后连接，桌面校验同一用户（`SO_PEERCRED`）和 token。
-- 同一桌面同一时间只接受一个 adapter 连接；已有连接时新连接返回 `busy`。连接断开时桌面清理该连接的订阅、把状态置为离线，adapter 重新连接按新实例处理。
+- 桌面在 `$XDG_RUNTIME_DIR/myde/agent/`（测试或隔离环境可用 `MYDE_AGENT_DIR` 覆盖）下创建唯一 socket，并写入 `endpoint.json`：`{ protocolVersion, socketPath, token, pid, deviceId, createdAt }`。目录权限 0700，endpoint 和 socket 权限 0600。
+- adapter 读取 `endpoint.json` 后连接 socket。`register` 必须带 `token`，桌面校验 token 和协议版本。
+- 同一桌面同一时间只接受一个 adapter 连接；已有连接时新连接收到 `busy` 错误并断开。
 - 握手：
-  - adapter → 桌面：`register`，包含 `protocolVersion`、`adapter: { name, version }`、`pid`，可带展示用的 `workspace` 等附加信息。
-  - 桌面 → adapter：`welcome`，包含 `connectionId`、`protocolVersion`、桌面信息。
+  - adapter → 桌面（request）：`register`，参数 `{ protocolVersion, token, adapter: { name, version? }, pid?, workspace? }`。
+  - 桌面 → adapter（response）：`{ connectionId, protocolVersion, desktop: { deviceId } }`。
   - 连接建立后 adapter 发送一次当前 `status`。
+- 连接断开时桌面清理该连接的订阅和未发送队列，状态置为离线；adapter 重连按新实例处理，不重放旧事件。
 
 ## 消息
 
@@ -24,69 +27,95 @@
 
 | 消息 | 类型 | 说明 |
 | --- | --- | --- |
-| `input.user` | notification | 用户在搜索框或消息界面的输入：`{ id, text, at, conversationId?, surface? }`。`conversationId` 用于在桌面界面中归到同一会话显示；不带时由 adapter 决定新会话还是沿用。 |
-| `hub.changed` | notification | 仅推送 adapter 已通过 `hub.getAndSubscribe` 订阅的 key 的有效值变化：`{ subscriptionId, key, value, exists, seq? }`。 |
-| `cancel` | request（可选） | 取消 adapter 当前正在处理的工作；adapter 收敛后回到 `idle` 并发 `response`。 |
-| 各请求的响应 | response | 对 `hub.get`、`hub.getAndSubscribe`、`hub.unsubscribe`、`hub.set` 的响应或错误。 |
+| `input.user` | notification | 用户在搜索框或消息界面的输入：`{ id, text, at, conversationId?, surface? }`。 |
+| `events.batch` | notification | 按时间窗口批量发送的事件观察：`{ batchId, events: AgentEvent[] }`。 |
+| 各请求的响应 | response | 对 `register`、`hub.get`、`hub.getAndSubscribe`、`hub.unsubscribe`、`hub.set` 的响应或错误。 |
 
 ### adapter → 桌面
 
 | 消息 | 类型 | 说明 |
 | --- | --- | --- |
-| `message` | notification | 普通回复或主动报告，完整消息一次发送：`{ id, kind: "reply" \| "report", text, format: "markdown", conversationId?, replyTo?, at }`。`reply` 用于回答用户输入，`report` 用于状态变化触发或后台完成后的主动汇报。桌面用自身组件渲染 markdown。 |
-| `status` | notification | 实时状态：`{ state: "busy" \| "idle" }`。adapter 开始处理用户输入或订阅到的状态变化时置 `busy`，全部工作结束时置 `idle`。桌面只展示忙碌/空闲，不推断工作内容。 |
-| `hub.get` | request | 按 key 读取桌面当前值：`{ key }` → `{ exists, value, seq? }`。不存在的 key 返回 `exists: false`，不阻塞等待。 |
-| `hub.getAndSubscribe` | request | 读取当前值并订阅后续变化：`{ key }` → `{ subscriptionId, exists, value?, seq? }`；之后该 key 的有效值变化通过 `hub.changed` 推送。 |
-| `hub.unsubscribe` | request（可选） | 结束订阅：`{ subscriptionId }` → `{}`。连接断开时所有订阅自动清理。 |
-| `hub.set` | request | 设置桌面状态或执行桌面动作：`{ key, value }` → 成功返回动作结果或 `{}`，失败返回错误。由桌面内部分派到对应的动作或状态写入。 |
+| `message` | notification | 完整回复或主动报告：`{ id, kind: "reply" \| "report", text, format: "markdown", conversationId?, replyTo?, at }`。桌面用自身组件渲染 markdown，不展示思考过程、工具步骤和中间工作流。 |
+| `status` | notification | 实时状态：`{ state: "busy" \| "idle" }`。桌面只展示忙碌/空闲/离线，不推断工作内容。 |
+| `hub.get` | request | 按 key 读取桌面当前有效值：`{ key }` → `{ exists, value? }`。不存在返回 `exists: false`，不阻塞等待。 |
+| `hub.getAndSubscribe` | request | 读取当前值并订阅后续状态变化：`{ key }` → `{ subscriptionId, exists, value? }`。 |
+| `hub.unsubscribe` | request | 结束订阅：`{ subscriptionId }` → `{}`。连接断开时订阅自动清理。 |
+| `hub.set` | request | 提交桌面动作：`{ key, value }` → `{ accepted: true }`。只表示操作被桌面接收，不代表最终结果。 |
 
-桌面不提供独立的数据获取通道；需要暴露给 AI 的系统数据（窗口、截图、文件、通知等）和操作都作为 hub 的 key/动作提供，按 `hub.get` / `hub.getAndSubscribe` / `hub.set` 使用。
+## 事件模型
 
-`hub.get` / `hub.getAndSubscribe` 读写的是桌面的统一状态/动作 key 空间：
+桌面只提供事件观察，不提供可靠因果、操作与结果配对或 opId。一次操作可能成功、变成别的值、没有可见结果或异步延迟；用户操作、AI 操作和自动策略可能交错，时序不保证等于因果。
 
-- `hub.get` 返回桌面当前有效值。
-- `hub.getAndSubscribe` 订阅的是有效值，只有值实际变化时推送；值相等时去重。首次响应给出当前值（不存在时 `exists: false`），key 之后首次出现或变化时继续发 `hub.changed`。
-- `hub.set` 是桌面状态与动作的统一入口：key 对应桌面已有动作时执行对应动作，否则写入桌面状态；系统观测值不能通过 `hub.set` 伪造，由桌面拒绝并返回错误。
-- 桌面不主动推送全量状态；模型只在需要时 `hub.get` 或 `hub.getAndSubscribe`。
+`events.batch` 里的 `AgentEvent` 有四类：
 
-user key 的 id 规则：
+| kind | 字段 | 含义 |
+| --- | --- | --- |
+| `state` | `subscriptionId, key, exists, value?, seq, at` | 已订阅 key 的有效值变化。`state` 只说明当前是什么，不说明为什么。 |
+| `operation` | `actor, key, value?, seq, at` | 用户或 AI 调用了一个动作回调。`actor` 为 `"user"` 或 `"ai"`。 |
+| `result` | `actor, key, ok, error?, seq, at` | 某次动作回调执行完成的结果。没有 opId，可能与操作不是一一对应，可能属于用户抢先操作、AI 操作或自动策略产生的动作。 |
+| `automation` | `text, seq, at` | 自动策略运行过的纯文本描述，不指定它改了哪些数据 key。 |
 
-- 跨设备共享集合（通知、媒体、应用、托盘、剪贴板、亮度、电源设备等）按设备放在顶层：`notification.<deviceId>.set`、`media.<deviceId>.set`、`app.<deviceId>.set`、`tray.<deviceId>.set`、`clipboard.<deviceId>.set`、`brightness.<deviceId>.displays`、`power.<deviceId>.devices`。集合值只表示成员集合，不约束顺序，UI 按自己需要排序。
-- 集合项的 id 保持全网唯一 `<deviceId>/<localId>`，item 和动作挂在同一 id 下，设备段会重复，如 `notification.devA.set.devA/42`、`notification.devA.set.devA/42.delete`；不再有 `remote:` 前缀。
-- `*` 作为设备段可只读聚合访问：`notification.*.set` 合并所有设备集合；`notification.*.set.devA/42`、`notification.*.set.devA/42.delete` 匹配具体设备的 item 和动作。list 顺序由使用方决定。
-- 单设备命名空间把 `<deviceId>` 放在实体位置，子项不重复带 `<deviceId>/` 前缀：`power.profile.<deviceId>`、`power.battery.<deviceId>`、`wifi.<deviceId>.enabled`、`wifi.<deviceId>.accessPoints.<ssid>`（wifi ssid 是设备内连接语义，不跨设备全局化）。
-- raw/store 和已有内部策略仍使用旧本地 key，由 hub 内部兼容映射到上述 user key。
+状态订阅语义：
 
-桌面不单独发送事件消息；低电量、通知、媒体变化等事件都通过对应 hub key 的状态变化体现，adapter 按需 `hub.getAndSubscribe` 订阅，桌面只在有效值变化时推 `hub.changed`。没订阅不推，值不变不推。
+- `hub.getAndSubscribe` 的响应给出当前值；之后只在有效值实际变化时产生 `state` 事件，值相等不推。
+- 桌面按短时间窗口（默认约 32ms）累积事件后批量发送：
+  - `state` 按 `(subscriptionId, key)` 合并，只保留窗口结束时的最终有效值；窗口内变化回到上次发送值时抵消，不产生事件；通配 key 按最终状态重新计算聚合值。
+  - `operation`、`result`、`automation` 不合并、不丢弃，保留发生顺序。
+- 桌面不主动推送全量状态；没订阅不推。重连不重放历史事件。
+- AI 需要结合当前状态（`hub.get`）和收到的事件自行判断操作与结果之间的关系。
+
+## 统一 key 空间
+
+`hub.get` / `hub.getAndSubscribe` / `hub.set` 使用桌面统一后的 user key 空间：
+
+- 跨设备共享集合按设备放在顶层：`notification.<deviceId>.set`、`media.<deviceId>.set`、`app.<deviceId>.set`、`tray.<deviceId>.set`、`clipboard.<deviceId>.set`、`brightness.<deviceId>.displays`、`power.<deviceId>.devices`。集合值表示成员集合，不约束顺序。
+- 集合项的 id 保持全网唯一 `<deviceId>/<localId>`，item 和动作挂在同一 id 下，设备段会重复，如 `notification.devA.set.devA/42`、`notification.devA.set.devA/42.delete`。
+- `*` 作为设备段可只读聚合访问：`notification.*.set` 合并所有设备集合；`notification.*.set.devA/42`、`notification.*.set.devA/42.delete` 匹配具体设备的 item 和动作。`*` 禁止直接写状态。
+- 单设备命名空间把 `<deviceId>` 放在实体位置，子项不重复带 `<deviceId>/` 前缀：`power.profile.<deviceId>`、`power.battery.<deviceId>`、`wifi.<deviceId>.enabled`、`wifi.<deviceId>.accessPoints.<ssid>`。
+- 对本机单设备标量，读取有效值时桌面合并 raw/store 镜像和覆盖，返回当前有效结果；远端聚合数据由互联写入同一 key 空间。
+- raw/store 和已有内部策略仍使用旧本地 key，由 hub 内部兼容映射到上述 user key；AI 不直接接触 raw/store。
+
+## `hub.set` 语义
+
+- `hub.set` 是统一操作入口：key 对应已注册的动作回调时调用它，支持通配 key 匹配具体设备/条目的动作。
+- 动作回调开始时产生 `operation` 事件，结束时产生 `result` 事件（成功/失败和错误文本）；AI 自己的操作会收到自己 actor 的事件，但没有 opId 配对。
+- 请求响应 `{ accepted: true }` 只确认操作被提交/进入执行，不等待动作完成，也不保证最终状态。动作可能异步完成或被其他操作/策略影响。
+- 系统观测值或其他没有动作回调的 key 不能通过 `hub.set` 伪造，桌面返回 `error.data.code = "read-only"` 的错误。
+- 跨设备动作由互联转发到属主设备执行；AI 只使用统一 key，不需要知道远程细节。
 
 ## 交互语义
 
 - 正常交互是 IM 式：桌面显示 adapter 发来的完整回复/报告消息；思考过程、工具调用步骤、中间工作流不在桌面展示。
 - 桌面只维护连接状态和 `busy` / `idle` 两个工作状态。连接存在且 `idle` 表示空闲，`busy` 表示正在工作，连接断开表示离线。
-- 由 hub 状态变化触发的工作没有过程展示；需要让用户知道的结论通过 `message(kind: "report")` 发出，不需要报告也可以只执行动作。
+- 由事件触发的工作没有过程展示；需要让用户知道的结论通过 `message(kind: "report")` 发出；回答用户输入用 `kind: "reply"`。
 - AI 想追问用户时直接发送 `message`，用户在消息界面回复，桌面再把输入作为 `input.user` 发给 adapter；不需要单独的交互请求消息。
 - 模型默认拥有桌面的完整访问权限，协议层不做授权、确认或订阅协商；桌面只保留结构性边界：
-  - 系统观测值只读，动作/状态写通过 `hub.set` 进入桌面统一入口；
+  - 系统观测值只读，动作通过 `hub.set` 进入桌面统一入口；
   - 桌面 UI 由桌面渲染，不接受 adapter 发送任意 HTML/脚本；
-  - 消息大小有上限，大图片/文件通过句柄或分块传输；
-  - socket 仅限当前用户访问。
+  - 消息大小和 socket 仅限当前用户访问；
+  - 自动化/用户/AI 操作都在统一事件流里，模型智力负责判断，不靠协议防呆。
 - adapter 的过滤、上下文组装、触发策略由 adapter 自己决定，桌面不感知。AI 修改 adapter 后重新连接即可，协议不依赖 adapter 能力缓存。
+- 用户操作和 AI 操作优先级高于自动策略；自动策略作为独立事件来源和操作来源通知 AI，减少状态变化的困惑。
 
 ## 场景举例
 
-控制是异步的：`hub.set` 只确认桌面接受了动作或完成本地状态写入，跨设备同步、远端执行和最终收敛通过后续状态变化体现；AI 可以在后台处理，桌面只显示 `busy` / `idle`，不阻塞用户操作。
+控制是异步的：`hub.set` 只确认桌面接受了动作；最终结果通过后续 `result`/`state` 事件观察。
 
 ### 通知聚合与分析
 
-1. 多台互联设备的通知在桌面上聚合为一个统一列表显示给 UI，同时作为 hub 通知状态暴露。adapter 按需 `hub.get` 或 `hub.getAndSubscribe` 订阅通知列表及条目，通知新增、关闭或远端状态变化通过 `hub.changed` 到达；聚合条目保留来源设备信息，便于区分本地与远端。
-2. AI 收到通知后可以经过一段时间在后台分析，期间桌面状态为 `busy`，UI 照常交互，不展示思考和工作流程。
-3. 分析完成后，AI 通过 `hub.set` 对通知状态执行动作，例如删除某条通知或新增通知。桌面执行变更并通过互联广播到其他设备，各设备更新自己的通知列表与 UI，聚合状态随后再次变化，订阅了通知 key 的 adapter 通过 `hub.changed` 看到最终结果。
-4. 跨设备的删除/新增可能需要路由到条目所属设备执行，生效时间不在 `hub.set` 的响应里保证；如果目标设备离线或动作失败，桌面返回错误或保留原状态。最终一致性以 hub 状态和 `hub.changed` 为准。
-5. 如果 AI 需要让用户知道处理结果，再发送一条 `message(kind: "report")`；通知本身的删除/新增直接通过 hub 状态体现，不需要额外的过程消息。
+1. 多台互联设备的通知在桌面上聚合为一个统一集合视图，同时作为 hub key 暴露。adapter 按需 `hub.get` 或 `hub.getAndSubscribe("notification.*.set")`，通知新增、关闭、远端变化通过合并后的 `state` 事件到达。
+2. AI 收到通知后可以在后台分析，期间桌面状态为 `busy`，UI 照常交互，不展示思考和工作流程。
+3. 分析完成后，AI 通过 `hub.set` 对具体通知执行动作，例如 `notification.*.set.<id>.delete`；桌面执行变更并通过互联广播到其他设备，状态变化再通过 `events.batch` 回来。结果事件可能和其他操作的结果混在一起，AI 结合上下文判断。
+4. 跨设备删除/新增可能需要路由到属主设备执行，生效时间不在 `hub.set` 响应里保证；目标设备离线或动作失败时可能由互联/执行层产生失败结果或保留原状态。最终一致性以状态订阅为准。
+5. 如果 AI 需要让用户知道处理结果，再发送 `message(kind: "report")`；通知本身的删除直接通过状态体现，不需要过程消息。
 
 ## 错误与限制
 
-- JSON-RPC 标准错误，`error.data` 可带 `{ code, retryable }`；常用错误码：`busy`、`not-found`、`invalid-argument`、`denied`、`cancelled`、`timeout`、`too-large`、`unsupported`。
-- 单条消息有大小上限；大图和文件不塞进状态变化消息，作为 hub key/动作按需读取或另走大内容通道。
-- `hub.changed` 对高频 key 做基本的相等去重和合并；更细的业务过滤由 adapter 负责。
-- 握手和连接错误要能区分版本不兼容、token 错误、已有连接（`busy`）。
+- JSON-RPC 标准错误，`error.data` 可带 `{ code, retryable? }`；常用 `data.code`：`busy`、`auth`、`version`、`not-registered`、`invalid-argument`、`read-only`、`too-large`、`not-found`、`unsupported`、`timeout`。
+- JSON-RPC 方法错误码：`-32700` parse error、`-32600` invalid request、`-32601` method not found、`-32602` invalid params、`-32603` internal error；协议业务错误使用 `-320xx` 并在 `data.code` 给出语义码。
+- 单条输入行上限约 2 MiB；`message.text` 桌面会截断到 100,000 字符。
+- `events.batch` 对状态做相等去重和窗口合并；更细的业务过滤和触发策略由 adapter 负责。
+
+## 参考 adapter
+
+- pi extension：`agent/pi/index.ts`，推荐用 `agent/pi/start.sh` 启动固定 session 的单 session 模式；提供 `hub_get`、`hub_get_and_subscribe`、`hub_unsubscribe`、`hub_set` 工具，把 `input.user` 转成 pi 用户消息，把事件批次作为可见上下文消息送入会话。订阅 key 随 session 保存，重连/重启后自动恢复订阅。

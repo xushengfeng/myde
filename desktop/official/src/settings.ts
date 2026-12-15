@@ -10,6 +10,7 @@ import type {
     PairingSession,
 } from "../../../src/desktop-api";
 import type { InputDeviceKind } from "../../../src/input_map/device";
+import type { AgentStatusState } from "./agent_protocol";
 import { createBatteryChart } from "./battery_chart";
 import { createDropdown } from "./dropdown";
 import { createFrameChart } from "./frame_chart";
@@ -161,6 +162,9 @@ export type SettingsContentOptions = {
     subscribeConnect(callback: () => void): () => void;
     /** 重新载入桌面界面；不会重启 myde 进程，也不影响 myde-wrap */
     restartDesktop(): void;
+    /** 桌面 AI adapter 连接状态：offline 表示没有 adapter 连接 */
+    getAgentStatus(): AgentStatusState | "offline";
+    subscribeAgentStatus(callback: () => void): () => void;
     /** 设置窗口根元素，弹窗挂在这里，避免覆盖整个桌面和光标 */
     modalHost: HTMLElement;
 };
@@ -2043,6 +2047,91 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                             "关闭时不做限制：单源请求直接整屏，多源请求给整屏 + 所有窗口；开启后每次录屏都让你选择屏幕或窗口。",
                             createToggle(op.getScreencastPicker, op.setScreencastPicker),
                         ),
+                    ]);
+            },
+        },
+        {
+            id: "ai",
+            name: "AI",
+            build: () => {
+                const statusMeta: Record<AgentStatusState | "offline", { label: string; color: string; desc: string }> =
+                    {
+                        offline: {
+                            label: "未连接",
+                            color: "#8e8e93",
+                            desc: "没有 agent adapter 连接桌面。启动 pi 等 adapter 后会自动连接。",
+                        },
+                        idle: {
+                            label: "空闲",
+                            color: "#34c759",
+                            desc: "adapter 已连接，等待用户输入或桌面事件。",
+                        },
+                        busy: {
+                            label: "忙碌",
+                            color: "#ff9f0a",
+                            desc: "adapter 已连接，正在处理请求或事件。",
+                        },
+                    };
+                const dot = view().style({
+                    width: "8px",
+                    height: "8px",
+                    borderRadius: "50%",
+                    flexShrink: "0",
+                });
+                const label = txt("").style({ fontSize: "12px", fontWeight: "600" });
+                const desc = txt("").style({ fontSize: "12px", opacity: "0.6", lineHeight: "1.45" });
+                const badge = view("x")
+                    .style({
+                        alignItems: "center",
+                        gap: "7px",
+                        padding: "5px 10px",
+                        borderRadius: "999px",
+                        background: "#0000000d",
+                        flexShrink: "0",
+                    })
+                    .add([dot, label]);
+                const render = () => {
+                    const meta = statusMeta[op.getAgentStatus()] ?? statusMeta.offline;
+                    dot.style({ background: meta.color });
+                    label.sv(meta.label);
+                    desc.sv(meta.desc);
+                };
+                render();
+                const unsubscribe = op.subscribeAgentStatus(render);
+                sectionCleanup = () => unsubscribe();
+                return view("y")
+                    .style({ gap: px(sSize2.padding + 8) })
+                    .add([
+                        sectionTitle("AI", "桌面 AI adapter 的连接状态；模型、密钥和会话由你的 agent 管理。"),
+                        view("x")
+                            .style({
+                                alignItems: "center",
+                                gap: px(sSize2.padding),
+                                padding: `${px(sSize2.padding)} ${px(sSize2.padding + 4)}`,
+                                borderRadius: px(sSize2.radius1),
+                                ...gGlassStyle.itemInBg,
+                            })
+                            .add([
+                                view("y")
+                                    .style({ gap: "3px", minWidth: "0", flexGrow: "1" })
+                                    .add([aLineText().sv("连接状态"), desc]),
+                                badge,
+                            ]),
+                        view("y")
+                            .style({
+                                padding: `${px(sSize2.padding)} ${px(sSize2.padding + 4)}`,
+                                borderRadius: px(sSize2.radius1),
+                                ...gGlassStyle.itemInBg,
+                            })
+                            .add([
+                                txt(
+                                    "桌面通过 Unix socket 向本地 agent 提供统一状态和动作，不保存模型配置或密钥。",
+                                ).style({
+                                    fontSize: "12px",
+                                    opacity: "0.6",
+                                    lineHeight: "1.45",
+                                }),
+                            ]),
                     ]);
             },
         },

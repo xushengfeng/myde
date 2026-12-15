@@ -39,7 +39,7 @@ export type SearchAiRequest = {
     text: string;
 };
 
-export type SearchAiHandler = (request: SearchAiRequest) => void | Promise<void>;
+export type SearchAiHandler = (request: SearchAiRequest) => boolean | void | Promise<boolean | void>;
 
 export type SearchResponse = {
     /** 本次搜索序号，调用方可用它丢弃过期结果 */
@@ -193,8 +193,8 @@ export class SearchEngine {
         const handler = this.aiHandler;
         if (!handler) return false;
         try {
-            await handler({ text });
-            return true;
+            const handled = await handler({ text });
+            return handled !== false;
         } catch (error) {
             console.warn("[search] AI 处理失败:", error);
             return true;

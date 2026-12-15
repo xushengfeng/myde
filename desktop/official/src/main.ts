@@ -27,6 +27,7 @@ import { createRemoteInputRouter } from "../../../src/sys_api/remote";
 import { MouseAccelerator, normalizePointerSpeed } from "../../../src/utils/pointer_accel";
 import { TouchpadInput } from "../../../src/utils/touchpad";
 import type { CursorState, DragStartInfo, GestureCommand, TextInputState, WindowInfo } from "../../../src/wayland";
+import { createAgentServer } from "./agent_server";
 import { type ClipboardItem, type ClipboardStation, initClipboard } from "./clipboard";
 import { clipboardPreview, clipboardTime, createClipboardStationTool } from "./clipboard_tool";
 import { type Cancel, createAnimationGear, delay, nextFrame, setAnimationSpeed } from "./clock";
@@ -852,6 +853,11 @@ class Tools {
 
         this.scheduleToastHide(item, op?.duration ?? 2400);
     }
+    /** 不经过具体工具弹窗的全局临时提示；AI 消息等桌面级通知使用 */
+    showToastGlobal(content: ElType<HTMLElement>, op?: { duration?: number; key?: string; anchorEl?: HTMLElement }) {
+        this.showToast(content, { duration: op?.duration, key: op?.key, anchorEl: op?.anchorEl });
+    }
+
     getTool(name: string) {
         const tool = this.tools.get(name);
         if (!tool) return undefined;
@@ -6605,6 +6611,8 @@ function openSettingsWindow(source?: { rect?: LaunchRect; iconSrc?: string }) {
                     const ok = await confirm("重启桌面会关闭所有窗口，继续？");
                     if (ok) location.reload();
                 },
+                getAgentStatus: () => agentServer.status(),
+                subscribeAgentStatus: (callback) => agentServer.onStatus(() => callback()),
                 modalHost: inner.el,
             });
             return { el: settingsContent.el, dispose: settingsContent.dispose };
@@ -10479,7 +10487,26 @@ const hub = createHub({
         !(source === "user" && key.startsWith("time.")),
 });
 
-createLidPowerPolicy(hub);
+const agentHost = myde.MUtils.createAgentHost({ deviceId: localDeviceId });
+const agentServer = createAgentServer({
+    host: agentHost,
+    hub,
+    user: userRegistry,
+    deviceId: localDeviceId,
+    keyMapper: userKeyMapper,
+});
+void agentServer.start().catch((error) => console.warn("[agent] 启动失败", error));
+launcher.setAiHandler(({ text }) => agentServer.submitUserInput(text, "search"));
+agentServer.onMessage((message) => {
+    const detail = message.text.length > 240 ? `${message.text.slice(0, 240)}…` : message.text;
+    tools.showToastGlobal(uStatusToast({ icon: "search", title: "AI", detail }), {
+        duration: 8000,
+        key: "agent-message",
+    });
+});
+window.addEventListener("beforeunload", () => void agentServer.close(), { once: true });
+
+createLidPowerPolicy(hub, { onRun: (text) => agentServer.emitAutomation(text) });
 installActionCallbacks();
 
 const fingerprintRegistry = installFingerprintRegistry({
@@ -18008,6 +18035,15 @@ if (testMode) {
         rawRegistry,
         userRegistry,
         deviceId: localDeviceId,
+        agent: {
+            endpoint: () => agentServer.endpoint(),
+            status: () => agentServer.status(),
+            isConnected: () => agentServer.isConnected(),
+            messages: () => agentServer.messages(),
+            inputs: () => agentServer.inputs(),
+            submitInput: (text: string, surface?: string) => agentServer.submitUserInput(text, surface),
+            emitAutomation: (text: string) => agentServer.emitAutomation(text),
+        },
         launchApp: (req: AppLaunchRequest) => launchApp(req),
         launchRemoteApp: (id: string, source?: { rect?: LaunchRect; iconSrc?: string }) => {
             const entry = listRemoteApps().find((item) => item.id === id);

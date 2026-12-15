@@ -633,6 +633,8 @@ export async function startDesktopRunner(opts: DesktopRunnerOptions = {}): Promi
             ...(opts.showWindow ? { MYDE_TEST_SHOW_WINDOW: "1" } : {}),
             // 设备文件树按实例隔离，不要把挂载建到宿主会话的 XDG_RUNTIME_DIR 上
             MYDE_FILE_SHARE_DIR: path.join(userDataDir, "file-share"),
+            // agent socket 按实例隔离，避免和宿主桌面或其他测试实例抢 endpoint
+            MYDE_AGENT_DIR: path.join(userDataDir, "agent"),
             ...opts.env,
         },
     });

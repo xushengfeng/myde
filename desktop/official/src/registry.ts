@@ -26,6 +26,10 @@ export interface BindingSource<T> {
     set?: (value: T) => Promise<void>;
 }
 
+export type RegistryActionEvent =
+    | { phase: "operation"; key: string; value: unknown; actor: string }
+    | { phase: "result"; key: string; value: unknown; actor: string; ok: boolean; error?: string };
+
 /**
  * 响应式数据编程
  * 使用 setData 直接设置数据，支持订阅和双向绑定
@@ -36,6 +40,7 @@ export class Registry<T = object> {
     private setCallbacks = new Map<string, (value: unknown) => Promise<void>>();
     private pendingBinds = new Map<string, Set<(value: unknown) => void>>();
     private anySubscribers = new Set<(id: string, value: unknown) => void>();
+    private actionSubscribers = new Set<(event: RegistryActionEvent) => void>();
     /** 带 `*` 的只读聚合/匹配 key 的订阅者 */
     private patternSubscribers = new Map<string, Set<(value: unknown) => void>>();
     private patternWaiters = new Map<string, Set<(value: unknown) => void>>();
@@ -90,11 +95,64 @@ export class Registry<T = object> {
         }
     }
 
-    private wildcardCallback(pattern: string) {
-        for (const [key, cb] of this.setCallbacks) {
-            if (this.matchesPattern(pattern, key)) return cb;
+    private resolveAction(pattern: string): { key: string; callback: (value: unknown) => Promise<void> } | undefined {
+        if (!String(pattern).includes("*")) {
+            const callback = this.setCallbacks.get(pattern);
+            return callback ? { key: pattern, callback } : undefined;
+        }
+        for (const [key, callback] of this.setCallbacks) {
+            if (this.matchesPattern(pattern, key)) return { key, callback };
         }
         return undefined;
+    }
+
+    private notifyAction(event: RegistryActionEvent) {
+        for (const cb of [...this.actionSubscribers]) notify(cb, event);
+    }
+
+    /** 观察动作调用与执行结果；动作不是状态写入，通过这里单独观察 */
+    onAction(callback: (event: RegistryActionEvent) => void) {
+        this.actionSubscribers.add(callback);
+        return () => {
+            this.actionSubscribers.delete(callback);
+        };
+    }
+
+    hasSetCallback(id: string) {
+        return this.resolveAction(id) !== undefined;
+    }
+
+    /**
+     * 调用动作回调。actor 只用于事件观察，不参与分派；
+     * 回调失败时发出 result 事件并返回 false，不向调用方抛出。
+     */
+    invokeAction(id: string, value: unknown, actor = "user"): Promise<boolean> {
+        const action = this.resolveAction(id);
+        if (!action) return Promise.resolve(false);
+        this.notifyAction({ phase: "operation", key: action.key, value, actor });
+        let result: Promise<void>;
+        try {
+            result = Promise.resolve(action.callback(value));
+        } catch (error) {
+            result = Promise.reject(error);
+        }
+        return result.then(
+            () => {
+                this.notifyAction({ phase: "result", key: action.key, value, actor, ok: true });
+                return true;
+            },
+            (error: unknown) => {
+                this.notifyAction({
+                    phase: "result",
+                    key: action.key,
+                    value,
+                    actor,
+                    ok: false,
+                    error: error instanceof Error ? error.message : String(error),
+                });
+                return false;
+            },
+        );
     }
 
     setData<K extends keyof T & string>(id: K, data: T[K]) {
@@ -195,7 +253,7 @@ export class Registry<T = object> {
                 if (subs.size === 0) this.patternSubscribers.delete(pattern);
             };
         };
-        const set = (value: T) => Promise.resolve(this.wildcardCallback(pattern)?.(value));
+        const set = (value: T) => this.invokeAction(pattern, value, "user").then(() => {});
         const get = () => {
             const current = this.wildcardValue(pattern);
             if (current !== undefined) return Promise.resolve(current as T);
@@ -231,7 +289,7 @@ export class Registry<T = object> {
 
         // 如果数据已经存在，直接返回
         if (currentValue !== undefined) {
-            const setcallback = this.setCallbacks.get(id);
+            const setcallback = this.setCallbacks.has(id);
             return {
                 get: () => Promise.resolve(this.data.get(id) as T[K]),
                 subscribe: (cb) => {
@@ -249,7 +307,7 @@ export class Registry<T = object> {
                     this.subscribers.set(id, subs);
                     return () => subs.delete(wrappedCb);
                 },
-                set: setcallback ? (v) => setcallback(v) : undefined,
+                set: setcallback ? (v) => this.invokeAction(id, v, "user").then(() => {}) : undefined,
             };
         }
 
@@ -291,9 +349,7 @@ export class Registry<T = object> {
                 this.subscribers.set(id, subs);
                 return () => subs.delete(wrappedCb);
             },
-            set: (v) => {
-                return Promise.resolve(this.setCallbacks.get(id)?.(v));
-            },
+            set: (v) => this.invokeAction(id, v, "user").then(() => {}),
         };
     }
     buildVarId<K extends keyof T & string>(idTemp: K, ids: string[]) {
