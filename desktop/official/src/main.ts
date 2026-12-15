@@ -35,6 +35,13 @@ import { clipboardPreview, clipboardTime, createClipboardStationTool } from "./c
 import { type Cancel, createAnimationGear, delay, nextFrame, setAnimationSpeed } from "./clock";
 import { DEFAULT_COLOR_TEMPERATURE, parseCubeLut } from "./color";
 import { Cursor } from "./cursor";
+import {
+    createDesktopViewPublisher,
+    type DesktopViewPublisher,
+    type DesktopWindowKind,
+    type LocalDesktopView,
+    parseDesktopState,
+} from "./desktop_view";
 import { DragIcon } from "./drag_icon";
 import {
     createFileChooserContent,
@@ -557,10 +564,20 @@ type InternalWindowEntry = {
 /** 桌面自己创建的 DOM 窗口（不是 Wayland 客户端），与客户端窗口共用虚拟桌面、聚焦和关闭逻辑 */
 const internalWindows = new Map<string, InternalWindowEntry>();
 
+let scheduleDesktopViewSync: (() => void) | undefined;
+
+/** 虚拟屏/窗口的对外状态变化后安排一次快照发布 */
+function notifyDesktopViewChanged(): void {
+    scheduleDesktopViewSync?.();
+}
+
 /** 内部窗口标题变化：搜索、虚拟屏标题等读的是窗口表里的 title，改这里才会跟着变 */
 function setInternalWindowTitle(id: MWinId, title: string): void {
     const entry = internalWindows.get(id);
-    if (entry) entry.title = title;
+    if (entry) {
+        entry.title = title;
+        notifyDesktopViewChanged();
+    }
 }
 
 function isInternalWindow(id: MWinId | undefined): id is string {
@@ -2288,6 +2305,59 @@ class ViewData {
         return out;
     }
 
+    /** 发布给 AI 的桌面布局快照；id 仍是本机 id，由发布器加设备前缀 */
+    desktopViewSnapshot(): LocalDesktopView {
+        const windows: LocalDesktopView["windows"] = [];
+        const windowKind = (handle: MWinId): DesktopWindowKind => {
+            if (pendingRemoteMaskByWindowId.has(handle)) return "pending-remote";
+            if (handle.startsWith("remote-window:")) return "remote";
+            if (internalWindows.has(handle)) return "internal";
+            return "wayland";
+        };
+        for (const screen of this.screens) {
+            for (const handle of screen.winIds) {
+                const internal = internalWindows.get(handle);
+                const info = internal ? undefined : server.server.windows.get(handle);
+                windows.push({
+                    id: handle,
+                    title: internal ? internal.title : info?.title || info?.appid || "窗口",
+                    appId: internal ? "桌面窗口" : info?.appid || "",
+                    kind: windowKind(handle),
+                });
+            }
+        }
+        const focusedRoot = this.focusHandle === undefined ? undefined : rootWindow(this.focusHandle);
+        return {
+            screens: this.screens.map((screen) => ({
+                id: screen.id,
+                kind: screen.launchpad ? "launchpad" : screen.empty ? "empty" : screen.pinned ? "pinned" : "workspace",
+                windowIds: [...screen.winIds],
+            })),
+            windows,
+            currentScreen: this.currentId,
+            focusedWindow: focusedRoot !== undefined && this.win2Screen.has(focusedRoot) ? focusedRoot : null,
+        };
+    }
+
+    /** AI 聚焦动作：切到窗口所在虚拟屏并聚焦；置顶屏不切当前屏，锁屏时拒绝 */
+    focusWindowFromRegistry(winid: MWinId) {
+        if (state.getState() !== "normal") throw new Error("锁屏时不能聚焦窗口");
+        const root = rootWindow(winid);
+        if (pendingRemoteMaskByWindowId.has(root)) throw new Error("待拉取窗口还不能聚焦");
+        if (!internalWindows.has(root) && !server.server.windows.get(root)) throw new Error("窗口还不存在");
+        const screen = this.win2Screen.get(root);
+        if (screen === undefined) throw new Error("窗口不存在");
+        const fromOverview = this.overviewActive;
+        this.setOverview(false);
+        this.requestLauncherLevel(0);
+        if (screen.pinned) {
+            this.focusWin(root);
+            return;
+        }
+        screen.focusWindow = root;
+        this.setCurrentScreen(screen.id, true, fromOverview);
+    }
+
     switchScreen(id: string) {
         const fromOverview = this.overviewActive;
         this.setOverview(false);
@@ -3148,6 +3218,7 @@ class ViewData {
         // 手势中 moveGesture 直接写两轴；其它状态变化只重算布局，不再起新的轴动画
         if (this.gesture) {
             this.applyAxes(!animate);
+            notifyDesktopViewChanged();
             return;
         }
         const target = this.levelTarget;
@@ -3174,6 +3245,7 @@ class ViewData {
             }
         }
         this.applyAxes(!animate);
+        notifyDesktopViewChanged();
     }
 
     /** 确保目标窗口持有键盘焦点；已经是焦点就不重复下发（对齐当前屏这类补焦点路径用） */
@@ -3231,6 +3303,7 @@ class ViewData {
         if ((internal && !remoteIme) || masked) void ime?.blur();
         else void ime?.focus(winid);
         remoteIme?.focus();
+        notifyDesktopViewChanged();
     }
 
     /** 把窗口所在栈提到屏内最上层；子窗口跟随父窗口一起提升 */
@@ -3469,6 +3542,7 @@ class ViewData {
         void ime?.blur();
         // 镜像失焦回传：源端窗口跟着释放，允许空焦点
         if (previous !== undefined) remoteImeTargetOf(previous)?.blur();
+        notifyDesktopViewChanged();
     }
 
     /**
@@ -9381,6 +9455,7 @@ server.server.on("window.startMove", (wid) => {
 server.server.on("window.changed", (info) => {
     const applied = appliedState.get(info.handle);
     if (!applied) return;
+    notifyDesktopViewChanged();
     // 父子关系/模态提示：payload 自包含，靠本地快照差分
     if (applied.parent !== info.parent) {
         applied.parent = info.parent;
@@ -12125,6 +12200,8 @@ MSysApi.brightness
     })
     .catch((e) => console.warn("[brightness] init error", e));
 
+let desktopViewPublisher: DesktopViewPublisher | undefined;
+
 const interconnectBridge = createInterconnectBridge({
     connect,
     hub,
@@ -12244,9 +12321,50 @@ const interconnectBridge = createInterconnectBridge({
         searchSelection(selection) {
             applyRemoteSearchSelection(selection);
         },
+        desktopWindowFocus(uid, value) {
+            focusDesktopWindowFromRegistry(uid, value);
+        },
+        desktopViewState(deviceId, state) {
+            applyRemoteDesktopViewState(deviceId, state);
+        },
+        desktopViewStateSnapshot() {
+            return desktopViewPublisher?.state();
+        },
     },
 });
 interconnectBridge.app.icon.setResolver(resolveLocalIconSource);
+
+function focusDesktopWindowFromRegistry(localWindowId: string, value: unknown): void {
+    if (value !== true) throw new Error("聚焦窗口需要传 true");
+    viewData.focusWindowFromRegistry(localWindowId);
+}
+
+function registerLocalDesktopWindowFocus(globalWindowId: string): void {
+    const parsed = parseUserId(globalWindowId);
+    if (!parsed || parsed.deviceId !== localDeviceId) return;
+    userRegistry.setSetCallback(
+        userRegistry.buildVarId("desktop[].windows[].focus", [localDeviceId, globalWindowId]),
+        async (value) => {
+            focusDesktopWindowFromRegistry(parsed.localId, value);
+        },
+    );
+}
+
+function applyRemoteDesktopViewState(deviceId: string, value: unknown): void {
+    const state = parseDesktopState(deviceId, value);
+    if (!state) return;
+    (userRegistry.setData as (id: string, value: unknown) => void)(`desktop.${deviceId}.state`, state);
+}
+
+desktopViewPublisher = createDesktopViewPublisher({
+    deviceId: localDeviceId,
+    raw: rawRegistry,
+    user: userRegistry,
+    capture: () => viewData.desktopViewSnapshot(),
+    registerFocusAction: registerLocalDesktopWindowFocus,
+    onState: (state) => interconnectBridge.broadcastDesktopViewState(localDeviceId, state),
+});
+scheduleDesktopViewSync = () => desktopViewPublisher?.schedule();
 
 // ── 窗口共享 ─────────────────────────────────────────────────────────────────────────────────
 /** 设备显示名：连接信息里的名字，拿不到时用 id 前缀 */

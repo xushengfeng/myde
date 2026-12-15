@@ -820,4 +820,54 @@ describe("interconnect bridge", () => {
         const remote = userPeek(pair.userB, "clipboard.A.set.A/cb-1");
         expect(remote?.text).toBe("/photos/photo.jpg");
     });
+
+    it("桌面虚拟屏、窗口和导航状态同步，聚焦动作回到属主设备", async () => {
+        const viewState = { currentScreen: "A/view-1", focusedWindow: "A/win-1" };
+        let focusedUid = "";
+        let focusedValue: unknown;
+        let remoteViewState: unknown;
+        const actionsA: InterconnectActions = {
+            ...actions,
+            desktopWindowFocus(uid, value) {
+                focusedUid = uid;
+                focusedValue = value;
+            },
+            desktopViewStateSnapshot() {
+                return viewState;
+            },
+        };
+        const actionsB: InterconnectActions = {
+            ...actions,
+            desktopViewState(_deviceId, state) {
+                remoteViewState = state;
+            },
+        };
+        const pair = await createPair(actionsA, actionsB);
+
+        pair.rawA.setData("desktop.virtualScreens.view-1" as "desktop.virtualScreens[]", {
+            id: "A/view-1",
+            index: 0,
+            kind: "workspace",
+            windowIds: ["A/win-1"],
+        });
+        pair.rawA.setData("desktop.windows.win-1" as "desktop.windows[]", {
+            id: "A/win-1",
+            title: "终端",
+            appId: "foot",
+            kind: "wayland",
+        });
+        pair.rawA.setData("desktop.virtualScreens", ["view-1"] as never);
+        pair.rawA.setData("desktop.windows", ["win-1"] as never);
+
+        await waitFor(() => !!userPeek(pair.userB, "desktop.A.windows.A/win-1"));
+        expect(userPeek(pair.userB, "desktop.A.virtualScreens")).toEqual(["A/view-1"]);
+        expect(userPeek(pair.userB, "desktop.A.virtualScreens.A/view-1")).toMatchObject({
+            windowIds: ["A/win-1"],
+        });
+        expect(remoteViewState).toEqual(viewState);
+
+        await userGet(pair.userB, "desktop.A.windows.A/win-1.focus").set?.(true);
+        await waitFor(() => focusedUid === "win-1");
+        expect(focusedValue).toBe(true);
+    });
 });

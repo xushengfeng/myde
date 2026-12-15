@@ -1,0 +1,198 @@
+import type { Registry } from "./registry";
+import { makeUserId, userIdOwner } from "./user_registry_keys";
+
+export type DesktopScreenKind = "workspace" | "empty" | "launchpad" | "pinned";
+export type DesktopWindowKind = "wayland" | "internal" | "remote" | "pending-remote";
+
+/** user registry 里的虚拟屏；id 和 windowIds 都是全局 id `<deviceId>/<localId>` */
+export interface DesktopScreen {
+    id: string;
+    /** 当前空间顺序，0 在最左 */
+    index: number;
+    kind: DesktopScreenKind;
+    /** 顶层窗口，底 → 顶 */
+    windowIds: string[];
+}
+
+/** user registry 里的窗口 */
+export interface DesktopWindow {
+    id: string;
+    title: string;
+    appId: string;
+    kind: DesktopWindowKind;
+}
+
+/** 一台桌面的当前虚拟屏和聚焦窗口；两者一起更新 */
+export interface DesktopState {
+    currentScreen: string;
+    focusedWindow: string | null;
+}
+
+/** 桌面包给发布器的本地快照；id 仍是本机自己的 */
+export interface LocalDesktopView {
+    screens: { id: string; kind: DesktopScreenKind; windowIds: string[] }[];
+    windows: { id: string; title: string; appId: string; kind: DesktopWindowKind }[];
+    currentScreen: string;
+    focusedWindow: string | null;
+}
+
+export interface DesktopViewPublisherOptions {
+    deviceId: string;
+    raw: Registry<any>;
+    user: Registry<any>;
+    capture: () => LocalDesktopView;
+    /** 新窗口出现时注册本地聚焦动作，必须早于窗口项和列表写入 */
+    registerFocusAction: (globalWindowId: string) => void;
+    /** 本机导航状态变化，用于同步给其他设备 */
+    onState: (state: DesktopState) => void;
+}
+
+export interface DesktopViewPublisher {
+    schedule(): void;
+    /** 最近一次发布的导航状态；初始同步用 */
+    state(): DesktopState | undefined;
+    dispose(): void;
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+    return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/** 只接受属于该设备、id 带设备前缀的远程导航状态 */
+export function parseDesktopState(deviceId: string, value: unknown): DesktopState | undefined {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+    const data = value as Partial<DesktopState>;
+    if (typeof data.currentScreen !== "string" || userIdOwner(data.currentScreen) !== deviceId) return undefined;
+    if (data.focusedWindow !== null && data.focusedWindow !== undefined) {
+        if (typeof data.focusedWindow !== "string" || userIdOwner(data.focusedWindow) !== deviceId) return undefined;
+    }
+    return {
+        currentScreen: data.currentScreen,
+        focusedWindow: data.focusedWindow ?? null,
+    };
+}
+
+/**
+ * 把 ViewData 快照发布成 raw 集合（由互联桥同步到 user 并转发动作），
+ * 导航状态直接写本机 user key 并广播。
+ */
+export function createDesktopViewPublisher(options: DesktopViewPublisherOptions): DesktopViewPublisher {
+    const { deviceId, raw, user } = options;
+    const globalId = (localId: string) => makeUserId(deviceId, localId);
+    const rawList = (key: string, value: unknown) => (raw.setData as (id: string, value: unknown) => void)(key, value);
+    const rawItem = (key: string, value: unknown) => (raw.setData as (id: string, value: unknown) => void)(key, value);
+    const deleteRaw = (key: string) => raw.deleteData(key as never);
+    const screenPrefix = "desktop.virtualScreens.";
+    const windowPrefix = "desktop.windows.";
+
+    let screenValues = new Map<string, { value: DesktopScreen; json: string }>();
+    let windowValues = new Map<string, { value: DesktopWindow; json: string }>();
+    let screenList: string[] = [];
+    let windowList: string[] = [];
+    let stateJson: string | undefined;
+    let lastState: DesktopState | undefined;
+    let registered = new Set<string>();
+
+    let disposed = false;
+    let scheduled = false;
+
+    function publish(): void {
+        if (disposed) return;
+        const snapshot = options.capture();
+
+        const screens = snapshot.screens.map((screen, index) => {
+            const value: DesktopScreen = {
+                id: globalId(screen.id),
+                index,
+                kind: screen.kind,
+                windowIds: screen.windowIds.map(globalId),
+            };
+            return { localId: screen.id, value, json: JSON.stringify(value) };
+        });
+        const windows = snapshot.windows.map((window) => {
+            const value: DesktopWindow = {
+                id: globalId(window.id),
+                title: window.title,
+                appId: window.appId,
+                kind: window.kind,
+            };
+            return { localId: window.id, value, json: JSON.stringify(value) };
+        });
+
+        const nextScreenValues = new Map(screens.map((screen) => [screen.localId, screen]));
+        const nextWindowValues = new Map(windows.map((window) => [window.localId, window]));
+        const nextScreenList = screens.map((screen) => screen.localId);
+        // 窗口集合只表示成员，顺序无意义；稳定排序避免切屏时产生无意义的列表更新
+        const nextWindowList = windows.map((window) => window.localId).sort();
+        const nextGlobalWindows = new Set(windows.map((window) => globalId(window.localId)));
+
+        for (const window of windows) {
+            const id = globalId(window.localId);
+            if (!registered.has(id)) {
+                registered.add(id);
+                options.registerFocusAction(id);
+            }
+        }
+        for (const screen of screens) {
+            const key = screenPrefix + screen.localId;
+            if (screenValues.get(screen.localId)?.json !== screen.json) rawItem(key, screen.value);
+        }
+        for (const window of windows) {
+            const key = windowPrefix + window.localId;
+            if (windowValues.get(window.localId)?.json !== window.json) rawItem(key, window.value);
+        }
+        if (!sameValue(screenList, nextScreenList)) rawList("desktop.virtualScreens", nextScreenList);
+        if (!sameValue(windowList, nextWindowList)) rawList("desktop.windows", nextWindowList);
+
+        // 先更新列表再删项：互联桥按列表移除并清理远端，删 raw 项本身不再重复广播
+        for (const id of screenValues.keys()) {
+            if (!nextScreenValues.has(id)) deleteRaw(screenPrefix + id);
+        }
+        for (const id of windowValues.keys()) {
+            if (!nextWindowValues.has(id)) deleteRaw(windowPrefix + id);
+        }
+        screenValues = new Map(screens.map((screen) => [screen.localId, screen]));
+        windowValues = new Map(windows.map((window) => [window.localId, window]));
+        screenList = nextScreenList;
+        windowList = nextWindowList;
+        registered = nextGlobalWindows;
+
+        const state: DesktopState = {
+            currentScreen: globalId(snapshot.currentScreen),
+            focusedWindow: snapshot.focusedWindow === null ? null : globalId(snapshot.focusedWindow),
+        };
+        const nextStateJson = JSON.stringify(state);
+        if (stateJson !== nextStateJson) {
+            stateJson = nextStateJson;
+            lastState = state;
+            (user.setData as (id: string, value: unknown) => void)(`desktop.${deviceId}.state`, state);
+            options.onState(state);
+        }
+    }
+
+    function schedule(): void {
+        if (disposed || scheduled) return;
+        scheduled = true;
+        queueMicrotask(() => {
+            scheduled = false;
+            if (disposed) return;
+            try {
+                publish();
+            } catch (error) {
+                console.error("[desktop-view] publish failed", error);
+            }
+        });
+    }
+
+    // 初始快照在模块初始化完成后发布；桌面包里部分状态常量在 ViewData 之后才创建
+    schedule();
+
+    return {
+        schedule,
+        state: () => lastState,
+        dispose() {
+            disposed = true;
+            registered.clear();
+        },
+    };
+}

@@ -1,4 +1,5 @@
 import type { MenuItem } from "../../../src/sys_api/menu";
+import type { DesktopScreen, DesktopState, DesktopWindow } from "./desktop_view";
 import type { SearchAlias, SearchAliasInput, SearchAliasPatch } from "./search_alias";
 import type { SearchPriorityRule, SearchPriorityRuleInput, SearchPriorityRulePatch } from "./search_priority";
 import type {
@@ -221,6 +222,12 @@ export interface RegistrySchema {
     /** user 动作；不传 refreshRate 时保留当前刷新率 */
     "display.screens[].setMode": { width: number; height: number; refreshRate?: number };
     "display.screens[].setRefreshRate": number;
+    /** 官方桌面虚拟屏和窗口；raw 里是本机集合，经互联同步到 user 后 id 带设备前缀 */
+    "desktop.virtualScreens": id<"desktop.virtualScreens[]">[];
+    "desktop.virtualScreens[]": DesktopScreen;
+    "desktop.windows": id<"desktop.windows[]">[];
+    "desktop.windows[]": DesktopWindow;
+    "desktop.windows[].focus": true;
     "clipboard.list": id<"clipboard.list[]">[];
     "clipboard.list[]": {
         id: string;
@@ -387,6 +394,13 @@ export interface UserRegistrySchema {
     "display[].screens[]": RegistrySchema["display.screens[]"];
     "display[].screens[].setMode": RegistrySchema["display.screens[].setMode"];
     "display[].screens[].setRefreshRate": number;
+
+    "desktop[].virtualScreens": id<"desktop[].virtualScreens[]">[];
+    "desktop[].virtualScreens[]": DesktopScreen;
+    "desktop[].windows": id<"desktop[].windows[]">[];
+    "desktop[].windows[]": DesktopWindow;
+    "desktop[].windows[].focus": true;
+    "desktop[].state": DesktopState;
 
     "clipboard[].set": id<"clipboard[].set[]">[];
     "clipboard[].set[]": RegistrySchema["clipboard.list[]"];

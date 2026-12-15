@@ -41,6 +41,11 @@ describe("user registry id 规则", () => {
             ["brightness.displays.d1.brightness", "brightness.devA.displays.devA/d1.brightness"],
             ["power.devices", "power.devA.devices"],
             ["power.devices./org/path", "power.devA.devices.devA/%2Forg%2Fpath"],
+            ["desktop.virtualScreens", "desktop.devA.virtualScreens"],
+            ["desktop.virtualScreens.view-1", "desktop.devA.virtualScreens.devA/view-1"],
+            ["desktop.windows", "desktop.devA.windows"],
+            ["desktop.windows.win-1", "desktop.devA.windows.devA/win-1"],
+            ["desktop.windows.win-1.focus", "desktop.devA.windows.devA/win-1.focus"],
         ];
         for (const [legacy, userKey] of pairs) {
             expect(mapper.toUserKey(legacy)).toBe(userKey);

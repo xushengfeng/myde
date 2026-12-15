@@ -34,6 +34,8 @@ export const SHARED_COLLECTIONS: SharedCollectionSpec[] = [
     { legacy: "clipboard.list", entity: "clipboard", name: "set", suffixes: [".copy", ".delete"] },
     { legacy: "brightness.displays", entity: "brightness", name: "displays", suffixes: [".brightness"] },
     { legacy: "power.devices", entity: "power", name: "devices", suffixes: [] },
+    { legacy: "desktop.virtualScreens", entity: "desktop", name: "virtualScreens", suffixes: [] },
+    { legacy: "desktop.windows", entity: "desktop", name: "windows", suffixes: [".focus"] },
     { legacy: "search.priority", entity: "search", name: "priority", suffixes: [".update", ".delete"] },
     { legacy: "search.alias", entity: "search", name: "alias", suffixes: [".update", ".delete"] },
     {

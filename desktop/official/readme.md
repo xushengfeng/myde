@@ -12,7 +12,9 @@
 
 关于系统api，比如操作和更新，通过`registry`推送订阅器来实现，它通过key统一不同myde api接口，rawRegistry把数据连接到hub中。hub可以通过自动化策略实现自动化行为、数据过滤等；可以通过互联推送和接收数据并聚合；通过 agent socket 提供给 AI 读取和操作（协议见 [AI agent 接入协议](ai-agent.md)，pi adapter 见 `agent/pi/`）。最终hub数据传递给userReg最终呈现在ui上。Agent socket 会按时间窗口合并状态变化、单独保留用户/AI 操作、失败动作结果和自动策略文本事件，不提供 opId 或因果配对。
 
-userReg 按 id 绑定，raw/store 和内部策略仍用旧本地 key，由 hub 内部做兼容映射：跨设备共享集合按设备放在顶层（`notification.<dev>.set`、`media.<dev>.set`、`app.<dev>.set`、`tray.<dev>.set`、`clipboard.<dev>.set`、`brightness.<dev>.displays`、`power.<dev>.devices`），集合项 id 为全网唯一 `<deviceId>/<localId>`，所以 item/action key 设备段重复（如 `notification.devA.set.devA/42`）；UI 用 `notification.*.set`、`notification.*.set.devA/42` 这类 `*` 设备段只读聚合访问，顺序由 UI 自己决定。单设备命名空间在实体位置插入 deviceId（如 `power.profile.<dev>`、`power.battery.<dev>`、`wifi.<dev>.enabled`、`wifi.<dev>.accessPoints.<ssid>`），子项不再重复带前缀。
+userReg 按 id 绑定，raw/store 和内部策略仍用旧本地 key，由 hub 内部做兼容映射：跨设备共享集合按设备放在顶层（`notification.<dev>.set`、`media.<dev>.set`、`app.<dev>.set`、`tray.<dev>.set`、`clipboard.<dev>.set`、`brightness.<dev>.displays`、`power.<dev>.devices`、`desktop.<dev>.virtualScreens`、`desktop.<dev>.windows`），集合项 id 为全网唯一 `<deviceId>/<localId>`，所以 item/action key 设备段重复（如 `notification.devA.set.devA/42`）；UI 用 `notification.*.set`、`notification.*.set.devA/42` 这类 `*` 设备段只读聚合访问，顺序由 UI 自己决定。单设备命名空间在实体位置插入 deviceId（如 `power.profile.<dev>`、`power.battery.<dev>`、`wifi.<dev>.enabled`、`wifi.<dev>.accessPoints.<ssid>`），子项不再重复带前缀。
+
+官方桌面把每台设备的虚拟屏、屏内顶层窗口和 `desktop.<dev>.state`（当前屏、聚焦窗口）作为 owner 所有的只读状态同步给互联设备（`src/desktop_view.ts` 发布快照，导航状态单独广播）；屏按 `index` 排空间顺序，窗口属于哪张屏及层序只在虚拟屏项的 `windowIds` 里。`desktop.<dev>.windows.<id>.focus` 动作路由回属主设备，按“退出总览/搜索 → 切到窗口所在虚拟屏 → 聚焦”执行；置顶屏窗口不切当前屏，锁屏和待拉取窗口拒绝。远端镜像窗口是本机桌面的窗口，和远端原窗口是两个 id。字段语义见 [AI agent 接入协议](ai-agent.md)。
 
 自动化、远程互联、ai控制调控系统 成为默认桌面的特色
 

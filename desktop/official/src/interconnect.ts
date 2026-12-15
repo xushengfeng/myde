@@ -32,7 +32,9 @@ export type SharedListKey =
     | "tray.list"
     | "search.priority"
     | "search.alias"
-    | "search.provider";
+    | "search.provider"
+    | "desktop.virtualScreens"
+    | "desktop.windows";
 
 export const SHARED_LISTS: SharedListKey[] = [
     "notification.list",
@@ -45,12 +47,14 @@ export const SHARED_LISTS: SharedListKey[] = [
     "search.priority",
     "search.alias",
     "search.provider",
+    "desktop.virtualScreens",
+    "desktop.windows",
 ];
 
 const CLIPBOARD_CHUNK = 256 * 1024;
 
 const SHARED_KEY =
-    /^raw\.(notification\.list|media\.list|clipboard\.list|brightness\.displays|power\.devices|app\.list|tray\.list|search\.priority|search\.alias|search\.provider)(\..*)?$/;
+    /^raw\.(notification\.list|media\.list|clipboard\.list|brightness\.displays|power\.devices|app\.list|tray\.list|search\.priority|search\.alias|search\.provider|desktop\.virtualScreens|desktop\.windows)(\..*)?$/;
 
 export interface CollectionCompanion {
     field: string;
@@ -104,6 +108,7 @@ function createAdapter(config: {
         match(key: string): CollectionDynamicMatch | undefined;
         actionsFor?(path: string[]): Array<{ path: string[]; action: string }>;
     };
+    order?(value: unknown): number | undefined;
     toWire?(value: unknown, uid: string): unknown;
     iconRefs?: boolean;
 }): CollectionAdapter {
@@ -141,6 +146,7 @@ function createAdapter(config: {
         matchDynamic: config.dynamic?.match,
         dynamicActionsFor: config.dynamic?.actionsFor,
         order(value) {
+            if (config.order) return config.order(value);
             const time = valueObject(value).time;
             return typeof time === "number" ? time : undefined;
         },
@@ -302,6 +308,18 @@ export const ADAPTERS: Record<SharedListKey, CollectionAdapter> = {
         key: "power.devices",
         fullEntry: true,
     }),
+    // 桌面布局：屏按 index 排序，窗口按集合同步；聚焦动作路由回属主设备
+    "desktop.virtualScreens": createAdapter({
+        key: "desktop.virtualScreens",
+        order(value) {
+            const index = valueObject(value).index;
+            return typeof index === "number" ? index : undefined;
+        },
+    }),
+    "desktop.windows": createAdapter({
+        key: "desktop.windows",
+        actions: [".focus"],
+    }),
     // 远程图标启动：本地应用列表同步给对端，`.launch` 动作路由回属主设备启动
     "app.list": createAdapter({
         key: "app.list",
@@ -421,6 +439,12 @@ export interface InterconnectActions {
     remoteLaunchPrepare?(info: { deviceId: string; appId: string; title: string }): void | Promise<void>;
     /** 收到其他设备广播的搜索选择事件 */
     searchSelection?(selection: unknown): void;
+    /** 远端请求聚焦本机桌面上的窗口（uid 是本机窗口 id） */
+    desktopWindowFocus?(uid: string, value: unknown): void | Promise<void>;
+    /** 收到其他设备的桌面导航状态（当前屏与聚焦窗口） */
+    desktopViewState?(deviceId: string, state: unknown): void;
+    /** 当前桌面导航状态；新设备连上时补发一次 */
+    desktopViewStateSnapshot?(): unknown;
 }
 
 type WireOp =
@@ -493,6 +517,7 @@ export class InterconnectBridge {
     private readonly announced = new Map<SharedListKey, Set<string>>();
     private readonly updateTimers = new Map<string, ReturnType<typeof setTimeout>>();
     private readonly remoteClipboardLocal = new Map<string, string>();
+    private readonly remoteViewStateDevices = new Set<string>();
     /** 远端应用图标缓存：`设备|uid|尺寸` → data URL；空串表示对端也没有 */
     private readonly appIconCache = new Map<string, string>();
     private readonly appIconPending = new Map<string, Promise<string | undefined>>();
@@ -560,6 +585,18 @@ export class InterconnectBridge {
                     this.op.actions.searchSelection?.(event.data);
                 } catch (error) {
                     console.warn("[interconnect] apply searchSelection failed", error);
+                }
+            }),
+        );
+        this.cleanups.push(
+            this.app.on<{ deviceId?: string; state?: unknown }>("reg", "desktopViewState", (event) => {
+                const deviceId = event.data?.deviceId;
+                if (typeof deviceId !== "string" || deviceId === this.myId) return;
+                try {
+                    this.remoteViewStateDevices.add(deviceId);
+                    this.op.actions.desktopViewState?.(deviceId, event.data?.state);
+                } catch (error) {
+                    console.warn("[interconnect] apply desktopViewState failed", error);
                 }
             }),
         );
@@ -677,6 +714,14 @@ export class InterconnectBridge {
         void this.app
             .send(AnyTarget, "reg", "searchSelection", selection)
             .catch((error: unknown) => console.warn("[interconnect] broadcast searchSelection failed", error));
+    }
+
+    /** 广播本机桌面的当前虚拟屏和聚焦窗口 */
+    broadcastDesktopViewState(deviceId: string, state: unknown): void {
+        if (this.disposed) return;
+        void this.app
+            .send(AnyTarget, "reg", "desktopViewState", { deviceId, state })
+            .catch((error: unknown) => console.warn("[interconnect] broadcast desktopViewState failed", error));
     }
 
     dispose(): void {
@@ -1009,6 +1054,10 @@ export class InterconnectBridge {
                     }
                 }
             }
+            const viewState = this.op.actions.desktopViewStateSnapshot?.();
+            if (viewState !== undefined) {
+                await this.app.send(targetId, "reg", "desktopViewState", { deviceId: this.myId, state: viewState });
+            }
             if (this.op.connect.isConnected(targetId)) this.synced.add(targetId);
         } catch (error) {
             console.warn("[interconnect] sync failed", targetId, error);
@@ -1303,6 +1352,8 @@ export class InterconnectBridge {
             }
             this.deleteUser(this.userSetKey(adapter, deviceId));
         }
+        this.deleteUser(`desktop.${deviceId}.state`);
+        this.remoteViewStateDevices.delete(deviceId);
         for (const id of [...this.remotePayloads.keys()]) {
             if (userIdOwner(id) !== deviceId) continue;
             this.remotePayloads.delete(id);
@@ -1333,6 +1384,8 @@ export class InterconnectBridge {
             }
             for (const deviceId of devices) this.deleteUser(this.userSetKey(adapter, deviceId));
         }
+        for (const deviceId of this.remoteViewStateDevices) this.deleteUser(`desktop.${deviceId}.state`);
+        this.remoteViewStateDevices.clear();
         this.remotePayloads.clear();
         this.payloadIconRefs.clear();
         for (const url of this.remoteIconUrls.values()) URL.revokeObjectURL(url);
@@ -1423,6 +1476,10 @@ export class InterconnectBridge {
                 const menuId = Number(value);
                 if (Number.isFinite(menuId)) await this.op.actions.trayMenuClick(uid, menuId);
             }
+            return;
+        }
+        if (list === "desktop.windows" && action === "focus") {
+            await this.op.actions.desktopWindowFocus?.(uid, value);
         }
     }
 
@@ -1507,6 +1564,12 @@ export class InterconnectBridge {
             this.op.user.setSetCallback(`${base}.active` as "tray[].set[].active", () => send("active"));
             this.op.user.setSetCallback(`${base}.menuClick` as "tray[].set[].menuClick", (value) =>
                 send("menuClick", value),
+            );
+            return;
+        }
+        if (adapter.key === "desktop.windows") {
+            this.op.user.setSetCallback(`${base}.focus` as "desktop[].windows[].focus", (value) =>
+                send("focus", value),
             );
         }
     }
