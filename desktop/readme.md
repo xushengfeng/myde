@@ -39,6 +39,19 @@ const { MSysApi, MRootDir, MInputMap, MUtils } = myde;
 const { server, runApp, runAppArgs } = MSysApi.server({ render });
 ```
 
+### 命令执行
+
+```typescript
+const result = await MSysApi.exec("git", ["status", "--short"], {
+    cwd: "~/Projects/demo",
+    timeoutMs: 3000,
+    maxOutputBytes: 256 * 1024,
+});
+// result: { code, signal, stdout, stderr, stdoutTruncated, stderrTruncated, timedOut, aborted, ok, durationMs }
+```
+
+直接以参数数组启动，不经过 shell；需要管道/重定向时显式调用 `/bin/sh -c`。`env` 合并到会话环境（undefined 删除变量），`input` 写入 stdin 后关闭；非零退出码、超时和取消通过结果字段返回，只有参数非法或进程无法启动才 reject。
+
 ### 应用管理
 
 ```typescript

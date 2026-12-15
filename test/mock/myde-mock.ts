@@ -14,6 +14,7 @@ import type {
 import type { TrayEvents, TrayItemEvents, tray } from "../../src/sys_api/appIndicator";
 import type { BlueDeviceEvents, BlueEvents, blue } from "../../src/sys_api/blue";
 import type { display, Rect, ScreenColor, Transform } from "../../src/sys_api/display";
+import type { ExecOptions, ExecResult } from "../../src/sys_api/exec";
 import { inputSim } from "../../src/sys_api/input_sim";
 import type { LidEvents, lid } from "../../src/sys_api/lid";
 import type { MenuItem } from "../../src/sys_api/menu";
@@ -2274,6 +2275,21 @@ export function createMockMyde(config: MockConfig = {}): DesktopApi {
                 XDG_RUNTIME_DIR: "/tmp/mock",
                 LANG: "en_US.UTF-8",
                 LANGUAGE: "en_US:en",
+            };
+        },
+        exec: async (program: string, args: readonly string[] = [], options?: ExecOptions): Promise<ExecResult> => {
+            log("exec", program, args, options);
+            return {
+                code: 0,
+                signal: null,
+                stdout: "",
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                timedOut: false,
+                aborted: false,
+                ok: true,
+                durationMs: 0,
             };
         },
         server: (op: { dev?: boolean; render: renderTools }) => {

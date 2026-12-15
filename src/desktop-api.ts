@@ -22,6 +22,7 @@ import type { brightness } from "./sys_api/brightness";
 import type { compute as computeService } from "./sys_api/compute/compute";
 import type { display } from "./sys_api/display";
 import { getEnv } from "./sys_api/env";
+import { exec } from "./sys_api/exec";
 import type { fingerprint } from "./sys_api/fingerprint";
 import { vfs } from "./sys_api/fs";
 import type { fuse } from "./sys_api/fuse";
@@ -54,6 +55,7 @@ export const _myde = {
         getDesktopIcon,
         refreshDesktopEntries,
         getEnv,
+        exec,
         server,
         fs: new vfs("/"),
         login: setPowerState,
@@ -166,6 +168,7 @@ export type {
     ScreenColor,
     ScreenColorCapabilities,
 } from "./sys_api/display";
+export type { ExecOptions, ExecResult } from "./sys_api/exec";
 export type {
     FingerprintDeviceEvents,
     FingerprintEnrollStatus,

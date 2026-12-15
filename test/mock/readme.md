@@ -372,6 +372,7 @@ interface MockConfig {
 | `getDesktopIcon` | ✅ | 返回icon字符串 |
 | `refreshDesktopEntries` | ✅ | 空实现 |
 | `getEnv` | ✅ | 返回mock环境变量，可扩展 |
+| `exec` | ✅ | 空实现，返回 code 0 的空结果 |
 | `server` | ✅ | 返回mock WaylandServer |
 | `fs` | ✅ | MockVfsStore内存文件系统 |
 | `nativefs` | ✅ | 内存命名空间，够 perf 日志等只写文件的功能跑通 |
