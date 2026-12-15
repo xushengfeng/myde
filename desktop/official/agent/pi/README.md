@@ -38,7 +38,7 @@ pi --session-dir <固定目录> --continue \
 - 过滤规则命中时，触发内容以 `myde-filter` 自定义消息以 `display: true` 加入 session，包含规则 id/name、emit 文本、可选 data 和 watch key 当前值快照；规则的原始 state 事件不进入模型上下文。
 - myde 相关系统提示作为结构化 `myde` section 注入（`before_agent_start` 修改 `systemPromptOptions.sections`），由 pi 按 section diff 成追加的 system 补丁；修改提示词只影响该 section，不重写已有上下文前缀。
 - adapter 默认订阅本机 `search.<dev>.selection` 和 `search.<dev>.results`（与模型订阅共用引用计数，不写入模型订阅列表，模型 `hub_unsubscribe` 不能移除）；用户或 AI 触发搜索项后的 selection 作为 `[selection]` 上下文事件送达，AI 调用 `search.<dev>.search` 后的结果摘要作为 `[search-results]` 自动送达，不需要模型提前订阅或轮询。selection 包含 query、手写 actor、选中项及首项到选择项的摘要（超长截断但选择项始终保留）。
-- 模型文本回复、`hub_get` / `hub_set` 等工具调用及结果都在 pi 中可见；最终带文本的 assistant 消息同时通过 `message` 发回桌面。
+- 模型文本回复、`hub_get` / `hub_set` 等工具调用及结果都在 pi 中可见；桌面只显示通过 `reply` 工具发送的回复，直接输出的普通文本不会通过 `message` 发回桌面。
 - 完整的会话历史保存在 `--session-dir` 下的同一个 session 文件中，重新启动 pi 后可见。
 
 ## 过滤规则
@@ -51,9 +51,9 @@ pi --session-dir <固定目录> --continue \
 
 ## 工具与状态
 
-- 连接后注册 `hub_get`、`hub_get_and_subscribe`、`hub_unsubscribe`、`hub_set` 和 `filter_list`、`filter_get`、`filter_write`、`filter_delete`、`filter_test` 工具，系统提示要求桌面状态和操作优先走这些工具。
+- 连接后注册 `reply`、`hub_get`、`hub_get_and_subscribe`、`hub_unsubscribe`、`hub_set` 和 `filter_list`、`filter_get`、`filter_write`、`filter_delete`、`filter_test` 工具，系统提示要求桌面状态和操作优先走这些工具，回复用户必须调用 `reply` 工具。
 - 系统提示包含统一 key 的构造规则和各 API 值的语义解释（电量、性能模式、媒体时间、音量 0-1、亮度 0-100、通知关闭原因等），并要求以 hub 返回值为准，不要用底层工具自行改写或推翻。
-- 系统提示提醒模型：只有 hub 工具确实无法完成时才考虑底层工具（pi 内置的 `bash`、`read`、`edit`、`write` 等），调用前先用普通文本向用户说明需要做什么、为什么 hub 工具做不到并询问是否允许。这是提示词约束，不做运行时拦截。
+- 系统提示提醒模型：只有 hub 工具确实无法完成时才考虑底层工具（pi 内置的 `bash`、`read`、`edit`、`write` 等），调用前先用 `reply` 工具向用户说明需要做什么、为什么 hub 工具做不到并询问是否允许。这是提示词约束，不做运行时拦截。
 - `input.user` 在 agent 运行中时用 `steer` 排队。
 - pi 的 `agent_start` / `agent_end` 映射为桌面 `busy` / `idle`。
 - 桌面断线时每 2 秒重试连接。模型要求订阅的 key 记在 session 的 `myde-pi-state` 自定义条目里，重连或重启 pi 后自动重新 `hub_getAndSubscribe`（桌面本身仍不重放旧事件）。模型直接订阅和过滤规则监听共用按 key 引用计数的订阅表：同一 key 只向桌面订阅一次；模型取消订阅时若仍有规则监听则保留桌面订阅；规则停用/删除时释放它独占的订阅。

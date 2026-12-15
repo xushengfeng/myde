@@ -37,28 +37,6 @@ const EVENT_FLUSH_IDLE_MS = 120;
 const EVENT_FLUSH_BUSY_MS = 500;
 const HIGH_FREQUENCY_KEY_PATTERNS = [/^time\.[^.]+\.second$/, /^media\.[^.]+\.set\..+\.currentTime$/];
 
-interface PiMessageLike {
-    role?: string;
-    content?: unknown;
-}
-
-function extractText(message: PiMessageLike | undefined): string {
-    if (!message) return "";
-    const content = message.content;
-    if (typeof content === "string") return content;
-    if (!Array.isArray(content)) return "";
-    const parts: string[] = [];
-    for (const part of content) {
-        if (typeof part === "string") {
-            parts.push(part);
-        } else if (part && typeof part === "object" && (part as { type?: unknown }).type === "text") {
-            const text = (part as { text?: unknown }).text;
-            if (typeof text === "string") parts.push(text);
-        }
-    }
-    return parts.join("");
-}
-
 function formatEventTime(at: number): string {
     const date = new Date(at);
     const pad = (value: number, width = 2) => String(value).padStart(width, "0");
@@ -126,8 +104,8 @@ function systemPrompt(deviceId: string): string {
 - 没有 opId，操作和失败结果可能不是一一对应的：失败 result 可能是用户抢先操作、自动策略或其他操作产生的；automation 事件只是说明策略运行过，不指定它改了哪些 key。请结合上下文和状态自行判断。
 - 高频 key：time.<dev>.second（每秒更新）、media.<dev>.set.<id>.currentTime（播放时约每 100ms 更新）。订阅前确认确有需要；如果事件频繁出现且当前任务不需要持续跟踪，直接调用 hub_unsubscribe(subscriptionId) 取消对应订阅，不要被高频事件拖入重复回合或反复回复。需要长期监控阈值或跨 key 条件（如电量降到某值且未充电）时，用 filter_* 工具创建过滤规则，由规则在 adapter 本地筛选后只把命中结果发给你，不要直接订阅每秒/每 1% 变化的 key 来自己判断。
 - key 中设备段可以用 * 只读聚合访问整个网络，例如 notification.*.set、media.*.set；* 只能用于读取/订阅，不能用 hub_set 写。
-- 只有需要回应/报告用户时才调用普通文本回复；执行桌面操作通过 hub_set，不要假定操作会立刻在状态里体现。不需要为了查 key 去读 myde 源码或调用系统命令，下面的 key 规则已经足够。
-- 必须优先使用 myde 工具（hub_get / hub_get_and_subscribe / hub_unsubscribe / hub_set）完成桌面状态读取和操作。只有这些工具确实无法完成、或缺少对应 key/能力时，才考虑底层系统能力；调用 bash/read/edit/write 等 pi 底层工具前，必须先用普通文本向用户说明需要做什么、为什么 hub 工具做不到并询问是否允许，等待用户明确同意后再调用。不要直接调用 gdbus、shell 或读取系统文件。
+- 只有需要回应/报告用户时才调用 reply 工具发送回复；直接输出的普通文本不会显示在桌面，必须通过 reply 工具回复。执行桌面操作通过 hub_set，不要假定操作会立刻在状态里体现。不需要为了查 key 去读 myde 源码或调用系统命令，下面的 key 规则已经足够。
+- 必须优先使用 myde 工具（hub_get / hub_get_and_subscribe / hub_unsubscribe / hub_set）完成桌面状态读取和操作。只有这些工具确实无法完成、或缺少对应 key/能力时，才考虑底层系统能力；调用 bash/read/edit/write 等 pi 底层工具前，必须先调用 reply 工具向用户说明需要做什么、为什么 hub 工具做不到并询问是否允许，等待用户明确同意后再调用。不要直接调用 gdbus、shell 或读取系统文件。
 
 统一 key 规则：
 1. 共享集合按设备放在顶层：<entity>.<dev>.<set>（notification/media/app/tray/clipboard 的 set；brightness 的 displays；power 的 devices）。
@@ -461,25 +439,9 @@ export default function (pi: ExtensionAPI) {
         updateStatus("busy");
     });
 
-    pi.on("agent_end", (event) => {
+    pi.on("agent_end", () => {
         agentBusy = false;
         updateStatus("idle");
-        const messages = (event as { messages?: PiMessageLike[] }).messages ?? [];
-        for (let i = messages.length - 1; i >= 0; i--) {
-            const message = messages[i];
-            if (message?.role !== "assistant") continue;
-            const text = extractText(message).trim();
-            if (!text) continue;
-            const notification: AgentMessageNotification = {
-                id: `pi-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-                kind: lastTrigger,
-                text,
-                format: "markdown",
-                at: Date.now(),
-            };
-            client?.message(notification);
-            break;
-        }
     });
 
     pi.on("session_start", (_event, ctx) => {
@@ -534,6 +496,48 @@ export default function (pi: ExtensionAPI) {
         filterEngine = undefined;
         client?.close();
         client = undefined;
+    });
+
+    pi.registerTool({
+        name: "reply",
+        label: "MyDE Reply",
+        description:
+            "向桌面用户发送回复/报告。必须用此工具回复用户，直接输出的普通文本不会显示在桌面。",
+        promptSnippet: "向桌面用户发送回复/报告",
+        promptGuidelines: [
+            "需要回应或报告用户时必须调用 reply 工具，直接输出文本不会显示在桌面。",
+            "reply 只发送最终给用户看的内容；桌面不展示思考过程和工具步骤。",
+        ],
+        parameters: Type.Object({
+            text: Type.String({ description: "发送给用户的完整 Markdown 回复/报告" }),
+        }),
+        async execute(_toolCallId, params) {
+            const active = snapshot();
+            if (!active) {
+                return { content: [{ type: "text", text: "未连接桌面" }], details: { ok: false } };
+            }
+            try {
+                const notification: AgentMessageNotification = {
+                    id: `pi-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                    kind: lastTrigger,
+                    text: params.text,
+                    format: "markdown",
+                    at: Date.now(),
+                };
+                active.message(notification);
+                return { content: [{ type: "text", text: JSON.stringify({ ok: true }) }], details: { ok: true } };
+            } catch (error) {
+                return {
+                    content: [
+                        {
+                            type: "text",
+                            text: `reply 失败：${error instanceof Error ? error.message : String(error)}`,
+                        },
+                    ],
+                    details: { ok: false },
+                };
+            }
+        },
     });
 
     pi.registerTool({
