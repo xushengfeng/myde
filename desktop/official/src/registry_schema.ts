@@ -1,12 +1,7 @@
 import type { MenuItem } from "../../../src/sys_api/menu";
 import type { SearchAlias, SearchAliasInput, SearchAliasPatch } from "./search_alias";
 import type { SearchPriorityRule, SearchPriorityRuleInput, SearchPriorityRulePatch } from "./search_priority";
-import type {
-    SearchApiRequest,
-    SearchApiResult,
-    SearchSelectRequest,
-    SearchSelectionEvent,
-} from "./search_selection";
+import type { SearchApiRequest, SearchApiResult, SearchSelectionEvent, SearchSelectRequest } from "./search_selection";
 
 /** 特殊 id 类型，表示可以用 registry.get 获取 */
 export type id<T extends string = string> = string & { __brand: T };
@@ -185,6 +180,10 @@ export interface RegistrySchema {
         commentLocal: string;
         icon: string;
         exec: string;
+        /** Exec 静态参数模板，保留字段码 */
+        args: string[];
+        /** .desktop 文件路径（%k 展开用） */
+        desktopPath?: string;
         env?: Record<string, string>;
         /** `.desktop` 的 Actions；远端应用右键菜单和搜索共用 */
         actions?: {
@@ -193,6 +192,7 @@ export interface RegistrySchema {
             nameLocal: string;
             icon: string;
             exec: string;
+            args: string[];
             env?: Record<string, string>;
         }[];
     };

@@ -6,6 +6,7 @@ const mus = require("myde-unix-socket") as typeof import("myde-unix-socket");
 import { addStyle, button, ele, image, initDKH, input, pack, txt, view } from "dkh-ui";
 import { _myde as myde } from "../../desktop-api";
 import { getDesktopEntries, getDesktopIcon } from "../../sys_api/application";
+import { expandDesktopExec } from "../../sys_api/desktop_exec";
 import { type ImComposeState, inputMethod, type inputMethodContext } from "../../sys_api/input_method";
 import { renderToolsHtmlEl } from "../../wayland/render_tools_el";
 
@@ -57,7 +58,7 @@ function sendScrollEvent(p: WheelEvent) {
 function runApp(execPath: string, args: string[] = []) {
     console.log(`Running application: ${execPath}`);
 
-    const subprocess = serverX.runApp(`${execPath} ${args.join(" ")}`, xServerNum);
+    const subprocess = serverX.runAppArgs(execPath, args, { xServerNum });
 
     const logData: string[] = [];
 
@@ -377,8 +378,7 @@ view("y")
             return view("x")
                 .add([imageView, txt(app.nameLocal)])
                 .on("click", () => {
-                    const exec = app.exec.split(" ")[0]; // 简单处理参数
-                    runApp(exec, app.exec.split(" ").slice(1));
+                    runApp(app.exec, expandDesktopExec(app, app)[0] ?? []);
                 });
         }),
     )

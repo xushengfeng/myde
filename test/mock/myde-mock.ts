@@ -2247,6 +2247,7 @@ export function createMockMyde(config: MockConfig = {}): DesktopApi {
                 commentLocal: "",
                 icon: "application-default-icon",
                 exec: id,
+                args: [],
                 desktopFile: `${id}.desktop`,
             };
         },
@@ -2282,6 +2283,14 @@ export function createMockMyde(config: MockConfig = {}): DesktopApi {
             return {
                 runApp: (exec: string, op?: number | { xServerNum?: number; env?: Record<string, string> }) => {
                     log("runApp", exec, op);
+                    return {} as any;
+                },
+                runAppArgs: (
+                    program: string,
+                    args: string[],
+                    op?: { xServerNum?: number; env?: Record<string, string> },
+                ) => {
+                    log("runAppArgs", program, args, op);
                     return {} as any;
                 },
                 startXwayland: async () => undefined,

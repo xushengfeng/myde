@@ -223,13 +223,24 @@ export function server(op: { dev?: boolean; render: renderTools }) {
     };
 
     return {
-        /** 启动应用；第二个参数可以是 display 编号，也可以是 { xServerNum, env } */
+        /** 启动应用（命令按空格拆分，兼容旧调用）；第二个参数可以是 display 编号，也可以是 { xServerNum, env } */
         runApp: (exec: string, op?: number | RunAppOptions) => {
             const options: RunAppOptions = typeof op === "number" ? { xServerNum: op } : (op ?? {});
             return spawnApp(exec, {
                 ...options,
                 xServerNum: hasDisplayNumber(options.xServerNum) ? options.xServerNum : xwaylandDisplay,
             });
+        },
+        /** 以参数数组启动应用，不经过 shell，也不拆分程序名/参数 */
+        runAppArgs: (program: string, args: readonly string[] = [], op?: RunAppOptions) => {
+            const options = op ?? {};
+            return spawnAppParts(
+                program,
+                [...args],
+                hasDisplayNumber(options.xServerNum) ? options.xServerNum : xwaylandDisplay,
+                deEnv,
+                options.env,
+            );
         },
         startXwayland,
         stopXwayland,

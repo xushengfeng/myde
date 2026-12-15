@@ -113,7 +113,7 @@ export type LaunchHost = {
         onClose: () => void,
     ): LaunchPanelHandle;
     /** 启动进程（含 Xwayland 准备） */
-    startProcess(exec: string, env?: Record<string, string>): Promise<LaunchChild>;
+    startProcess(exec: string, args: string[], env?: Record<string, string>): Promise<LaunchChild>;
     /** 强杀进程树（还没有窗口的阶段） */
     killProcessTree(pid: number): Promise<void>;
     /** 已有窗口的取消走窗口关闭 */
@@ -293,9 +293,9 @@ export class LaunchController {
     }
 
     /** 启动进程；启动失败/提前退出：没有窗口就保留占位面板，并立即露出取消按钮 */
-    async spawn(state: PendingLaunch, exec: string, env?: Record<string, string>): Promise<void> {
+    async spawn(state: PendingLaunch, exec: string, args: string[] = [], env?: Record<string, string>): Promise<void> {
         try {
-            const child = await this.host.startProcess(exec, env);
+            const child = await this.host.startProcess(exec, args, env);
             state.child = child;
             child.once("error", () => this.showLaunchCancel(state));
             child.once("exit", () => this.showLaunchCancel(state));

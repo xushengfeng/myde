@@ -910,7 +910,7 @@ async function init() {
                     };
                 }
 
-                return {
+                const serverHost = {
                     runApp: (exec: string, runOp?: { env?: Record<string, string> }) => {
                         const env = runOp?.env ?? {};
                         const rawDelay = Number(env.MOCK_OPEN_DELAY_MS ?? 0);
@@ -1005,6 +1005,11 @@ async function init() {
                     stopXwayland: () => {},
                     server: mockServer,
                 } as any;
+                return {
+                    ...serverHost,
+                    runAppArgs: (program: string, _args: string[], runOp?: { env?: Record<string, string> }) =>
+                        serverHost.runApp(program, runOp),
+                };
             },
         },
     };

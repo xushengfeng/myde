@@ -36,7 +36,7 @@ const { MSysApi, MRootDir, MInputMap, MUtils } = myde;
 ### 创建Wayland服务器
 
 ```typescript
-const { server, runApp } = MSysApi.server({ render });
+const { server, runApp, runAppArgs } = MSysApi.server({ render });
 ```
 
 ### 应用管理
@@ -44,7 +44,7 @@ const { server, runApp } = MSysApi.server({ render });
 ```typescript
 // 获取桌面应用列表（带缓存，自动监听目录变化）
 const apps = await MSysApi.getDesktopEntries();
-// [{ name, nameLocal, exec, icon, actions? }]
+// [{ name, nameLocal, exec, args, icon, actions? }]
 // nameLocal 默认按会话语言（LANGUAGE / LC_ALL / LC_MESSAGES / LANG）匹配 Name[zh_CN] 等本地化字段，
 // 也可以显式传入语言列表覆盖：getDesktopEntries(["zh_CN", "zh"])
 
@@ -53,8 +53,8 @@ const apps = await MSysApi.refreshDesktopEntries();
 
 // 获取单个应用信息
 const app = await MSysApi.getDesktopEntry("firefox");
-// app.actions: [{ id, name, nameLocal, icon, exec, env? }]
-// `Actions=NewWindow;Private;` 声明的动作，可直接交给 runApp(action.exec, { env: action.env })
+// app.actions: [{ id, name, nameLocal, icon, exec, args, env? }]
+// `Actions=NewWindow;Private;` 声明的动作，args 是保留字段码的参数模板，展开后交给 runAppArgs(action.exec, args, { env: action.env })
 
 // 获取图标 (返回 blob URL，带缓存)
 const iconUrl = await MSysApi.getDesktopIcon("firefox", { theme: "breeze" });
@@ -1512,13 +1512,13 @@ serverX.runApp("chrome");
 serverX.runApp("chrome", 0);
 
 // 应用自带的环境变量（.desktop 里声明的）随启动传下去
-serverX.runApp(app.exec, { env: app.env });
+serverX.runAppArgs(app.exec, expandDesktopExec(app, app)[0] ?? [], { env: app.env });
 
 // 退出桌面时可选
 serverX.stopXwayland();
 ```
 
-`getDesktopEntries()` 会把 `Exec=env LIBVA_DRIVER_NAME=iHD mpv` 里的 `env A=1` 前缀解析到 `env` 上，并把 `Exec` 还原成真正的命令。`runApp(exec, { env })` 把这些变量合并进子进程环境，放最后，同名变量以它为准。
+`getDesktopEntries()` 会把 `Exec=env LIBVA_DRIVER_NAME=iHD mpv` 里的 `env A=1` 前缀解析到 `env` 上，并把 `Exec` 拆成程序 `exec` 和静态参数模板 `args`（保留字段码）。`expandDesktopExec()` 负责展开 `%f`/`%F`/`%u`/`%U`（本地路径按需转 `file://` URL）、`%i`/`%c`/`%k`、`%%`，并丢弃废弃字段码；`extraArgs` 追加在最后。`runAppArgs(program, args, { env })` 直接用参数数组启动，不经过 shell，也不按空格拆参数。`runApp(exec, { env })` 保留旧的命令字符串调用方式。`env` 把这些变量合并进子进程环境，放最后，同名变量以它为准。
 
 `runApp()` 启动的子进程会带上 `USER`/`LOGNAME`/`HOME` 等身份变量。以哪个用户启动由桌面进程自身身份决定，不依赖启动环境里的 `USER`：这样在应用内再启动的桌面（例如从 myde 原生模式的终端里启动窗口模式桌面）也能继续启动应用，而不会因为缺少 `USER` 退化成 root 导致 `spawn EPERM`。
 

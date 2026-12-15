@@ -2,6 +2,7 @@ import { button, image, pack, txt, view } from "dkh-ui";
 
 import type { WinHandle } from "../../../src/desktop-api";
 import type { blueDevice } from "../../../src/sys_api/blue";
+import { expandDesktopExec } from "../../../src/sys_api/desktop_exec";
 
 const { MSysApi, MInputMap, MUtils } = myde;
 
@@ -416,7 +417,7 @@ async function openLauncher() {
 
         appEl.on("click", async () => {
             await server.startXwayland();
-            server.runApp(app.exec, { env: app.env });
+            server.runAppArgs(app.exec, expandDesktopExec(app, app)[0] ?? [], { env: app.env });
             menu.remove();
         });
     }

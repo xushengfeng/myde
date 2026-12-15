@@ -19,6 +19,7 @@ import type {
 } from "../../../src/desktop-api";
 import { InputEventCodes } from "../../../src/input_codes/types";
 import type { blueDevice } from "../../../src/sys_api/blue";
+import { expandDesktopExec } from "../../../src/sys_api/desktop_exec";
 import type { MenuItem } from "../../../src/sys_api/menu";
 import type { wifiDevice } from "../../../src/sys_api/network";
 import type { NotificationData } from "../../../src/sys_api/notification";
@@ -134,13 +135,13 @@ import { ScreenManager } from "./screen";
 import type { ScreenId, ScreenPort, ScreenTransform } from "./screen_port";
 import { automaticScreenCastSources, chooseShareSources, type SharePickerHost } from "./screencast_picker";
 import { type SearchAiHandler, SearchEngine, type SearchProvider, type SearchResult, scoreLatin } from "./search";
-import { SearchAliasStore, type SearchAlias } from "./search_alias";
-import { SearchPriorityStore, type SearchPriorityRule } from "./search_priority";
+import { type SearchAlias, SearchAliasStore } from "./search_alias";
+import { type SearchPriorityRule, SearchPriorityStore } from "./search_priority";
 import {
     buildSearchSelection,
     type SearchApiRequest,
-    type SearchSelectRequest,
     type SearchSelectionEvent,
+    type SearchSelectRequest,
     summarizeSearchResult,
 } from "./search_selection";
 import {
@@ -264,12 +265,14 @@ let searchPriorityStore: SearchPriorityStore | undefined;
 /** 搜索别名；Registry 建立后初始化 */
 let searchAliasStore: SearchAliasStore | undefined;
 /** 最近一次搜索 API 查询，供 AI 触发结果 */
-let lastSearchApi: {
-    query: string;
-    resolvedQuery?: string;
-    actor: string;
-    results: SearchResult[];
-} | undefined;
+let lastSearchApi:
+    | {
+          query: string;
+          resolvedQuery?: string;
+          actor: string;
+          results: SearchResult[];
+      }
+    | undefined;
 let searchApiEngine: SearchEngine | undefined;
 let searchSelectionSeq = 0;
 
@@ -291,6 +294,35 @@ function desktopApp(appid: string, lans?: string[]): Promise<DesktopApp | undefi
         : MSysApi.getDesktopEntry(appid, lans);
 }
 
+type DesktopCommandContext = {
+    name: string;
+    nameLocal?: string;
+    icon: string;
+    desktopFile: string;
+    desktopPath?: string;
+};
+type DesktopCommandTemplate = { exec: string; args?: readonly string[] };
+
+/** 把 .desktop 的 Exec 模板展开成程序+参数（默认无目标，去掉 %f/%F/%u/%U） */
+function expandDesktopCommand(
+    app: DesktopCommandContext,
+    command: DesktopCommandTemplate,
+    options?: { targets?: readonly string[]; extraArgs?: readonly string[] },
+): { exec: string; args: string[] } {
+    const commands = expandDesktopExec(
+        { exec: command.exec, args: command.args ?? [] },
+        {
+            name: app.name,
+            nameLocal: app.nameLocal,
+            icon: app.icon,
+            desktopFile: app.desktopFile,
+            desktopPath: app.desktopPath,
+        },
+        options,
+    );
+    return { exec: command.exec, args: commands[0] ?? [] };
+}
+
 const knownAppIds = new Set<string>();
 function publishApps(apps: DesktopApp[]) {
     const ids: id<"app.list[]">[] = [];
@@ -307,8 +339,12 @@ function publishApps(apps: DesktopApp[]) {
             commentLocal: app.commentLocal,
             icon: app.icon,
             exec: app.exec,
+            args: app.args ?? [],
+            ...(app.desktopPath ? { desktopPath: app.desktopPath } : {}),
             env: app.env,
-            ...(app.actions?.length ? { actions: app.actions } : {}),
+            ...(app.actions?.length
+                ? { actions: app.actions.map((action) => ({ ...action, args: action.args ?? [] })) }
+                : {}),
         });
         const userId = makeUserId(localDeviceId, itemId);
         userRegistry.setSetCallback(
@@ -344,8 +380,10 @@ async function launchRegisteredApp(id: string, actionId?: string) {
     // 远端请求启动某个 Action：exec/env/名字都取动作自己的
     const action = actionId ? app.actions?.find((item) => item.id === actionId) : undefined;
     if (actionId && !action) return;
+    const command = expandDesktopCommand(app, action ?? app);
     launchApp({
-        exec: action?.exec ?? app.exec,
+        exec: command.exec,
+        args: command.args,
         env: action?.env ?? app.env,
         name: action?.nameLocal || action?.name || app.nameLocal || app.name,
         appid: app.desktopFile,
@@ -7192,6 +7230,8 @@ type AppIconLaunchInfo = {
     icon?: () => Promise<string | undefined>;
     /** 启动前收起所在弹窗（开始菜单、顶部快捷应用） */
     onLaunch?: () => void;
+    /** 展开后的程序参数 */
+    args?: string[];
 };
 
 function appLauncher(
@@ -7201,8 +7241,9 @@ function appLauncher(
     env?: Record<string, string>,
     appid?: string,
     onLaunch?: () => void,
+    args?: string[],
 ) {
-    const p = appIconEl(exec, env, { name, appid, icon: iconPath, onLaunch });
+    const p = appIconEl(exec, env, { name, appid, icon: iconPath, onLaunch, args });
     loadAppIcon(p, iconPath, name);
     return p;
 }
@@ -7223,6 +7264,7 @@ function appIconEl(exec?: string, env?: Record<string, string>, launch?: AppIcon
             launch?.onLaunch?.();
             launchApp({
                 exec,
+                args: launch?.args,
                 env,
                 name: launch?.name || exec,
                 appid: launch?.appid,
@@ -7313,6 +7355,8 @@ function loadAppIcon(
 
 type AppLaunchRequest = {
     exec: string;
+    /** 展开后的程序参数（见 desktop_exec） */
+    args?: string[];
     env?: Record<string, string>;
     name: string;
     appid?: string;
@@ -7672,7 +7716,7 @@ function launchApp(req: AppLaunchRequest) {
     }
 
     // 启动失败/提前退出：没有窗口就保留占位面板，并立即露出取消按钮
-    void launchCtl.spawn(state, req.exec, req.env);
+    void launchCtl.spawn(state, req.exec, req.args ?? [], req.env);
 }
 
 /** 客户端窗口到达：填进从启动就存在的 frame，只换 content，元素和盒都不换 */
@@ -9882,9 +9926,9 @@ function createLaunchHost(): LaunchHost {
         },
         focusWindow: (winid) => viewData.focusWin(winid),
         createLaunchPanel,
-        startProcess: async (exec, env) => {
+        startProcess: async (exec, args, env) => {
             await server.startXwayland();
-            return server.runApp(exec, { env });
+            return server.runAppArgs(exec, args, { env });
         },
         killProcessTree,
         closeWindow: (winid) => server.server.notify("window.close", winid),
@@ -10641,10 +10685,7 @@ userRegistry.setSetCallback(`search.${localDeviceId}.search` as never, async (va
     });
 });
 
-function resultMatchesSelectRef(
-    result: SearchResult,
-    ref: NonNullable<SearchSelectRequest["ref"]>,
-): boolean {
+function resultMatchesSelectRef(result: SearchResult, ref: NonNullable<SearchSelectRequest["ref"]>): boolean {
     const current = result.ref;
     if (!current) return false;
     return (
@@ -13966,8 +14007,10 @@ function createAppSearchProvider(): SearchProvider {
                             icon: searchIcon(app.icon),
                             run: () => {
                                 const source = pendingSearchLaunchSource;
+                                const command = expandDesktopCommand(app, app);
                                 launchApp({
-                                    exec: app.exec,
+                                    exec: command.exec,
+                                    args: command.args,
                                     env: app.env,
                                     name: app.nameLocal || app.name,
                                     appid: app.desktopFile,
@@ -14000,8 +14043,10 @@ function createAppSearchProvider(): SearchProvider {
                             iconBadge: actionIcon ? searchIcon(app.icon) : undefined,
                             run: () => {
                                 const source = pendingSearchLaunchSource;
+                                const command = expandDesktopCommand(app, action);
                                 launchApp({
-                                    exec: action.exec,
+                                    exec: command.exec,
+                                    args: command.args,
                                     env: action.env,
                                     name: action.nameLocal || action.name || app.nameLocal || app.name,
                                     appid: app.desktopFile,
@@ -14298,8 +14343,10 @@ function openAppActionMenu(
                     op.runAction(action, { rect: sourceRect });
                     return;
                 }
+                const command = expandDesktopCommand(app, action);
                 launchApp({
-                    exec: action.exec,
+                    exec: command.exec,
+                    args: command.args,
                     env: action.env,
                     name: action.nameLocal || action.name || app.nameLocal || app.name,
                     appid: app.desktopFile,
@@ -14404,6 +14451,7 @@ type AppTileFactoryOptions = {
 /** 启动台/开始菜单的应用格子：本地 DesktopApp 或互联同步来的远端条目 */
 type AppTileEntry = Pick<DesktopApp, "desktopFile" | "name" | "nameLocal" | "icon"> & {
     exec?: string;
+    args?: string[];
     env?: Record<string, string>;
     actions?: DesktopApp["actions"];
     remote?: RemoteAppEntry;
@@ -14474,11 +14522,16 @@ function createAppTileFactory(op: AppTileFactoryOptions) {
             return "";
         };
         const iconView = view().addInto(appEl);
+        const command =
+            app.remote || app.exec === undefined
+                ? undefined
+                : expandDesktopCommand(app, { exec: app.exec, args: app.args });
         const iconEl = appIconEl(app.remote ? undefined : app.exec, app.env, {
             name: app.nameLocal || app.name,
             appid: app.desktopFile,
             icon: iconPath,
             onLaunch: op.onAppLaunch,
+            args: command?.args,
         }).style({
             width: `${op.iconSize}px`,
             height: `${op.iconSize}px`,
@@ -15097,6 +15150,7 @@ tools.registerTool("apps", ({ tipEl, showA, showTip, onTipVisibleChange }) => {
                 browserApp.env,
                 browserApp.desktopFile,
                 () => showTip({ state: "hide" }),
+                expandDesktopCommand(browserApp, browserApp).args,
             ).addInto(appsEl);
         }
         if (fileManagerApp) {
@@ -15109,6 +15163,7 @@ tools.registerTool("apps", ({ tipEl, showA, showTip, onTipVisibleChange }) => {
                 fileManagerApp.env,
                 fileManagerApp.desktopFile,
                 () => showTip({ state: "hide" }),
+                expandDesktopCommand(fileManagerApp, fileManagerApp).args,
             ).addInto(appsEl);
         }
         if (terminalApp) {
@@ -15121,6 +15176,7 @@ tools.registerTool("apps", ({ tipEl, showA, showTip, onTipVisibleChange }) => {
                 terminalApp.env,
                 terminalApp.desktopFile,
                 () => showTip({ state: "hide" }),
+                expandDesktopCommand(terminalApp, terminalApp).args,
             ).addInto(appsEl);
         }
     });

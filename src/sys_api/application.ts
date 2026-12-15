@@ -8,6 +8,7 @@ const { scheduler } = require("node:timers/promises") as typeof import("node:tim
 
 import ini from "ini";
 
+import { parseDesktopExec } from "./desktop_exec";
 import { getLanguages } from "./env";
 
 const appPaths = [
@@ -23,7 +24,10 @@ type DesktopAction = {
     name: string;
     nameLocal: string;
     icon: string;
+    /** 可执行程序（已去掉 env 前缀） */
     exec: string;
+    /** Exec 静态参数模板，保留 `%f`/`%F`/`%u`/`%U` 等字段码 */
+    args: string[];
     /** 动作自带的环境变量：来自 Exec 的 `env A=1` 前缀 */
     env?: Record<string, string>;
 };
@@ -34,12 +38,17 @@ type DesktopEntry = {
     comment: string;
     commentLocal: string;
     icon: string;
+    /** 可执行程序（已去掉 env 前缀） */
     exec: string;
+    /** Exec 静态参数模板，保留 `%f`/`%F`/`%u`/`%U` 等字段码 */
+    args: string[];
     /** 应用自带的环境变量：来自 Exec 的 `env A=1` 前缀 */
     env?: Record<string, string>;
     /** `Actions=` 声明的快捷动作，按声明顺序；缺省或都没有 Exec 时不设置 */
     actions?: DesktopAction[];
     desktopFile: string;
+    /** .desktop 文件路径（`%k` 展开用） */
+    desktopPath?: string;
 };
 
 type DesktopGroup = Record<string, string>;
@@ -111,8 +120,7 @@ function parseActions(groups: Record<string, DesktopGroup>, lans: string[]) {
     for (const id of ids) {
         const group = groups[`Desktop Action ${id}`];
         if (!group) continue;
-        const { exec: command, env } = splitEnvPrefix(group.Exec?.replace(/%.?/g, "").trim() ?? "");
-        const exec = command.trim();
+        const { exec, args, env } = parseDesktopExec(group.Exec ?? "");
         if (!exec) continue;
         actions.push({
             id,
@@ -120,26 +128,11 @@ function parseActions(groups: Record<string, DesktopGroup>, lans: string[]) {
             nameLocal: localValue(group, "Name", lans),
             icon: group.Icon || "",
             exec,
+            args,
             ...(Object.keys(env).length > 0 ? { env } : {}),
         });
     }
     return actions;
-}
-
-/** `env A=1 B=2 cmd` → { exec: "cmd", env: { A: "1", B: "2" } }；没有 env 前缀就原样返回 */
-function splitEnvPrefix(exec: string) {
-    const parts = exec.split(/\s+/).filter(Boolean);
-    if (parts.length === 0 || path.basename(parts[0]) !== "env") return { exec, env: {} as Record<string, string> };
-    const env: Record<string, string> = {};
-    let i = 1;
-    for (; i < parts.length; i++) {
-        const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(parts[i]);
-        if (!m) break;
-        env[m[1]] = m[2];
-    }
-    // env 后面没有命令时不认，避免把 env 本身当可执行文件
-    if (i >= parts.length) return { exec, env: {} as Record<string, string> };
-    return { exec: parts.slice(i).join(" "), env };
 }
 
 // 桌面应用列表缓存
@@ -179,20 +172,23 @@ async function _getDesktopEntry(appId: string, dirs: string[], lans: string[] = 
             const name = localValue(entry, "Name", lans);
             const comment = localValue(entry, "Comment", lans);
             if (exec) {
-                const pureExec = exec.replace(/%.?/g, "");
-                const { exec: command, env } = splitEnvPrefix(pureExec.trim());
-                const actions = parseActions(groups, lans);
-                return {
-                    name: entry.Name || "",
-                    nameLocal: name,
-                    comment: entry.Comment || "",
-                    commentLocal: comment,
-                    icon: entry.Icon || "",
-                    exec: command.trim(),
-                    ...(Object.keys(env).length > 0 ? { env } : {}),
-                    ...(actions.length > 0 ? { actions } : {}),
-                    desktopFile: appId,
-                } as DesktopEntry;
+                const parsed = parseDesktopExec(exec);
+                if (parsed.exec) {
+                    const actions = parseActions(groups, lans);
+                    return {
+                        name: entry.Name || "",
+                        nameLocal: name,
+                        comment: entry.Comment || "",
+                        commentLocal: comment,
+                        icon: entry.Icon || "",
+                        exec: parsed.exec,
+                        args: parsed.args,
+                        ...(Object.keys(parsed.env).length > 0 ? { env: parsed.env } : {}),
+                        ...(actions.length > 0 ? { actions } : {}),
+                        desktopFile: appId,
+                        desktopPath: filePath,
+                    } as DesktopEntry;
+                }
             }
         } catch {
             /* skip error */
