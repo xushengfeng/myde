@@ -229,7 +229,7 @@ todo：启动器的 h/n/t 与状态空间的 level 并不完全对应，当前�
 
 ### 搜索
 
-搜索栏先在本地做模糊匹配，再按处理器并发补齐结果；应用、窗口和虚拟屏按匹配得分混排，同分再按处理器顺序。输入只支持拉丁字符；应用名会把 `nameLocal` 里的中文经 `src/latin.ts`（`pinyin-pro`）转成拼音，全拼（`huohu`）、带空格的拼音（`huo hu`）和首字母（`hhllq`）都能命中，原始拉丁 `name` 也同时参与匹配。
+搜索栏先在本地做模糊匹配，再按处理器并发补齐结果；应用、窗口和虚拟屏按匹配得分混排，同分再按处理器顺序。搜索结果带 `{provider, deviceId, localId, variant?}` 身份；`search.priority` 规则集合经互联共享，规则按 `provider/device/localId/variant` 匹配（`device: "$local"`、`*` 通配、`localId` 通配），命中规则的 `boost` 相加后计入最终排序分，本机创建和远端规则修改均通过 `search.<dev>.priority.*` 的 hub 动作完成并持久化（本机规则保存在设置里）。`search.alias` 共享别名在搜索前把完全匹配输入替换为规范搜索词；每次选择把最近 selection 事件写入 `search.<dev>.selection` 并互联广播，桌面 pi adapter 默认订阅该 key 以及 `search.<dev>.results` 交给 AI；AI 也可用 `search.<dev>.search` / `.select` 通过独立搜索引擎执行搜索、自动收到本机结果摘要并触发结果产生同样的 selection 事件；用户搜索栏输入只在 UI 内部显示，不写/广播 results，只有 selection 会广播给互联和 AI。输入只支持拉丁字符；应用名会把 `nameLocal` 里的中文经 `src/latin.ts`（`pinyin-pro`）转成拼音，全拼（`huohu`）、带空格的拼音（`huo hu`）和首字母（`hhllq`）都能命中，原始拉丁 `name` 也同时参与匹配。
 
 - 处理器：应用（启动 `exec`）、应用快捷动作（每个 `Actions` 名称单独作为结果，按动作名匹配，启动动作自己的 `Exec`/`env`）、窗口（跳到对应虚拟屏并聚焦窗口，含设置/文件选择器等桌面内部窗口）、虚拟屏（空桌面、启动台和应用屏都可以切过去）
 - 异步：每次输入递增序号并 abort 上一次搜索；处理器返回时如果输入已变化就丢弃；跨处理器按每条结果的得分统一排序。应用列表由 `MSysApi.getDesktopEntries` 缓存，结果图标在行创建后再异步加载，过期回调不再写 DOM。结果图标使用白底圆角槽位；动作有自己的图标时把所属应用图标叠到右上角，动作没有图标就显示应用图标；来自互联设备的结果在槽位右下角显示连接图标

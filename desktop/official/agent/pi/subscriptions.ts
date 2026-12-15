@@ -26,6 +26,8 @@ interface SubscriptionEntry {
     subscriptionId?: string;
     value?: HubGetResult;
     model: boolean;
+    /** adapter 内置默认订阅（例如搜索 selection），模型不能退订 */
+    default: boolean;
     rules: Set<string>;
     pending?: Promise<HubSubscribeResult>;
 }
@@ -70,7 +72,26 @@ export class HubSubscriptions {
                 existing.model = true;
                 continue;
             }
-            this.entries.set(key, { key, model: true, rules: new Set() });
+            this.entries.set(key, { key, model: true, default: false, rules: new Set() });
+        }
+    }
+
+    /** 同步 adapter 默认订阅的 key 集合；默认订阅不随模型退订释放 */
+    setDefaultKeys(keys: Iterable<string>): void {
+        const desired = new Set(keys);
+        for (const entry of [...this.entries.values()]) {
+            const shouldDefault = desired.has(entry.key);
+            if (entry.default === shouldDefault) continue;
+            entry.default = shouldDefault;
+            if (!shouldDefault) this.releaseIfUnused(entry);
+        }
+        for (const key of desired) {
+            const existing = this.entries.get(key);
+            if (existing) {
+                existing.default = true;
+                continue;
+            }
+            this.entries.set(key, { key, model: false, default: true, rules: new Set() });
         }
     }
 
@@ -94,7 +115,7 @@ export class HubSubscriptions {
             const next = desired.get(entry.key) ?? new Set<string>();
             const added = [...next].filter((ruleId) => !entry.rules.has(ruleId));
             entry.rules = new Set(next);
-            if (!entry.model && entry.rules.size === 0) {
+            if (!entry.model && !entry.default && entry.rules.size === 0) {
                 this.releaseIfUnused(entry);
                 continue;
             }
@@ -114,7 +135,7 @@ export class HubSubscriptions {
         }
         for (const [key, ruleIds] of desired) {
             if (this.entries.has(key)) continue;
-            this.entries.set(key, { key, model: false, rules: new Set(ruleIds) });
+            this.entries.set(key, { key, model: false, default: false, rules: new Set(ruleIds) });
         }
         return this.subscribeMissing();
     }
@@ -122,7 +143,7 @@ export class HubSubscriptions {
     async subscribeModel(key: string): Promise<HubSubscribeResult> {
         const existing = this.entries.get(key);
         const entry: SubscriptionEntry =
-            existing ?? { key, model: false, rules: new Set() };
+            existing ?? { key, model: false, default: false, rules: new Set() };
         if (!existing) this.entries.set(key, entry);
         const wasModel = entry.model;
         entry.model = true;
@@ -131,8 +152,8 @@ export class HubSubscriptions {
         } catch (error) {
             if (!existing) {
                 entry.model = false;
-                if (entry.rules.size === 0) this.entries.delete(key);
-            } else if (!wasModel && entry.rules.size === 0) {
+                if (entry.rules.size === 0 && !entry.default) this.entries.delete(key);
+            } else if (!wasModel && entry.rules.size === 0 && !entry.default) {
                 entry.model = false;
             }
             throw error;
@@ -145,7 +166,7 @@ export class HubSubscriptions {
         const entry = this.entries.get(key);
         if (!entry || !entry.model) return undefined;
         entry.model = false;
-        if (entry.rules.size === 0) {
+        if (entry.rules.size === 0 && !entry.default) {
             const currentId = entry.subscriptionId;
             this.entries.delete(key);
             if (currentId) {
@@ -185,7 +206,7 @@ export class HubSubscriptions {
             exists: event.exists,
             ...(event.exists ? { value: event.value } : {}),
         };
-        return { key, model: entry.model };
+        return { key, model: entry.model || entry.default };
     }
 
     private async subscribeMissing(): Promise<SubscriptionError[]> {
@@ -193,7 +214,7 @@ export class HubSubscriptions {
         const tasks: Array<Promise<SubscriptionError | undefined>> = [];
         for (const entry of this.entries.values()) {
             if (entry.subscriptionId || entry.pending) continue;
-            if (!entry.model && entry.rules.size === 0) continue;
+            if (!entry.model && !entry.default && entry.rules.size === 0) continue;
             tasks.push(
                 this.subscribeEntry(entry)
                     .then(() => undefined)
@@ -221,7 +242,7 @@ export class HubSubscriptions {
                 generation !== this.generation ||
                 this.getClient() !== client ||
                 this.entries.get(entry.key) !== entry ||
-                (!entry.model && entry.rules.size === 0)
+                (!entry.model && !entry.default && entry.rules.size === 0)
             ) {
                 void client.hubUnsubscribe(result.subscriptionId).catch(() => {});
                 throw new Error("subscription cancelled");
@@ -247,7 +268,7 @@ export class HubSubscriptions {
     }
 
     private releaseIfUnused(entry: SubscriptionEntry): void {
-        if (entry.model || entry.rules.size > 0) return;
+        if (entry.model || entry.default || entry.rules.size > 0) return;
         if (this.entries.get(entry.key) !== entry) return;
         const subscriptionId = entry.subscriptionId;
         this.entries.delete(entry.key);

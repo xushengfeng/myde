@@ -34,6 +34,8 @@ export const SHARED_COLLECTIONS: SharedCollectionSpec[] = [
     { legacy: "clipboard.list", entity: "clipboard", name: "set", suffixes: [".copy", ".delete"] },
     { legacy: "brightness.displays", entity: "brightness", name: "displays", suffixes: [".brightness"] },
     { legacy: "power.devices", entity: "power", name: "devices", suffixes: [] },
+    { legacy: "search.priority", entity: "search", name: "priority", suffixes: [".update", ".delete"] },
+    { legacy: "search.alias", entity: "search", name: "alias", suffixes: [".update", ".delete"] },
 ];
 
 const USER_ID_SEPARATOR = "/";
@@ -126,7 +128,7 @@ export function createUserKeyMapper(deviceId: string): UserKeyMapper {
         if (legacyKey === "app.refresh") return `app.${deviceId}.refresh`;
         if (legacyKey === "clipboard.clear") return `clipboard.${deviceId}.clear`;
 
-        for (const root of ["wifi", "connect", "blue", "time", "volume", "display", "fingerprint"]) {
+        for (const root of ["wifi", "connect", "blue", "time", "volume", "display", "fingerprint", "search"]) {
             if (legacyKey === root) return `${root}.${deviceId}`;
             if (legacyKey.startsWith(`${root}.`)) {
                 return `${root}.${deviceId}.${legacyKey.slice(root.length + 1)}`;
@@ -167,7 +169,7 @@ export function createUserKeyMapper(deviceId: string): UserKeyMapper {
         if (userKey === `app.${deviceId}.refresh`) return "app.refresh";
         if (userKey === `clipboard.${deviceId}.clear`) return "clipboard.clear";
 
-        for (const root of ["wifi", "connect", "blue", "time", "volume", "display", "fingerprint"]) {
+        for (const root of ["wifi", "connect", "blue", "time", "volume", "display", "fingerprint", "search"]) {
             if (userKey === `${root}.${deviceId}`) return root;
             if (userKey.startsWith(`${root}.${deviceId}.`)) {
                 return `${root}.${userKey.slice(`${root}.${deviceId}.`.length)}`;

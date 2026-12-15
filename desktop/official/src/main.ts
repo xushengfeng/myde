@@ -134,6 +134,15 @@ import { ScreenManager } from "./screen";
 import type { ScreenId, ScreenPort, ScreenTransform } from "./screen_port";
 import { automaticScreenCastSources, chooseShareSources, type SharePickerHost } from "./screencast_picker";
 import { type SearchAiHandler, SearchEngine, type SearchProvider, type SearchResult, scoreLatin } from "./search";
+import { SearchAliasStore, type SearchAlias } from "./search_alias";
+import { SearchPriorityStore, type SearchPriorityRule } from "./search_priority";
+import {
+    buildSearchSelection,
+    type SearchApiRequest,
+    type SearchSelectRequest,
+    type SearchSelectionEvent,
+    summarizeSearchResult,
+} from "./search_selection";
 import {
     type ConnectLogEntry,
     createSettingsContent,
@@ -250,6 +259,19 @@ let stationHoverAt = 0;
 let stationWasHover = false;
 /** 72h 性能/电池日志；Registry 建立后初始化 */
 let perfLog: PerfLog | undefined;
+/** 搜索优先级规则；Registry 建立后初始化 */
+let searchPriorityStore: SearchPriorityStore | undefined;
+/** 搜索别名；Registry 建立后初始化 */
+let searchAliasStore: SearchAliasStore | undefined;
+/** 最近一次搜索 API 查询，供 AI 触发结果 */
+let lastSearchApi: {
+    query: string;
+    resolvedQuery?: string;
+    actor: string;
+    results: SearchResult[];
+} | undefined;
+let searchApiEngine: SearchEngine | undefined;
+let searchSelectionSeq = 0;
 
 const { MSysApi, MInputMap, MUtils, MSetting } = myde;
 const fs = MSysApi.fs;
@@ -8169,6 +8191,10 @@ const desktopSetting = MSetting.init({
         /** 旧版单一色温/3D LUT 设置，仅用于迁移到 screenColor */
         screenColorTemperature: 6500,
         screenColorLut: "",
+        /** 本机拥有的搜索优先级规则；远端规则由互联同步 */
+        searchPriorityRules: [] as SearchPriorityRule[],
+        /** 本机拥有的搜索别名；远端别名由互联同步 */
+        searchAliases: [] as SearchAlias[],
     },
 });
 
@@ -10471,6 +10497,8 @@ const UI_MIRROR_KEYS = [
     "volume.output.default.muted",
     "volume.input.default.volume",
     "volume.input.default.muted",
+    "search.selection",
+    "search.results",
 ] as const;
 const UI_MIRROR_LISTS = ["power.profiles", "wifi.accessPoints", "connect.devices", "blue.devices"] as const;
 
@@ -10516,6 +10544,158 @@ window.addEventListener("beforeunload", () => void agentServer.close(), { once: 
 
 createLidPowerPolicy(hub, { onRun: (text) => agentServer.emitAutomation(text) });
 installActionCallbacks();
+
+searchPriorityStore = new SearchPriorityStore({
+    localDeviceId,
+    raw: rawRegistry,
+    user: userRegistry,
+    load: () => desktopSetting.nget("searchPriorityRules"),
+    save: (rules) => desktopSetting.nset("searchPriorityRules", rules),
+});
+searchPriorityStore.init();
+
+searchAliasStore = new SearchAliasStore({
+    localDeviceId,
+    raw: rawRegistry,
+    user: userRegistry,
+    load: () => desktopSetting.nget("searchAliases"),
+    save: (aliases) => desktopSetting.nset("searchAliases", aliases),
+});
+searchAliasStore.init();
+
+function recordLocalSearchSelection(input: {
+    results: SearchResult[];
+    selectedIndex: number;
+    query: string;
+    resolvedQuery?: string;
+    actor: string;
+}) {
+    const event = buildSearchSelection({
+        device: localDeviceId,
+        seq: ++searchSelectionSeq,
+        at: Date.now(),
+        actor: input.actor,
+        query: input.query,
+        ...(input.resolvedQuery ? { resolvedQuery: input.resolvedQuery } : {}),
+        results: input.results,
+        selectedIndex: input.selectedIndex,
+        providerIdOf: (result) => result.ref?.provider ?? "",
+        localDeviceId,
+    });
+    rawRegistry.setData("search.selection", event);
+    interconnectBridge.broadcastSearchSelection(event);
+}
+
+function applyRemoteSearchSelection(value: unknown) {
+    if (!value || typeof value !== "object") return;
+    const event = value as Partial<SearchSelectionEvent>;
+    if (typeof event.id !== "string" || typeof event.device !== "string" || event.device === localDeviceId) return;
+    if (typeof event.actor !== "string" || typeof event.query !== "string") return;
+    if (!event.selected || typeof event.selected !== "object" || !Array.isArray(event.results)) return;
+    rawRegistry.setData("search.selection", event as SearchSelectionEvent);
+}
+
+function parseSearchApiRequest(value: unknown): { content: string; actor: string } {
+    let content = "";
+    let actor = "";
+    if (typeof value === "string") {
+        content = value;
+    } else if (value && typeof value === "object" && !Array.isArray(value)) {
+        const input = value as SearchApiRequest & Record<string, unknown>;
+        if (typeof input.content === "string") content = input.content;
+        else if (typeof input.query === "string") content = input.query;
+        else if (typeof input.text === "string") content = input.text;
+        if (typeof input.actor === "string") actor = input.actor;
+    } else {
+        throw new Error("搜索内容必须是字符串或 {content, actor?} 对象");
+    }
+    const trimmed = content.trim();
+    if (!trimmed) throw new Error("搜索内容不能为空");
+    return { content: trimmed, actor };
+}
+
+function getSearchApiEngine(): SearchEngine {
+    searchApiEngine ??= createConfiguredSearchEngine();
+    return searchApiEngine;
+}
+
+userRegistry.setSetCallback(`search.${localDeviceId}.search` as never, async (value: unknown) => {
+    const request = parseSearchApiRequest(value);
+    const response = await getSearchApiEngine().search(request.content);
+    if (!response) throw new Error("搜索已被取消");
+    lastSearchApi = {
+        query: response.query,
+        ...(response.resolvedQuery ? { resolvedQuery: response.resolvedQuery } : {}),
+        actor: request.actor,
+        results: response.results,
+    };
+    const summaries = response.results.map((result, index) =>
+        summarizeSearchResult(result, index, result.ref?.provider ?? "", localDeviceId),
+    );
+    rawRegistry.setData("search.results", {
+        query: response.query,
+        ...(response.resolvedQuery ? { resolvedQuery: response.resolvedQuery } : {}),
+        actor: request.actor,
+        at: Date.now(),
+        results: summaries,
+    });
+});
+
+function resultMatchesSelectRef(
+    result: SearchResult,
+    ref: NonNullable<SearchSelectRequest["ref"]>,
+): boolean {
+    const current = result.ref;
+    if (!current) return false;
+    return (
+        current.provider === ref.provider &&
+        current.device === ref.device &&
+        current.localId === ref.localId &&
+        current.variant === ref.variant
+    );
+}
+
+userRegistry.setSetCallback(`search.${localDeviceId}.select` as never, async (value: unknown) => {
+    if (!lastSearchApi) throw new Error("没有可触发的搜索结果，请先调用 search.<dev>.search");
+    let selectedIndex = -1;
+    let actor: string | undefined;
+    let id: string | undefined;
+    let ref: SearchSelectRequest["ref"] | undefined;
+    if (typeof value === "number") {
+        selectedIndex = value;
+    } else if (typeof value === "string") {
+        id = value;
+    } else if (value && typeof value === "object" && !Array.isArray(value)) {
+        const request = value as SearchSelectRequest & Record<string, unknown>;
+        if (typeof request.index === "number") selectedIndex = request.index;
+        if (typeof request.id === "string") id = request.id;
+        if (request.ref && typeof request.ref === "object") ref = request.ref;
+        if (typeof request.actor === "string") actor = request.actor;
+    } else {
+        throw new Error("select 参数必须是下标、result id 或 {index?, ref?, id?, actor?} 对象");
+    }
+    const results = lastSearchApi.results;
+    if (Number.isFinite(selectedIndex)) {
+        if (!Number.isInteger(selectedIndex) || selectedIndex < 0 || selectedIndex >= results.length) {
+            throw new Error(`搜索结果下标越界: ${selectedIndex}`);
+        }
+    } else if (id !== undefined) {
+        selectedIndex = results.findIndex((result) => result.id === id);
+    } else if (ref !== undefined) {
+        selectedIndex = results.findIndex((result) => resultMatchesSelectRef(result, ref));
+    }
+    if (selectedIndex < 0 || selectedIndex >= results.length) throw new Error("未找到要触发的搜索结果");
+    const finalActor = actor ?? lastSearchApi.actor;
+    recordLocalSearchSelection({
+        results,
+        selectedIndex,
+        query: lastSearchApi.query,
+        resolvedQuery: lastSearchApi.resolvedQuery,
+        actor: finalActor,
+    });
+    const selected = results[selectedIndex];
+    if (selected) await Promise.resolve().then(selected.run);
+});
 
 const fingerprintRegistry = installFingerprintRegistry({
     api: MSysApi.fingerprint,
@@ -11877,6 +12057,21 @@ const interconnectBridge = createInterconnectBridge({
             const item = MSysApi.tray.tarysService.get(uid);
             if (!item) return;
             trayMenuClick(await item.getMenu(), menuId);
+        },
+        searchPriorityUpdate(uid, value) {
+            searchPriorityStore?.applyRemoteUpdate(uid, value);
+        },
+        searchPriorityDelete(uid) {
+            searchPriorityStore?.applyRemoteDelete(uid);
+        },
+        searchAliasUpdate(uid, value) {
+            searchAliasStore?.applyRemoteUpdate(uid, value);
+        },
+        searchAliasDelete(uid) {
+            searchAliasStore?.applyRemoteDelete(uid);
+        },
+        searchSelection(selection) {
+            applyRemoteSearchSelection(selection);
         },
     },
 });
@@ -13763,6 +13958,8 @@ function createAppSearchProvider(): SearchProvider {
                         result: {
                             id: `app:${app.desktopFile}`,
                             score,
+                            device: localDeviceId,
+                            localId: app.desktopFile,
                             title: app.nameLocal || app.name,
                             subtitle: app.nameLocal && app.nameLocal !== app.name ? app.name : undefined,
                             badge: "应用",
@@ -13793,6 +13990,9 @@ function createAppSearchProvider(): SearchProvider {
                         result: {
                             id: `action:${app.desktopFile}:${action.id}`,
                             score: actionScore,
+                            device: localDeviceId,
+                            localId: app.desktopFile,
+                            variant: action.id,
                             title: action.nameLocal || action.name || action.id,
                             subtitle: app.nameLocal || app.name,
                             badge: "动作",
@@ -13825,6 +14025,8 @@ function createAppSearchProvider(): SearchProvider {
                         result: {
                             id: `remote-app:${entry.id}`,
                             score: remoteScore,
+                            device: entry.deviceId,
+                            localId: entry.uid,
                             title: entry.item.nameLocal || entry.item.name,
                             subtitle:
                                 entry.item.nameLocal && entry.item.nameLocal !== entry.item.name
@@ -13855,6 +14057,9 @@ function createAppSearchProvider(): SearchProvider {
                         result: {
                             id: `remote-action:${entry.id}:${action.id}`,
                             score: actionScore,
+                            device: entry.deviceId,
+                            localId: entry.uid,
+                            variant: action.id,
                             title: action.nameLocal || action.name || action.id,
                             subtitle: entry.item.nameLocal || entry.item.name,
                             badge: "远程动作",
@@ -13875,6 +14080,8 @@ function createAppSearchProvider(): SearchProvider {
                     result: {
                         id: "app:settings",
                         score: settingsScore,
+                        device: localDeviceId,
+                        localId: "settings",
                         title: "设置",
                         badge: "应用",
                         icon: async () => searchSettingsIcon,
@@ -13898,11 +14105,16 @@ function createWindowSearchProvider(): SearchProvider {
             for (const win of viewData.listWindows()) {
                 const score = scoreLatin(query, latinVariants(win.title, win.appid));
                 if (score === -Infinity) continue;
+                const device = win.remote
+                    ? (/^remote-(?:window|pending):([^/]+)\//.exec(win.handle)?.[1] ?? localDeviceId)
+                    : localDeviceId;
                 scored.push({
                     score,
                     result: {
                         id: `window:${win.handle}`,
                         score,
+                        device,
+                        localId: win.handle,
                         title: win.title,
                         subtitle: win.current ? `${win.appid || "窗口"} · 当前` : win.appid || undefined,
                         badge: "窗口",
@@ -13915,6 +14127,29 @@ function createWindowSearchProvider(): SearchProvider {
             return finishSearch(scored, 6);
         },
     };
+}
+
+/** 搜索栏 UI 和 AI 搜索 API 各自使用独立引擎，互不取消/覆盖结果 */
+function createConfiguredSearchEngine(): SearchEngine {
+    const search = new SearchEngine();
+    search.setLocalDeviceIdProvider(() => localDeviceId);
+    search.setAliasResolver((query) => searchAliasStore?.resolve(query));
+    search.setScoreAdjustment((result, providerId) =>
+        searchPriorityStore
+            ? searchPriorityStore.boostFor(
+                  result.ref ?? {
+                      provider: providerId,
+                      device: result.device ?? localDeviceId,
+                      localId: result.localId ?? result.id,
+                      ...(result.variant !== undefined ? { variant: result.variant } : {}),
+                  },
+              )
+            : 0,
+    );
+    search.register(createAppSearchProvider());
+    search.register(createWindowSearchProvider());
+    search.register(createScreenSearchProvider());
+    return search;
 }
 
 /** 内置处理器：空桌面和启动台；普通虚拟屏由窗口处理器覆盖，不再单列 */
@@ -13938,6 +14173,8 @@ function createScreenSearchProvider(): SearchProvider {
                     result: {
                         id: `screen:${screen.id}`,
                         score,
+                        device: localDeviceId,
+                        localId: screen.id,
                         title: screen.title,
                         badge: screen.kind === "launchpad" ? "启动台" : "空桌面",
                         icon: searchIconByAppid(screen.appid),
@@ -14411,10 +14648,7 @@ function createLauncher(): LauncherController {
     const topTop = () => OVERVIEW_LAUNCHER_TOP + localTopInset();
     const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 
-    const search = new SearchEngine();
-    search.register(createAppSearchProvider());
-    search.register(createWindowSearchProvider());
-    search.register(createScreenSearchProvider());
+    const search = createConfiguredSearchEngine();
 
     const layer = view()
         .style({
@@ -14484,6 +14718,9 @@ function createLauncher(): LauncherController {
     let querySeq = 0;
     let aiSeq = 0;
     let queryTimer: number | undefined;
+    let currentResults: SearchResult[] = [];
+    let currentQuery = "";
+    let currentResolvedQuery: string | undefined;
 
     function toSearchBarItem(result: SearchResult): SearchBarItem {
         return {
@@ -14508,6 +14745,9 @@ function createLauncher(): LauncherController {
         }
         if (!value.trim()) {
             search.cancel();
+            currentResults = [];
+            currentQuery = "";
+            currentResolvedQuery = undefined;
             bar.hideResults();
             return;
         }
@@ -14516,6 +14756,9 @@ function createLauncher(): LauncherController {
             const response = await search.search(value);
             // 输入已经变了，或者这次搜索被中断；异步结果直接丢弃
             if (!response || seq !== querySeq) return;
+            currentResults = response.results;
+            currentQuery = response.query;
+            currentResolvedQuery = response.resolvedQuery;
             bar.setItems(response.results.map(toSearchBarItem));
             bar.setSelected(0);
         }, delay);
@@ -14524,6 +14767,17 @@ function createLauncher(): LauncherController {
     function activateResult(item: SearchBarItem, iconEl?: HTMLElement) {
         const result = item.data as SearchResult | undefined;
         if (!result) return;
+        const foundIndex = currentResults.indexOf(result);
+        const selectedIndex = foundIndex >= 0 ? foundIndex : 0;
+        const selectionResults = foundIndex >= 0 ? currentResults : [result];
+        const selectionQuery = currentQuery || bar.text().trim();
+        recordLocalSearchSelection({
+            results: selectionResults,
+            selectedIndex,
+            query: selectionQuery,
+            resolvedQuery: currentResolvedQuery,
+            actor: "user",
+        });
         // 先量图标，closeSearch 会同步清空结果 DOM；启动动画从这一格开始
         const rect = iconEl ? elementRect(iconEl) : undefined;
         pendingSearchLaunchSource = rect ? { rect, iconSrc: sourceIconSrc(iconEl) } : undefined;
@@ -14545,6 +14799,9 @@ function createLauncher(): LauncherController {
             queryTimer = undefined;
         }
         search.cancel();
+        currentResults = [];
+        currentQuery = "";
+        currentResolvedQuery = undefined;
         bar.setText("");
         bar.hideResults();
     }

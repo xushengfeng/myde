@@ -37,6 +37,7 @@ pi --session-dir <固定目录> --continue \
 - 短时间到达的多个事件批次会先在 extension 内聚合再发送：`state` 按 `(subscriptionId, key)` 只保留最终值，`operation` / `result` / `automation` 按顺序不丢弃。
 - 过滤规则命中时，触发内容以 `myde-filter` 自定义消息以 `display: true` 加入 session，包含规则 id/name、emit 文本、可选 data 和 watch key 当前值快照；规则的原始 state 事件不进入模型上下文。
 - myde 相关系统提示作为结构化 `myde` section 注入（`before_agent_start` 修改 `systemPromptOptions.sections`），由 pi 按 section diff 成追加的 system 补丁；修改提示词只影响该 section，不重写已有上下文前缀。
+- adapter 默认订阅本机 `search.<dev>.selection` 和 `search.<dev>.results`（与模型订阅共用引用计数，不写入模型订阅列表，模型 `hub_unsubscribe` 不能移除）；用户或 AI 触发搜索项后的 selection 作为 `[selection]` 上下文事件送达，AI 调用 `search.<dev>.search` 后的结果摘要作为 `[search-results]` 自动送达，不需要模型提前订阅或轮询。selection 包含 query、手写 actor、选中项及首项到选择项的摘要（超长截断但选择项始终保留）。
 - 模型文本回复、`hub_get` / `hub_set` 等工具调用及结果都在 pi 中可见；最终带文本的 assistant 消息同时通过 `message` 发回桌面。
 - 完整的会话历史保存在 `--session-dir` 下的同一个 session 文件中，重新启动 pi 后可见。
 

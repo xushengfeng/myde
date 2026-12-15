@@ -80,6 +80,19 @@ function formatBatch(events: AgentEvent[], batchIds: number[]): string {
         if (event.kind === "state") {
             const high = isHighFrequencyKey(event.key);
             if (high) hasHighFrequency = true;
+            if (event.exists && event.value && typeof event.value === "object") {
+                const value = event.value as Record<string, unknown>;
+                const resolved =
+                    typeof value.resolvedQuery === "string" && value.resolvedQuery !== value.query
+                        ? ` resolvedQuery=${JSON.stringify(value.resolvedQuery)}`
+                        : "";
+                if (/^search\.[^.]+\.selection$/.test(event.key)) {
+                    return `${time}[selection] sub=${event.subscriptionId} key=${event.key} device=${JSON.stringify(value.device ?? "")} actor=${JSON.stringify(value.actor ?? "")} query=${JSON.stringify(value.query ?? "")}${resolved} selectedIndex=${String(value.selectedIndex ?? 0)} totalResults=${String(value.totalResults ?? 0)}${value.truncated ? " truncated=true" : ""} selected=${JSON.stringify(value.selected)} results=${JSON.stringify(value.results ?? [])}`;
+                }
+                if (/^search\.[^.]+\.results$/.test(event.key)) {
+                    return `${time}[search-results] sub=${event.subscriptionId} key=${event.key} actor=${JSON.stringify(value.actor ?? "")} query=${JSON.stringify(value.query ?? "")}${resolved} results=${JSON.stringify(value.results ?? [])}`;
+                }
+            }
             return `${time}[state]${high ? "[高频]" : ""} sub=${event.subscriptionId} key=${event.key} exists=${event.exists} value=${JSON.stringify(event.value)}`;
         }
         if (event.kind === "operation") {
@@ -107,6 +120,8 @@ function systemPrompt(deviceId: string): string {
 - 使用工具 hub_get(key) 读取当前状态；hub_get_and_subscribe(key) 读取并订阅变化；hub_unsubscribe(subscriptionId) 取消订阅。
 - 使用工具 hub_set(key, value) 提交动作/操作。工具返回 accepted 只表示桌面收到了操作，不代表执行成功，也不保证最终状态与操作一致。
 - 事件会作为 user 触发的上下文消息到达：state 是合并后的当前状态变化（同一窗口内的中间状态已合并），operation 是用户或 AI 登记的操作，result 只在动作失败时出现（ok=false/error），成功不单独发 result，以 state 事件和 hub_get 为准；automation 是自动策略运行的文字描述。
+- 搜索选择事件已经由 adapter 默认订阅并以上下文事件送达，无需你手动订阅；事件标为 [selection]，字段包含 device（产生选择的设备）、actor（调用方手写的任意字符串，不自动推断）、query/resolvedQuery、selected、results（首项到选择项，超长会截断但 selected 始终有）。用户每次选择搜索项和 AI 自己触发都会产生该事件。
+- 搜索 API 的结果状态 search.<dev>.results 也已由 adapter 默认订阅：调用 search.<dev>.search 后结果会作为 [search-results] 上下文事件自动送达，不需要先手动订阅或轮询 hub_get；然后可用 search.<dev>.select 触发某一项。
 - 每条事件行首带桌面本地时间戳 [YYYY-MM-DD HH:mm:ss.SSS±HH:MM]（含本地时区偏移）；state 事件带 sub=<subscriptionId>，可直接用于 hub_unsubscribe；高频 key 的 state 事件标记 [高频]。
 - 没有 opId，操作和失败结果可能不是一一对应的：失败 result 可能是用户抢先操作、自动策略或其他操作产生的；automation 事件只是说明策略运行过，不指定它改了哪些 key。请结合上下文和状态自行判断。
 - 高频 key：time.<dev>.second（每秒更新）、media.<dev>.set.<id>.currentTime（播放时约每 100ms 更新）。订阅前确认确有需要；如果事件频繁出现且当前任务不需要持续跟踪，直接调用 hub_unsubscribe(subscriptionId) 取消对应订阅，不要被高频事件拖入重复回合或反复回复。需要长期监控阈值或跨 key 条件（如电量降到某值且未充电）时，用 filter_* 工具创建过滤规则，由规则在 adapter 本地筛选后只把命中结果发给你，不要直接订阅每秒/每 1% 变化的 key 来自己判断。
@@ -139,6 +154,15 @@ function systemPrompt(deviceId: string): string {
 - display.<dev>.screens 项为 {id, index, name, width, height, refreshRate, modes:[{width,height,refreshRate}], primary}；动作 .setMode 传 {width,height,refreshRate?}，.setRefreshRate 传 Hz 数值。
 - volume.<dev>.outputs/inputs/streams 项为 {id,name,description?,isDefault,volume,muted}（streams 另有 type、pid、applicationName、mediaClass 等）；volume 是 0-1 归一化值，不是百分比；动作 .setVolume 传 0-1 数值，.setMuted 传 bool。默认设备状态在 volume.<dev>.output.default.volume/muted、volume.<dev>.input.default.volume/muted；对应动作后缀 .setVolume/.setMuted。
 - fingerprint.<dev>.devices 项为 {id,path,name,scanType,numEnrollStages,enrolledFingers,fingerPresent,fingerNeeded,claimed,default}；fingerprint.<dev>.verify 为当前验证会话 {state, match, done, hint, error?, active, owners, reason?, ...}，state 为 idle/starting/verifying/matched/failed/done/unavailable；动作 .verify.request/.verify.stop 传命名空间字符串（申请/释放验证租约，同名重复申请只续期），.refresh 传 true 重新枚举设备。
+
+搜索结果优先级规则：
+- 搜索结果项由 provider（apps/windows/screens）+ deviceId + localId（快捷动作另带 variant）标识；本机和远端应用都会带自己的 deviceId，localId 是设备内稳定 id（例如应用用 desktopFile）。
+- 优先级规则是互联共享集合：search.<dev>.priority 是规则 id 列表，规则项 key 为 search.<ownerDev>.priority.<ownerDev>/<encodedRuleId>，字段 {id, match:{provider?,device?,localId?,variant?}, boost, enabled, createdAt, updatedAt}。所有设备的规则都会同步到统一 key 空间。
+- 在本机创建规则用 hub_set("search.<dev>.priority.create", {id?, match:{...}, boost, enabled?})；修改规则用规则项 key + ".update" 传 patch {match?, boost?, enabled?}；删除用规则项 key + ".delete" 传 true。修改远端规则会自动路由回属主设备；规则列表和动作都经互联共享。
+- match 省略或 "*" 匹配任意；device 支持 "$local"（搜索时解析为当前设备）、"*" 或具体 deviceId；provider/localId/variant 支持精确值或 "*" 通配（如 localId: "org.mozilla.*"）。boost 为可正可负的加权分，最终结果分 = 原始匹配分 + 所有命中规则 boost 之和，可叠加多条规则。
+- 例：优先当前设备的应用用 {device:"$local"}；无论在哪台设备都优先 devB 上的 QQ 用 {device:"devB", localId:"qq.desktop"}。
+- 搜索别名同样是互联共享集合 search.<dev>.alias，项字段 {id, match, replace, enabled, createdAt, updatedAt}；创建用 search.<dev>.alias.create 传 {id?, match, replace, enabled?}，更新/删除规则项 .update/.delete。搜索前输入完全匹配 match 时替换为 replace 再搜索。
+- 搜索 API：hub_set("search.<dev>.search", {content, actor?}) 或直接传字符串，执行搜索并把结果摘要写到 search.<dev>.results（字段 {query, resolvedQuery?, actor, at, results}），结果会作为 [search-results] 自动送达；hub_set("search.<dev>.select", {index?/ref?/id?, actor?}) 触发上次 API 搜索中的某一项并产生 selection 事件，actor 是调用方任意字符串。AI 自己触发的 selection 事件也会默认送达，属于预期行为。
 
 过滤规则（长期/复杂条件监控）：
 - 需要长期监听阈值、边沿或跨 key 条件时，使用 filter_write 创建规则，不要用 hub_get_and_subscribe 直接盯频繁变化的 key。规则在 adapter 本地运行，原始 state 事件不会进入上下文；只有 handle 返回 emit 时才会作为 myde-filter 消息送达并触发回合。
@@ -308,6 +332,10 @@ export default function (pi: ExtensionAPI) {
     async function resubscribeAll() {
         const active = client;
         if (!active || !sessionStarted) return;
+        const deviceId = active.registration.desktop.deviceId || endpoint?.deviceId || "";
+        subscriptions.setDefaultKeys(
+            deviceId ? [`search.${deviceId}.selection`, `search.${deviceId}.results`] : [],
+        );
         subscriptions.setModelKeys(desiredKeys);
         await syncRuleWatches();
         if (client !== active) return;

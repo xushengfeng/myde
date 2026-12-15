@@ -1,5 +1,16 @@
 import { normalizeLatin } from "./latin";
 
+export type SearchItemRef = {
+    /** 搜索提供器 id，例如 apps / windows / screens */
+    provider: string;
+    /** 搜索项所属设备 id；本机项也是本机 deviceId，远端项是属主设备 id */
+    device: string;
+    /** 设备内稳定局部 id；不同设备上的同一个 localId 可被同一条优先级规则匹配 */
+    localId: string;
+    /** 可选的变体，例如应用的快捷动作 id */
+    variant?: string;
+};
+
 /** 搜索栏里的一行；`run` 在用户确认时执行，可以是异步的 */
 export type SearchResult = {
     /** 同一 provider 内唯一，用于调试和去重 */
@@ -10,6 +21,14 @@ export type SearchResult = {
     badge?: string;
     /** 匹配得分；引擎用它做跨处理器混排，缺省时排在已评分结果之后 */
     score?: number;
+    /** 优先级规则匹配使用的设备；缺省视为本机 */
+    device?: string;
+    /** 优先级规则匹配使用的设备内局部 id；缺省使用 result.id */
+    localId?: string;
+    /** 优先级规则匹配使用的变体（如快捷动作 id） */
+    variant?: string;
+    /** 引擎补全的搜索项身份（provider 由返回结果的处理器决定） */
+    ref?: SearchItemRef;
     /** 结果行图标；异步加载，返回 undefined 时显示首字母 */
     icon?: () => Promise<string | undefined>;
     /** 右上角应用图标角标：动作有自己的图标时指向所属应用 */
@@ -45,6 +64,8 @@ export type SearchResponse = {
     /** 本次搜索序号，调用方可用它丢弃过期结果 */
     id: number;
     query: string;
+    /** 命中别名后的实际搜索词；没有别名时与 query 相同 */
+    resolvedQuery?: string;
     results: SearchResult[];
 };
 
@@ -121,6 +142,9 @@ function scoreOne(query: string, candidate: string): number {
 export class SearchEngine {
     private providers: SearchProvider[] = [];
     private aiHandler?: SearchAiHandler;
+    private scoreAdjustment?: (result: SearchResult, providerId: string) => number;
+    private aliasResolver?: (query: string) => string | undefined;
+    private getLocalDeviceId?: () => string;
     private seq = 0;
     private abort?: AbortController;
 
@@ -136,6 +160,21 @@ export class SearchEngine {
     /** 注册 AI 处理器；参数为 undefined 时撤销 */
     setAiHandler(handler: SearchAiHandler | undefined) {
         this.aiHandler = handler;
+    }
+
+    /** 设置优先级分数调整器；返回加到该结果匹配分上的加权分 */
+    setScoreAdjustment(adjustment: ((result: SearchResult, providerId: string) => number) | undefined) {
+        this.scoreAdjustment = adjustment;
+    }
+
+    /** 设置搜索别名解析器；返回替换后的搜索词，没命中返回 undefined */
+    setAliasResolver(resolver: ((query: string) => string | undefined) | undefined) {
+        this.aliasResolver = resolver;
+    }
+
+    /** 提供当前设备 id，用于补齐搜索项身份和结果优先级匹配 */
+    setLocalDeviceIdProvider(getter: (() => string) | undefined) {
+        this.getLocalDeviceId = getter;
     }
 
     /** 取消当前搜索（关闭搜索栏时调用） */
@@ -154,15 +193,31 @@ export class SearchEngine {
 
         if (!trimmed) return { id, query: trimmed, results: [] };
 
+        const alias = this.aliasResolver?.(trimmed)?.trim();
+        const effectiveQuery = alias || trimmed;
         const providers = this.providers;
+        const scoreAdjustment = this.scoreAdjustment;
+        const localDeviceId = this.getLocalDeviceId?.() ?? "";
         const batches = await Promise.all(
             providers.map(async (provider, providerIndex) => {
                 if (abort.signal.aborted) return [];
                 try {
-                    const results = await provider.search(trimmed, abort.signal);
+                    const results = await provider.search(effectiveQuery, abort.signal);
                     return results
                         .slice(0, provider.limit ?? DEFAULT_PROVIDER_LIMIT)
-                        .map((result, resultIndex) => ({ providerIndex, resultIndex, result }));
+                        .map((result, resultIndex) => {
+                            const ref: SearchItemRef = result.ref ?? {
+                                provider: provider.id,
+                                device: result.device ?? localDeviceId,
+                                localId: result.localId ?? result.id,
+                                ...(result.variant !== undefined ? { variant: result.variant } : {}),
+                            };
+                            const enriched: SearchResult = { ...result, ref };
+                            const baseScore = enriched.score;
+                            const boost = scoreAdjustment ? scoreAdjustment(enriched, provider.id) : 0;
+                            const sortScore = baseScore === undefined ? undefined : baseScore + boost;
+                            return { providerIndex, resultIndex, result: enriched, sortScore };
+                        });
                 } catch (error) {
                     if (!abort.signal.aborted) console.warn(`[search] ${provider.id} 搜索失败:`, error);
                     return [];
@@ -172,10 +227,10 @@ export class SearchEngine {
 
         if (abort.signal.aborted || id !== this.seq) return null;
 
-        // 跨处理器按得分混排；同分再按 provider.order 和处理器内部顺序
+        // 跨处理器按优先级调整后的得分混排；同分再按 provider.order 和处理器内部顺序
         const merged = batches.flat().sort((a, b) => {
-            const scoreA = a.result.score;
-            const scoreB = b.result.score;
+            const scoreA = a.sortScore;
+            const scoreB = b.sortScore;
             if (scoreA !== undefined || scoreB !== undefined) {
                 const diff = (scoreB ?? -Infinity) - (scoreA ?? -Infinity);
                 if (diff !== 0) return diff;
@@ -183,7 +238,12 @@ export class SearchEngine {
             if (a.providerIndex !== b.providerIndex) return a.providerIndex - b.providerIndex;
             return a.resultIndex - b.resultIndex;
         });
-        return { id, query: trimmed, results: merged.map((item) => item.result) };
+        return {
+            id,
+            query: trimmed,
+            ...(effectiveQuery !== trimmed ? { resolvedQuery: effectiveQuery } : {}),
+            results: merged.map((item) => item.result),
+        };
     }
 
     /**

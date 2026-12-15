@@ -1,4 +1,12 @@
 import type { MenuItem } from "../../../src/sys_api/menu";
+import type { SearchAlias, SearchAliasInput, SearchAliasPatch } from "./search_alias";
+import type { SearchPriorityRule, SearchPriorityRuleInput, SearchPriorityRulePatch } from "./search_priority";
+import type {
+    SearchApiRequest,
+    SearchApiResult,
+    SearchSelectRequest,
+    SearchSelectionEvent,
+} from "./search_selection";
 
 /** 特殊 id 类型，表示可以用 registry.get 获取 */
 export type id<T extends string = string> = string & { __brand: T };
@@ -275,6 +283,13 @@ export interface RegistrySchema {
     "time.month": number;
     "time.day": number;
     "time.weekday": number;
+
+    "search.priority": id<"search.priority[]">[];
+    "search.priority[]": SearchPriorityRule;
+    "search.alias": id<"search.alias[]">[];
+    "search.alias[]": SearchAlias;
+    "search.selection": SearchSelectionEvent;
+    "search.results": SearchApiResult;
 }
 
 /**
@@ -381,4 +396,21 @@ export interface UserRegistrySchema {
     "brightness[].displays": id<"brightness[].displays[]">[];
     "brightness[].displays[]": RegistrySchema["brightness.displays[]"];
     "brightness[].displays[].brightness": number;
+
+    "search[].priority": id<"search[].priority[]">[];
+    "search[].priority[]": SearchPriorityRule;
+    "search[].priority[].update": SearchPriorityRulePatch;
+    "search[].priority[].delete": boolean;
+    "search[].priority.create": SearchPriorityRuleInput;
+
+    "search[].alias": id<"search[].alias[]">[];
+    "search[].alias[]": SearchAlias;
+    "search[].alias[].update": SearchAliasPatch;
+    "search[].alias[].delete": boolean;
+    "search[].alias.create": SearchAliasInput;
+
+    "search[].selection": SearchSelectionEvent;
+    "search[].results": SearchApiResult;
+    "search[].search": string | SearchApiRequest;
+    "search[].select": SearchSelectRequest | number | string;
 }

@@ -16,46 +16,22 @@
 ## 边界
 
 - 搜索栏的日常输入仍由本地搜索提供器处理，不因每次输入触发模型。
-- AI 只在用户显式触发（AI 键）时分析本次搜索请求，并修改提供器配置。
-- 当前只记录需求与待补充的 API，具体提供器运行时、脚本形式、优先级计算规则和持久化设计后续再定。
+- AI 只在用户显式触发（AI 键）时分析本次搜索请求，并修改搜索配置。
+- 当前已实现优先级规则、搜索别名、selection 事件默认订阅、搜索 API；自定义搜索提供器及其运行时后续再做。
 
-## 需要补充的 API（待实现）
+## 已接入的搜索配置与事件
 
-后续实现时至少需要考虑以下接口补充：
+- **搜索项身份**：`{ provider, device, localId, variant? }`，本机与远端应用都带设备 id，同一 `localId` 在不同设备可被规则区分。
+- **优先级规则**：共享集合 `search.<dev>.priority`，项字段 `{id, match:{provider?,device?,localId?,variant?}, boost, enabled, createdAt, updatedAt}`；支持 `device: "$local"`、`*` 通配、`localId` 通配；多条命中规则 `boost` 相加。AI 用 `search.<dev>.priority.create`、规则项 `.update` / `.delete` 修改；本机规则保存在桌面设置并随互联同步，远端修改转发回属主设备。
+- **别名**：共享集合 `search.<dev>.alias`，项字段 `{id, match, replace, enabled, createdAt, updatedAt}`；AI 用 `search.<dev>.alias.create`、项 `.update` / `.delete` 修改；搜索前完全匹配 `match` 时替换为 `replace`。
+- **selection 事件**：写入 `search.<dev>.selection` 并随互联广播，包含手写 `actor` 字符串、`query/resolvedQuery`、`selected` 和从首项到选择项的 `results` 摘要（超长截断但 `selected` 始终保留）。用户选择和 AI 触发都会产生事件；桌面 pi adapter 默认订阅 selection 和 `search.<dev>.results`，分别作为 `[selection]` / `[search-results]` 上下文事件送给 AI。
+- **搜索 API**：`search.<dev>.search` 接收自定义字符串或 `{content, actor?}`，用独立搜索引擎执行并写入本机 `search.<dev>.results`（不互联广播）；用户搜索栏输入只在 UI 内部显示，不写/广播 results，只有 selection 会发给 AI 和广播。`search.<dev>.select` 按下标/ref/id 触发上次 API 搜索结果，产生 selection 事件；`actor` 均为调用方手写的任意字符串。
 
-- **搜索配置的 hub key / action**
-  - 让 AI 通过统一 key 空间读取搜索提供器列表、优先级、启用状态及错误信息。
-  - 允许 AI 修改提供器优先级/启用状态，以及创建、更新、删除自定义搜索提供器。
-  - 按现有单设备命名空间约定使用 `search.<dev>.*`（具体 schema 待定）。
-- **AI 键上下文**
-  - 在 `input.user` 中增加可选的搜索上下文，例如当前查询、当前结果摘要和现有提供器配置。
-  - 用于用户按 AI 键时把本次搜索现场交给 AI，避免 AI 只能拿到文本而不知道当前是否无结果、有哪些提供器。
-- **系统 API：执行命令并获取输出**
-  - 自定义提供器可能需要调用 `zoxide` 等外部程序并读取其输出（如搜索目录）。
-  - 需要新增受控的命令执行能力，按 `program + args` 传参，不使用 shell 拼接，并支持超时、取消和输出大小限制。
-  - 候选接口（待确认）：
-    ```ts
-    type RunCommandOptions = {
-        cwd?: string;
-        timeoutMs?: number;
-        maxOutputBytes?: number;
-        signal?: AbortSignal;
-    };
-    type RunCommandResult = {
-        code: number | null;
-        signal?: string;
-        stdout: string;
-        stderr: string;
-        truncated: boolean;
-    };
-    // MSysApi.command.run(program: string, args: string[], options?: RunCommandOptions): Promise<RunCommandResult>
-    ```
-- **系统 API / 桌面启动：带参数启动应用**
-  - 自定义提供器结果需要支持“用指定软件打开路径”，例如用文件管理器、编辑器或终端打开目录。
-  - 需要支持以参数数组启动应用，避免路径含空格时拼接 `exec` 字符串；桌面解析 `.desktop` 的 `Exec` 时也需要保留并支持 `%f` / `%u` / `%F` / `%U` 目标参数。
-  - 候选接口（待确认）：
-    ```ts
-    // MSysApi.server.runAppArgs(program: string, args: string[], options?: RunAppOptions): AppProcess
-    ```
-- **搜索提供器内部接口**
-  - 需要为提供器增加优先级配置，并让自定义提供器的结果可以用声明式动作描述执行操作（打开路径、带参数启动应用、复制文本等），而不是让提供器脚本直接操作桌面。
+## 后续待补充（自定义提供器）
+
+- 自定义搜索提供器的持久化、脚本/命令运行时、AI 创建更新接口。
+- 自定义提供器结果执行“用指定软件打开路径”等动作需要底层能力：
+  - 受控执行命令并捕获输出（`program + args`，无 shell 拼接，超时/取消/输出限制）。
+  - 以参数数组启动应用，并在 `.desktop` 的 `Exec` 中支持 `%f/%u/%F/%U` 目标参数。
+  - 提供器结果使用声明式动作描述（打开路径、启动应用、复制文本等），不直接操作桌面。
+- AI 键发送搜索现场上下文（搜索上下文）如后续需要可在 `input.user` 中补充。

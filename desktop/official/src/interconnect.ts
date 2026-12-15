@@ -28,7 +28,9 @@ export type SharedListKey =
     | "brightness.displays"
     | "power.devices"
     | "app.list"
-    | "tray.list";
+    | "tray.list"
+    | "search.priority"
+    | "search.alias";
 
 export const SHARED_LISTS: SharedListKey[] = [
     "notification.list",
@@ -38,12 +40,14 @@ export const SHARED_LISTS: SharedListKey[] = [
     "power.devices",
     "app.list",
     "tray.list",
+    "search.priority",
+    "search.alias",
 ];
 
 const CLIPBOARD_CHUNK = 256 * 1024;
 
 const SHARED_KEY =
-    /^raw\.(notification\.list|media\.list|clipboard\.list|brightness\.displays|power\.devices|app\.list|tray\.list)(\..*)?$/;
+    /^raw\.(notification\.list|media\.list|clipboard\.list|brightness\.displays|power\.devices|app\.list|tray\.list|search\.priority|search\.alias)(\..*)?$/;
 
 export interface CollectionCompanion {
     field: string;
@@ -281,6 +285,15 @@ export const ADAPTERS: Record<SharedListKey, CollectionAdapter> = {
         key: "app.list",
         actions: [".launch"],
     }),
+    // 搜索优先级规则：规则本身同步给对端，修改/删除路由回属主设备
+    "search.priority": createAdapter({
+        key: "search.priority",
+        actions: [".update", ".delete"],
+    }),
+    "search.alias": createAdapter({
+        key: "search.alias",
+        actions: [".update", ".delete"],
+    }),
     // 托盘：图标、标题和菜单同步给对端，激活/菜单点击路由回属主设备
     "tray.list": createAdapter({
         key: "tray.list",
@@ -328,6 +341,15 @@ export interface InterconnectActions {
     trayActivate(uid: string): void | Promise<void>;
     /** 远端点托盘菜单项：在本机托盘菜单里点击对应 id */
     trayMenuClick(uid: string, menuId: number): void | Promise<void>;
+
+    /** 远端修改/删除本机拥有的搜索优先级规则 */
+    searchPriorityUpdate?(uid: string, value: unknown): void | Promise<void>;
+    searchPriorityDelete?(uid: string): void | Promise<void>;
+    /** 搜索别名 */
+    searchAliasUpdate?(uid: string, value: unknown): void | Promise<void>;
+    searchAliasDelete?(uid: string): void | Promise<void>;
+    /** 收到其他设备广播的搜索选择事件 */
+    searchSelection?(selection: unknown): void;
 }
 
 type WireOp =
@@ -453,6 +475,16 @@ export class InterconnectBridge {
             }),
         );
         this.cleanups.push(
+            this.app.on<unknown>("reg", "searchSelection", (event) => {
+                if (event.data === undefined || event.data === null) return;
+                try {
+                    this.op.actions.searchSelection?.(event.data);
+                } catch (error) {
+                    console.warn("[interconnect] apply searchSelection failed", error);
+                }
+            }),
+        );
+        this.cleanups.push(
             this.app.onPeer((targetId) => {
                 void this.syncTo(targetId);
             }),
@@ -533,6 +565,14 @@ export class InterconnectBridge {
         })();
         this.appIconPending.set(cacheKey, task);
         return task;
+    }
+
+    /** 广播本机搜索选择事件给所有互联设备；接收端写入自己的 selection 状态 */
+    broadcastSearchSelection(selection: unknown): void {
+        if (this.disposed || selection === undefined) return;
+        void this.app
+            .send(AnyTarget, "reg", "searchSelection", selection)
+            .catch((error: unknown) => console.warn("[interconnect] broadcast searchSelection failed", error));
     }
 
     dispose(): void {
@@ -1130,6 +1170,16 @@ export class InterconnectBridge {
             }
             return;
         }
+        if (list === "search.priority") {
+            if (action === "update") await this.op.actions.searchPriorityUpdate?.(uid, value);
+            else if (action === "delete") await this.op.actions.searchPriorityDelete?.(uid);
+            return;
+        }
+        if (list === "search.alias") {
+            if (action === "update") await this.op.actions.searchAliasUpdate?.(uid, value);
+            else if (action === "delete") await this.op.actions.searchAliasDelete?.(uid);
+            return;
+        }
         if (list === "media.list") {
             if (action === "play" || action === "next" || action === "previous" || action === "currentTime") {
                 this.op.actions.media(uid, action, value);
@@ -1190,6 +1240,11 @@ export class InterconnectBridge {
         if (adapter.key === "app.list") {
             // true 启动应用；字符串是快捷动作 id，一起路由回属主设备
             this.op.user.setSetCallback(`${base}.launch` as "app[].set[].launch", (value) => send("launch", value));
+            return;
+        }
+        if (adapter.key === "search.priority" || adapter.key === "search.alias") {
+            this.op.user.setSetCallback(`${base}.update` as never, (value) => send("update", value));
+            this.op.user.setSetCallback(`${base}.delete` as never, () => send("delete"));
             return;
         }
         if (adapter.key === "media.list") {
