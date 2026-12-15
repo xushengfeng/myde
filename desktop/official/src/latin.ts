@@ -1,18 +1,18 @@
 import { pinyin } from "pinyin-pro";
 
 const COMBINING_MARKS = /[\u0300-\u036f]/g;
-const NON_LATIN = /[^a-z0-9]+/g;
+const NON_WORD = /[^\p{L}\p{N}]+/gu;
 const HAN = /[\u3400-\u9fff]/;
 
-/** 把文本转成用于匹配的小写拉丁形式：去重音、非字母数字变空格 */
+/** 把文本转成用于匹配的小写形式：去重音、非字母数字变空格（保留中文等文字） */
 export function normalizeLatin(text: string): string {
-    return text.normalize("NFKD").replace(COMBINING_MARKS, "").toLowerCase().replace(NON_LATIN, " ").trim();
+    return text.normalize("NFKD").replace(COMBINING_MARKS, "").toLowerCase().replace(NON_WORD, " ").trim();
 }
 
 /**
  * 一个名字的可搜索形式。
  *
- * 搜索框只接受拉丁输入，所以 nameLocal 里的中文要先转成拼音：
+ * 候选同时包含原文（中文可以直接匹配）和中文的拼音：
  * 全拼（`huohu`）、带空格的拼音（`huo hu`）和首字母（`hhllq`）都放进候选，
  * 原始拉丁名保持原样。返回的候选都已规范化。
  */
