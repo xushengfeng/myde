@@ -26,6 +26,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -409,6 +410,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .envs(envs)
         .stdout(child_stdio())
         .stderr(child_stdio())
+        // 独立进程组：退出时连带杀掉 Electron 渲染/GPU/输入读取器等子进程。
+        // 只杀主 PID 会留下孤儿，渲染器里的输入读取器继续占用 logind 会话控制权，
+        // wrap 恢复显示后 TTY 仍然无法输入。
+        .process_group(0)
         .spawn()
     {
         Ok(child) => child,
@@ -729,21 +734,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("正在退出并恢复显示…");
     }
 
-    // 结束子进程：Ctrl+C 时它一般也收到了 SIGINT，但 SIGTERM/终端关闭时不一定
-    let _ = nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(child_pid as i32),
-        nix::sys::signal::Signal::SIGTERM,
-    );
+    // 结束整个子进程树：Ctrl+C 时主进程一般也收到了 SIGINT，但 SIGTERM/终端关闭时
+    // 不一定；Electron 的子进程和桌面启动的应用也都在这个进程组里。
+    let child_group = nix::unistd::Pid::from_raw(child_pid as i32);
+    let group_alive = || nix::sys::signal::killpg(child_group, None).is_ok();
+    let _ = nix::sys::signal::killpg(child_group, nix::sys::signal::Signal::SIGTERM);
     let deadline = Instant::now() + Duration::from_secs(1);
-    while !child_done.load(Ordering::Acquire) && Instant::now() < deadline {
+    while (!child_done.load(Ordering::Acquire) || group_alive()) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    if !child_done.load(Ordering::Acquire) {
-        // 等不到就强杀，避免退出后还留着一个看不见的桌面进程
-        let _ = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(child_pid as i32),
-            nix::sys::signal::Signal::SIGKILL,
-        );
+    if !child_done.load(Ordering::Acquire) || group_alive() {
+        // 等不到就强杀整个进程组，避免留下看不见的桌面/输入进程占用 TTY
+        let _ = nix::sys::signal::killpg(child_group, nix::sys::signal::Signal::SIGKILL);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while group_alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     // 恢复显示放在子进程之后，避免它最后几帧又盖回去
