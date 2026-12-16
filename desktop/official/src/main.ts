@@ -167,6 +167,7 @@ import {
     mapOutgoingClipboardMime,
     mapOutgoingClipboardText,
 } from "./share_paths";
+import { installSystemRegistry } from "./system_registry";
 import { createBluePanel, createClockPanel, createConnectPanel, createPowerPanel, createWifiPanel } from "./tool_panel";
 import {
     aLineText,
@@ -10924,6 +10925,14 @@ const fingerprintRegistry = installFingerprintRegistry({
     testMode,
 });
 fingerprintRegistryReady = true;
+
+const systemRegistry = installSystemRegistry({
+    api: MSysApi.appControl,
+    raw: rawRegistry,
+    user: userRegistry,
+    deviceId: localDeviceId,
+});
+window.addEventListener("beforeunload", () => systemRegistry.dispose(), { once: true });
 
 void refreshAppList();
 void syncDisplayScreens();

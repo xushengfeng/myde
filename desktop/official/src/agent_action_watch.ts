@@ -112,6 +112,50 @@ const ACTION_WATCH_RULES: ActionWatchRule[] = [
         watch: (match) => [`desktop.${match[1]}.state`],
     },
     {
+        pattern: /^system\.([^.]+)\.refresh$/,
+        watch: (match) => [
+            `system.${match[1]}.cpu`,
+            `system.${match[1]}.memory`,
+            `system.${match[1]}.processes`,
+            `system.${match[1]}.topology`,
+        ],
+    },
+    {
+        pattern: /^system\.([^.]+)\.processes\.([^.]+)\.inspect$/,
+        watch: (match) => [`system.${match[1]}.processes.${match[2]}.detail`],
+    },
+    {
+        pattern: /^system\.([^.]+)\.processes\.([^.]+)\.priority$/,
+        watch: (match) => [
+            `system.${match[1]}.processes.${match[2]}`,
+            `system.${match[1]}.processes.${match[2]}.detail`,
+        ],
+        mode: "set",
+    },
+    {
+        pattern: /^system\.([^.]+)\.processes\.([^.]+)\.affinity$/,
+        watch: (match) => [
+            `system.${match[1]}.processes.${match[2]}`,
+            `system.${match[1]}.processes.${match[2]}.detail`,
+        ],
+        mode: "set",
+    },
+    {
+        pattern: /^system\.([^.]+)\.processes\.([^.]+)\.(kill|killTree)$/,
+        watch: (match) => [
+            `system.${match[1]}.processes.${match[2]}`,
+            `system.${match[1]}.processes.${match[2]}.detail`,
+            `system.${match[1]}.processes`,
+        ],
+    },
+    {
+        pattern: /^system\.([^.]+)\.processes\.([^.]+)\.(suspend|resume)$/,
+        watch: (match) => [
+            `system.${match[1]}.processes.${match[2]}`,
+            `system.${match[1]}.processes.${match[2]}.detail`,
+        ],
+    },
+    {
         pattern: /^search\.([^.]+)\.search$/,
         watch: (match) => [`search.${match[1]}.results`],
     },

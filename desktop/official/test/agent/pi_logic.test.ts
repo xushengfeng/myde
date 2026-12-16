@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AutomationGate } from "../../agent/pi/automation_gate";
-import { resolveActionWatchKeys } from "../../src/agent_action_watch";
+import { isStateSettingAction, resolveActionWatchKeys } from "../../src/agent_action_watch";
 import type { AgentAutomationEvent } from "../../src/agent_protocol";
 
 function automation(text: string, keys: string[], at: number): AgentAutomationEvent {
@@ -34,6 +34,36 @@ describe("action watch matching", () => {
         expect(resolveActionWatchKeys("desktop.devA.windows.devA%2F1.focus")).toEqual(["desktop.devA.state"]);
         expect(resolveActionWatchKeys("search.devA.select")).toEqual(["search.devA.selection"]);
         expect(resolveActionWatchKeys("search.devA.provider.devA%2Fp.results.devA%2Fr.invoke")).toEqual([]);
+        expect(resolveActionWatchKeys("system.devA.refresh")).toEqual([
+            "system.devA.cpu",
+            "system.devA.memory",
+            "system.devA.processes",
+            "system.devA.topology",
+        ]);
+        expect(resolveActionWatchKeys("system.devA.processes.42-100.inspect")).toEqual([
+            "system.devA.processes.42-100.detail",
+        ]);
+        expect(resolveActionWatchKeys("system.devA.processes.42-100.kill")).toEqual([
+            "system.devA.processes.42-100",
+            "system.devA.processes.42-100.detail",
+            "system.devA.processes",
+        ]);
+        expect(resolveActionWatchKeys("system.devA.processes.42-100.killTree")).toEqual([
+            "system.devA.processes.42-100",
+            "system.devA.processes.42-100.detail",
+            "system.devA.processes",
+        ]);
+        expect(resolveActionWatchKeys("system.devA.processes.42-100.priority")).toEqual([
+            "system.devA.processes.42-100",
+            "system.devA.processes.42-100.detail",
+        ]);
+        expect(resolveActionWatchKeys("system.devA.processes.42-100.affinity")).toEqual([
+            "system.devA.processes.42-100",
+            "system.devA.processes.42-100.detail",
+        ]);
+        expect(isStateSettingAction("system.devA.processes.42-100.priority")).toBe(true);
+        expect(isStateSettingAction("system.devA.processes.42-100.affinity")).toBe(true);
+        expect(isStateSettingAction("system.devA.processes.42-100.kill")).toBe(false);
         expect(resolveActionWatchKeys("time.devA.hour")).toEqual([]);
     });
 });

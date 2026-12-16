@@ -333,6 +333,11 @@ export class Registry<T = object> {
         this.setCallbacks.set(id, callback as (value: unknown, context: RegistryActionContext) => Promise<void> | void);
     }
 
+    /** 移除动作回调（集合项被删除时清理动态注册的回调） */
+    deleteSetCallback<K extends keyof T & string>(id: K) {
+        return this.setCallbacks.delete(id);
+    }
+
     /** 没有显式注册回调的动作 key 交给路由解析（互联桥用它转发远端动作） */
     setActionRouter(
         router:

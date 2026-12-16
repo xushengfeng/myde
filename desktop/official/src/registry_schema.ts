@@ -1,3 +1,4 @@
+import type { CpuInfo, CpuTopology, MemoryInfo, ProcessDetail, ProcessInfo } from "../../../src/sys_api/app_control";
 import type { MenuItem } from "../../../src/sys_api/menu";
 import type { DesktopScreen, DesktopState, DesktopWindow } from "./desktop_view";
 import type { SearchAlias, SearchAliasInput, SearchAliasPatch } from "./search_alias";
@@ -325,6 +326,34 @@ export interface RegistrySchema {
         writable: boolean;
     };
     "brightness[].displays[].brightness": number;
+
+    /** 本机系统监控，不参与互联；默认约每秒采样一次 */
+    "system[].time": number;
+    "system[].uptime": number;
+    "system[].cpu": CpuInfo;
+    "system[].memory": MemoryInfo;
+    "system[].topology": CpuTopology;
+    /** 进程集合，item id 为 `<pid>-<startTime>`（startTime 区分 PID 复用） */
+    "system[].processes": id<"system[].processes[]">[];
+    "system[].processes[]": ProcessInfo;
+    /** 进程补充信息；inspect 成功后写入，进程退出时移除 */
+    "system[].processes[].detail": ProcessDetail | null;
+    /** user 动作：true 读取一次进程详情写入 .detail */
+    "system[].processes[].inspect": boolean;
+    /** user 动作：true 结束该进程（SIGKILL） */
+    "system[].processes[].kill": boolean;
+    /** user 动作：true 结束该进程及其所有子进程（后序 SIGKILL） */
+    "system[].processes[].killTree": boolean;
+    /** user 动作：true 挂起该进程（SIGSTOP） */
+    "system[].processes[].suspend": boolean;
+    /** user 动作：true 恢复该进程（SIGCONT） */
+    "system[].processes[].resume": boolean;
+    /** user 动作：设置进程 nice 优先级 -20..19；当前值见进程项的 nice */
+    "system[].processes[].priority": number;
+    /** user 动作：设置进程 CPU 亲和度（允许的 CPU 编号列表）；当前值见 detail.affinity */
+    "system[].processes[].affinity": number[];
+    /** user 动作：true 立即刷新整机快照和 CPU 拓扑 */
+    "system[].refresh": boolean;
 
     "search[].priority": id<"search[].priority[]">[];
     "search[].priority[]": SearchPriorityRule;

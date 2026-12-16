@@ -33,7 +33,7 @@ pi --session-dir <固定目录> --continue \
 
 - 桌面 `input.user` 通过 `pi.sendUserMessage` 作为用户消息进入 session，pi 中可见。
 - 桌面 `events.batch` 作为 `myde-events` 自定义消息以 `display: true` 加入 session，pi 中可见，只有状态变化（含 `[短期自动提醒]`）和带 key 的自动化文本描述。
-- 事件行带桌面本地时间戳（含时区偏移，如 `+08:00`）、state 事件的 `sub=<subscriptionId>`、临时提醒标签 `[短期自动提醒]` 和 `[高频]` 标记；高频事件（如 `time.<dev>.second`、`media...currentTime`）会在事件消息末尾附加提醒，让模型在事件频繁且无需持续跟踪时调用 `hub_unsubscribe`，或对长期阈值/跨 key 条件改用过滤规则。
+- 事件行带桌面本地时间戳（含时区偏移，如 `+08:00`）、state 事件的 `sub=<subscriptionId>`、临时提醒标签 `[短期自动提醒]` 和 `[高频]` 标记；高频事件（如 `time.<dev>.second`、`media...currentTime`、`system.<dev>.cpu/memory/processes`）会在事件消息末尾附加提醒，让模型在事件频繁且无需持续跟踪时调用 `hub_unsubscribe`，或对长期阈值/跨 key 条件改用过滤规则。
 - 短时间到达的多个事件批次会先在 extension 内聚合再发送：`state` 按 `(subscriptionId, key)` 只保留最终值，`automation` 按顺序不丢弃。
 - AI 调用 `hub.set` 后，桌面按动作匹配表为关联 state key 建立短时临时订阅（默认 3s、单次最多 8 条、同一 key 60s 内最多 16 条/6 次），推来的 state 在给模型时标 `[短期自动提醒]`；已有订阅或没有匹配/镜像时不建，被 filter 规则 watch 的 key 只进规则，想确认结果用 `hub.get`。
 - `automation` 带受影响 key，只在该 key 附近有 value 最终给到模型时（默认双向 3s 窗口）才补充给模型；规则脚本本身不接收 automation。

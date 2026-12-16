@@ -623,6 +623,10 @@ canvas（渲染进程），两者都通过 `myde-screencast` 创建节点。窗�
 - 剪贴板：只在新复制进历史时提示，删除、清空和把历史条目放回剪贴板不弹
 - AI：收到 adapter 的回复/报告时显示提示（同一条 key 更新，锚定到工具栏 AI 按钮）；对话内容也在 AI 弹窗的历史里更新
 
+## 系统监控与进程控制
+
+`src/system_registry.ts` 通过 `MSysApi.appControl` 持续采集整机快照（默认 1 秒：CPU/内存/负载/进程列表）和 CPU 拓扑，写入本机 registry 的 `system.<dev>.*`（不参与互联）：`system.<dev>.cpu`/`memory`/`time`/`uptime`/`topology` 是只读观测，进程集合 `system.<dev>.processes` 的 item id 为 `<pid>-<startTime>`，进程项保存 pid/ppid/state/cpu/memory/nice 等并单独维护按需读取的 `.detail`；进程退出后对应 item、detail 和动作回调被清理。动作支持 `.inspect`（读取 cmdline/cgroup/affinity/PSS/IO）、`.kill`/`.killTree`/`.suspend`/`.resume`、`.priority` 和 `.affinity`，`system.<dev>.refresh` 立即刷新快照和拓扑。桌面自身启动取消也走 `appControl.getPidTree` 后序结束进程树。
+
 ## 测试
 
 frame（启动、内容替换、过渡）的确定性测试方案、注入点设计与断言去向见 [test/readme.md](test/readme.md)。时间统一走 `src/clock.ts`：生产真实司机，测试装虚拟司机逐帧步进；等待外部世界（客户端提交、进程）的延迟不吃动画加速。
