@@ -64,7 +64,12 @@ interface Fixture {
 
 const cleanups: Array<() => Promise<void>> = [];
 
-async function createFixture(options: { batchWindowMs?: number } = {}): Promise<Fixture> {
+async function createFixture(
+    options: {
+        batchWindowMs?: number;
+        temporarySubscription?: Parameters<typeof createAgentServer>[0]["temporarySubscription"];
+    } = {},
+): Promise<Fixture> {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "myde-agent-test-"));
     const raw = new Registry<RegistrySchema>();
     const user = new Registry<UserRegistrySchema>();
@@ -77,6 +82,7 @@ async function createFixture(options: { batchWindowMs?: number } = {}): Promise<
         user,
         deviceId: "devA",
         batchWindowMs: options.batchWindowMs ?? 16,
+        ...(options.temporarySubscription ? { temporarySubscription: options.temporarySubscription } : {}),
     });
     cleanups.push(async () => {
         await server.close();
@@ -161,64 +167,89 @@ describe("agent server", () => {
         await expect(client.hubGet("notification.*.set")).resolves.toEqual({ exists: false });
     });
 
-    it("hub.set 成功只发操作事件，不重复发 result，也不带 opId", async () => {
+    it("hub.set 成功不产生操作事件，只为关联 state 建立短期临时订阅", async () => {
         const fixture = await createFixture();
         const calls: unknown[] = [];
-        fixture.user.setSetCallback("app.devA.refresh" as never, async (value) => {
+        fixture.user.setData("wifi.devA.enabled" as never, true as never);
+        fixture.user.setSetCallback("wifi.devA.enabled" as never, async (value) => {
             calls.push(value);
+            fixture.user.setData("wifi.devA.enabled" as never, value as never);
         });
         const { client, queue } = await connect(fixture);
 
-        const accepted = await client.hubSet("app.devA.refresh", true);
+        const accepted = await client.hubSet("wifi.devA.enabled", false);
         expect(accepted).toEqual({ accepted: true });
 
         const batch = await queue.next();
-        expect(calls).toEqual([true]);
-        expect(batch.events.map((event) => event.kind)).toEqual(["operation"]);
-        expect(batch.events[0]).toMatchObject({
-            kind: "operation",
-            actor: "ai",
-            key: "app.devA.refresh",
-            value: true,
-        });
+        expect(calls).toEqual([false]);
+        expect(batch.events).toMatchObject([
+            {
+                kind: "state",
+                key: "wifi.devA.enabled",
+                exists: true,
+                value: false,
+                temporary: true,
+            },
+        ]);
+        expect(batch.events.some((event) => event.kind === "operation" || event.kind === "result")).toBe(false);
         expect(batch.events.some((event) => "opId" in event)).toBe(false);
     });
 
-    it("动作失败时 result.ok=false，带错误文本", async () => {
+    it("动作异步失败和用户动作都不再产生事件", async () => {
         const fixture = await createFixture();
+        fixture.user.setData("clipboard.devA.set" as never, [] as never);
         fixture.user.setSetCallback("clipboard.devA.clear" as never, async () => {
             throw new Error("dbus 失败");
         });
         const { client, queue } = await connect(fixture);
 
         await client.hubSet("clipboard.devA.clear", "clipboard");
-        const batch = await queue.next();
-        expect(batch.events[1]).toMatchObject({
-            kind: "result",
-            actor: "ai",
-            key: "clipboard.devA.clear",
-            ok: false,
-            error: "dbus 失败",
-        });
+        await expect(queue.next(80)).rejects.toThrow(/超时/);
+
+        fixture.user.setData("wifi.devA.enabled" as never, true as never);
+        await fixture.user.get("wifi.devA.enabled" as never).set?.(false as never);
+        await expect(queue.next(80)).rejects.toThrow(/超时/);
     });
 
-    it("用户动作和通配 key 动作也进入同一事件流", async () => {
+    it("通配 key 动作按解析后的具体动作建立关联状态临时订阅", async () => {
         const fixture = await createFixture();
+        const key = "notification.devA.set.devA/1" as never;
+        const deleteKey = "notification.devA.set.devA/1.delete" as never;
+        fixture.user.setData("notification.devA.set" as never, ["devA/1"] as never);
+        fixture.user.setData(key, {
+            id: "devA/1",
+            title: "a",
+            content: "",
+            appName: "test",
+            appIcon: "",
+            actions: [],
+            hints: {},
+            expireTimeout: 0,
+            replacesId: 0,
+            closed: false,
+            reason: 0,
+            time: 1,
+        } as never);
         const deleted: unknown[] = [];
-        const key = "notification.devA.set.devA/1.delete" as never;
-        fixture.user.setSetCallback(key, async (value) => {
+        fixture.user.setSetCallback(deleteKey, async (value) => {
             deleted.push(value);
+            fixture.user.deleteData(key);
         });
         const { client, queue } = await connect(fixture);
 
-        await fixture.user.get(key).set?.(true as never);
-        const userBatch = await queue.next();
-        expect(userBatch.events).toMatchObject([{ kind: "operation", actor: "user", key }]);
-
         await client.hubSet("notification.*.set.devA/1.delete", false);
-        const aiBatch = await queue.next();
-        expect(aiBatch.events).toMatchObject([{ kind: "operation", actor: "ai", key }]);
-        expect(deleted).toEqual([true, false]);
+        const batch = await queue.next();
+        expect(deleted).toEqual([false]);
+        expect(batch.events).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({
+                    kind: "state",
+                    key: "notification.devA.set.devA/1",
+                    exists: false,
+                    temporary: true,
+                }),
+            ]),
+        );
     });
 
     it("hub.set 拒绝观测值/不存在动作的 key", async () => {
@@ -320,24 +351,97 @@ describe("agent server", () => {
         await expect(queue.next(100)).rejects.toThrow(/超时/);
     });
 
-    it("自动化文本事件和状态合并共用同一批次，操作不合并", async () => {
-        const fixture = await createFixture({ batchWindowMs: 40 });
-        fixture.user.setSetCallback("app.devA.refresh" as never, async () => {});
+    it("automation 携带 key，只在命中订阅时推送，临时订阅也算订阅", async () => {
+        const fixture = await createFixture({ batchWindowMs: 20 });
         fixture.user.setData("wifi.devA.enabled" as never, true as never);
+        fixture.user.setData("blue.devA.power" as never, true as never);
+        fixture.user.setSetCallback("blue.devA.power" as never, async () => {});
         const { client, queue } = await connect(fixture);
+
         await client.hubGetAndSubscribe("wifi.devA.enabled");
+        fixture.server.emitAutomation("无关自动化", ["blue.devA.power"]);
+        await expect(queue.next(80)).rejects.toThrow(/超时/);
 
-        fixture.server.emitAutomation("合盖电源策略运行：切换性能模式到 power-saver");
-        await client.hubSet("app.devA.refresh", true);
-        fixture.user.setData("wifi.devA.enabled" as never, false as never);
-        fixture.user.setData("wifi.devA.enabled" as never, true as never);
-
+        fixture.server.emitAutomation("相关自动化", ["wifi.devA.enabled"]);
         const batch = await queue.next();
-        const kinds = batch.events.map((event) => event.kind);
-        expect(kinds).toContain("automation");
-        expect(kinds).toContain("operation");
-        expect(kinds).not.toContain("result");
-        expect(kinds).not.toContain("state");
+        expect(batch.events).toMatchObject([{ kind: "automation", text: "相关自动化", keys: ["wifi.devA.enabled"] }]);
+
+        // 只有临时订阅时也会推送 automation
+        await client.hubSet("blue.devA.power", false);
+        await expect(queue.next(80)).rejects.toThrow(/超时/);
+        fixture.server.emitAutomation("临时订阅自动化", ["blue.devA.power"]);
+        const tempBatch = await queue.next();
+        expect(tempBatch.events).toMatchObject([
+            { kind: "automation", text: "临时订阅自动化", keys: ["blue.devA.power"] },
+        ]);
+    });
+
+    it("临时订阅受时间、单次次数和按 key 滑动窗口限制", async () => {
+        const fixture = await createFixture({
+            temporarySubscription: {
+                ttlMs: 80,
+                maxEventsPerSubscription: 2,
+                windowMs: 5000,
+                maxEventsPerWindow: 3,
+                maxSubscriptionsPerWindow: 1,
+            },
+        });
+        fixture.user.setData("wifi.devA.enabled" as never, true as never);
+        fixture.user.setSetCallback("wifi.devA.enabled" as never, async () => {});
+        const { client, queue } = await connect(fixture);
+
+        await client.hubSet("wifi.devA.enabled", false);
+        fixture.user.setData("wifi.devA.enabled" as never, false as never);
+        const first = await queue.next();
+        expect(first.events[0]).toMatchObject({ kind: "state", temporary: true, value: false });
+        fixture.user.setData("wifi.devA.enabled" as never, true as never);
+        const second = await queue.next();
+        expect(second.events[0]).toMatchObject({ kind: "state", temporary: true, value: true });
+
+        // 达到单次订阅 2 次后停止
+        fixture.user.setData("wifi.devA.enabled" as never, false as never);
+        await expect(queue.next(100)).rejects.toThrow(/超时/);
+
+        // 滑动窗口内额度已用完，再次动作不再建立临时订阅
+        await client.hubSet("wifi.devA.enabled", true);
+        fixture.user.setData("wifi.devA.enabled" as never, true as never);
+        await expect(queue.next(100)).rejects.toThrow(/超时/);
+    });
+
+    it("临时订阅 TTL 到期后停止推送", async () => {
+        const fixture = await createFixture({ temporarySubscription: { ttlMs: 50 } });
+        fixture.user.setData("wifi.devA.enabled" as never, true as never);
+        fixture.user.setSetCallback("wifi.devA.enabled" as never, async () => {});
+        const { client, queue } = await connect(fixture);
+        await client.hubSet("wifi.devA.enabled", false);
+        await new Promise((resolve) => setTimeout(resolve, 90));
+        fixture.user.setData("wifi.devA.enabled" as never, false as never);
+        await expect(queue.next(100)).rejects.toThrow(/超时/);
+    });
+
+    it("没有匹配或目标 key 不存在的动作不建立临时订阅，已有订阅不重复建立", async () => {
+        const fixture = await createFixture();
+        fixture.user.setSetCallback("fingerprint.devA.verify.request" as never, async () => {});
+        fixture.user.setSetCallback("search.devA.provider.devA/p.results.devA/r.invoke" as never, async () => {});
+        fixture.user.setData("wifi.devA.enabled" as never, true as never);
+        fixture.user.setSetCallback("wifi.devA.enabled" as never, async (value) => {
+            fixture.user.setData("wifi.devA.enabled" as never, value as never);
+        });
+        const { client, queue } = await connect(fixture);
+
+        // 动作无匹配
+        await client.hubSet("search.devA.provider.devA/p.results.devA/r.invoke", true);
+        // 动作有匹配但目标 verify 不存在
+        await client.hubSet("fingerprint.devA.verify.request", "lock");
+        fixture.user.setData("fingerprint.devA.verify" as never, { state: "verifying" } as never);
+        await expect(queue.next(100)).rejects.toThrow(/超时/);
+
+        // 已有显式订阅时不新建临时订阅，事件不带临时标记
+        await client.hubGetAndSubscribe("wifi.devA.enabled");
+        await client.hubSet("wifi.devA.enabled", false);
+        const batch = await queue.next();
+        expect(batch.events[0]).toMatchObject({ kind: "state", key: "wifi.devA.enabled", value: false });
+        expect(batch.events[0].kind === "state" && batch.events[0].temporary).not.toBe(true);
     });
 
     it("input.user、message、status 通道", async () => {

@@ -10751,7 +10751,10 @@ agentServer.onMessage((message) => {
 });
 window.addEventListener("beforeunload", () => void agentServer.close(), { once: true });
 
-createLidPowerPolicy(hub, { deviceId: localDeviceId, onRun: (text) => agentServer.emitAutomation(text) });
+createLidPowerPolicy(hub, {
+    deviceId: localDeviceId,
+    onRun: (text, keys) => agentServer.emitAutomation(text, keys),
+});
 installActionCallbacks();
 
 searchPriorityStore = new SearchPriorityStore({
@@ -18718,7 +18721,7 @@ if (testMode) {
             messages: () => agentServer.messages(),
             inputs: () => agentServer.inputs(),
             submitInput: (text: string, surface?: string) => agentServer.submitUserInput(text, surface),
-            emitAutomation: (text: string) => agentServer.emitAutomation(text),
+            emitAutomation: (text: string, keys: string[] = []) => agentServer.emitAutomation(text, keys),
         },
         launchApp: (req: AppLaunchRequest) => launchApp(req),
         launchRemoteApp: (id: string, source?: { rect?: LaunchRect; iconSrc?: string }) => {

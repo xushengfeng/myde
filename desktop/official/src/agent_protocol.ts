@@ -79,7 +79,7 @@ export interface AgentInputUser {
     surface?: string;
 }
 
-export type AgentEventKind = "state" | "operation" | "result" | "automation";
+export type AgentEventKind = "state" | "automation";
 
 export interface AgentStateEvent {
     kind: "state";
@@ -87,25 +87,8 @@ export interface AgentStateEvent {
     key: string;
     exists: boolean;
     value?: unknown;
-    seq: number;
-    at: number;
-}
-
-export interface AgentOperationEvent {
-    kind: "operation";
-    actor: string;
-    key: string;
-    value?: unknown;
-    seq: number;
-    at: number;
-}
-
-export interface AgentResultEvent {
-    kind: "result";
-    actor: string;
-    key: string;
-    ok: boolean;
-    error?: string;
+    /** AI 操作后短时临时订阅触发的提醒，最终给 AI 时加标签 */
+    temporary?: boolean;
     seq: number;
     at: number;
 }
@@ -113,11 +96,13 @@ export interface AgentResultEvent {
 export interface AgentAutomationEvent {
     kind: "automation";
     text: string;
+    /** 自动化影响到的 state key，adapter 用它判断是否与放行的值相关 */
+    keys: string[];
     seq: number;
     at: number;
 }
 
-export type AgentEvent = AgentStateEvent | AgentOperationEvent | AgentResultEvent | AgentAutomationEvent;
+export type AgentEvent = AgentStateEvent | AgentAutomationEvent;
 
 export interface AgentEventsBatch {
     batchId: number;

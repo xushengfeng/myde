@@ -5,7 +5,7 @@
  *   ./desktop/official/agent/pi/start.sh
  *
  * extension 直接连接桌面的 agent socket；模型通过 hub_get / hub_set 等工具读写统一 key，
- * 桌面的用户操作、动作结果、自动策略描述和合并后的状态变化会作为可见上下文送给模型。
+ * 桌面推送的订阅状态变化和与放行值相关的自动策略描述会作为可见上下文送给模型。
  * 这是单 session 的 personal AI 式 adapter：固定 session 目录、禁止运行中新建/切换/分叉会话，
  * 订阅的 key 随 session 保存，断线重连或重启后自动恢复订阅。
  */
@@ -21,6 +21,7 @@ import type {
     AgentMessageNotification,
     AgentStatusState,
 } from "../../src/agent_protocol";
+import { AutomationGate } from "./automation_gate";
 import {
     FilterEngine,
     type FilterRule,
@@ -31,6 +32,7 @@ import {
 import { HubSubscriptions } from "./subscriptions";
 
 const RECONNECT_MS = 2000;
+const TEMPORARY_LABEL = "[短期自动提醒]";
 const STATE_ENTRY = "myde-pi-state";
 const EVENT_FLUSH_URGENT_MS = 32;
 const EVENT_FLUSH_IDLE_MS = 120;
@@ -58,6 +60,7 @@ function formatBatch(events: AgentEvent[], batchIds: number[]): string {
         if (event.kind === "state") {
             const high = isHighFrequencyKey(event.key);
             if (high) hasHighFrequency = true;
+            const temporary = event.temporary ? TEMPORARY_LABEL : "";
             if (event.exists && event.value && typeof event.value === "object") {
                 const value = event.value as Record<string, unknown>;
                 const resolved =
@@ -65,43 +68,38 @@ function formatBatch(events: AgentEvent[], batchIds: number[]): string {
                         ? ` resolvedQuery=${JSON.stringify(value.resolvedQuery)}`
                         : "";
                 if (/^search\.[^.]+\.selection$/.test(event.key)) {
-                    return `${time}[selection] sub=${event.subscriptionId} key=${event.key} device=${JSON.stringify(value.device ?? "")} actor=${JSON.stringify(value.actor ?? "")} query=${JSON.stringify(value.query ?? "")}${resolved} selectedIndex=${String(value.selectedIndex ?? 0)} totalResults=${String(value.totalResults ?? 0)}${value.truncated ? " truncated=true" : ""} selected=${JSON.stringify(value.selected)} results=${JSON.stringify(value.results ?? [])}`;
+                    return `${time}[selection]${temporary} sub=${event.subscriptionId} key=${event.key} device=${JSON.stringify(value.device ?? "")} actor=${JSON.stringify(value.actor ?? "")} query=${JSON.stringify(value.query ?? "")}${resolved} selectedIndex=${String(value.selectedIndex ?? 0)} totalResults=${String(value.totalResults ?? 0)}${value.truncated ? " truncated=true" : ""} selected=${JSON.stringify(value.selected)} results=${JSON.stringify(value.results ?? [])}`;
                 }
                 if (/^search\.[^.]+\.results$/.test(event.key)) {
-                    return `${time}[search-results] sub=${event.subscriptionId} key=${event.key} actor=${JSON.stringify(value.actor ?? "")} query=${JSON.stringify(value.query ?? "")}${resolved} results=${JSON.stringify(value.results ?? [])}`;
+                    return `${time}[search-results]${temporary} sub=${event.subscriptionId} key=${event.key} actor=${JSON.stringify(value.actor ?? "")} query=${JSON.stringify(value.query ?? "")}${resolved} results=${JSON.stringify(value.results ?? [])}`;
                 }
             }
-            return `${time}[state]${high ? "[高频]" : ""} sub=${event.subscriptionId} key=${event.key} exists=${event.exists} value=${JSON.stringify(event.value)}`;
+            return `${time}[state]${temporary}${high ? "[高频]" : ""} sub=${event.subscriptionId} key=${event.key} exists=${event.exists} value=${JSON.stringify(event.value)}`;
         }
-        if (event.kind === "operation") {
-            return `${time}[operation] actor=${event.actor} key=${event.key} value=${JSON.stringify(event.value)}`;
-        }
-        if (event.kind === "result") {
-            return `${time}[result] actor=${event.actor} key=${event.key} ok=${event.ok}${event.error ? ` error=${event.error}` : ""}`;
-        }
-        return `${time}[automation] ${event.text}`;
+        return `${time}[automation] keys=${JSON.stringify(event.keys)} ${event.text}`;
     });
     const batchLabel =
         batchIds.length === 0
             ? ""
             : batchIds.length === 1
-              ? `#${batchIds[0]}`
-              : `#${batchIds[0]}..${batchIds[batchIds.length - 1]}`;
+              ? ` #${batchIds[0]}`
+              : ` #${batchIds[0]}..${batchIds[batchIds.length - 1]}`;
     const hint = hasHighFrequency
         ? "\n提示：本次包含高频事件（time.<dev>.second 每秒更新，media...currentTime 播放时约 10Hz 更新）。若当前任务不需要持续跟踪，优先调用 hub_unsubscribe(subscriptionId) 取消对应订阅；需要长期监控阈值或跨 key 条件时，改用 filter_write 创建过滤规则。"
         : "";
-    return `myde 桌面事件批次 ${batchLabel}（行首为桌面本地时间；无因果关系保证，结合当前状态自行判断）：\n${lines.join("\n")}${hint}`;
+    return `myde 桌面事件批次${batchLabel}（行首为桌面本地时间；无因果关系保证，结合当前状态自行判断）：\n${lines.join("\n")}${hint}`;
 }
 
 function systemPrompt(deviceId: string): string {
     return `你正在连接 myde 官方桌面。桌面已经把本机和互联设备聚合为统一的 key 空间（当前本机 deviceId: ${deviceId || "未知"}）：
 - 使用工具 hub_get(key) 读取当前状态；hub_get_and_subscribe(key) 读取并订阅变化；hub_unsubscribe(subscriptionId) 取消订阅。
-- 使用工具 hub_set(key, value) 提交动作/操作。工具返回 accepted 只表示桌面收到了操作，不代表执行成功，也不保证最终状态与操作一致。
-- 事件会作为 user 触发的上下文消息到达：state 是合并后的当前状态变化（同一窗口内的中间状态已合并），operation 是用户或 AI 登记的操作，result 只在动作失败时出现（ok=false/error），成功不单独发 result，以 state 事件和 hub_get 为准；automation 是自动策略运行的文字描述。
+- 使用工具 hub_set(key, value) 提交动作/操作。工具返回 accepted 只表示桌面收到了操作，不代表执行成功，也不保证最终状态与操作一致。同步调用失败（例如只读 key、参数或连接问题）会直接作为工具错误返回；动作回调内部的异步失败不会另行通知，效果以 state 事件和 hub_get 为准。
+- 事件只会作为 user 触发的上下文消息到达，只有 state 和 automation：state 是合并后的当前状态变化（同一窗口内的中间状态已合并），automation 是自动策略运行过的文字描述并带它影响的 key。没有 operation/result 事件，也没有 opId；请结合上下文和当前状态判断变化原因。
+- AI 调用 hub_set 后，桌面会为这次操作关联的状态 key 建立短时临时订阅（默认 3s 且次数有限），把期间的变化作为 state 事件送达并在行首标 [短期自动提醒]；若这个 key 已被 filter 规则 watch，原始 state 只进入规则，规则不 emit 就看不到，此时想了解结果只能用 hub_get 读取当前值。临时订阅不保证覆盖异步操作的全部后续变化，长期观察请用 hub_get_and_subscribe 或 filter_write。
+- automation 不保证与某条 state 一一对应；adapter 只在相关值最近确实给你看过时，才把附近时间的 automation 一起送达。收到 automation 时仍应结合 state 和 hub_get 自行判断，不要假定它由你的某次操作触发。
 - 搜索选择事件已经由 adapter 默认订阅并以上下文事件送达，无需你手动订阅；事件标为 [selection]，字段包含 device（产生选择的设备）、actor（调用方手写的任意字符串，不自动推断）、query/resolvedQuery、selected、results（首项到选择项，超长会截断但 selected 始终有）。用户每次选择搜索项和 AI 自己触发都会产生该事件。
 - 搜索 API 的结果状态 search.<dev>.results 也已由 adapter 默认订阅：调用 search.<dev>.search 后结果会作为 [search-results] 上下文事件自动送达，不需要先手动订阅或轮询 hub_get；然后可用 search.<dev>.select 触发某一项。
-- 每条事件行首带桌面本地时间戳 [YYYY-MM-DD HH:mm:ss.SSS±HH:MM]（含本地时区偏移）；state 事件带 sub=<subscriptionId>，可直接用于 hub_unsubscribe；高频 key 的 state 事件标记 [高频]。
-- 没有 opId，操作和失败结果可能不是一一对应的：失败 result 可能是用户抢先操作、自动策略或其他操作产生的；automation 事件只是说明策略运行过，不指定它改了哪些 key。请结合上下文和状态自行判断。
+- 每条事件行首带桌面本地时间戳 [YYYY-MM-DD HH:mm:ss.SSS±HH:MM]（含本地时区偏移）；state 事件带 sub=<subscriptionId>；临时自动订阅的 state 标 [短期自动提醒]，高频 key 标 [高频]。
 - 高频 key：time.<dev>.second（每秒更新）、media.<dev>.set.<id>.currentTime（播放时约每 100ms 更新）。订阅前确认确有需要；如果事件频繁出现且当前任务不需要持续跟踪，直接调用 hub_unsubscribe(subscriptionId) 取消对应订阅，不要被高频事件拖入重复回合或反复回复。需要长期监控阈值或跨 key 条件（如电量降到某值且未充电）时，用 filter_* 工具创建过滤规则，由规则在 adapter 本地筛选后只把命中结果发给你，不要直接订阅每秒/每 1% 变化的 key 来自己判断。
 - key 中设备段可以用 * 只读聚合访问整个网络，例如 notification.*.set、media.*.set；* 只能用于读取/订阅，不能用 hub_set 写。
 - 只有需要回应/报告用户时才调用 reply 工具发送回复；直接输出的普通文本不会显示在桌面，必须通过 reply 工具回复。执行桌面操作通过 hub_set，不要假定操作会立刻在状态里体现。不需要为了查 key 去读 myde 源码或调用系统命令，下面的 key 规则已经足够。
@@ -150,9 +148,10 @@ function systemPrompt(deviceId: string): string {
 - code 是 CommonJS 模块，必须导出 { handle({ event, values, state, now }) { ... } }。handle 必须是同步纯计算，不能使用 require、异步 Promise、定时器、网络或文件系统。event 是本次发生的状态事件 { key, exists, value, at, initial? }；values 是 watch 中各 key 当前值快照（不存在或尚未订阅为 null）；state 是该规则上次保存的 JSON（初始 {}）；now 是事件时间戳毫秒。返回 { state?, emit?: { text, data? } }，state 必须 JSON 可序列化且不超过 64KB，emit.text 是简短说明。用 state 记录边沿/迟滞，避免同一条件反复触发。
 - 首次订阅或重连会以 initial:true 用当前值调用 handle；不希望在创建规则时立即触发就忽略 initial 事件或先建立基线。
 - filter_list / filter_get 查看规则、订阅、状态和错误；filter_test 用当前值或 events 数组 dry-run；filter_delete 删除不需要的规则。规则运行错误会自动停用并发出一条错误消息，修正后用 filter_write 更新（默认保留 state，resetState=true 重置）。
-- 规则只看到 watch key 的 state 变化，不接收 operation/result/automation，也不能在脚本里调用 hub 工具；需要其他 key 时加入 watch，需要执行动作时在收到触发后自己调用 hub_set。
+- 规则只看到 watch key 的 state 变化，不接收 automation，也不能在脚本里调用 hub 工具；需要其他 key 时加入 watch，需要执行动作时在收到触发后自己调用 hub_set。Adapter 会在规则命中后根据放行的值补充附近相关的 automation 上下文。
+- 当规则 watch 某个 key 时，会拦截该 key 的原始 state（包括短期自动提醒）；被拦下后想确认当前结果只能用 hub_get，不要用 hub_get_and_subscribe 试图绕过过滤。
 
-桌面是 key 的权威来源，不确定时先用 hub_get 读取（不存在返回 exists=false）；动作效果以 state 事件和 hub_get 为准，动作失败会通过 result 事件通知。
+桌面是 key 的权威来源，不确定时先用 hub_get 读取（不存在返回 exists=false）；动作效果以 state 事件和 hub_get 为准，hub_set 同步失败会直接返回错误。
 `;
 }
 
@@ -176,6 +175,12 @@ export default function (pi: ExtensionAPI) {
     const subscriptions = new HubSubscriptions(() => client, {
         onInitial: (key, result, ruleIds) => {
             filterEngine?.handleInitial(key, result.exists, result.value, Date.now(), ruleIds);
+        },
+    });
+    const automationGate = new AutomationGate({
+        onRelease: (event) => {
+            pendingEvents.push(event);
+            schedulePendingFlush();
         },
     });
 
@@ -236,6 +241,10 @@ export default function (pi: ExtensionAPI) {
     }
 
     function queueFilterTrigger(trigger: FilterTrigger) {
+        const releasedKeys = Object.entries(trigger.values)
+            .filter(([, value]) => value !== null && value !== undefined)
+            .map(([key]) => key);
+        automationGate.recordRelease(releasedKeys, trigger.at);
         pendingFilterTriggers.push(trigger);
         if (filterTriggerTimer !== undefined) return;
         filterTriggerTimer = setTimeout(() => {
@@ -351,12 +360,15 @@ export default function (pi: ExtensionAPI) {
         for (const event of batch.events) {
             if (event.kind === "state") {
                 const routed = subscriptions.handleStateEvent(event);
-                if (!routed) continue;
                 // 规则在模型事件聚合之前消费每个桌面 state 事件，避免忙时合并吞掉穿越阈值的变化
                 filterEngine?.handleValue(routed.key, event.exists, event.value, event.at, false);
-                if (!routed.model) continue;
+                const deliver = routed.known ? routed.model : !(filterEngine?.watchesKey(routed.key) ?? false);
+                if (!deliver) continue;
+                modelEvents.push(event);
+                automationGate.recordRelease([routed.key], event.at);
+                continue;
             }
-            modelEvents.push(event);
+            automationGate.handleAutomation(event);
         }
         if (modelEvents.length === 0) return;
         pendingBatchIds.push(batch.batchId);
@@ -402,6 +414,7 @@ export default function (pi: ExtensionAPI) {
                 agentBusy = false;
                 clearPendingEvents();
                 clearPendingFilterTriggers();
+                automationGate.clear();
                 subscriptions.disconnect();
                 scheduleReconnect();
             });
@@ -491,6 +504,7 @@ export default function (pi: ExtensionAPI) {
         reconnectTimer = undefined;
         clearPendingEvents();
         clearPendingFilterTriggers();
+        automationGate.dispose();
         subscriptions.dispose();
         filterEngine?.close();
         filterEngine = undefined;
@@ -501,8 +515,7 @@ export default function (pi: ExtensionAPI) {
     pi.registerTool({
         name: "reply",
         label: "MyDE Reply",
-        description:
-            "向桌面用户发送回复/报告。必须用此工具回复用户，直接输出的普通文本不会显示在桌面。",
+        description: "向桌面用户发送回复/报告。必须用此工具回复用户，直接输出的普通文本不会显示在桌面。",
         promptSnippet: "向桌面用户发送回复/报告",
         promptGuidelines: [
             "需要回应或报告用户时必须调用 reply 工具，直接输出文本不会显示在桌面。",
@@ -649,11 +662,11 @@ export default function (pi: ExtensionAPI) {
         name: "hub_set",
         label: "MyDE Hub Set",
         description:
-            "向 myde 桌面提交一个动作/意图。返回 accepted 只表示桌面收到操作，结果通过事件观察，不保证与操作一一对应。",
+            "向 myde 桌面提交一个动作/意图。返回 accepted 只表示桌面收到操作，效果通过 state 事件和 hub_get 观察，不保证与操作一一对应。",
         promptSnippet: "提交 myde 桌面动作或意图",
         promptGuidelines: [
             "执行桌面动作（如打开应用、删除通知、播放控制、设置性能模式）使用 hub_set。",
-            "hub_set 返回 accepted 不代表成功；不要等待与之一一对应的状态变化，结合后续 state 事件、hub_get 和失败 result 判断。",
+            "hub_set 返回 accepted 不代表成功；同步错误会直接返回，异步失败不会另行通知。相关 state 可能以 [短期自动提醒] 到达，被 filter 拦截或超出短窗口时用 hub_get 查当前值。",
         ],
         parameters: Type.Object({
             key: Type.String({ description: "动作或意图 key，例如 notification.<dev>.set.<id>.delete" }),

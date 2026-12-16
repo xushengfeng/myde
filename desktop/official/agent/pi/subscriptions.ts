@@ -142,8 +142,7 @@ export class HubSubscriptions {
 
     async subscribeModel(key: string): Promise<HubSubscribeResult> {
         const existing = this.entries.get(key);
-        const entry: SubscriptionEntry =
-            existing ?? { key, model: false, default: false, rules: new Set() };
+        const entry: SubscriptionEntry = existing ?? { key, model: false, default: false, rules: new Set() };
         if (!existing) this.entries.set(key, entry);
         const wasModel = entry.model;
         entry.model = true;
@@ -164,14 +163,16 @@ export class HubSubscriptions {
         const key = this.bySubscriptionId.get(subscriptionId);
         if (!key) return undefined;
         const entry = this.entries.get(key);
-        if (!entry || !entry.model) return undefined;
+        if (!entry?.model) return undefined;
         entry.model = false;
         if (entry.rules.size === 0 && !entry.default) {
             const currentId = entry.subscriptionId;
             this.entries.delete(key);
             if (currentId) {
                 this.bySubscriptionId.delete(currentId);
-                await this.getClient()?.hubUnsubscribe(currentId).catch(() => {});
+                await this.getClient()
+                    ?.hubUnsubscribe(currentId)
+                    .catch(() => {});
             }
         }
         return key;
@@ -194,19 +195,20 @@ export class HubSubscriptions {
     }
 
     /**
-     * 处理桌面 state 事件，更新缓存；返回订阅 key 以及模型是否直接订阅了该 key。
+     * 处理桌面 state 事件，更新缓存；返回订阅 key、模型是否直接订阅了该 key、是否为本地已知订阅。
+     * 桌面也可能推送它自己建立的临时订阅事件（id 不在表中），此时按事件 key 交给上层与 filter 处理。
      * 事件 key 是订阅时的 key（含通配）。
      */
-    handleStateEvent(event: AgentStateEvent): { key: string; model: boolean } | undefined {
+    handleStateEvent(event: AgentStateEvent): { key: string; model: boolean; known: boolean } {
         const key = this.bySubscriptionId.get(event.subscriptionId);
-        if (!key) return undefined;
+        if (!key) return { key: event.key, model: false, known: false };
         const entry = this.entries.get(key);
-        if (!entry) return undefined;
+        if (!entry) return { key: event.key, model: false, known: false };
         entry.value = {
             exists: event.exists,
             ...(event.exists ? { value: event.value } : {}),
         };
-        return { key, model: entry.model || entry.default };
+        return { key, model: entry.model || entry.default, known: true };
     }
 
     private async subscribeMissing(): Promise<SubscriptionError[]> {
@@ -274,6 +276,8 @@ export class HubSubscriptions {
         this.entries.delete(entry.key);
         if (!subscriptionId) return;
         this.bySubscriptionId.delete(subscriptionId);
-        void this.getClient()?.hubUnsubscribe(subscriptionId).catch(() => {});
+        void this.getClient()
+            ?.hubUnsubscribe(subscriptionId)
+            .catch(() => {});
     }
 }

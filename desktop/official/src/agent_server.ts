@@ -1,4 +1,5 @@
 import type { AgentHost, AgentHostEndpoint } from "../../../src/sys_api/agent_host";
+import { resolveActionWatchKeys } from "./agent_action_watch";
 import type {
     AgentAutomationEvent,
     AgentEndpoint,
@@ -6,8 +7,6 @@ import type {
     AgentEventsBatch,
     AgentInputUser,
     AgentMessageNotification,
-    AgentOperationEvent,
-    AgentResultEvent,
     AgentStateEvent,
     AgentStateReader,
     AgentStatusState,
@@ -27,18 +26,39 @@ const MAX_MESSAGE_LENGTH = 100_000;
 const MAX_HISTORY = 200;
 const DEFAULT_BATCH_WINDOW_MS = 32;
 const DEFAULT_MAX_BATCH_EVENTS = 256;
+const DEFAULT_TEMP_TTL_MS = 3_000;
+const DEFAULT_TEMP_MAX_EVENTS = 8;
+const DEFAULT_TEMP_WINDOW_MS = 60_000;
+const DEFAULT_TEMP_MAX_EVENTS_PER_WINDOW = 16;
+const DEFAULT_TEMP_MAX_SUBSCRIPTIONS_PER_WINDOW = 6;
 
-type AgentEventInput =
-    | Omit<AgentStateEvent, "seq" | "at">
-    | Omit<AgentOperationEvent, "seq" | "at">
-    | Omit<AgentResultEvent, "seq" | "at">
-    | Omit<AgentAutomationEvent, "seq" | "at">;
+type AgentEventInput = Omit<AgentStateEvent, "seq" | "at"> | Omit<AgentAutomationEvent, "seq" | "at">;
+
+interface TemporarySubscription {
+    timer: ReturnType<typeof setTimeout>;
+    maxEvents: number;
+    sentEvents: number;
+}
 
 interface Subscription {
     id: string;
     key: string;
     unsubscribe: () => void;
     lastSent: HubGetResult;
+    temporary?: TemporarySubscription;
+}
+
+interface TemporaryBudget {
+    events: number[];
+    subscriptions: number[];
+}
+
+export interface TemporarySubscriptionOptions {
+    ttlMs?: number;
+    maxEventsPerSubscription?: number;
+    windowMs?: number;
+    maxEventsPerWindow?: number;
+    maxSubscriptionsPerWindow?: number;
 }
 
 export interface AgentServerOptions {
@@ -50,6 +70,7 @@ export interface AgentServerOptions {
     maxBatchEvents?: number;
     maxMessageLength?: number;
     now?: () => number;
+    temporarySubscription?: TemporarySubscriptionOptions;
 }
 
 export interface AgentServer {
@@ -59,7 +80,7 @@ export interface AgentServer {
     isConnected(): boolean;
     status(): AgentStatusState | "offline";
     submitUserInput(text: string, surface?: string): boolean;
-    emitAutomation(text: string): void;
+    emitAutomation(text: string, keys: readonly string[]): void;
     messages(): readonly AgentMessageNotification[];
     inputs(): readonly AgentInputUser[];
     onMessage(callback: (message: AgentMessageNotification) => void): () => void;
@@ -118,6 +139,15 @@ function randomId(): string {
     return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function patternMatches(pattern: string, key: string): boolean {
+    if (!pattern.includes("*")) return pattern === key;
+    const escaped = pattern
+        .split("*")
+        .map((part) => part.replace(/[.+^${}()|[\]\\]/g, "\\$&"))
+        .join(".*");
+    return new RegExp(`^${escaped}$`).test(key);
+}
+
 class RpcFailure extends Error {
     constructor(
         readonly code: number,
@@ -133,6 +163,24 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
     const batchWindowMs = Math.max(0, options.batchWindowMs ?? DEFAULT_BATCH_WINDOW_MS);
     const maxBatchEvents = Math.max(1, options.maxBatchEvents ?? DEFAULT_MAX_BATCH_EVENTS);
     const maxMessageLength = options.maxMessageLength ?? MAX_MESSAGE_LENGTH;
+    const positiveNumber = (value: number | undefined, fallback: number) =>
+        typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+    const tempConfig = {
+        ttlMs: positiveNumber(options.temporarySubscription?.ttlMs, DEFAULT_TEMP_TTL_MS),
+        maxEventsPerSubscription: Math.floor(
+            positiveNumber(options.temporarySubscription?.maxEventsPerSubscription, DEFAULT_TEMP_MAX_EVENTS),
+        ),
+        windowMs: positiveNumber(options.temporarySubscription?.windowMs, DEFAULT_TEMP_WINDOW_MS),
+        maxEventsPerWindow: Math.floor(
+            positiveNumber(options.temporarySubscription?.maxEventsPerWindow, DEFAULT_TEMP_MAX_EVENTS_PER_WINDOW),
+        ),
+        maxSubscriptionsPerWindow: Math.floor(
+            positiveNumber(
+                options.temporarySubscription?.maxSubscriptionsPerWindow,
+                DEFAULT_TEMP_MAX_SUBSCRIPTIONS_PER_WINDOW,
+            ),
+        ),
+    };
 
     let endpoint: AgentEndpoint | undefined;
     let registered = false;
@@ -143,6 +191,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
     let disposeScope: (() => void) | undefined;
 
     const subscriptions = new Map<string, Subscription>();
+    const temporaryBudgets = new Map<string, TemporaryBudget>();
     const queue: AgentEvent[] = [];
     const stateQueue = new Map<string, AgentStateEvent>();
     let flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -223,6 +272,16 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
     }
 
     function queueStateEvent(subscription: Subscription, next: HubGetResult) {
+        if (subscription.temporary) {
+            const budget = temporaryBudgets.get(subscription.key);
+            if (
+                subscription.temporary.sentEvents >= subscription.temporary.maxEvents ||
+                (budget && budget.events.length >= tempConfig.maxEventsPerWindow)
+            ) {
+                removeSubscription(subscription.id);
+                return;
+            }
+        }
         const queueKey = `${subscription.id}\0${subscription.key}`;
         removeStateEvent(queueKey);
         eventSeq++;
@@ -232,6 +291,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
             key: subscription.key,
             exists: next.exists,
             ...(next.exists ? { value: jsonClone(next.value) } : {}),
+            ...(subscription.temporary ? { temporary: true } : {}),
             seq: eventSeq,
             at: now(),
         };
@@ -247,6 +307,76 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
             return;
         }
         queueStateEvent(subscription, current);
+    }
+
+    function pruneTemporaryBudget(budget: TemporaryBudget, at: number) {
+        const cutoff = at - tempConfig.windowMs;
+        while (budget.events.length > 0 && budget.events[0] < cutoff) budget.events.shift();
+        while (budget.subscriptions.length > 0 && budget.subscriptions[0] < cutoff) budget.subscriptions.shift();
+    }
+
+    function getTemporaryBudget(key: string, at: number): TemporaryBudget {
+        let budget = temporaryBudgets.get(key);
+        if (!budget) {
+            budget = { events: [], subscriptions: [] };
+            temporaryBudgets.set(key, budget);
+        }
+        pruneTemporaryBudget(budget, at);
+        return budget;
+    }
+
+    function canCreateTemporarySubscription(key: string, at: number): boolean {
+        const budget = getTemporaryBudget(key, at);
+        return (
+            budget.events.length < tempConfig.maxEventsPerWindow &&
+            budget.subscriptions.length < tempConfig.maxSubscriptionsPerWindow
+        );
+    }
+
+    function isKeySubscribed(key: string): boolean {
+        for (const subscription of subscriptions.values()) {
+            if (patternMatches(subscription.key, key)) return true;
+        }
+        return false;
+    }
+
+    function addSubscription(key: string, temporary: boolean, at: number): Subscription {
+        const id = `s${++subscriptionSeq}`;
+        const current = readState(key);
+        const subscription: Subscription = {
+            id,
+            key,
+            lastSent: jsonClone(current),
+            unsubscribe: () => {},
+        };
+        subscription.unsubscribe = options.user.get(key as never).subscribe(() => {
+            if (!subscriptions.has(id)) return;
+            refreshSubscription(subscription);
+        });
+        if (temporary) {
+            const timer = setTimeout(() => {
+                if (subscriptions.has(id)) removeSubscription(id);
+            }, tempConfig.ttlMs);
+            timer.unref?.();
+            subscription.temporary = {
+                timer,
+                maxEvents: tempConfig.maxEventsPerSubscription,
+                sentEvents: 0,
+            };
+            getTemporaryBudget(key, at).subscriptions.push(at);
+        }
+        subscriptions.set(id, subscription);
+        return subscription;
+    }
+
+    function createTemporarySubscriptions(actionKey: string) {
+        const at = now();
+        for (const key of resolveActionWatchKeys(actionKey)) {
+            if (isKeySubscribed(key)) continue;
+            if (!canCreateTemporarySubscription(key, at)) continue;
+            if (!readState(key).exists) continue;
+            addSubscription(key, true, at);
+        }
     }
 
     function scheduleRecheckAll() {
@@ -278,20 +408,34 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
         const events = queue.splice(0, queue.length);
         stateQueue.clear();
         if (!registered) return;
+        const removeIds = new Set<string>();
         for (const event of events) {
             if (event.kind !== "state") continue;
             const subscription = subscriptions.get(event.subscriptionId);
             if (!subscription) continue;
             subscription.lastSent = event.exists ? { exists: true, value: event.value } : { exists: false };
+            if (subscription.temporary) {
+                subscription.temporary.sentEvents++;
+                const budget = getTemporaryBudget(subscription.key, event.at);
+                budget.events.push(event.at);
+                if (
+                    subscription.temporary.sentEvents >= subscription.temporary.maxEvents ||
+                    budget.events.length >= tempConfig.maxEventsPerWindow
+                ) {
+                    removeIds.add(subscription.id);
+                }
+            }
         }
         batchId++;
         const batch: AgentEventsBatch = { batchId, events };
         sendNotification("events.batch", batch);
+        for (const id of removeIds) removeSubscription(id);
     }
 
     function removeSubscription(id: string) {
         const subscription = subscriptions.get(id);
         if (!subscription) return;
+        if (subscription.temporary) clearTimeout(subscription.temporary.timer);
         subscription.unsubscribe();
         subscriptions.delete(id);
         for (const key of [...stateQueue.keys()]) {
@@ -301,8 +445,9 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
     }
 
     function clearConnectionState() {
-        for (const subscription of [...subscriptions.values()]) subscription.unsubscribe();
+        for (const id of [...subscriptions.keys()]) removeSubscription(id);
         subscriptions.clear();
+        temporaryBudgets.clear();
         stateQueue.clear();
         queue.length = 0;
         clearFlushTimer();
@@ -359,20 +504,9 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
                     throw new RpcFailure(-32602, "key must be a non-empty string", { code: "invalid-argument" });
                 }
                 const current = readState(key);
-                const id = `s${++subscriptionSeq}`;
-                const subscription: Subscription = {
-                    id,
-                    key,
-                    lastSent: jsonClone(current),
-                    unsubscribe: () => {},
-                };
-                subscription.unsubscribe = options.user.get(key as never).subscribe(() => {
-                    if (!subscriptions.has(id)) return;
-                    refreshSubscription(subscription);
-                });
-                subscriptions.set(id, subscription);
+                const subscription = addSubscription(key, false, now());
                 const result: HubSubscribeResult = {
-                    subscriptionId: id,
+                    subscriptionId: subscription.id,
                     exists: current.exists,
                     ...(current.exists ? { value: jsonClone(current.value) } : {}),
                 };
@@ -391,12 +525,14 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
                 if (typeof key !== "string" || !key) {
                     throw new RpcFailure(-32602, "key must be a non-empty string", { code: "invalid-argument" });
                 }
-                if (!options.user.hasSetCallback(key)) {
+                const actionKey = options.user.resolveActionKey(key);
+                if (!actionKey) {
                     throw new RpcFailure(-32010, `key has no action: ${key}`, {
                         code: "read-only",
                         key,
                     });
                 }
+                createTemporarySubscriptions(actionKey);
                 void options.user.invokeAction(key, params.value, "ai");
                 return { accepted: true };
             }
@@ -490,26 +626,6 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
         clearConnectionState();
         setStatus("offline");
     });
-    const unsubscribeAction = options.user.onAction((event) => {
-        if (!registered) return;
-        if (event.phase === "operation") {
-            enqueueEvent({
-                kind: "operation",
-                actor: event.actor,
-                key: event.key,
-                ...(event.value !== undefined ? { value: jsonClone(event.value) } : {}),
-            });
-        } else if (!event.ok) {
-            // 成功动作的效果由 state 事件体现；result 只在失败时发送错误信息
-            enqueueEvent({
-                kind: "result",
-                actor: event.actor,
-                key: event.key,
-                ok: false,
-                ...(event.error !== undefined ? { error: event.error } : {}),
-            });
-        }
-    });
 
     async function start(): Promise<AgentEndpoint> {
         if (closed) throw new Error("agent server closed");
@@ -536,7 +652,6 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
         unsubscribeLine();
         unsubscribeConnect();
         unsubscribeDisconnect();
-        unsubscribeAction();
         disposeScope?.();
         disposeScope = undefined;
         clearConnectionState();
@@ -570,9 +685,13 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
             sendNotification("input.user", input);
             return true;
         },
-        emitAutomation(text: string) {
+        emitAutomation(text: string, keys: readonly string[]) {
             if (!registered) return;
-            enqueueEvent({ kind: "automation", text });
+            const affected = [...new Set((keys ?? []).filter((key) => typeof key === "string" && key))];
+            if (affected.length === 0) return;
+            const relevant = affected.some((key) => isKeySubscribed(key));
+            if (!relevant) return;
+            enqueueEvent({ kind: "automation", text, keys: affected });
         },
         messages: () => messageHistory,
         inputs: () => inputHistory,

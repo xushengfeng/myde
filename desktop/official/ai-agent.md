@@ -4,7 +4,7 @@
 
 角色划分：
 
-- **桌面**：提供统一状态视图、动作执行、用户操作/自动化/执行结果的事件观察和 IM 式消息界面。桌面不管理对话上下文，不决定是否调用模型。
+- **桌面**：提供统一状态视图、动作执行、订阅状态变化和自动化影响 key 的事件观察，以及 IM 式消息界面。桌面不管理对话上下文，不决定是否调用模型。
 - **adapter**：运行在用户的 agent 内部的插件或桥接进程（例如 pi、opencode、dsh、hermes 等）。adapter 管理原生会话、上下文、记忆、模型、触发策略和状态订阅/过滤。
 - **全局只有一个活跃 AI**：整个互联网络同时只有一个 adapter 连接某个桌面；这个桌面通过互联同步网络状态、转发操作，对 AI 呈现为一套统一设备/key 空间。AI 不需要感知本地/远程、配对或路由。
 - 桌面不负责启动 agent；用户启动 agent 后，adapter 连接桌面。
@@ -46,21 +46,20 @@
 
 桌面只提供事件观察，不提供可靠因果、操作与结果配对或 opId。一次操作可能成功、变成别的值、没有可见结果或异步延迟；用户操作、AI 操作和自动策略可能交错，时序不保证等于因果。
 
-`events.batch` 里的 `AgentEvent` 有四类：
+`events.batch` 里的 `AgentEvent` 只有两类：
 
 | kind | 字段 | 含义 |
 | --- | --- | --- |
-| `state` | `subscriptionId, key, exists, value?, seq, at` | 已订阅 key 的有效值变化。`state` 只说明当前是什么，不说明为什么。 |
-| `operation` | `actor, key, value?, seq, at` | 用户或 AI 调用了一个动作回调。`actor` 为 `"user"` 或 `"ai"`。 |
-| `result` | `actor, key, ok, error?, seq, at` | 动作回调失败时的结果（`ok: false` 和错误文本）。成功动作的效果通过 `state` 事件或 `hub.get` 观察，不单独发送成功 `result`。没有 opId，可能与操作不是一一对应。 |
-| `automation` | `text, seq, at` | 自动策略运行过的纯文本描述，不指定它改了哪些数据 key。 |
+| `state` | `subscriptionId, key, exists, value?, temporary?, seq, at` | 已订阅 key 的有效值变化。`state` 只说明当前是什么，不说明为什么。`temporary: true` 表示是 AI 操作后短时临时订阅产生的提醒。 |
+| `automation` | `text, keys, seq, at` | 自动策略运行过的文字描述，`keys` 是它影响的 state key 列表。 |
 
 状态订阅语义：
 
 - `hub.getAndSubscribe` 的响应给出当前值；之后只在有效值实际变化时产生 `state` 事件，值相等不推。
 - 桌面按短时间窗口（默认约 32ms）累积事件后批量发送：
   - `state` 按 `(subscriptionId, key)` 合并，只保留窗口结束时的最终有效值；窗口内变化回到上次发送值时抵消，不产生事件；通配 key 按最终状态重新计算聚合值。
-  - `operation`、失败 `result`、`automation` 不合并、不丢弃，保留发生顺序。
+  - `automation` 不合并、不丢弃，保留发生顺序。
+- 桌面只在自动化影响的 key 命中当前任一有效订阅（含模型显式订阅、filter/default 订阅和临时订阅）时推送 `automation`；adapter 再根据附近是否有最终给模型的值决定是否放行。
 - 每个事件带 `at`（Unix 毫秒时间戳）；adapter 展示给模型时可格式化为带时区的本地时间（如 `2026-12-15 14:23:05.123+08:00`）。
 - 高频 key 例如 `time.<deviceId>.second`（每秒更新）和 `media.<deviceId>.set.<id>.currentTime`（播放时约每 100ms 更新）。adapter 应在事件上下文中标出高频事件，并提醒模型事件频繁时先 `hub.unsubscribe` 取消订阅。长期阈值/跨 key 条件监控由 adapter 本地过滤规则负责：原始 state 事件只进入规则脚本，只有规则命中 emit 时才作为 adapter 给模型的触发消息（pi adapter 使用 `myde-filter`）进入上下文，桌面不参与规则执行，也不感知规则定义。
 - 桌面不主动推送全量状态；没订阅不推。重连不重放历史事件。
@@ -111,8 +110,9 @@ AI 使用统一 key 时，值直接对应桌面 UI 的语义，不是对底层�
 ## `hub.set` 语义
 
 - `hub.set` 是统一操作入口：key 对应已注册的动作回调时调用它，支持通配 key 匹配具体设备/条目的动作。
-- 动作回调开始时产生 `operation` 事件；成功不额外发 `result`（由状态变化体现），失败时产生 `result` 事件（`ok: false` 和错误文本）。AI 自己的操作会收到自己 actor 的事件，但没有 opId 配对。
-- 请求响应 `{ accepted: true }` 只确认操作被提交/进入执行，不等待动作完成，也不保证最终状态。动作可能异步完成或被其他操作/策略影响。
+- 不产生 `operation` 或 `result` 事件。请求同步失败（只读、无动作、参数或连接问题）直接以调用错误返回；成功只返回 `{ accepted: true }` 确认，不等待动作完成，也不保证最终状态；动作回调内部的异步失败不另行通知。
+- 桌面侧维护动作 key → 关联 state key 匹配表；AI 调用 `hub.set` 时，只为尚未订阅、当前存在且有关联的 state key 建立短时临时订阅，再执行动作。临时订阅默认 3s TTL、单次最多推送 8 条 state、同一 key 60s 滑动窗口最多 16 条推送/6 次临时订阅；超限静默失效。没有匹配或目标 key 不存在的动作不建立临时订阅。
+- 临时订阅推送的 `state` 带 `temporary: true`；adapter 最终给模型时加 `[短期自动提醒]` 标签。临时订阅事件和普通 state 一样会经过 adapter 的 filter 规则，被规则拦截后 AI 想确认结果只能调用 `hub.get`。
 - 系统观测值或其他没有动作回调的 key 不能通过 `hub.set` 伪造，桌面返回 `error.data.code = "read-only"` 的错误。
 - 跨设备动作由互联转发到属主设备执行；AI 只使用统一 key，不需要知道远程细节。
 
@@ -128,18 +128,18 @@ AI 使用统一 key 时，值直接对应桌面 UI 的语义，不是对底层�
   - 消息大小和 socket 仅限当前用户访问；
   - 自动化/用户/AI 操作都在统一事件流里，模型智力负责判断，不靠协议防呆。
 - adapter 的过滤、上下文组装、触发策略由 adapter 自己决定，桌面不感知。AI 修改 adapter 后重新连接即可，协议不依赖 adapter 能力缓存。
-- 用户操作和 AI 操作优先级高于自动策略；自动策略作为独立事件来源和操作来源通知 AI，减少状态变化的困惑。
+- 用户操作和 AI 操作优先级高于自动策略；自动策略运行后的 `automation` 以带 key 的文本上下文形式在相关值放行时补充给 AI，减少状态变化的困惑。
 
 ## 场景举例
 
-控制是异步的：`hub.set` 只确认桌面接受了动作；成功效果通过后续 `state` 事件或 `hub.get` 观察，失败通过 `result` 事件观察。
+控制是异步的：`hub.set` 只确认桌面接受了动作；成功效果通过后续 `state` 事件或 `hub.get` 观察，同步错误直接由调用返回。
 
 ### 通知聚合与分析
 
 1. 多台互联设备的通知在桌面上聚合为一个统一集合视图，同时作为 hub key 暴露。adapter 按需 `hub.get` 或 `hub.getAndSubscribe("notification.*.set")`，通知新增、关闭、远端变化通过合并后的 `state` 事件到达。
 2. AI 收到通知后可以在后台分析，期间桌面状态为 `busy`，UI 照常交互，不展示思考和工作流程。
-3. 分析完成后，AI 通过 `hub.set` 对具体通知执行动作，例如 `notification.*.set.<id>.delete`；桌面执行变更并通过互联广播到其他设备，成功效果通过 `state` 事件回来，失败则通过 `result` 事件回来；可能和其他事件混在一起，AI 结合上下文判断。
-4. 跨设备删除/新增可能需要路由到属主设备执行，生效时间不在 `hub.set` 响应里保证；目标设备离线或动作失败时可能由互联/执行层产生失败结果或保留原状态。最终一致性以状态订阅为准。
+3. 分析完成后，AI 通过 `hub.set` 对具体通知执行动作，例如 `notification.*.set.<id>.delete`；桌面执行变更并通过互联广播到其他设备，关联状态变化可能以 `[短期自动提醒]` 的 `state` 事件回来，AI 也可结合 `hub.get` 判断。
+4. 跨设备删除/新增可能需要路由到属主设备执行，生效时间不在 `hub.set` 响应里保证；目标设备离线或动作失败时可能保留原状态或没有可见结果。最终一致性以状态订阅为准。
 5. 如果 AI 需要让用户知道处理结果，再发送 `message(kind: "report")`；通知本身的删除直接通过状态体现，不需要过程消息。
 
 ## 错误与限制
@@ -151,5 +151,5 @@ AI 使用统一 key 时，值直接对应桌面 UI 的语义，不是对底层�
 
 ## 参考 adapter
 
-- pi extension：`agent/pi/index.ts`，推荐用 `agent/pi/start.sh` 启动固定 session 的单 session 模式；提供 `reply`、`hub_get`、`hub_get_and_subscribe`、`hub_unsubscribe`、`hub_set` 工具，模型必须通过 `reply` 工具向桌面发送回复（直接输出不显示在桌面），把 `input.user` 转成 pi 用户消息，把事件批次作为可见上下文消息送入会话。事件行带本地时间戳、`sub=<subscriptionId>` 和高频标记 `[高频]`，并提示 AI 在事件频繁时先取消订阅。extension 会把短时间到达的多个事件批次再聚合：`state` 按 `(subscriptionId,key)` 只保留最终值，`operation`/失败 `result`/`automation` 按顺序保留，再作为一条上下文消息发给模型。订阅 key 随 session 保存，重连/重启后自动恢复订阅。adapter 还会默认订阅本机 `search.<dev>.selection` 和 `search.<dev>.results`（不依赖模型 `hub_get_and_subscribe`，模型 `hub_unsubscribe` 也不能退掉），把 selection / 搜索结果作为 `[selection]` / `[search-results]` 上下文事件送给 AI；`actor` 原样透传。系统提示要求优先使用这些 hub 工具；只有 hub 工具无法完成时才考虑 pi 内置的 `bash`/`read`/`edit`/`write` 等底层工具，并需先用 `reply` 工具向用户说明和征得同意（提示词约束，不做运行时拦截）。
-  - 本地过滤规则：`agent/pi/filter_engine.ts` + `agent/pi/subscriptions.ts`。模型通过 `filter_list`、`filter_get`、`filter_write`、`filter_test`、`filter_delete` 管理规则；规则定义和脚本状态保存在固定 session 目录的 `filters/<ruleId>.json`。规则用 CommonJS 脚本导出同步纯函数 `handle({ event, values, state, now })`，返回 `{ state?, emit?: { text, data? } }`，在 `node:vm` 中带超时执行；只接收 watch key 的 `state` 事件，不接收 operation/result/automation。命中 emit 才作为 `myde-filter` 消息触发模型；桌面订阅按 key 引用计数，模型直接订阅和规则监听共享同一订阅，重连后重新订阅并用当前值发 `initial` 事件。规则状态在触发前立即落盘，普通变化防抖写盘；运行错误自动停用规则并发出错误消息。
+- pi extension：`agent/pi/index.ts`，推荐用 `agent/pi/start.sh` 启动固定 session 的单 session 模式；提供 `reply`、`hub_get`、`hub_get_and_subscribe`、`hub_unsubscribe`、`hub_set` 工具，模型必须通过 `reply` 工具向桌面发送回复（直接输出不显示在桌面），把 `input.user` 转成 pi 用户消息，把事件批次作为可见上下文消息送入会话。事件行带本地时间戳、`sub=<subscriptionId>`、临时提醒标签 `[短期自动提醒]` 和高频标记 `[高频]`，并提示 AI 在事件频繁时先取消订阅。extension 会完全接收桌面推送的事件，把短时间到达的多个事件批次再聚合：`state` 按 `(subscriptionId,key)` 只保留最终值，`automation` 按顺序保留，再作为一条上下文消息发给模型。订阅 key 随 session 保存，重连/重启后自动恢复订阅。adapter 还会默认订阅本机 `search.<dev>.selection` 和 `search.<dev>.results`（不依赖模型 `hub_get_and_subscribe`，模型 `hub_unsubscribe` 也不能退掉），把 selection / 搜索结果作为 `[selection]` / `[search-results]` 上下文事件送给 AI；`actor` 原样透传。系统提示要求优先使用这些 hub 工具；只有 hub 工具无法完成时才考虑 pi 内置的 `bash`/`read`/`edit`/`write` 等底层工具，并需先用 `reply` 工具向用户说明和征得同意（提示词约束，不做运行时拦截）。
+  - 本地过滤规则：`agent/pi/filter_engine.ts` + `agent/pi/subscriptions.ts` + `agent/pi/automation_gate.ts`。模型通过 `filter_list`、`filter_get`、`filter_write`、`filter_test`、`filter_delete` 管理规则；规则定义和脚本状态保存在固定 session 目录的 `filters/<ruleId>.json`。规则用 CommonJS 脚本导出同步纯函数 `handle({ event, values, state, now })`，返回 `{ state?, emit?: { text, data? } }`，在 `node:vm` 中带超时执行；只接收 watch key 的 `state` 事件，不接收 automation。规则会拦截被 watch key 的原始 state（含临时提醒），命中 emit 才作为 `myde-filter` 消息触发模型；被拦截后 AI 只能 `hub.get` 当前值。Adapter 用 automation 时间窗口（默认 3s）仅在相关 value 最终给到模型时补充放行附近 `automation`，规则本身不处理 automation。桌面订阅按 key 引用计数，模型直接订阅和规则监听共享同一订阅，重连后重新订阅并用当前值发 `initial` 事件。规则状态在触发前立即落盘，普通变化防抖写盘；运行错误自动停用规则并发出错误消息。

@@ -162,6 +162,11 @@ export class Registry<T = object> {
         return this.resolveAction(id) !== undefined;
     }
 
+    /** 解析后的具体动作 key（通配 key 或路由会解析到实际回调 key） */
+    resolveActionKey(id: string) {
+        return this.resolveAction(id)?.key;
+    }
+
     /**
      * 调用动作回调。actor 只用于事件观察，不参与分派；
      * 回调失败时发出 result 事件并返回 false，不向调用方抛出。

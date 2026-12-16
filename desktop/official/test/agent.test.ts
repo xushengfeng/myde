@@ -71,35 +71,18 @@ describe("官方桌面 agent 接入", () => {
         await desktop.waitFor(`${aiPanel}?.innerText.includes("测试回复")`, 5000);
         await desktop.evaluate(`(${aiButton})?.click()`);
 
-        const actionBatch = nextBatch();
-        await client.hubSet(`clipboard.${deviceId}.clear`, "clipboard");
-        const batch = await actionBatch;
-        expect(batch.events).toEqual(
-            expect.arrayContaining([
-                expect.objectContaining({
-                    kind: "operation",
-                    actor: "ai",
-                    key: `clipboard.${deviceId}.clear`,
-                }),
-            ]),
-        );
-        expect(batch.events.some((event) => event.kind === "result")).toBe(false);
+        const accepted = await client.hubSet(`clipboard.${deviceId}.clear`, "clipboard");
+        expect(accepted).toEqual({ accepted: true });
 
-        const userBatch = nextBatch();
-        await desktop.evaluate(`__mydeTest.userRegistry.get('app.${deviceId}.refresh').set?.(true)`);
-        const userEvents = await userBatch;
-        expect(userEvents.events).toEqual(
-            expect.arrayContaining([
-                expect.objectContaining({ kind: "operation", actor: "user", key: `app.${deviceId}.refresh` }),
-            ]),
-        );
-        expect(userEvents.events.some((event) => event.kind === "result")).toBe(false);
-
+        const subscribedKey = `wifi.${deviceId}.enabled`;
+        await client.hubGetAndSubscribe(subscribedKey);
         const automationBatch = nextBatch();
-        await desktop.evaluate(`__mydeTest.agent.emitAutomation("测试自动化运行")`);
+        await desktop.evaluate(`__mydeTest.agent.emitAutomation("测试自动化运行", ${JSON.stringify([subscribedKey])})`);
         const automation = await automationBatch;
         expect(automation.events).toEqual(
-            expect.arrayContaining([expect.objectContaining({ kind: "automation", text: "测试自动化运行" })]),
+            expect.arrayContaining([
+                expect.objectContaining({ kind: "automation", text: "测试自动化运行", keys: [subscribedKey] }),
+            ]),
         );
 
         await desktop.evaluate("__mydeTest.openSettings()");

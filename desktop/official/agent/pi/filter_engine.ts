@@ -288,9 +288,7 @@ export class FilterEngine {
     }
 
     list(): FilterRuleSummary[] {
-        return [...this.rules.values()]
-            .sort((a, b) => a.createdAt - b.createdAt)
-            .map((rule) => this.summary(rule));
+        return [...this.rules.values()].sort((a, b) => a.createdAt - b.createdAt).map((rule) => this.summary(rule));
     }
 
     get(id: string): FilterRule | undefined {
@@ -303,6 +301,14 @@ export class FilterEngine {
             if (rule.enabled) result.set(rule.id, [...rule.watch]);
         }
         return result;
+    }
+
+    /** 当前是否有启用规则监听这个 key（用于拦截临时订阅的原始 state） */
+    watchesKey(key: string): boolean {
+        for (const rule of this.rules.values()) {
+            if (rule.enabled && rule.watch.includes(key)) return true;
+        }
+        return false;
     }
 
     writeRule(input: FilterWriteInput): FilterRule {
@@ -326,9 +332,7 @@ export class FilterEngine {
         if (!Number.isFinite(cooldownMs)) throw new Error("cooldownMs 必须是非负数字");
         const compiled = compileFilter(input.code, `myde-filter-${id ?? "new"}.js`);
         const state =
-            input.resetState || !existing
-                ? {}
-                : JSON.parse(jsonText(existing.state, "state", MAX_STATE_BYTES));
+            input.resetState || !existing ? {} : JSON.parse(jsonText(existing.state, "state", MAX_STATE_BYTES));
         const now = this.now();
         const ruleId = existing?.id ?? `f_${crypto.randomUUID().slice(0, 8)}`;
         const enabled = input.enabled ?? (existing?.lastError ? true : (existing?.enabled ?? true));
@@ -343,7 +347,11 @@ export class FilterEngine {
             state,
             createdAt: existing?.createdAt ?? now,
             updatedAt: now,
-            ...(input.resetState ? {} : existing?.lastFiredAt !== undefined ? { lastFiredAt: existing.lastFiredAt } : {}),
+            ...(input.resetState
+                ? {}
+                : existing?.lastFiredAt !== undefined
+                  ? { lastFiredAt: existing.lastFiredAt }
+                  : {}),
         };
         this.saveRuleNow(rule);
         this.rules.set(ruleId, rule);
@@ -514,14 +522,15 @@ export class FilterEngine {
         if (!raw) return;
         try {
             const nextStateText =
-                raw.state === undefined ? jsonText(rule.state, "state", MAX_STATE_BYTES) : jsonText(raw.state, "state", MAX_STATE_BYTES);
+                raw.state === undefined
+                    ? jsonText(rule.state, "state", MAX_STATE_BYTES)
+                    : jsonText(raw.state, "state", MAX_STATE_BYTES);
             const emit = validateEmit(raw.emit);
             const stateChanged = nextStateText !== jsonText(rule.state, "state", MAX_STATE_BYTES);
             let shouldTrigger = false;
             if (emit) {
                 const last = rule.lastFiredAt;
-                shouldTrigger =
-                    rule.cooldownMs <= 0 || last === undefined || at - last >= rule.cooldownMs;
+                shouldTrigger = rule.cooldownMs <= 0 || last === undefined || at - last >= rule.cooldownMs;
             }
             if (stateChanged) {
                 rule.state = JSON.parse(nextStateText);
