@@ -637,6 +637,8 @@ type ToastItem = {
 class Tools {
     tools: Map<string, ToolsItem>;
     private tipEl: HTMLElement = view().el;
+    /** OSD 独立成层，不受工具栏在全屏时的隐藏影响 */
+    private toastRoot: HTMLElement = view().el;
     /** 当前展开的下拉弹窗；有值时所有临时提示都不显示 */
     private openTip: object | undefined;
     /** OSD 队列，新的在前；列表本身是唯一的 L1，每项只放内容 */
@@ -655,6 +657,9 @@ class Tools {
     }
     setTipEl(tipEl: HTMLElement) {
         this.tipEl = tipEl;
+    }
+    setToastRoot(toastRoot: HTMLElement) {
+        this.toastRoot = toastRoot;
     }
     registerTool(
         name: string,
@@ -693,13 +698,14 @@ class Tools {
         anchorEl: HTMLElement | ElType<HTMLElement>,
         showA: "left" | "right" | "top" | "bottom",
         animate = false,
+        rootEl: HTMLElement = this.tipEl,
     ) {
         const anchorNode = anchorEl instanceof HTMLElement ? anchorEl : anchorEl.el;
         const probe = this.getAnchorProbe(el);
         // 锚点已经不在页面里时沿用替身上一次的位置，避免弹窗跳到 (0, 0)
         if (anchorNode.isConnected) {
             const rect = anchorNode.getBoundingClientRect();
-            const tipRect = this.tipEl.getBoundingClientRect();
+            const tipRect = rootEl.getBoundingClientRect();
             const scale = uiScale > 0 ? uiScale : 1;
             // 锚点替身自己带过渡，弹窗跟着它连续移动；首次出现时直接落到目标位置
             probe.style.transition =
@@ -712,9 +718,9 @@ class Tools {
         const anchorname = `--${crypto.randomUUID()}`;
         probe.style.setProperty("anchor-name", anchorname);
         // 先写名字再挂进 DOM，锚点才能在当前帧内被解析；弹窗必须在替身之后
-        if (probe.parentElement !== this.tipEl || probe.nextSibling !== el.el) {
+        if (probe.parentElement !== rootEl || probe.nextSibling !== el.el) {
             probe.remove();
-            this.tipEl.insertBefore(probe, el.el);
+            rootEl.insertBefore(probe, el.el);
         }
         // 上一次关闭可能把弹窗锁定在固定坐标，重新打开时交回锚点定位
         for (const key of ["left", "top", "right", "bottom"]) el.el.style.removeProperty(key);
@@ -775,7 +781,7 @@ class Tools {
         node.style.opacity = prevOpacity;
     }
     /** 关闭时锁定当前视觉位置；之后锚点元素被移除也不会跳到别处 */
-    private freeze(el: ElType<HTMLElement>) {
+    private freeze(el: ElType<HTMLElement>, rootEl: HTMLElement = this.tipEl) {
         const node = el.el;
         if (node.style.display === "none") return;
         const prevScale = node.style.scale;
@@ -789,8 +795,8 @@ class Tools {
         node.style.removeProperty("position-area");
         node.style.removeProperty("right");
         node.style.removeProperty("bottom");
-        // 弹窗在带 zoom 的工具栏层里，left/top 也要换回局部坐标
-        const tipRect = this.tipEl.getBoundingClientRect();
+        // 弹窗在带 zoom 的浮层里，left/top 也要换回局部坐标
+        const tipRect = rootEl.getBoundingClientRect();
         const scale = uiScale > 0 ? uiScale : 1;
         node.style.left = `${(rect.left - tipRect.left) / scale}px`;
         node.style.top = `${(rect.top - tipRect.top) / scale}px`;
@@ -812,7 +818,7 @@ class Tools {
                 display: "none",
                 pointerEvents: "none",
             })
-            .addInto(this.tipEl);
+            .addInto(this.toastRoot);
 
         const list = uScrollList<ToastItem>({
             itemSize: OSD_HEIGHT,
@@ -895,7 +901,7 @@ class Tools {
             this.toastHideTimer = undefined;
             if (this.toastItems.length > 0) return;
             if (!this.toastHost || !this.toastGear) return;
-            this.freeze(this.toastHost);
+            this.freeze(this.toastHost, this.toastRoot);
             this.toastGear.moveTo("hide");
         }, OSD_ANIMATION_DURATION);
     }
@@ -919,7 +925,7 @@ class Tools {
             this.toastEls.clear();
         }
         if (!this.toastHost || !this.toastGear) return;
-        if (hadItems) this.freeze(this.toastHost);
+        if (hadItems) this.freeze(this.toastHost, this.toastRoot);
         this.toastGear.moveTo("hide", 0);
     }
 
@@ -965,7 +971,7 @@ class Tools {
         list.scrollTo(0, false);
 
         if (first) {
-            if (op?.anchorEl) this.place(host, op.anchorEl, op.side ?? "bottom");
+            if (op?.anchorEl) this.place(host, op.anchorEl, op.side ?? "bottom", false, this.toastRoot);
             gear.moveTo("show");
             if (op?.anchorEl) this.setOrigin(host, op.side ?? "bottom");
         } else {
@@ -9735,6 +9741,21 @@ const toolsEl = view()
     );
 tools.setTipEl(toolsEl.el);
 
+/** OSD 层：独立于工具栏，全屏隐藏工具栏时提示仍然显示 */
+const toastEl = view()
+    .data({ "desktop-ui": "toast" })
+    .style({
+        position: "absolute",
+        top: 0,
+        left: 0,
+        width: "100%",
+        height: "100%",
+        zIndex: "11",
+        zoom: "var(--desktop-ui-scale, 1)",
+        pointerEvents: "none",
+    });
+tools.setToastRoot(toastEl.el);
+
 const lockScreen = view()
     .class(
         addClass(
@@ -10071,6 +10092,7 @@ mainEl.add([
     bg,
     windowElWarp,
     toolsEl,
+    toastEl,
     vkbLayer,
     imeOverlay,
     ...(polkitDialog ? [polkitDialog.el] : []),
