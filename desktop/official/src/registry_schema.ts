@@ -29,6 +29,10 @@ export type TrayMenuEntry = Omit<MenuItem, "click" | "iconUrl" | "children"> & {
 /**
  * 全层统一的 registry 键空间，raw / 统一状态视图 / 动作使用同一形状。
  *
+ * key 是扁平字符串，Registry 按完整字符串存取，不是 JS 对象路径；点号只是命名约定，
+ * 换成 UUID 语义也一样。一个 key 的值可以是 JS 对象，对象字段只属于 value 内部，
+ * 不是独立 registry key；前缀相同的两个 key 之间也没有父子结构关系。
+ *
  * 键模板里的 `[]` 是占位符，由 `Registry.buildVarId(template, ids)` 替换：
  * - 共享集合按设备放在顶层：`notification.<dev>.set`；item id 保持全局 `<deviceId>/<localId>`，
  *   所以 item key 设备段重复，如 `notification.devA.set.devA/42`；
@@ -161,23 +165,19 @@ export interface RegistrySchema {
         name: string;
         description?: string;
         isDefault: boolean;
-        /** raw 观测值 */
-        volume: number;
-        muted: boolean;
     };
-    "volume[].outputs[].setVolume": number;
-    "volume[].outputs[].setMuted": boolean;
+    /** 状态观测兼动作：0-1 归一化音量 */
+    "volume[].outputs[].volume": number;
+    "volume[].outputs[].muted": boolean;
     "volume[].inputs": id<"volume[].inputs[]">[];
     "volume[].inputs[]": {
         id: string;
         name: string;
         description?: string;
         isDefault: boolean;
-        volume: number;
-        muted: boolean;
     };
-    "volume[].inputs[].setVolume": number;
-    "volume[].inputs[].setMuted": boolean;
+    "volume[].inputs[].volume": number;
+    "volume[].inputs[].muted": boolean;
     "volume[].streams": id<"volume[].streams[]">[];
     "volume[].streams[]": {
         id: string;
@@ -186,21 +186,13 @@ export interface RegistrySchema {
         type: "input" | "output";
         applicationName?: string;
         mediaClass?: string;
-        volume?: number;
-        muted?: boolean;
     };
-    "volume[].streams[].setVolume": number;
-    "volume[].streams[].setMuted": boolean;
+    "volume[].streams[].volume": number;
+    "volume[].streams[].muted": boolean;
     "volume[].output.default.muted": boolean;
     "volume[].input.default.muted": boolean;
     "volume[].output.default.volume": number;
     "volume[].input.default.volume": number;
-    /** user 动作：作用于当前默认输出 */
-    "volume[].output.default.setVolume": number;
-    "volume[].output.default.setMuted": boolean;
-    /** user 动作：作用于当前默认输入 */
-    "volume[].input.default.setVolume": number;
-    "volume[].input.default.setMuted": boolean;
 
     "app[].set": id<"app[].set[]">[];
     "app[].set[]": {

@@ -128,7 +128,7 @@ function systemPrompt(deviceId: string): string {
 - clipboard.<dev>.set 项字段 id/mimes/text/appid/seat/time/kind(clipboard 或 drag)/size/origin；动作 .copy 传 true 复制该项，.delete 传 true 删除该项；clipboard.<dev>.clear 传 clipboard/drag/all 清空对应历史。
 - brightness.<dev>.displays 项为 {name, kind(backlight 或 ddc), writable}；item key + .brightness 是 0-100 亮度百分比（读值），动作 key 同样是 <itemKey>.brightness，传 0-100 数值设置亮度。
 - display.<dev>.screens 项为 {id, index, name, width, height, refreshRate, modes:[{width,height,refreshRate}], primary}；动作 .setMode 传 {width,height,refreshRate?}，.setRefreshRate 传 Hz 数值。
-- volume.<dev>.outputs/inputs/streams 项为 {id,name,description?,isDefault,volume,muted}（streams 另有 type、pid、applicationName、mediaClass 等）；volume 是 0-1 归一化值，不是百分比；动作 .setVolume 传 0-1 数值，.setMuted 传 bool。默认设备状态在 volume.<dev>.output.default.volume/muted、volume.<dev>.input.default.volume/muted；对应动作后缀 .setVolume/.setMuted。
+- volume.<dev>.outputs/inputs/streams 项为 {id,name,description?,isDefault}（streams 另有 type、pid、applicationName、mediaClass 等）；音量状态和动作在同一 key：<itemKey>.volume 是 0-1 归一化值，<itemKey>.muted 是 bool，对同一 key hub.set 即设置。默认设备同样是 volume.<dev>.output.default.volume/muted、volume.<dev>.input.default.volume/muted，读写同一个 key。
 - fingerprint.<dev>.devices 项为 {id,path,name,scanType,numEnrollStages,enrolledFingers,fingerPresent,fingerNeeded,claimed,default}；fingerprint.<dev>.verify 为当前验证会话 {state, match, done, hint, error?, active, owners, reason?, ...}，state 为 idle/starting/verifying/matched/failed/done/unavailable；动作 .verify.request/.verify.stop 传命名空间字符串（申请/释放验证租约，同名重复申请只续期），.refresh 传 true 重新枚举设备。
 
 搜索结果优先级规则：

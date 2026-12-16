@@ -14,7 +14,12 @@ afterEach(() => {
 describe("action watch matching", () => {
     it("maps scattered actions to related state keys", () => {
         expect(resolveActionWatchKeys("fingerprint.devA.verify.request")).toEqual(["fingerprint.devA.verify"]);
-        expect(resolveActionWatchKeys("volume.devA.outputs.sink1.setVolume")).toEqual(["volume.devA.outputs.sink1"]);
+        expect(resolveActionWatchKeys("volume.devA.outputs.sink1.volume")).toEqual([
+            "volume.devA.outputs.sink1.volume",
+        ]);
+        expect(resolveActionWatchKeys("volume.devA.output.default.muted")).toEqual([
+            "volume.devA.output.default.muted",
+        ]);
         expect(resolveActionWatchKeys("notification.devA.set.devA/1.delete")).toEqual([
             "notification.devA.set.devA/1",
             "notification.devA.set",

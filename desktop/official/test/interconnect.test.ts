@@ -948,7 +948,12 @@ describe("interconnect bridge", () => {
         pair.rawA.setData(rawListKey("desktop.virtualScreens", "A"), [globalId("A", "view-1")] as never);
         pair.rawA.setData(rawListKey("desktop.windows", "A"), [globalId("A", "win-1")] as never);
 
-        await waitFor(() => !!userPeek(pair.userB, "desktop.A.windows.A/win-1"));
+        await waitFor(
+            () =>
+                !!userPeek(pair.userB, "desktop.A.windows.A/win-1") &&
+                ((userPeek(pair.userB, "desktop.A.virtualScreens") as string[] | undefined)?.includes("A/view-1") ??
+                    false),
+        );
         expect(userPeek(pair.userB, "desktop.A.virtualScreens")).toEqual(["A/view-1"]);
         expect(userPeek(pair.userB, "desktop.A.virtualScreens.A/view-1")).toMatchObject({
             windowIds: ["A/win-1"],

@@ -11943,9 +11943,9 @@ MSysApi.tray.init().then(async () => {
     }
 });
 
-/** 音量动作：user 绑定只负责调用，不保存动作值 */
+/** 音量动作：状态 key 同时就是动作 key，写的是实际目标值 */
 async function applyVolumeAction(key: string, value: unknown) {
-    if (key === "volume.output.default.setVolume") {
+    if (key === "volume.output.default.volume") {
         const sink = defaultSink();
         if (!sink || typeof value !== "number" || !Number.isFinite(value)) return;
         const volume = Math.min(1, Math.max(0, value));
@@ -11953,32 +11953,32 @@ async function applyVolumeAction(key: string, value: unknown) {
         await MSysApi.volume.setDeviceVolume(sink.id, volume);
         return;
     }
-    if (key === "volume.output.default.setMuted") {
+    if (key === "volume.output.default.muted") {
         const sink = defaultSink();
         if (!sink || typeof value !== "boolean") return;
         await MSysApi.volume.setDeviceMute(sink.id, value);
         return;
     }
-    if (key === "volume.input.default.setVolume") {
+    if (key === "volume.input.default.volume") {
         const source = MSysApi.volume.getSources().find((device) => device.isDefault);
         if (!source || typeof value !== "number" || !Number.isFinite(value)) return;
         await MSysApi.volume.setDeviceVolume(source.id, Math.min(1, Math.max(0, value)));
         return;
     }
-    if (key === "volume.input.default.setMuted") {
+    if (key === "volume.input.default.muted") {
         const source = MSysApi.volume.getSources().find((device) => device.isDefault);
         if (!source || typeof value !== "boolean") return;
         await MSysApi.volume.setDeviceMute(source.id, value);
         return;
     }
 
-    const match = /^volume\.(outputs|inputs|streams)\.([^.]+)\.(setVolume|setMuted)$/.exec(key);
+    const match = /^volume\.(outputs|inputs|streams)\.([^.]+)\.(volume|muted)$/.exec(key);
     if (!match) return;
-    const [, group, rawId, action] = match;
+    const [, group, rawId, field] = match;
     const id = Number(rawId);
     if (!Number.isInteger(id)) return;
 
-    if (action === "setVolume") {
+    if (field === "volume") {
         if (typeof value !== "number" || !Number.isFinite(value)) return;
         const volume = Math.min(1, Math.max(0, value));
         if (group === "streams") await MSysApi.volume.setStreamVolume(id, volume);
@@ -11998,22 +11998,22 @@ async function applyVolumeAction(key: string, value: unknown) {
 function installActionCallbacks() {
     const deviceKey = (
         template:
-            | "volume[].output.default.setVolume"
-            | "volume[].output.default.setMuted"
-            | "volume[].input.default.setVolume"
-            | "volume[].input.default.setMuted",
+            | "volume[].output.default.volume"
+            | "volume[].output.default.muted"
+            | "volume[].input.default.volume"
+            | "volume[].input.default.muted",
     ) => userRegistry.buildVarId(template, [localDeviceId]);
-    userRegistry.setSetCallback(deviceKey("volume[].output.default.setVolume"), (value) =>
-        applyVolumeAction("volume.output.default.setVolume", value),
+    userRegistry.setSetCallback(deviceKey("volume[].output.default.volume"), (value) =>
+        applyVolumeAction("volume.output.default.volume", value),
     );
-    userRegistry.setSetCallback(deviceKey("volume[].output.default.setMuted"), (value) =>
-        applyVolumeAction("volume.output.default.setMuted", value),
+    userRegistry.setSetCallback(deviceKey("volume[].output.default.muted"), (value) =>
+        applyVolumeAction("volume.output.default.muted", value),
     );
-    userRegistry.setSetCallback(deviceKey("volume[].input.default.setVolume"), (value) =>
-        applyVolumeAction("volume.input.default.setVolume", value),
+    userRegistry.setSetCallback(deviceKey("volume[].input.default.volume"), (value) =>
+        applyVolumeAction("volume.input.default.volume", value),
     );
-    userRegistry.setSetCallback(deviceKey("volume[].input.default.setMuted"), (value) =>
-        applyVolumeAction("volume.input.default.setMuted", value),
+    userRegistry.setSetCallback(deviceKey("volume[].input.default.muted"), (value) =>
+        applyVolumeAction("volume.input.default.muted", value),
     );
     userRegistry.setSetCallback(userRegistry.buildVarId("app[].refresh", [localDeviceId]), async (value) => {
         if (value) await refreshAppList();
@@ -12055,16 +12055,16 @@ MSysApi.volume
                     name: device.name,
                     description: device.description,
                     isDefault: device.isDefault,
-                    volume: device.volume ?? 0,
-                    muted: device.isMuted ?? false,
                 });
+                rawRegistry.setData(localKey("volume[].outputs[].volume", itemId), device.volume ?? 0);
+                rawRegistry.setData(localKey("volume[].outputs[].muted", itemId), device.isMuted ?? false);
                 userRegistry.setSetCallback(
-                    userRegistry.buildVarId("volume[].outputs[].setVolume", [localDeviceId, itemId]),
-                    (value) => applyVolumeAction(`volume.outputs.${itemId}.setVolume`, value),
+                    userRegistry.buildVarId("volume[].outputs[].volume", [localDeviceId, itemId]),
+                    (value) => applyVolumeAction(`volume.outputs.${itemId}.volume`, value),
                 );
                 userRegistry.setSetCallback(
-                    userRegistry.buildVarId("volume[].outputs[].setMuted", [localDeviceId, itemId]),
-                    (value) => applyVolumeAction(`volume.outputs.${itemId}.setMuted`, value),
+                    userRegistry.buildVarId("volume[].outputs[].muted", [localDeviceId, itemId]),
+                    (value) => applyVolumeAction(`volume.outputs.${itemId}.muted`, value),
                 );
                 outputIds.push(itemId as id<"volume[].outputs[]">);
             }
@@ -12078,16 +12078,16 @@ MSysApi.volume
                     name: device.name,
                     description: device.description,
                     isDefault: device.isDefault,
-                    volume: device.volume ?? 0,
-                    muted: device.isMuted ?? false,
                 });
+                rawRegistry.setData(localKey("volume[].inputs[].volume", itemId), device.volume ?? 0);
+                rawRegistry.setData(localKey("volume[].inputs[].muted", itemId), device.isMuted ?? false);
                 userRegistry.setSetCallback(
-                    userRegistry.buildVarId("volume[].inputs[].setVolume", [localDeviceId, itemId]),
-                    (value) => applyVolumeAction(`volume.inputs.${itemId}.setVolume`, value),
+                    userRegistry.buildVarId("volume[].inputs[].volume", [localDeviceId, itemId]),
+                    (value) => applyVolumeAction(`volume.inputs.${itemId}.volume`, value),
                 );
                 userRegistry.setSetCallback(
-                    userRegistry.buildVarId("volume[].inputs[].setMuted", [localDeviceId, itemId]),
-                    (value) => applyVolumeAction(`volume.inputs.${itemId}.setMuted`, value),
+                    userRegistry.buildVarId("volume[].inputs[].muted", [localDeviceId, itemId]),
+                    (value) => applyVolumeAction(`volume.inputs.${itemId}.muted`, value),
                 );
                 inputIds.push(itemId as id<"volume[].inputs[]">);
             }
@@ -12107,16 +12107,16 @@ MSysApi.volume
                     type: stream.type,
                     applicationName: stream.applicationName,
                     mediaClass: stream.mediaClass,
-                    volume: stream.volume ?? 0,
-                    muted: stream.isMuted ?? false,
                 });
+                rawRegistry.setData(localKey("volume[].streams[].volume", itemId), stream.volume ?? 0);
+                rawRegistry.setData(localKey("volume[].streams[].muted", itemId), stream.isMuted ?? false);
                 userRegistry.setSetCallback(
-                    userRegistry.buildVarId("volume[].streams[].setVolume", [localDeviceId, itemId]),
-                    (value) => applyVolumeAction(`volume.streams.${itemId}.setVolume`, value),
+                    userRegistry.buildVarId("volume[].streams[].volume", [localDeviceId, itemId]),
+                    (value) => applyVolumeAction(`volume.streams.${itemId}.volume`, value),
                 );
                 userRegistry.setSetCallback(
-                    userRegistry.buildVarId("volume[].streams[].setMuted", [localDeviceId, itemId]),
-                    (value) => applyVolumeAction(`volume.streams.${itemId}.setMuted`, value),
+                    userRegistry.buildVarId("volume[].streams[].muted", [localDeviceId, itemId]),
+                    (value) => applyVolumeAction(`volume.streams.${itemId}.muted`, value),
                 );
                 ids.push(itemId as id<"volume[].streams[]">);
             }
@@ -16332,29 +16332,25 @@ tools.registerTool(
                 get: () => outputMuted.get(),
                 subscribe: (cb) => outputMuted.subscribe(cb),
                 getAndSubscribe: (cb) => outputMuted.getAndSubscribe(cb),
-                set: (value) =>
-                    userRegistry.get(volumeKey("volume[].output.default.setMuted")).set?.(value) ?? Promise.resolve(),
+                set: (value) => outputMuted.set?.(value) ?? Promise.resolve(),
             },
             inputM: {
                 get: () => inputMuted.get(),
                 subscribe: (cb) => inputMuted.subscribe(cb),
                 getAndSubscribe: (cb) => inputMuted.getAndSubscribe(cb),
-                set: (value) =>
-                    userRegistry.get(volumeKey("volume[].input.default.setMuted")).set?.(value) ?? Promise.resolve(),
+                set: (value) => inputMuted.set?.(value) ?? Promise.resolve(),
             },
             outputV: {
                 get: () => outputVolume.get(),
                 subscribe: (cb) => outputVolume.subscribe(cb),
                 getAndSubscribe: (cb) => outputVolume.getAndSubscribe(cb),
-                set: (value) =>
-                    userRegistry.get(volumeKey("volume[].output.default.setVolume")).set?.(value) ?? Promise.resolve(),
+                set: (value) => outputVolume.set?.(value) ?? Promise.resolve(),
             },
             inputV: {
                 get: () => inputVolume.get(),
                 subscribe: (cb) => inputVolume.subscribe(cb),
                 getAndSubscribe: (cb) => inputVolume.getAndSubscribe(cb),
-                set: (value) =>
-                    userRegistry.get(volumeKey("volume[].input.default.setVolume")).set?.(value) ?? Promise.resolve(),
+                set: (value) => inputVolume.set?.(value) ?? Promise.resolve(),
             },
         });
 

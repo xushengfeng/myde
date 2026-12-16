@@ -12,6 +12,8 @@
 
 关于系统api，比如操作和更新，通过`registry`推送订阅器来实现，它通过key统一不同myde api接口。状态观测和操作分成两条流：raw 是本机副作用 IO 的实际观测；remote 位于顶层和 raw 之间，向上汇总统一状态视图（本机 raw 镜像 + 远端只读副本），向下路由操作；顶层 UI/AI/策略读统一状态视图，写操作。操作在 remote 之后、raw 前的属主边界汇合：按 key 串行，状态设置类后来者覆盖挂起操作，一次性命令按序执行；边界先发布带 origin 和关联 key 的操作意图，再执行 raw，策略据此识别外部覆盖。策略和 UI/AI 同层，生命周期和记忆在策略内部，不写共享状态。Agent socket 只推送订阅的状态观测变化（含 AI 操作后的短时临时订阅提醒）和命中订阅的带 key 自动策略文本事件，不提供 opId 或因果配对（协议见 [AI agent 接入协议](ai-agent.md)，pi adapter 见 `agent/pi/`）。最终状态视图通过 userRegistry 呈现在 UI 上。
 
+Registry 的 key 是扁平字符串，不是 JS 对象路径；点号只是命名约定，整串换成任意字符串/UUID 也一样。一个 key 的值可以是 JS 对象，对象字段只属于该值内部，不是独立 key；两个 key 前缀相同不代表父子结构或属性访问关系。
+
 raw 和视图共用同一套 key 形状：跨设备共享集合按设备放在顶层（`notification.<dev>.set`、`media.<dev>.set`、`app.<dev>.set`、`tray.<dev>.set`、`clipboard.<dev>.set`、`brightness.<dev>.displays`、`power.<dev>.devices`、`desktop.<dev>.virtualScreens`、`desktop.<dev>.windows`），集合项 id 为全网唯一 `<deviceId>/<localId>`，所以 item/action key 设备段重复（如 `notification.devA.set.devA/42`）；UI 用 `notification.*.set`、`notification.*.set.devA/42` 这类 `*` 设备段只读聚合访问，顺序由 UI 自己决定。单设备命名空间在实体位置插入 deviceId（如 `power.profile.<dev>`、`power.battery.<dev>`、`wifi.<dev>.enabled`、`wifi.<dev>.accessPoints.<ssid>`），子项不再重复带前缀。本机 raw adapter 只写本机 deviceId 的 raw key；hub 把本机 raw 观测镜像到视图，互联桥按完整 key 将本机共享 raw 观测在一帧内按 key 合并后广播、把远端观测写入视图只读副本（不进 raw、不再广播），并把远端动作路由回属主设备在操作边界执行，不解析具体 key 结构。
 
 官方桌面把每台设备的虚拟屏、屏内顶层窗口和 `desktop.<dev>.state`（当前屏、聚焦窗口）作为 owner 所有的只读状态同步给互联设备（`src/desktop_view.ts` 发布快照，导航状态单独广播）；屏按 `index` 排空间顺序，窗口属于哪张屏及层序只在虚拟屏项的 `windowIds` 里。`desktop.<dev>.windows.<id>.focus` 动作路由回属主设备，按“退出总览/搜索 → 切到窗口所在虚拟屏 → 聚焦”执行；置顶屏窗口不切当前屏，锁屏和待拉取窗口拒绝。远端镜像窗口是本机桌面的窗口，和远端原窗口是两个 id。字段语义见 [AI agent 接入协议](ai-agent.md)。

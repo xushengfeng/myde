@@ -124,8 +124,8 @@ describe("操作意图边界", () => {
         const { view, hub } = setup();
         const order: string[] = [];
         const intents: OperationIntent[] = [];
-        const actionKey = "volume.devA.outputs.sink1.setVolume";
-        const stateKey = "volume.devA.outputs.sink1";
+        const actionKey = "notification.devA.set.devA/1.delete";
+        const stateKey = "notification.devA.set.devA/1";
 
         view.setSetCallback(actionKey, async (value: unknown) => {
             order.push(`run:${value}`);
@@ -159,7 +159,7 @@ describe("操作意图边界", () => {
         const calls: unknown[] = [];
         const intents: OperationIntent[] = [];
         let index = 0;
-        const actionKey = "volume.devA.outputs.sink1.setVolume";
+        const actionKey = "volume.devA.outputs.sink1.volume";
         view.setSetCallback(actionKey, async (value: unknown) => {
             calls.push(value);
             await gates[index++].promise;

@@ -12,10 +12,6 @@ interface ActionWatchRule {
     mode?: "set" | "command";
 }
 
-function volumeSuffix(action: string): "volume" | "muted" {
-    return action === "setVolume" ? "volume" : "muted";
-}
-
 const ACTION_WATCH_RULES: ActionWatchRule[] = [
     {
         pattern: /^power\.([^.]+)\.profile$/,
@@ -38,18 +34,13 @@ const ACTION_WATCH_RULES: ActionWatchRule[] = [
         mode: "set",
     },
     {
-        pattern: /^volume\.([^.]+)\.output\.default\.(setVolume|setMuted)$/,
-        watch: (match) => [`volume.${match[1]}.output.default.${volumeSuffix(match[2])}`],
+        pattern: /^volume\.[^.]+\.(?:output|input)\.default\.(?:volume|muted)$/,
+        watch: (_match, key) => [key],
         mode: "set",
     },
     {
-        pattern: /^volume\.([^.]+)\.input\.default\.(setVolume|setMuted)$/,
-        watch: (match) => [`volume.${match[1]}.input.default.${volumeSuffix(match[2])}`],
-        mode: "set",
-    },
-    {
-        pattern: /^volume\.([^.]+)\.(outputs|inputs|streams)\.(.+)\.(setVolume|setMuted)$/,
-        watch: (match) => [`volume.${match[1]}.${match[2]}.${match[3]}`],
+        pattern: /^volume\.[^.]+\.(?:outputs|inputs|streams)\..+\.(?:volume|muted)$/,
+        watch: (_match, key) => [key],
         mode: "set",
     },
     {

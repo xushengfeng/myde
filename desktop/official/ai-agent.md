@@ -67,7 +67,9 @@
 
 ## 统一 key 空间
 
-`hub.get` / `hub.getAndSubscribe` / `hub.set` 使用桌面统一后的 user key 空间：
+`hub.get` / `hub.getAndSubscribe` / `hub.set` 使用桌面统一后的 user key 空间。
+
+key 是**扁平字符串**（Registry 内部就是按完整字符串存取的 Map key），不是 JS 对象路径；点号只是借用 JS 点语法方便阅读的命名约定，整串换成 UUID 语义也一样。`volume.<dev>.outputs.<id>` 本身是一个完整 key，它的值可以是 JS 对象，对象里的字段（如 `name`、`id`）只是这个值内部的结构，不是独立的 registry key；`volume.<dev>.outputs.<id>.volume` 是另一个扁平 key，和对象前缀相同只是命名上的约定。`hub.get("volume.<dev>.outputs.<id>.volume")` 查的是这个完整字符串，不会去遍历 `volume.<dev>.outputs.<id>` 对应对象的属性；反过来，查 `volume.<dev>.outputs.<id>` 得到的对象的字段也不能用子 key 单独读取或写入。
 
 - 跨设备共享集合按设备放在顶层：`notification.<deviceId>.set`、`media.<deviceId>.set`、`app.<deviceId>.set`、`tray.<deviceId>.set`、`clipboard.<deviceId>.set`、`brightness.<deviceId>.displays`、`power.<deviceId>.devices`。集合值表示成员集合，不约束顺序。
 - 集合项的 id 保持全网唯一 `<deviceId>/<localId>`，item 和动作挂在同一 id 下，设备段会重复，如 `notification.devA.set.devA/42`、`notification.devA.set.devA/42.delete`。
@@ -97,7 +99,7 @@ AI 使用统一 key 时，值直接对应桌面 UI 的语义，不是对底层�
 - `desktop.<ownerDev>.virtualScreens` 是某台桌面的虚拟屏集合，项 key 为 `desktop.<ownerDev>.virtualScreens.<ownerDev>/<localScreenId>`，值 `{id,index,kind,windowIds}`：`id` 带属主设备前缀，`index` 是从左到右的空间顺序，`kind` 为 `workspace`（普通应用屏，含待拉取/自动拉取窗口屏）/`empty`（空桌面）/`launchpad`（启动台）/`pinned`（置顶屏）；`windowIds` 从底到顶，只含占虚拟屏的顶层窗口，不含子对话框。`desktop.<ownerDev>.windows` 是窗口清单，项 key 为 `desktop.<ownerDev>.windows.<ownerDev>/<localWindowId>`，值 `{id,title,appId,kind}`，`kind` 为 `wayland`/`internal`（设置、文件选择器等桌面内部窗口）/`remote`（拉到本机的远端窗口镜像）/`pending-remote`（待拉取占位，不可聚焦）。窗口属于哪张屏及层序以虚拟屏项的 `windowIds` 为准；窗口清单只用于发现和读取信息。
 - `desktop.<ownerDev>.state` 是该桌面的导航状态 `{currentScreen, focusedWindow}`：当前虚拟屏和持有键盘焦点的顶层窗口（焦点在子对话框时归到所属顶层窗口）；搜索/总览接管键盘或锁屏时 `focusedWindow` 可为 `null`，置顶窗口获得焦点时 `currentScreen` 不变。屏、窗口和状态都由属主设备写入，其他设备只拿到只读副本；`desktop.*.virtualScreens` 可聚合所有设备的屏，按 id 前缀区分属主。本机镜像窗口是本机桌面的 `remote` 窗口（id 属主为本机），远端原来的窗口属于远端桌面，二者是不同的窗口。
 - `desktop.<ownerDev>.windows.<ownerDev>/<localWindowId>.focus` 是动作，传 `true`：路由回属主设备，关闭总览/搜索，切到窗口所在虚拟屏并聚焦（置顶屏窗口不切换当前屏）；锁屏和 `pending-remote` 窗口会失败。对远端窗口执行聚焦只操作远端桌面、切换远端的当前屏，不会切换本机屏或把窗口内容拉到本机。动作被接受不代表已完成，通过 `desktop.<ownerDev>.state` 和虚拟屏项观察结果；远端设备离线时只保留最后一次同步的快照。
-- `volume.<dev>.outputs/inputs/streams` 项含 `volume`（0-1 归一化）和 `muted`；`setVolume` 传 0-1，`setMuted` 传 bool。默认设备状态在 `volume.<dev>.output.default.volume/muted`、`volume.<dev>.input.default.volume/muted`，对应 `.setVolume` / `.setMuted` 动作。
+- `volume.<dev>.outputs/inputs/streams` 项本身是 `{id, name, description?, isDefault}`（streams 另有 `type`、`pid`、`applicationName`、`mediaClass` 等）元数据；音量状态和动作在同一 key：`...<item>.volume`（0-1 归一化）与 `...<item>.muted`（bool）。默认设备同样是 `volume.<dev>.output.default.volume` / `.muted`、`volume.<dev>.input.default.volume` / `.muted`，读当前值和对该 key `hub.set` 写目标值用同一个 key。
 - `fingerprint.<dev>.verify` 是验证会话状态（`idle/starting/verifying/matched/failed/done/unavailable` 等）；`verify.request` / `verify.stop` 传命名空间字符串申请或释放租约，`refresh=true` 重新枚举设备。
 - `search.<ownerDev>.priority` 是共享的搜索优先级规则列表，项为 `search.<ownerDev>.priority.<ownerDev>/<encodedRuleId>`，字段 `{id, match:{provider?,device?,localId?,variant?}, boost, enabled, createdAt, updatedAt}`。本机创建用 `search.<dev>.priority.create`（传规则对象），修改/删除用规则项的 `.update`（传部分字段）/`.delete`（传 true）；规则经互联同步，修改远端规则转发回属主设备。`match` 省略或 `*` 匹配任意；`device` 可为 `"$local"`（当前搜索设备）、`"*"` 或具体 deviceId；`localId`/`provider`/`variant` 支持 `*` 通配。多条匹配规则 `boost` 相加，作用于搜索结果匹配分；搜索项身份为 `{provider, device, localId, variant?}`。
 - `search.<ownerDev>.alias` 是共享的搜索别名列表，项字段 `{id, match, replace, enabled, createdAt, updatedAt}`；本机创建用 `search.<dev>.alias.create`（`{id?, match, replace, enabled?}`），修改/删除用项 `.update`/`.delete`。搜索前输入与 `match` 完全匹配（trim 后）时替换为 `replace` 再搜索，搜索 `query` 保留原输入并带 `resolvedQuery`。
