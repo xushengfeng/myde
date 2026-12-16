@@ -1,6 +1,6 @@
 # 默认桌面
 
-界面材质、文字、圆角、阴影和动效规范见 [UI 设计](ui-design.md)。AI agent 接入协议见 [AI agent 接入协议](ai-agent.md)。
+界面材质、文字、圆角、阴影和动效规范见 [UI 设计](ui-design.md)。AI agent 接入协议见 [AI agent 接入协议](ai-agent.md)。新增 registry key/schema、底层 API、互联同步和 AI 文档的完整清单见 [registry schema 开发指南](registry-schema.md)。
 
 关于代码，高内聚低耦合的高可维护代码风格。复杂的状态不外泄。尽量面向对象或者组合式来复用逻辑，统一优先，特例专门在注释和这里写。复杂的、偏离实现主线的待定待处理功能写todo注释和在这里写
 

@@ -67,7 +67,7 @@
 
 ## 统一 key 空间
 
-`hub.get` / `hub.getAndSubscribe` / `hub.set` 使用桌面统一后的 user key 空间。
+`hub.get` / `hub.getAndSubscribe` / `hub.set` 使用桌面统一后的 user key 空间。新增 key、集合或动作时的实现与同步清单见 [registry schema 开发指南](registry-schema.md)。
 
 key 是**扁平字符串**（Registry 内部就是按完整字符串存取的 Map key），不是 JS 对象路径；点号只是借用 JS 点语法方便阅读的命名约定，整串换成 UUID 语义也一样。`volume.<dev>.outputs.<id>` 本身是一个完整 key，它的值可以是 JS 对象，对象里的字段（如 `name`、`id`）只是这个值内部的结构，不是独立的 registry key；`volume.<dev>.outputs.<id>.volume` 是另一个扁平 key，和对象前缀相同只是命名上的约定。`hub.get("volume.<dev>.outputs.<id>.volume")` 查的是这个完整字符串，不会去遍历 `volume.<dev>.outputs.<id>` 对应对象的属性；反过来，查 `volume.<dev>.outputs.<id>` 得到的对象的字段也不能用子 key 单独读取或写入。
 
