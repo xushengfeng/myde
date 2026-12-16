@@ -22,7 +22,7 @@ import type { blueDevice } from "../../../src/sys_api/blue";
 import { expandDesktopExec } from "../../../src/sys_api/desktop_exec";
 import type { MenuItem } from "../../../src/sys_api/menu";
 import type { wifiDevice } from "../../../src/sys_api/network";
-import type { NotificationData } from "../../../src/sys_api/notification";
+import type { NotificationData, NotificationInput } from "../../../src/sys_api/notification";
 import type { powerDevice } from "../../../src/sys_api/power";
 import { createRemoteInputRouter } from "../../../src/sys_api/remote";
 import { MouseAccelerator, normalizePointerSpeed } from "../../../src/utils/pointer_accel";
@@ -11629,6 +11629,34 @@ MSysApi.notification
                 time: entry.time,
             });
         };
+
+        setList();
+
+        const notificationSendInput = (value: unknown): NotificationInput | undefined => {
+            if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+            const input = value as Record<string, unknown>;
+            if (typeof input.title !== "string") return undefined;
+            const hints: Record<string, unknown> = {};
+            if (typeof input.image === "string" && input.image) hints["image-path"] = input.image;
+            const expireTimeout =
+                typeof input.expireTimeout === "number" && Number.isFinite(input.expireTimeout)
+                    ? input.expireTimeout
+                    : -1;
+            return {
+                app_name: typeof input.appName === "string" && input.appName ? input.appName : "MyDE",
+                app_icon: typeof input.appIcon === "string" ? input.appIcon : "",
+                summary: input.title,
+                body: typeof input.content === "string" ? input.content : "",
+                hints,
+                expire_timeout: expireTimeout,
+            };
+        };
+
+        userRegistry.setSetCallback(userRegistry.buildVarId("notification[].send", [localDeviceId]), async (value) => {
+            const input = notificationSendInput(value);
+            if (!input) return;
+            notification.notify(input);
+        });
 
         const removeNotification = (id: string | number) => {
             const key = String(id);

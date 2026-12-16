@@ -13,6 +13,18 @@ export interface NotificationData {
     id: number;
 }
 
+/** 本机代码直接发送通知的入参，缺省字段与 D-Bus Notify 的常用默认值一致 */
+export interface NotificationInput {
+    app_name?: string;
+    replaces_id?: number;
+    app_icon?: string;
+    summary: string;
+    body?: string;
+    actions?: string[];
+    hints?: Record<string, unknown>;
+    expire_timeout?: number;
+}
+
 export type NotificationEvents = {
     new: [NotificationData];
     closed: [id: number, reason: number];
@@ -57,11 +69,7 @@ export class notification extends EventEmitter<NotificationEvents> {
                 hints: Record<string, unknown>,
                 expire_timeout: number,
             ) => {
-                // replaces_id 指向不存在的通知时按新通知处理，避免复用外部 id
-                const thisId =
-                    replaces_id !== 0 && this.notifications.has(replaces_id) ? replaces_id : this.nidCounter++;
-                this.clearTimer(thisId);
-                const data: NotificationData = {
+                const thisId = this.createNotification({
                     app_name,
                     replaces_id,
                     app_icon,
@@ -70,11 +78,7 @@ export class notification extends EventEmitter<NotificationEvents> {
                     actions,
                     hints,
                     expire_timeout,
-                    id: thisId,
-                };
-                this.notifications.set(thisId, data);
-                this.scheduleExpiry(thisId, expire_timeout);
-                this.emit("new", data);
+                });
                 return { signature: "u", value: [thisId] };
             },
             CloseNotification: async (id: number) => {
@@ -91,6 +95,37 @@ export class notification extends EventEmitter<NotificationEvents> {
     setDefaultTimeout(ms: number) {
         if (!Number.isFinite(ms) || ms < 0) throw new Error(`无效的通知超时: ${ms}`);
         this.defaultTimeout = ms;
+    }
+
+    /**
+     * 由本机代码直接发送一条通知；与 D-Bus Notify 走同一套 id、超时和事件处理。
+     */
+    notify(input: NotificationInput): number {
+        if (typeof input?.summary !== "string") throw new TypeError("通知 summary 必须是字符串");
+        return this.createNotification(input);
+    }
+
+    private createNotification(input: NotificationInput): number {
+        const replacesId = input.replaces_id ?? 0;
+        // replaces_id 指向不存在的通知时按新通知处理，避免复用外部 id
+        const thisId = replacesId !== 0 && this.notifications.has(replacesId) ? replacesId : this.nidCounter++;
+        this.clearTimer(thisId);
+        const expireTimeout = input.expire_timeout ?? -1;
+        const data: NotificationData = {
+            app_name: input.app_name ?? "",
+            replaces_id: replacesId,
+            app_icon: input.app_icon ?? "",
+            summary: input.summary,
+            body: input.body ?? "",
+            actions: input.actions ?? [],
+            hints: input.hints ?? {},
+            expire_timeout: expireTimeout,
+            id: thisId,
+        };
+        this.notifications.set(thisId, data);
+        this.scheduleExpiry(thisId, expireTimeout);
+        this.emit("new", data);
+        return thisId;
     }
 
     getNotification(id: number) {

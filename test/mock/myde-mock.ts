@@ -20,7 +20,12 @@ import type { LidEvents, lid } from "../../src/sys_api/lid";
 import type { MenuItem } from "../../src/sys_api/menu";
 import type { MprisEvents, mpris } from "../../src/sys_api/mpris";
 import type { AccessPointEvents, NetworkEvents, network, WifiDeviceEvents } from "../../src/sys_api/network";
-import type { NotificationData, NotificationEvents, notification } from "../../src/sys_api/notification";
+import type {
+    NotificationData,
+    NotificationEvents,
+    NotificationInput,
+    notification,
+} from "../../src/sys_api/notification";
 import type {
     PowerDeviceEvents,
     PowerEvents,
@@ -952,6 +957,19 @@ export class MockNotificationManager {
         return id;
     }
 
+    notify(input: NotificationInput): number {
+        return this.sendNotification({
+            app_name: input.app_name ?? "",
+            replaces_id: input.replaces_id ?? 0,
+            app_icon: input.app_icon ?? "",
+            summary: input.summary,
+            body: input.body ?? "",
+            actions: input.actions ?? [],
+            hints: input.hints ?? {},
+            expire_timeout: input.expire_timeout ?? -1,
+        });
+    }
+
     async close(id: number, reason = 3) {
         if (!this.notifications.delete(id)) return false;
         this.emitter.emit("closed", id, reason);
@@ -990,6 +1008,9 @@ export class MockNotificationManager {
         return {
             async init() {
                 manager.log("notification.init");
+            },
+            notify(input: NotificationInput) {
+                return manager.notify(input);
             },
             async close(id: number, reason = 3) {
                 return await manager.close(id, reason);

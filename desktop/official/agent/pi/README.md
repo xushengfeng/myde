@@ -54,7 +54,7 @@ pi --session-dir <固定目录> --continue \
 ## 工具与状态
 
 - 连接后注册 `reply`、`hub_get`、`hub_get_and_subscribe`、`hub_unsubscribe`、`hub_set` 和 `filter_list`、`filter_get`、`filter_write`、`filter_delete`、`filter_test` 工具，系统提示要求桌面状态和操作优先走这些工具，回复用户必须调用 `reply` 工具。
-- 系统提示包含统一 key 的构造规则和各 API 值的语义解释（电量、性能模式、媒体时间、音量 0-1、亮度 0-100、通知关闭原因等），并要求以 hub 返回值为准，不要用底层工具自行改写或推翻。
+- 系统提示包含统一 key 的构造规则和各 API 值的语义解释（电量、性能模式、媒体时间、音量 0-1、亮度 0-100、通知关闭原因与发送等），并要求以 hub 返回值为准，不要用底层工具自行改写或推翻。
 - 系统提示提醒模型：只有 hub 工具确实无法完成时才考虑底层工具（pi 内置的 `bash`、`read`、`edit`、`write` 等），调用前先用 `reply` 工具向用户说明需要做什么、为什么 hub 工具做不到并询问是否允许。这是提示词约束，不做运行时拦截。
 - `input.user` 在 agent 运行中时用 `steer` 排队。
 - pi 的 `agent_start` / `agent_end` 映射为桌面 `busy` / `idle`。

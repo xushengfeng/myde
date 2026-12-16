@@ -21,7 +21,7 @@ import { AnyTarget, type Connect } from "../../../src/connect/connect";
 import type { Hub } from "./hub";
 import type { Registry, RegistryActionContext } from "./registry";
 import type { UserRegistrySchema } from "./registry_schema";
-import { parseUserId, SHARED_SETS, sharedCollectionKey } from "./user_registry_keys";
+import { isSharedDeviceActionKeyForDevice, parseUserId, SHARED_SETS, sharedCollectionKey } from "./user_registry_keys";
 
 const CLIPBOARD_CHUNK = 256 * 1024;
 const INLINE_ICON_MAX_LENGTH = 32 * 1024;
@@ -594,10 +594,14 @@ export class InterconnectBridge {
     }
 
     private resolveRemoteActionTarget(pattern: string): { owner: string; key: string } | undefined {
-        if (this.keysByDevice.size === 0) return undefined;
         if (!pattern.includes("*")) {
             for (const owner of this.keysByDevice.keys()) {
                 if (this.isSharedKeyForDevice(pattern, owner)) return { owner, key: pattern };
+            }
+            for (const connection of this.op.connect.getActiveConnections()) {
+                if (isSharedDeviceActionKeyForDevice(pattern, connection.targetId)) {
+                    return { owner: connection.targetId, key: pattern };
+                }
             }
             return undefined;
         }

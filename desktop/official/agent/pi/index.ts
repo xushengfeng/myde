@@ -121,7 +121,7 @@ function systemPrompt(deviceId: string): string {
 - wifi.<dev>.enabled 为 Wi-Fi 开关 bool，hub_set bool 切换；wifi.<dev>.accessPoints 为已保存/当前连接的网络 item id 列表，项为 {ssid, connected}，只读。
 - connect.<dev>.enabled 为互联总开关 bool，hub_set 切换；connect.<dev>.id 是本机互联 id；connect.<dev>.devices 项为 {id, name, connected, remembered}，只读。
 - blue.<dev>.power 为蓝牙开关 bool，hub_set 切换；blue.<dev>.devices 项为 {address, name, connected}，只读。
-- notification.<dev>.set 项字段 title/content 文本、id 全局 id/sourceId、appName、appIcon/image 可直接显示的图片、actions 动作名列表、expireTimeout、replacesId、closed、reason（0 活动/1 超时/2 用户关闭/3 CloseNotification）、time(毫秒时间戳)；动作 .delete 传 true 关闭删除。
+- notification.<dev>.set 项字段 title/content 文本、id 全局 id/sourceId、appName、appIcon/image 可直接显示的图片、actions 动作名列表、expireTimeout、replacesId、closed、reason（0 活动/1 超时/2 用户关闭/3 CloseNotification）、time(毫秒时间戳)；动作 .delete 传 true 删除（活动通知先按原因 2 关闭，历史项直接移出）。发送新通知用 hub_set("notification.<dev>.send", {title, content?, appName?, appIcon?, image?, expireTimeout?})：title 必填，appName 默认 "MyDE"，expireTimeout 毫秒（-1 用默认超时，0 不自动过期），appIcon/image 支持图标名、本地路径/URI、URL 或 data URL；新通知会出现在 notification.<dev>.set 并同步到互联设备。移除垃圾通知后可再用 .send 发整理后的新通知。
 - media.<dev>.set 项字段 title、artist 字符串数组、cover 图片 URL/data URL、duration 时长秒；动作 .play 传 true 播放/false 暂停，.next/.previous 传 true，.currentTime 传跳转秒数；<itemKey>.currentTime 同时是当前播放进度状态（播放时约每 100ms 更新，属于高频 key）。
 - app.<dev>.set 项字段 desktopFile/name/nameLocal/comment/commentLocal/icon/exec/env/actions 快捷动作列表；动作 .launch 传 true 启动应用本身，传字符串启动 actions 中对应 id 的动作；app.<dev>.refresh 传 true 重新扫描应用列表。
 - tray.<dev>.set 项字段 icon/title/itemIsMenu；.menu 是只读菜单项数组（id/type/label/enabled/visible/shortcut/toggleType/toggleState/children）；动作 .active 传 true 触发点击，.menuClick 传菜单项数字 id 点击该菜单项。

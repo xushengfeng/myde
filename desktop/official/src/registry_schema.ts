@@ -13,6 +13,20 @@ import type { SearchApiRequest, SearchApiResult, SearchSelectionEvent, SearchSel
 /** 特殊 id 类型，表示可以用 registry.get 获取 */
 export type id<T extends string = string> = string & { __brand: T };
 
+/** 在指定设备上发送一条新通知；`title` 必填，其余字段可选 */
+export interface NotificationSendInput {
+    title: string;
+    content?: string;
+    /** 默认 "MyDE" */
+    appName?: string;
+    /** 图标名、文件路径/URI、http(s) URL 或 data URL */
+    appIcon?: string;
+    /** 大图路径/URI、http(s) URL 或 data URL */
+    image?: string;
+    /** 毫秒；-1 用桌面默认超时，0 不自动过期 */
+    expireTimeout?: number;
+}
+
 /**
  * 托盘菜单在 registry 里的形态。
  *
@@ -132,6 +146,8 @@ export interface RegistrySchema {
         time: number;
     };
     "notification[].set[].delete": boolean;
+    /** user 动作：在该设备发送一条新通知 */
+    "notification[].send": NotificationSendInput;
 
     "media[].set": id<"media[].set[]">[];
     "media[].set[]": {

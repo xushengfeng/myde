@@ -259,6 +259,8 @@ mpris，获取正在播放的媒体相关信息，并控制播放暂停等
 
 新通知发出 `new`，用户或应用关闭通知时发出 `closed`，通知操作被触发时发出 `action`。桌面关闭通知用 `close(id, reason)`，触发操作事件用 `invokeAction(id, actionKey)`
 
+本机代码也可以用 `notify({ summary, body?, app_name?, app_icon?, actions?, hints?, expire_timeout?, replaces_id? })` 直接发送通知并返回通知 id；与 D-Bus `Notify` 共用同一套 id 分配/复用、超时、`new` 事件和 `NotificationClosed` 信号处理。
+
 `Notify` 的 `expire_timeout` 由 API 自动处理：`>0` 使用该毫秒数，`0` 不自动过期，`-1` 使用默认值；默认值可在 `init({ defaultTimeout })` 时设置，也可用 `setDefaultTimeout(ms)` 修改。超时关闭会发出 `closed(id, 1)`，并发送 D-Bus `NotificationClosed` 信号；用户关闭是 `2`，`CloseNotification` 是 `3`。`replaces_id` 指向不存在的通知时会分配新 id。
 
 官方桌面的 `notification[].set[]` 已导出 `appName`、`appIcon`、`image`、`actions`、`hints`、`expireTimeout`、`replacesId`、`closed`、`reason`；`appIcon` 和 `image` 都已转成可直接显示的来源（本地 data URL，互联同步的大图标/大图为 `icon` 流拉取后的 blob URL）。下拉面板和 OSD 都显示应用图标；应用通过 `image-data` / `image_path` 等 hint 提供大图时，条目左侧显示大图，原始应用图标缩成右上角角标。图标和图片共用同一个方槽位，应用图标带白底圆角容器，大图保持原比例、不做圆角裁切；来自互联设备的通知在图标/图片区右下角显示连接图标；没有图标和图片时用连接图标占住图标区。应用图标先取 `app_icon`，为空或解析不到时用 `desktop-entry` hint 查 `.desktop` 的图标（文件名匹配忽略大小写，Firefox/Slack 只给这个 hint）；`image-data` / `icon_data` 的像素按 gdk-pixbuf 的 RGB/RGBA 顺序解析。`image` hint 的原始像素不再放进 registry，避免单条通知超过互联消息上限。通知不区分活动与历史；关闭后的通知留在列表里作为历史，面板项的删除对活动通知先 `close(id, 2)` 再移除，对历史项直接移除；清空按钮逐项执行同样的删除逻辑。

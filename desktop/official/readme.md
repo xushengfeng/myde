@@ -600,6 +600,8 @@ canvas（渲染进程），两者都通过 `myde-screencast` 创建节点。窗�
 - AI 工具：状态和对话历史弹窗；AI 消息 OSD 锚定到 AI 按钮
 - Wi-Fi / 蓝牙、互联、电源、时钟：下拉内容见上
 
+通知的发送动作 `notification.<dev>.send` 通过通知服务的 `notify()` 创建普通通知，和外部应用调用 D-Bus `Notify` 走同一条处理链路（同一个通知 id 空间、超时关闭和 `new`/`closed` 事件），因此同样出现在通知面板、OSD 并同步到互联设备；动作参数支持 `title`、`content`、`appName`、`appIcon`、`image`、`expireTimeout`。
+
 媒体、通知和托盘的图标/图片字段（`media[].set[].cover`、`notification[].set[].appIcon`、`notification[].set[].image`、`tray[].set[].icon`、`tray[].set[].menu[].icon`）在写 registry 前会转成可直接显示的来源：本地文件、主题图标和 `blob:` URL 都换成图片字节或保留本机可显示的 URL，`http(s)` 封面保持 URL。互联传输支持 `IconValue = string | IconRef`：小图标/图片内联，大图标、大图、本机文件来源和远程应用图标通过 `icon` 协议按块流式拉取，对端直接显示本地 blob URL，不依赖共享目录或 FUSE；托盘菜单只同步数据、图标值或引用，菜单项点击函数留在属主设备。
 
 ## dock

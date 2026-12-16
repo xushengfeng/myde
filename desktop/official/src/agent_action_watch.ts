@@ -75,6 +75,10 @@ const ACTION_WATCH_RULES: ActionWatchRule[] = [
         watch: (match) => [`desktop.${match[1]}.windows`, `desktop.${match[1]}.state`],
     },
     {
+        pattern: /^notification\.([^.]+)\.send$/,
+        watch: (match) => [`notification.${match[1]}.set`],
+    },
+    {
         pattern: /^notification\.([^.]+)\.set\.(.+)\.delete$/,
         watch: (match) => [`notification.${match[1]}.set.${match[2]}`, `notification.${match[1]}.set`],
     },

@@ -89,7 +89,7 @@ AI 使用统一 key 时，值直接对应桌面 UI 的语义，不是对底层�
 - `wifi.<dev>.enabled` 是 Wi-Fi 开关；`wifi.<dev>.accessPoints` 是已保存/当前连接网络列表，项为 `{ssid, connected}`，只读。
 - `connect.<dev>.enabled` 是互联开关，`connect.<dev>.id` 是本机 id，`connect.<dev>.devices` 是只读 `{id, name, connected, remembered}` 列表。
 - `blue.<dev>.power` 是蓝牙开关；`blue.<dev>.devices` 是只读 `{address, name, connected}` 列表。
-- `notification.<dev>.set` 项是通知文本、图片、`actions`、关闭状态 `closed/reason`（0 活动/1 超时/2 用户关闭/3 CloseNotification）等；`.delete=true` 删除。
+- `notification.<dev>.set` 项是通知文本、图片、`actions`、关闭状态 `closed/reason`（0 活动/1 超时/2 用户关闭/3 CloseNotification）等；`.delete=true` 从列表删除（活动通知先按原因 2 关闭，历史项直接移出）。发送新通知用动作 `notification.<dev>.send`，传 `{title, content?, appName?, appIcon?, image?, expireTimeout?}`：`title` 必填，`appName` 默认 `"MyDE"`，`expireTimeout` 为毫秒（-1 用默认超时，0 不自动过期），`appIcon`/`image` 支持图标名、本地路径/URI、`http(s)` URL 或 data URL。动作在属主设备创建一条普通通知并同步到所有设备，新 item 通过 `notification.<dev>.set` 观察；删除旧通知后再发送整理后的通知就用这两个动作。
 - `media.<dev>.set` 项是播放器 `{title, cover, artist, duration 秒}`；`play` 传 true 播放/false 暂停，`next`/`previous` 传 true，`currentTime` 传秒数。
 - `app.<dev>.set` 项是应用条目；`launch` 传 true 启动应用本身，传字符串启动 `actions` 中对应 id 的快捷动作；`app.<dev>.refresh=true` 重新扫描。
 - `tray.<dev>.set` 项是托盘项；`menu` 是只读菜单项数组；`active=true` 触发点击，`menuClick` 传数字菜单 id。
@@ -140,9 +140,10 @@ AI 使用统一 key 时，值直接对应桌面 UI 的语义，不是对底层�
 
 1. 多台互联设备的通知在桌面上聚合为一个统一集合视图，同时作为 hub key 暴露。adapter 按需 `hub.get` 或 `hub.getAndSubscribe("notification.*.set")`，通知新增、关闭、远端变化通过合并后的 `state` 事件到达。
 2. AI 收到通知后可以在后台分析，期间桌面状态为 `busy`，UI 照常交互，不展示思考和工作流程。
-3. 分析完成后，AI 通过 `hub.set` 对具体通知执行动作，例如 `notification.*.set.<id>.delete`；桌面执行变更并通过互联广播到其他设备，关联状态变化可能以 `[短期自动提醒]` 的 `state` 事件回来，AI 也可结合 `hub.get` 判断。
-4. 跨设备删除/新增可能需要路由到属主设备执行，生效时间不在 `hub.set` 响应里保证；目标设备离线或动作失败时可能保留原状态或没有可见结果。最终一致性以状态订阅为准。
-5. 如果 AI 需要让用户知道处理结果，再发送 `message(kind: "report")`；通知本身的删除直接通过状态体现，不需要过程消息。
+3. 分析完成后，AI 通过 `hub.set` 对具体通知执行动作，例如用 `notification.*.set.<id>.delete` 移除垃圾通知；桌面执行变更并通过互联广播到其他设备，关联状态变化可能以 `[短期自动提醒]` 的 `state` 事件回来，AI 也可结合 `hub.get` 判断。
+4. 整理结果需要以通知形式告诉用户时，AI 用 `notification.<dev>.send` 发送新通知，例如 `{title: "通知摘要", content: "..."}`；新通知同样出现在统一集合中并同步到互联设备。
+5. 跨设备删除/新增可能需要路由到属主设备执行，生效时间不在 `hub.set` 响应里保证；目标设备离线或动作失败时可能保留原状态或没有可见结果。最终一致性以状态订阅为准。
+6. 如果 AI 需要让用户知道处理结果，再发送 `message(kind: "report")`；通知本身的删除/新增直接通过状态体现，不需要过程消息。
 
 ## 错误与限制
 

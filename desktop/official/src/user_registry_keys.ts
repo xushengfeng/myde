@@ -54,6 +54,14 @@ export const SHARED_COLLECTIONS: SharedCollectionSpec[] = [
 
 export const SHARED_SETS: SharedSetKey[] = SHARED_COLLECTIONS.map((spec) => spec.key);
 
+/** 共享实体上的设备级动作（不在集合根下，互联同样按属主路由） */
+export const SHARED_DEVICE_ACTIONS = [{ key: "notification.send", entity: "notification", action: "send" }] as const;
+
+/** 是否为某台设备的共享设备级动作 key，如 `notification.devA.send` */
+export function isSharedDeviceActionKeyForDevice(key: string, deviceId: string): boolean {
+    return SHARED_DEVICE_ACTIONS.some((spec) => key === `${spec.entity}.${deviceId}.${spec.action}`);
+}
+
 const USER_ID_SEPARATOR = "/";
 
 export function makeUserId(deviceId: string, localId: string): string {
