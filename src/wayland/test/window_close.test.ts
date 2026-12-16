@@ -11,8 +11,8 @@ import { testRunnerApp } from "../../test_runner/test_runner";
  * 2. 客户端正常 `xdg_toplevel.destroy`：renderer 要以 `onToplevelRemove` 为通知，
  *    但即使桌面没注册回调，元素也不能残留在 DOM。
  *
- * 用真实 konsole：它的 `--separate` 会 fork，测试通过 socket 的 peer pid 杀掉真正持有
- * Wayland 连接的进程（`server.clients` 的 pid 只在测试里作为内部字段读取）。
+ * 用真实 konsole：它的 `--separate` 会 fork，测试通过 `WindowInfo.pid` 杀掉真正持有
+ * Wayland 连接的进程。
  */
 const KONSOLE = "/usr/bin/konsole";
 
@@ -67,7 +67,7 @@ describe.skipIf(!fs.existsSync(KONSOLE))("window close", () => {
                             closed = true;
                         });
                         // konsole --separate 会 fork：杀 socket 对端而不是外层进程
-                        peerPid = (server.clients.get(info.clientId) as unknown as { pid?: number }).pid;
+                        peerPid = info.pid;
                         if (peerPid) process.kill(peerPid, "SIGKILL");
                         else proc.kill("SIGKILL");
                         for (let i = 0; i < 50 && !closed; i++) await sleep(100);

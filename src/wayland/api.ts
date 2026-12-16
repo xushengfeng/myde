@@ -73,6 +73,11 @@ export interface WindowInfo {
     /** 所属连接；需要按客户端过滤时才用 */
     clientId: string;
     /**
+     * 所属连接客户端的进程 pid（Wayland socket 对端凭据）。
+     * 同一连接可有多个窗口；xwayland-satellite 连接的 pid 是所有 X11 窗口共用的 satellite 进程。
+     */
+    pid?: number;
+    /**
      * 该窗口的 `xdg_toplevel.set_app_id`（WM_CLASS）。
      * 是**窗口级**而不是连接级：xwayland-satellite 用一个连接承载全部 X11 窗口，
      * 每个应用的窗口有不同的 app_id，任务栏按它分组。

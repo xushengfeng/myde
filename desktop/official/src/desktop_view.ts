@@ -20,6 +20,8 @@ export interface DesktopWindow {
     title: string;
     appId: string;
     kind: DesktopWindowKind;
+    /** 本机进程 pid；远端/待拉取窗口没有，内部窗口是桌面自身进程 */
+    pid?: number;
 }
 
 /** 一台桌面的当前虚拟屏和聚焦窗口；两者一起更新 */
@@ -31,7 +33,7 @@ export interface DesktopState {
 /** 桌面包给发布器的本地快照；id 仍是本机自己的 */
 export interface LocalDesktopView {
     screens: { id: string; kind: DesktopScreenKind; windowIds: string[] }[];
-    windows: { id: string; title: string; appId: string; kind: DesktopWindowKind }[];
+    windows: { id: string; title: string; appId: string; kind: DesktopWindowKind; pid?: number }[];
     currentScreen: string;
     focusedWindow: string | null;
 }
@@ -116,6 +118,7 @@ export function createDesktopViewPublisher(options: DesktopViewPublisherOptions)
                 title: window.title,
                 appId: window.appId,
                 kind: window.kind,
+                ...(window.pid !== undefined ? { pid: window.pid } : {}),
             };
             return { localId: window.id, value, json: JSON.stringify(value) };
         });

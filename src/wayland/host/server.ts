@@ -507,6 +507,7 @@ class WaylandServer {
         return {
             handle,
             clientId: entry.client.id,
+            ...(entry.client.pid !== undefined ? { pid: entry.client.pid } : {}),
             appid: record?.appid ?? "",
             decorated: record?.decorated ?? false,
             title: record?.title ?? "",

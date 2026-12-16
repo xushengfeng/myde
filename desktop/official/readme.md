@@ -16,7 +16,7 @@ Registry 的 key 是扁平字符串，不是 JS 对象路径；点号只是命�
 
 raw 和视图共用同一套 key 形状：跨设备共享集合按设备放在顶层（`notification.<dev>.set`、`media.<dev>.set`、`app.<dev>.set`、`tray.<dev>.set`、`clipboard.<dev>.set`、`brightness.<dev>.displays`、`power.<dev>.devices`、`desktop.<dev>.virtualScreens`、`desktop.<dev>.windows`），集合项 id 为全网唯一 `<deviceId>/<localId>`，所以 item/action key 设备段重复（如 `notification.devA.set.devA/42`）；UI 用 `notification.*.set`、`notification.*.set.devA/42` 这类 `*` 设备段只读聚合访问，顺序由 UI 自己决定。单设备命名空间在实体位置插入 deviceId（如 `power.profile.<dev>`、`power.battery.<dev>`、`wifi.<dev>.enabled`、`wifi.<dev>.accessPoints.<ssid>`），子项不再重复带前缀。本机 raw adapter 只写本机 deviceId 的 raw key；hub 把本机 raw 观测镜像到视图，互联桥按完整 key 将本机共享 raw 观测在一帧内按 key 合并后广播、把远端观测写入视图只读副本（不进 raw、不再广播），并把远端动作路由回属主设备在操作边界执行，不解析具体 key 结构。
 
-官方桌面把每台设备的虚拟屏、屏内顶层窗口和 `desktop.<dev>.state`（当前屏、聚焦窗口）作为 owner 所有的只读状态同步给互联设备（`src/desktop_view.ts` 发布快照，导航状态单独广播）；屏按 `index` 排空间顺序，窗口属于哪张屏及层序只在虚拟屏项的 `windowIds` 里。`desktop.<dev>.windows.<id>.focus` 动作路由回属主设备，按“退出总览/搜索 → 切到窗口所在虚拟屏 → 聚焦”执行；置顶屏窗口不切当前屏，锁屏和待拉取窗口拒绝。远端镜像窗口是本机桌面的窗口，和远端原窗口是两个 id。字段语义见 [AI agent 接入协议](ai-agent.md)。
+官方桌面把每台设备的虚拟屏、屏内顶层窗口（含本机进程 `pid`）和 `desktop.<dev>.state`（当前屏、聚焦窗口）作为 owner 所有的只读状态同步给互联设备（`src/desktop_view.ts` 发布快照，导航状态单独广播）；屏按 `index` 排空间顺序，窗口属于哪张屏及层序只在虚拟屏项的 `windowIds` 里。`desktop.<dev>.windows.<id>.focus` 动作路由回属主设备，按“退出总览/搜索 → 切到窗口所在虚拟屏 → 聚焦”执行；置顶屏窗口不切当前屏，锁屏和待拉取窗口拒绝。远端镜像窗口是本机桌面的窗口，和远端原窗口是两个 id。字段语义见 [AI agent 接入协议](ai-agent.md)。
 
 自动化、远程互联、ai控制调控系统 成为默认桌面的特色
 

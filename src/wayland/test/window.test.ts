@@ -6,6 +6,7 @@ import { testRunnerApp } from "../../test_runner/test_runner";
 type WinSummary = {
     created: number;
     renderId?: string;
+    pid?: number;
     titles: string[];
     /** windowResized 事件收到的 (width, height) */
     resized: { width: number; height: number }[];
@@ -70,6 +71,7 @@ if (typeof document !== "undefined") {
             server.on("window.created", (info) => {
                 s.created++;
                 s.renderId = info.renderId;
+                s.pid = info.pid;
                 server.notify("window.focus", info.handle);
 
                 setTimeout(() => {
@@ -153,9 +155,10 @@ if (typeof document !== "undefined") {
         // biome-ignore lint/style/noNonNullAssertion: 上面已断言
         const w = sum!;
 
-        // 窗口创建恰好一次，且拿到渲染 id
+        // 窗口创建恰好一次，且拿到渲染 id 与所属连接进程 pid
         expect(w.created).toBe(1);
         expect(w.renderId).toBeTruthy();
+        expect(w.pid).toBeGreaterThan(0);
 
         // 内容确实显示出来了（预览里能找到绿色像素）
         expect(

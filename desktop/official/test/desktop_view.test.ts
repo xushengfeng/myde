@@ -19,7 +19,7 @@ describe("desktop view registry", () => {
         createHub({ raw, view: user });
         const view: LocalDesktopView = {
             screens: [{ id: "view-1", kind: "workspace", windowIds: ["win-1"] }],
-            windows: [{ id: "win-1", title: "终端", appId: "foot", kind: "wayland" }],
+            windows: [{ id: "win-1", title: "终端", appId: "foot", kind: "wayland", pid: 4321 }],
             currentScreen: "view-1",
             focusedWindow: "win-1",
         };
@@ -48,6 +48,7 @@ describe("desktop view registry", () => {
             title: "终端",
             appId: "foot",
             kind: "wayland",
+            pid: 4321,
         });
         expect(peek(user, "desktop.devA.state")).toEqual({
             currentScreen: "devA/view-1",

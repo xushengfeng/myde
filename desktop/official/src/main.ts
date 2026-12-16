@@ -2308,6 +2308,7 @@ class ViewData {
     /** 发布给 AI 的桌面布局快照；id 仍是本机 id，由发布器加设备前缀 */
     desktopViewSnapshot(): LocalDesktopView {
         const windows: LocalDesktopView["windows"] = [];
+        const desktopPid = (globalThis as { process?: { pid?: number } }).process?.pid;
         const windowKind = (handle: MWinId): DesktopWindowKind => {
             if (pendingRemoteMaskByWindowId.has(handle)) return "pending-remote";
             if (handle.startsWith("remote-window:")) return "remote";
@@ -2318,11 +2319,14 @@ class ViewData {
             for (const handle of screen.winIds) {
                 const internal = internalWindows.get(handle);
                 const info = internal ? undefined : server.server.windows.get(handle);
+                const kind = windowKind(handle);
+                const pid = kind === "internal" ? desktopPid : kind === "wayland" ? info?.pid : undefined;
                 windows.push({
                     id: handle,
                     title: internal ? internal.title : info?.title || info?.appid || "窗口",
                     appId: internal ? "桌面窗口" : info?.appid || "",
-                    kind: windowKind(handle),
+                    kind,
+                    ...(pid !== undefined ? { pid } : {}),
                 });
             }
         }
@@ -3459,10 +3463,13 @@ class ViewData {
                 const rect = windowLocalRect(handle);
                 const frame = windowFrameOf(handle);
                 const clientFrame = frame && !frame.internal ? frame : undefined;
+                const pid =
+                    frame?.internal === true ? (globalThis as { process?: { pid?: number } }).process?.pid : info?.pid;
                 return {
                     handle,
                     screen: screen.id,
                     clientId: info?.clientId ?? "",
+                    pid,
                     appid: clientFrame?.appid ?? info?.appid ?? "",
                     title: this.windowTitle(handle),
                     rect: rect ? { ...rect } : undefined,
