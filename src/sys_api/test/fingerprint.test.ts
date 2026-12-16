@@ -252,6 +252,16 @@ describe("fingerprint", () => {
             rawResult: "verify-retry-scan",
         });
 
+        // 运行中租约超时后立即续租：新状态要清掉 timeout，订阅方才知道会话仍然活跃
+        session.on("state", (state) => {
+            if (state.reason === "timeout" && state.endedOwner === "test") session.acquire("test", { ttlMs: 50 });
+        });
+        session.acquire("test", { ttlMs: 50 });
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        expect(session.getState()).toMatchObject({ active: true, owners: ["test"] });
+        expect(session.getState().reason).toBeUndefined();
+        expect(session.getState().endedOwner).toBeUndefined();
+
         session.injectStatus("verify-match", true);
         expect(session.getState()).toMatchObject({
             state: "matched",

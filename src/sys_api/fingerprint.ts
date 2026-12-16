@@ -398,6 +398,10 @@ export class fingerprintVerifySession extends EventEmitter<FingerprintVerifySess
                 await this.startVerify();
             });
         } else if (this.running || this.starting) {
+            // 续租/重新申请后已经有活跃租约，不能再保留上一次的结束原因，
+            // 否则订阅方会把本次状态继续当成 timeout/stopped 处理
+            this.reason = undefined;
+            this.endedOwner = undefined;
             this.emitState();
         } else {
             this.clearRetry();

@@ -16861,9 +16861,9 @@ tools.registerTool(
             stateLock.setState("out");
             return;
         }
-        // 自己的命名空间租约超时或会话已结束：锁屏还显示就重新申请
-        const timedOut = verify.reason === "timeout" && verify.endedOwner === "lock";
-        if (fingerprintLockVisible() && (timedOut || !verify.active)) requestLockFingerprint();
+        // 会话已结束（含自己的命名空间租约超时）：锁屏还显示就重新申请。
+        // 已有活跃租约时不能再申请，否则续租触发的状态广播会再次申请形成忙循环。
+        if (fingerprintLockVisible() && !verify.active) requestLockFingerprint();
     });
 })();
 
