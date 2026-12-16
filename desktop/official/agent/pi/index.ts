@@ -363,7 +363,8 @@ export default function (pi: ExtensionAPI) {
                 const routed = subscriptions.handleStateEvent(event);
                 // 规则在模型事件聚合之前消费每个桌面 state 事件，避免忙时合并吞掉穿越阈值的变化
                 filterEngine?.handleValue(routed.key, event.exists, event.value, event.at, false);
-                const deliver = routed.known ? routed.model : !(filterEngine?.watchesKey(routed.key) ?? false);
+                const watched = filterEngine?.watchesKey(routed.key) ?? false;
+                const deliver = !watched && (routed.known ? routed.model : true);
                 if (!deliver) continue;
                 modelEvents.push(event);
                 automationGate.recordRelease([routed.key], event.at);

@@ -11,6 +11,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vm from "node:vm";
+import { matchesKeyPattern } from "../../src/key_pattern";
 
 const MAX_CODE_BYTES = 64 * 1024;
 const MAX_STATE_BYTES = 64 * 1024;
@@ -306,7 +307,7 @@ export class FilterEngine {
     /** 当前是否有启用规则监听这个 key（用于拦截临时订阅的原始 state） */
     watchesKey(key: string): boolean {
         for (const rule of this.rules.values()) {
-            if (rule.enabled && rule.watch.includes(key)) return true;
+            if (rule.enabled && rule.watch.some((pattern) => matchesKeyPattern(pattern, key))) return true;
         }
         return false;
     }
@@ -420,11 +421,7 @@ export class FilterEngine {
             const exists = event.exists ?? event.value !== undefined;
             values.set(event.key, exists ? { exists: true, value: event.value } : { exists: false });
             const at = event.at ?? this.now();
-            const inputValues: Record<string, unknown> = {};
-            for (const key of watch) {
-                const value = values.get(key);
-                inputValues[key] = value?.exists ? value.value : null;
-            }
+            const inputValues = this.snapshotValues(watch, values, event.key, exists, event.value);
             const inputEvent = {
                 key: event.key,
                 exists,
@@ -472,6 +469,27 @@ export class FilterEngine {
         };
     }
 
+    private snapshotValues(
+        watch: readonly string[],
+        values: Map<string, FilterValue>,
+        eventKey: string,
+        eventExists: boolean,
+        eventValue: unknown,
+    ): Record<string, unknown> {
+        const result: Record<string, unknown> = {};
+        for (const watchKey of watch) {
+            const entry = values.get(watchKey);
+            if (entry) {
+                result[watchKey] = entry.exists ? entry.value : null;
+            } else if (matchesKeyPattern(watchKey, eventKey)) {
+                result[watchKey] = eventExists ? (eventValue ?? null) : null;
+            } else {
+                result[watchKey] = null;
+            }
+        }
+        return result;
+    }
+
     private evaluateWatchers(
         key: string,
         exists: boolean,
@@ -481,7 +499,7 @@ export class FilterEngine {
         onlyRuleIds?: Set<string>,
     ): void {
         for (const rule of [...this.rules.values()]) {
-            if (!rule.enabled || !rule.watch.includes(key)) continue;
+            if (!rule.enabled || !rule.watch.some((pattern) => matchesKeyPattern(pattern, key))) continue;
             if (onlyRuleIds && !onlyRuleIds.has(rule.id)) continue;
             this.evaluateRule(rule, key, exists, value, at, initial);
         }
@@ -500,11 +518,7 @@ export class FilterEngine {
             this.failRule(rule, "规则未编译");
             return;
         }
-        const values: Record<string, unknown> = {};
-        for (const watchKey of rule.watch) {
-            const entry = this.values.get(watchKey);
-            values[watchKey] = entry?.exists ? entry.value : null;
-        }
+        const values = this.snapshotValues(rule.watch, this.values, key, exists, value);
         const event = {
             key,
             exists,

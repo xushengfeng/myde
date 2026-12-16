@@ -19,6 +19,7 @@ import type {
     RegisterResult,
 } from "./agent_protocol";
 import type { Hub } from "./hub";
+import { matchesKeyPattern } from "./key_pattern";
 
 const MAX_MESSAGE_LENGTH = 100_000;
 const MAX_HISTORY = 200;
@@ -134,15 +135,6 @@ function randomId(): string {
     const webCrypto = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
     if (webCrypto?.randomUUID) return webCrypto.randomUUID();
     return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-function patternMatches(pattern: string, key: string): boolean {
-    if (!pattern.includes("*")) return pattern === key;
-    const escaped = pattern
-        .split("*")
-        .map((part) => part.replace(/[.+^${}()|[\]\\]/g, "\\$&"))
-        .join(".*");
-    return new RegExp(`^${escaped}$`).test(key);
 }
 
 class RpcFailure extends Error {
@@ -328,7 +320,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
 
     function isKeySubscribed(key: string): boolean {
         for (const subscription of subscriptions.values()) {
-            if (patternMatches(subscription.key, key)) return true;
+            if (matchesKeyPattern(subscription.key, key)) return true;
         }
         return false;
     }

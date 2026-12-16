@@ -1,3 +1,5 @@
+import { matchesKeyPattern } from "./key_pattern";
+
 /**
  * 订阅者是 UI 或派生视图，单个回调出错不能让写入方和其他订阅者停摆：
  * 例如桥在断连清理时删 item，若某个 UI 仍未处理 undefined 而抛错，
@@ -34,14 +36,6 @@ function buildVarId<T extends string>(idTemp: T, ids: string[]): T {
 /** 用设备 id 填入模板第一个 `[]`，后续 ids 依次填入剩余占位符 */
 export function buildLocalKey<K extends string>(deviceId: string, template: K, ...ids: string[]): K {
     return buildVarId(template, [deviceId, ...ids]);
-}
-
-function patternToRegExp(pattern: string) {
-    const escaped = pattern
-        .split("*")
-        .map((part) => part.replace(/[.+^${}()|[\]\\]/g, "\\$&"))
-        .join(".*");
-    return new RegExp(`^${escaped}$`);
 }
 
 export interface BindingSource<T> {
@@ -100,16 +94,9 @@ export class Registry<T = object> {
     /** 带 `*` 的只读聚合/匹配 key 的订阅者 */
     private patternSubscribers = new Map<string, Set<(value: unknown) => void>>();
     private patternWaiters = new Map<string, Set<(value: unknown) => void>>();
-    private patternRegex = new Map<string, RegExp>();
 
     private matchesPattern(pattern: string, key: string) {
-        if (!pattern.includes("*")) return pattern === key;
-        let regex = this.patternRegex.get(pattern);
-        if (!regex) {
-            regex = patternToRegExp(pattern);
-            this.patternRegex.set(pattern, regex);
-        }
-        return regex.test(key);
+        return matchesKeyPattern(pattern, key);
     }
 
     private wildcardValue(pattern: string): unknown {

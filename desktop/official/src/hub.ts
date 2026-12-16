@@ -1,4 +1,5 @@
 import { isStateSettingAction, resolveActionWatchKeys } from "./agent_action_watch";
+import { matchesKeyPattern } from "./key_pattern";
 import type { Registry, RegistryActionContext, RegistryOperationOrigin } from "./registry";
 
 /**
@@ -81,20 +82,12 @@ interface IntentRoute {
     callback: (intent: OperationIntent) => void;
 }
 
-const globCache = new Map<string, RegExp>();
-
 function matchPattern(pattern: KeyPattern, key: string): boolean {
     if (pattern instanceof RegExp) {
         pattern.lastIndex = 0;
         return pattern.test(key);
     }
-    let regexp = globCache.get(pattern);
-    if (!regexp) {
-        const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
-        regexp = new RegExp(`^${escaped}$`);
-        globCache.set(pattern, regexp);
-    }
-    return regexp.test(key);
+    return matchesKeyPattern(pattern, key);
 }
 
 function sameValue(a: unknown, b: unknown): boolean {
