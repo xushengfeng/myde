@@ -9081,7 +9081,7 @@ async function restoreSavedColors(): Promise<void> {
 
 function installDisplayCallbacks(itemId: string) {
     userRegistry.setSetCallback(
-        userRegistry.buildVarId("display[].screens[].setMode", [localDeviceId, itemId]),
+        userRegistry.buildVarId("display[].screens[].mode", [localDeviceId, itemId]),
         async (value) => {
             const mode = value as { width?: unknown; height?: unknown; refreshRate?: unknown } | undefined;
             if (!mode || typeof mode.width !== "number" || typeof mode.height !== "number") return;
@@ -9096,7 +9096,7 @@ function installDisplayCallbacks(itemId: string) {
         },
     );
     userRegistry.setSetCallback(
-        userRegistry.buildVarId("display[].screens[].setRefreshRate", [localDeviceId, itemId]),
+        userRegistry.buildVarId("display[].screens[].refreshRate", [localDeviceId, itemId]),
         async (value) => {
             if (typeof value !== "number") return;
             try {
@@ -9106,6 +9106,14 @@ function installDisplayCallbacks(itemId: string) {
             }
         },
     );
+}
+
+function publishDisplayScreen(itemId: string, screen: { width: number; height: number; refreshRate: number }) {
+    rawRegistry.setData(localKey("display[].screens[].mode", itemId), {
+        width: screen.width,
+        height: screen.height,
+    });
+    rawRegistry.setData(localKey("display[].screens[].refreshRate", itemId), screen.refreshRate);
 }
 
 async function syncDisplayScreens() {
@@ -9118,15 +9126,17 @@ async function syncDisplayScreens() {
                 id: itemId,
                 index,
                 name: screen.name,
-                width: screen.width,
-                height: screen.height,
-                refreshRate: screen.refresh_rate,
                 modes: (screen.modes ?? []).map((mode) => ({
                     width: mode.width,
                     height: mode.height,
                     refreshRate: mode.refresh_rate,
                 })),
                 primary: index === 0,
+            });
+            publishDisplayScreen(itemId, {
+                width: screen.width,
+                height: screen.height,
+                refreshRate: screen.refresh_rate,
             });
             installDisplayCallbacks(itemId);
             ids.push(itemId as id<"display[].screens[]">);
@@ -9138,11 +9148,13 @@ async function syncDisplayScreens() {
             id: itemId,
             index: 0,
             name: "window",
+            modes: [],
+            primary: true,
+        });
+        publishDisplayScreen(itemId, {
             width: resolution.width,
             height: resolution.height,
             refreshRate: screenManager.getRefreshRate(),
-            modes: [],
-            primary: true,
         });
         installDisplayCallbacks(itemId);
         ids.push(itemId as id<"display[].screens[]">);

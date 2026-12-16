@@ -66,9 +66,7 @@ describe("registry 列表", () => {
 
     run("clipboard.set 是数组，fingerprint.verify 有初始状态", { timeout: 60000 }, async () => {
         const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
-        const clipboard = await desktop.evaluate<unknown>(
-            `__mydeTest.rawRegistry.peek('clipboard.${dev}.set')`,
-        );
+        const clipboard = await desktop.evaluate<unknown>(`__mydeTest.rawRegistry.peek('clipboard.${dev}.set')`);
         expect(Array.isArray(clipboard)).toBe(true);
         const verify = await desktop.evaluate<{ state?: string; match?: boolean }>(
             `__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify')`,
@@ -102,7 +100,7 @@ describe("registry 列表", () => {
     run("user 动作通过 setSetCallback 执行", { timeout: 60000 }, async () => {
         const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
         await desktop.evaluate(`__mydeTest.userRegistry.get('app.${dev}.refresh').set?.(true)`);
-        await desktop.evaluate(`__mydeTest.userRegistry.get('display.${dev}.screens.0.setRefreshRate').set?.(60)`);
+        await desktop.evaluate(`__mydeTest.userRegistry.get('display.${dev}.screens.0.refreshRate').set?.(60)`);
         await desktop.evaluate(`__mydeTest.userRegistry.get('fingerprint.${dev}.verify.request').set?.('test')`);
         await desktop.waitFor(
             `__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify')?.owners?.includes('test') === true`,
@@ -116,10 +114,16 @@ describe("registry 列表", () => {
         const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
         await desktop.evaluate(`__mydeTest.userRegistry.get('fingerprint.${dev}.verify.request').set?.('a')`);
         await desktop.evaluate(`__mydeTest.userRegistry.get('fingerprint.${dev}.verify.request').set?.('b')`);
-        await desktop.waitFor(`__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify')?.owners?.join(',') === 'a,b'`, 5000);
+        await desktop.waitFor(
+            `__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify')?.owners?.join(',') === 'a,b'`,
+            5000,
+        );
 
         await desktop.evaluate(`__mydeTest.userRegistry.get('fingerprint.${dev}.verify.stop').set?.('a')`);
-        await desktop.waitFor(`__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify')?.owners?.join(',') === 'b'`, 5000);
+        await desktop.waitFor(
+            `__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify')?.owners?.join(',') === 'b'`,
+            5000,
+        );
         expect(await desktop.evaluate(`__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify').active`)).toBe(true);
 
         await desktop.evaluate(`__mydeTest.userRegistry.get('fingerprint.${dev}.verify.stop').set?.('b')`);

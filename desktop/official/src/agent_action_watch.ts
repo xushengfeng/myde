@@ -49,8 +49,13 @@ const ACTION_WATCH_RULES: ActionWatchRule[] = [
         mode: "set",
     },
     {
-        pattern: /^display\.([^.]+)\.screens\.(.+)\.(setMode|setRefreshRate)$/,
-        watch: (match) => [`display.${match[1]}.screens.${match[2]}`],
+        pattern: /^display\.[^.]+\.screens\..+\.mode$/,
+        watch: (_match, key) => [key, `${key.slice(0, -".mode".length)}.refreshRate`],
+        mode: "set",
+    },
+    {
+        pattern: /^display\.[^.]+\.screens\..+\.refreshRate$/,
+        watch: (_match, key) => [key],
         mode: "set",
     },
     {

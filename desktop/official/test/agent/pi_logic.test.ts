@@ -24,6 +24,13 @@ describe("action watch matching", () => {
             "notification.devA.set.devA/1",
             "notification.devA.set",
         ]);
+        expect(resolveActionWatchKeys("display.devA.screens.0.mode")).toEqual([
+            "display.devA.screens.0.mode",
+            "display.devA.screens.0.refreshRate",
+        ]);
+        expect(resolveActionWatchKeys("display.devA.screens.0.refreshRate")).toEqual([
+            "display.devA.screens.0.refreshRate",
+        ]);
         expect(resolveActionWatchKeys("desktop.devA.windows.devA%2F1.focus")).toEqual(["desktop.devA.state"]);
         expect(resolveActionWatchKeys("search.devA.select")).toEqual(["search.devA.selection"]);
         expect(resolveActionWatchKeys("search.devA.provider.devA%2Fp.results.devA%2Fr.invoke")).toEqual([]);

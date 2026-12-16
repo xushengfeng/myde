@@ -231,15 +231,13 @@ export interface RegistrySchema {
         id: string;
         index: number;
         name: string;
-        width: number;
-        height: number;
-        refreshRate: number;
         modes: { width: number; height: number; refreshRate: number }[];
         primary: boolean;
     };
-    /** user 动作；不传 refreshRate 时保留当前刷新率 */
-    "display[].screens[].setMode": { width: number; height: number; refreshRate?: number };
-    "display[].screens[].setRefreshRate": number;
+    /** 当前分辨率（状态）；作为动作时传 {width,height,refreshRate?} 设置模式，不传 refreshRate 保留当前刷新率 */
+    "display[].screens[].mode": { width: number; height: number; refreshRate?: number };
+    /** 状态观测兼动作：当前刷新率 / 设置刷新率 Hz */
+    "display[].screens[].refreshRate": number;
 
     "desktop[].virtualScreens": id<"desktop[].virtualScreens[]">[];
     "desktop[].virtualScreens[]": DesktopScreen;
