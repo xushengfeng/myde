@@ -1544,22 +1544,43 @@ class ViewData {
      * 置顶窗口的覆盖在舞台上时可见，跟随输出刷新率；滑出到空桌面/启动台后同非当前屏。
      * 屏幕切换、窗口增删/移动都会经过 applyAxes，这里只做差分下发。
      */
+    private targetWindowFrameRate(handle: MWinId, screen: ViewScreen): number | null {
+        return (
+            this.streamingFrameRates.get(handle) ??
+            (screen.id === this.currentId || (screen.pinned && this.pinnedOverlayOnStage)
+                ? null
+                : BACKGROUND_WINDOW_FPS)
+        );
+    }
+
+    /** 窗口当前帧率上限；null 跟随输出刷新率，内部/远端窗口返回 undefined */
+    windowFrameRate(handle: MWinId): number | null | undefined {
+        if (internalWindows.has(handle) || !server.server.windows.get(handle)) return undefined;
+        const screen = this.win2Screen.get(handle);
+        if (!screen) return undefined;
+        return this.appliedFrameRates.has(handle)
+            ? this.appliedFrameRates.get(handle)
+            : this.targetWindowFrameRate(handle, screen);
+    }
+
     private syncWindowFrameRates() {
-        const current = this.currentId;
-        const pinnedOnStage = this.pinnedOverlayOnStage;
+        let changed = false;
         for (const [handle, screen] of this.win2Screen) {
             // 桌面内部窗口没有 Wayland surface，不需要也不能下发帧率
             if (internalWindows.has(handle) || !server.server.windows.get(handle)) continue;
-            const fps =
-                this.streamingFrameRates.get(handle) ??
-                (screen.id === current || (screen.pinned && pinnedOnStage) ? null : BACKGROUND_WINDOW_FPS);
+            const fps = this.targetWindowFrameRate(handle, screen);
             if (this.appliedFrameRates.get(handle) === fps) continue;
             this.appliedFrameRates.set(handle, fps);
             server.server.notify("window.setFrameRate", handle, fps);
+            changed = true;
         }
         for (const handle of this.appliedFrameRates.keys()) {
-            if (!this.win2Screen.has(handle)) this.appliedFrameRates.delete(handle);
+            if (!this.win2Screen.has(handle)) {
+                this.appliedFrameRates.delete(handle);
+                changed = true;
+            }
         }
+        if (changed) notifyDesktopViewChanged();
     }
 
     /** 共享窗口可能已经移到远端显示器、不在本地屏上，此时直接下发帧率上限 */
@@ -2321,12 +2342,14 @@ class ViewData {
                 const info = internal ? undefined : server.server.windows.get(handle);
                 const kind = windowKind(handle);
                 const pid = kind === "internal" ? desktopPid : kind === "wayland" ? info?.pid : undefined;
+                const frameRate = kind === "wayland" ? this.windowFrameRate(handle) : undefined;
                 windows.push({
                     id: handle,
                     title: internal ? internal.title : info?.title || info?.appid || "窗口",
                     appId: internal ? "桌面窗口" : info?.appid || "",
                     kind,
                     ...(pid !== undefined ? { pid } : {}),
+                    ...(frameRate !== undefined ? { frameRate } : {}),
                 });
             }
         }
@@ -3471,6 +3494,7 @@ class ViewData {
                     screen: screen.id,
                     clientId: info?.clientId ?? "",
                     pid,
+                    frameRate: this.windowFrameRate(handle),
                     appid: clientFrame?.appid ?? info?.appid ?? "",
                     title: this.windowTitle(handle),
                     rect: rect ? { ...rect } : undefined,

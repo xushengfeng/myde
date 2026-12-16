@@ -19,7 +19,7 @@ describe("desktop view registry", () => {
         createHub({ raw, view: user });
         const view: LocalDesktopView = {
             screens: [{ id: "view-1", kind: "workspace", windowIds: ["win-1"] }],
-            windows: [{ id: "win-1", title: "终端", appId: "foot", kind: "wayland", pid: 4321 }],
+            windows: [{ id: "win-1", title: "终端", appId: "foot", kind: "wayland", pid: 4321, frameRate: 30 }],
             currentScreen: "view-1",
             focusedWindow: "win-1",
             locked: false,
@@ -50,6 +50,7 @@ describe("desktop view registry", () => {
             appId: "foot",
             kind: "wayland",
             pid: 4321,
+            frameRate: 30,
         });
         expect(peek(user, "desktop.devA.state")).toEqual({
             currentScreen: "devA/view-1",
@@ -66,12 +67,13 @@ describe("desktop view registry", () => {
             { id: "view-1", kind: "workspace", windowIds: ["win-1"] },
         ];
         view.windows[0].title = "编辑器";
+        view.windows[0].frameRate = null;
         publisher.schedule();
         await flush();
 
         expect(peek(raw, "desktop.devA.virtualScreens")).toEqual(["devA/view-2", "devA/view-1"]);
         expect(peek(raw, "desktop.devA.virtualScreens.devA/view-1")).toMatchObject({ index: 1 });
-        expect(peek(raw, "desktop.devA.windows.devA/win-1")).toMatchObject({ title: "编辑器" });
+        expect(peek(raw, "desktop.devA.windows.devA/win-1")).toMatchObject({ title: "编辑器", frameRate: null });
         expect(peek(user, "desktop.devA.state")).toEqual({
             currentScreen: "devA/view-2",
             focusedWindow: null,
