@@ -338,6 +338,8 @@ resize ↔ `move` / `all_scroll` / `all_resize` 过渡时优先用十字的一�
 
 非息屏的锁屏界面都可用指纹解锁（如果可用）。指纹会话通过 user registry 的 `fingerprint.<deviceId>.verify.request` / `fingerprint.<deviceId>.verify.stop` 以 `lock` 命名空间申请和结束；每个命名空间是租约，超时后锁屏还在显示就重新申请。
 
+锁屏/解锁会更新 `desktop.<deviceId>.state` 的 `locked` 字段并同步到互联设备，订阅该 key 的 UI/AI/自动化可以据此接收锁屏事件。
+
 ## 退出
 
 `Super+Shift+E` 或 `Ctrl+Alt+Delete` 关闭桌面窗口，结束当前桌面进程。

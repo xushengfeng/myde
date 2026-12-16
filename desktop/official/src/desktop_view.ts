@@ -24,10 +24,12 @@ export interface DesktopWindow {
     pid?: number;
 }
 
-/** 一台桌面的当前虚拟屏和聚焦窗口；两者一起更新 */
+/** 一台桌面的当前虚拟屏、聚焦窗口和锁屏状态；一起更新 */
 export interface DesktopState {
     currentScreen: string;
     focusedWindow: string | null;
+    /** 锁屏界面是否显示（含息屏和密码输入） */
+    locked: boolean;
 }
 
 /** 桌面包给发布器的本地快照；id 仍是本机自己的 */
@@ -36,6 +38,7 @@ export interface LocalDesktopView {
     windows: { id: string; title: string; appId: string; kind: DesktopWindowKind; pid?: number }[];
     currentScreen: string;
     focusedWindow: string | null;
+    locked: boolean;
 }
 
 export interface DesktopViewPublisherOptions {
@@ -70,6 +73,8 @@ export function parseDesktopState(deviceId: string, value: unknown): DesktopStat
     return {
         currentScreen: data.currentScreen,
         focusedWindow: data.focusedWindow ?? null,
+        // 兼容还没带 locked 字段的旧对端
+        locked: data.locked === true,
     };
 }
 
@@ -164,6 +169,7 @@ export function createDesktopViewPublisher(options: DesktopViewPublisherOptions)
         const state: DesktopState = {
             currentScreen: globalId(snapshot.currentScreen),
             focusedWindow: snapshot.focusedWindow === null ? null : globalId(snapshot.focusedWindow),
+            locked: snapshot.locked === true,
         };
         const nextStateJson = JSON.stringify(state);
         if (stateJson !== nextStateJson) {

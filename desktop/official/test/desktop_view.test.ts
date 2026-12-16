@@ -22,6 +22,7 @@ describe("desktop view registry", () => {
             windows: [{ id: "win-1", title: "终端", appId: "foot", kind: "wayland", pid: 4321 }],
             currentScreen: "view-1",
             focusedWindow: "win-1",
+            locked: false,
         };
         const actions: string[] = [];
         const states: unknown[] = [];
@@ -53,8 +54,9 @@ describe("desktop view registry", () => {
         expect(peek(user, "desktop.devA.state")).toEqual({
             currentScreen: "devA/view-1",
             focusedWindow: "devA/win-1",
+            locked: false,
         });
-        expect(states).toEqual([{ currentScreen: "devA/view-1", focusedWindow: "devA/win-1" }]);
+        expect(states).toEqual([{ currentScreen: "devA/view-1", focusedWindow: "devA/win-1", locked: false }]);
 
         // 切屏与聚焦只更新状态；窗口标题变化只更新窗口项
         view.currentScreen = "view-2";
@@ -73,8 +75,20 @@ describe("desktop view registry", () => {
         expect(peek(user, "desktop.devA.state")).toEqual({
             currentScreen: "devA/view-2",
             focusedWindow: null,
+            locked: false,
         });
         expect(actions).toEqual(["devA/win-1"]);
+
+        // 锁屏/解锁作为 state 变化向外发布
+        view.locked = true;
+        publisher.schedule();
+        await flush();
+        expect(peek(user, "desktop.devA.state")).toEqual({
+            currentScreen: "devA/view-2",
+            focusedWindow: null,
+            locked: true,
+        });
+        expect(states.at(-1)).toEqual({ currentScreen: "devA/view-2", focusedWindow: null, locked: true });
         publisher.dispose();
     });
 
@@ -85,6 +99,7 @@ describe("desktop view registry", () => {
             windows: [{ id: "win-1", title: "窗口", appId: "", kind: "wayland" }],
             currentScreen: "view-1",
             focusedWindow: "win-1",
+            locked: false,
         };
         const publisher = createDesktopViewPublisher({
             deviceId: "devA",
@@ -116,8 +131,14 @@ describe("desktop view registry", () => {
             parseDesktopState("devB", {
                 currentScreen: "devB/view-1",
                 focusedWindow: "devB/win-1",
+                locked: true,
             }),
-        ).toEqual({ currentScreen: "devB/view-1", focusedWindow: "devB/win-1" });
+        ).toEqual({ currentScreen: "devB/view-1", focusedWindow: "devB/win-1", locked: true });
+        expect(parseDesktopState("devB", { currentScreen: "devB/view-1", focusedWindow: null })).toEqual({
+            currentScreen: "devB/view-1",
+            focusedWindow: null,
+            locked: false,
+        });
         expect(parseDesktopState("devB", { currentScreen: "devA/view-1", focusedWindow: null })).toBeUndefined();
         expect(parseDesktopState("devB", { currentScreen: "view-1", focusedWindow: null })).toBeUndefined();
         expect(

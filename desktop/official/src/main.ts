@@ -2340,6 +2340,7 @@ class ViewData {
             windows,
             currentScreen: this.currentId,
             focusedWindow: focusedRoot !== undefined && this.win2Screen.has(focusedRoot) ? focusedRoot : null,
+            locked: state.getState() === "lock",
         };
     }
 
@@ -9820,6 +9821,7 @@ lockScreenAnimate.setUpdateCallback((v) => {
 });
 
 state.on("normal", () => {
+    notifyDesktopViewChanged();
     // 锁屏滑走后指针下的归属要重判（滑出中还盖着指针，落定才算数）
     lockScreenAnimate.moveTo("normal(out)", undefined, () => scheduleCursorSync());
     vkb?.setSuspended(false);
@@ -9830,6 +9832,7 @@ state.on("normal", () => {
     scheduleCursorSync();
 });
 state.on("lock", () => {
+    notifyDesktopViewChanged();
     stateLock.setState("lock");
     void ime?.blur();
     vkb?.setSuspended(true);

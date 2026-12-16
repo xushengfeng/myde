@@ -30,11 +30,13 @@ describe("锁屏键盘", () => {
         await desktop.key("l", { modifiers: META });
         await waitSub("lock");
         expect((await lockState()).state).toBe("lock");
+        const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
+        await desktop.waitFor(`__mydeTest.userRegistry.peek('desktop.${dev}.state')?.locked === true`, 5000);
 
         await desktop.evaluate("__mydeTest.fingerprintMatch()");
         await desktop.waitFor("__mydeTest.lock().state === 'normal'", 5000);
         expect((await lockState()).state).toBe("normal");
-        const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
+        await desktop.waitFor(`__mydeTest.userRegistry.peek('desktop.${dev}.state')?.locked === false`, 5000);
         await desktop.waitFor(`__mydeTest.rawRegistry.peek('fingerprint.${dev}.verify')?.match === true`, 5000);
     });
 
