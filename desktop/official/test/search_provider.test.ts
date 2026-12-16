@@ -7,7 +7,6 @@ import { Registry } from "../src/registry";
 import { SearchEngine, type SearchProvider, type SearchResult } from "../src/search";
 import { SearchProviderManager } from "../src/search_provider";
 import type { ProviderExec } from "../src/search_provider_script";
-import { sharedCollectionKeys } from "../src/user_registry_keys";
 
 const baseActions: InterconnectActions = {
     clipboardRead() {
@@ -34,8 +33,8 @@ describe("search provider registry", () => {
         const rawB = new Registry<any>();
         const userA = new Registry<any>();
         const userB = new Registry<any>();
-        const hubA = createHub({ raw: rawA, user: userA, mirrorRaw: { lists: sharedCollectionKeys("A") } });
-        const hubB = createHub({ raw: rawB, user: userB, mirrorRaw: { lists: sharedCollectionKeys("B") } });
+        const hubA = createHub({ raw: rawA, view: userA, actions: userA });
+        const hubB = createHub({ raw: rawB, view: userB, actions: userB });
 
         let savedA: unknown[] = [];
         let savedB: unknown[] = [];

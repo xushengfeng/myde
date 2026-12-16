@@ -51,10 +51,30 @@ export interface BindingSource<T> {
     set?: (value: T) => Promise<void>;
 }
 
+export interface RegistryOperationOrigin {
+    kind: "ui" | "ai" | "remote" | "policy";
+    id?: string;
+    from?: string;
+}
+
 export interface RegistryActionContext {
     actor: string;
     from?: string;
+    /** 操作来源；由操作边界用于发布意图，不参与回调分派 */
+    origin?: RegistryOperationOrigin;
 }
+
+export interface RegistryActionRequest {
+    /** 解析后的具体动作 key（通配已展开） */
+    key: string;
+    value: unknown;
+    context: RegistryActionContext;
+}
+
+export type RegistryActionInterceptor = (
+    request: RegistryActionRequest,
+    run: () => Promise<boolean>,
+) => Promise<boolean>;
 
 export type RegistryActionEvent =
     | { phase: "operation"; key: string; value: unknown; actor: string }
@@ -73,6 +93,7 @@ export class Registry<T = object> {
     ) =>
         | { key: string; callback: (value: unknown, context: RegistryActionContext) => Promise<void> | void }
         | undefined;
+    private actionInterceptor?: RegistryActionInterceptor;
     private pendingBinds = new Map<string, Set<(value: unknown) => void>>();
     private anySubscribers = new Set<(id: string, value: unknown) => void>();
     private actionSubscribers = new Set<(event: RegistryActionEvent) => void>();
@@ -130,20 +151,24 @@ export class Registry<T = object> {
         }
     }
 
-    private resolveAction(
-        pattern: string,
-    ): { key: string; callback: (value: unknown, context: RegistryActionContext) => Promise<void> | void } | undefined {
+    private resolveAction(pattern: string):
+        | {
+              key: string;
+              callback: (value: unknown, context: RegistryActionContext) => Promise<void> | void;
+              local: boolean;
+          }
+        | undefined {
         if (!String(pattern).includes("*")) {
             const callback = this.setCallbacks.get(pattern);
-            if (callback) return { key: pattern, callback };
+            if (callback) return { key: pattern, callback, local: true };
             const route = this.actionRouter?.(pattern);
-            return route ? { key: route.key, callback: route.callback } : undefined;
+            return route ? { key: route.key, callback: route.callback, local: false } : undefined;
         }
         for (const [key, callback] of this.setCallbacks) {
-            if (this.matchesPattern(pattern, key)) return { key, callback };
+            if (this.matchesPattern(pattern, key)) return { key, callback, local: true };
         }
         const route = this.actionRouter?.(pattern);
-        return route ? { key: route.key, callback: route.callback } : undefined;
+        return route ? { key: route.key, callback: route.callback, local: false } : undefined;
     }
 
     private notifyAction(event: RegistryActionEvent) {
@@ -167,39 +192,63 @@ export class Registry<T = object> {
         return this.resolveAction(id)?.key;
     }
 
+    /** 操作边界拦截本机动作执行（远端路由动作不拦截，由属主执行时拦截） */
+    setActionInterceptor(interceptor: RegistryActionInterceptor | undefined) {
+        this.actionInterceptor = interceptor;
+    }
+
     /**
      * 调用动作回调。actor 只用于事件观察，不参与分派；
      * 回调失败时发出 result 事件并返回 false，不向调用方抛出。
      */
-    invokeAction(id: string, value: unknown, actor = "user", context?: { from?: string }): Promise<boolean> {
+    invokeAction(
+        id: string,
+        value: unknown,
+        actor = "user",
+        context?: { from?: string; origin?: RegistryOperationOrigin },
+    ): Promise<boolean> {
         const action = this.resolveAction(id);
         if (!action) return Promise.resolve(false);
-        this.notifyAction({ phase: "operation", key: action.key, value, actor });
-        let result: Promise<void>;
-        try {
-            result = Promise.resolve(
-                action.callback(value, { actor, ...(context?.from ? { from: context.from } : {}) }),
+        const actionContext: RegistryActionContext = {
+            actor,
+            ...(context?.from ? { from: context.from } : {}),
+            ...(context?.origin ? { origin: context.origin } : {}),
+        };
+        const run = (): Promise<boolean> => {
+            this.notifyAction({ phase: "operation", key: action.key, value, actor });
+            let result: Promise<void>;
+            try {
+                result = Promise.resolve(action.callback(value, actionContext));
+            } catch (error) {
+                result = Promise.reject(error);
+            }
+            return result.then(
+                () => {
+                    this.notifyAction({ phase: "result", key: action.key, value, actor, ok: true });
+                    return true;
+                },
+                (error: unknown) => {
+                    this.notifyAction({
+                        phase: "result",
+                        key: action.key,
+                        value,
+                        actor,
+                        ok: false,
+                        error: error instanceof Error ? error.message : String(error),
+                    });
+                    return false;
+                },
             );
-        } catch (error) {
-            result = Promise.reject(error);
+        };
+        if (action.local && this.actionInterceptor) {
+            try {
+                return this.actionInterceptor({ key: action.key, value, context: actionContext }, run);
+            } catch (error) {
+                console.error("registry: action interceptor failed", error);
+                return Promise.resolve(false);
+            }
         }
-        return result.then(
-            () => {
-                this.notifyAction({ phase: "result", key: action.key, value, actor, ok: true });
-                return true;
-            },
-            (error: unknown) => {
-                this.notifyAction({
-                    phase: "result",
-                    key: action.key,
-                    value,
-                    actor,
-                    ok: false,
-                    error: error instanceof Error ? error.message : String(error),
-                });
-                return false;
-            },
-        );
+        return run();
     }
 
     setData<K extends keyof T & string>(id: K, data: T[K]) {

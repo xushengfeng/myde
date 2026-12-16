@@ -1,7 +1,7 @@
 import type { MenuItem } from "../../../src/sys_api/menu";
 import type { DesktopScreen, DesktopState, DesktopWindow } from "./desktop_view";
-import type { SearchPriorityRule, SearchPriorityRuleInput, SearchPriorityRulePatch } from "./search_priority";
 import type { SearchAlias, SearchAliasInput, SearchAliasPatch } from "./search_alias";
+import type { SearchPriorityRule, SearchPriorityRuleInput, SearchPriorityRulePatch } from "./search_priority";
 import type {
     SearchProviderDefinition,
     SearchProviderInput,
@@ -27,7 +27,7 @@ export type TrayMenuEntry = Omit<MenuItem, "click" | "iconUrl" | "children"> & {
 };
 
 /**
- * 全层统一的 registry 键空间，raw / user / store 都使用同一形状。
+ * 全层统一的 registry 键空间，raw / 统一状态视图 / 动作使用同一形状。
  *
  * 键模板里的 `[]` 是占位符，由 `Registry.buildVarId(template, ids)` 替换：
  * - 共享集合按设备放在顶层：`notification.<dev>.set`；item id 保持全局 `<deviceId>/<localId>`，

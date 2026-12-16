@@ -73,8 +73,8 @@
 - 集合项的 id 保持全网唯一 `<deviceId>/<localId>`，item 和动作挂在同一 id 下，设备段会重复，如 `notification.devA.set.devA/42`、`notification.devA.set.devA/42.delete`。
 - `*` 作为设备段可只读聚合访问：`notification.*.set` 合并所有设备集合；`notification.*.set.devA/42`、`notification.*.set.devA/42.delete` 匹配具体设备的 item 和动作。`*` 禁止直接写状态。
 - 单设备命名空间把 `<deviceId>` 放在实体位置，子项不重复带 `<deviceId>/` 前缀：`power.profile.<deviceId>`、`power.battery.<deviceId>`、`wifi.<deviceId>.enabled`、`wifi.<deviceId>.accessPoints.<ssid>`。
-- 对本机单设备标量，读取有效值时桌面合并 raw/store 镜像和覆盖，返回当前有效结果；远端聚合数据由互联写入同一 key 空间。
-- raw/user/store 使用同一套带设备 id 的 key 形状；AI 不直接接触 raw/store。
+- `hub.get` 与状态订阅读取统一观测视图：本机 raw 观测镜像加上 remote 层写入的远端只读副本；操作意图不是状态，失败或尚未生效的操作不会改变读取结果。
+- raw/视图/动作 key 使用同一套带设备 id 的形状；AI 只接触统一 key 空间，不直接接触 raw、远端路由或动作回调。AI 操作经属主操作边界进入，和其他来源一样先发布带 origin 的操作意图（可取消本机策略生命周期），再调用 raw 执行。
 
 ### 值语义
 

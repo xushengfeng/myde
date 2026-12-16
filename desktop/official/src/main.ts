@@ -127,7 +127,7 @@ import {
     takeNotificationArt,
 } from "./notification_image";
 import { createPerfLog, type PerfLog } from "./perf_log";
-import { createLidPowerPolicy, UI_MIRROR_SCOPE } from "./policies";
+import { createLidPowerPolicy } from "./policies";
 import { createPolkitDialog } from "./polkit_dialog";
 import { fetchAsDataUrl, isPortableImageSource, MAX_IMAGE_BYTES, portableImage } from "./portable_image";
 import { type BindingSource, buildLocalKey, Registry } from "./registry";
@@ -198,7 +198,7 @@ import {
     uSystemMenu,
     vVolume,
 } from "./ui";
-import { makeUserId, parseUserId, sharedCollectionKeys, sharedItemKey, userIdOwner } from "./user_registry_keys";
+import { makeUserId, parseUserId, sharedItemKey, userIdOwner } from "./user_registry_keys";
 import {
     createAsciiKeyboard,
     createFullKeyboard,
@@ -10677,61 +10677,21 @@ const localDeviceId = connect.getId();
 const localKey = <K extends keyof RegistrySchema & string>(template: K, ...ids: string[]) =>
     buildLocalKey(localDeviceId, template, ...ids);
 
-// 硬件
+// 硬件副作用 IO 观测层
 const rawRegistry = new Registry<RegistrySchema>();
-// 用户意图
+// 顶层统一状态视图与动作注册入口（本地 raw 镜像 + 远端副本）
 const userRegistry = new Registry<UserRegistrySchema>();
-// hub 的权威状态
-const storeRegistry = new Registry<RegistrySchema>();
 
-/** UI 展示统一读 user；这些仍由本地 adapter 写入 raw 的 UI 键由 hub 镜像到 user */
-const UI_MIRROR_KEYS = [
-    localKey("time[].hour"),
-    localKey("time[].minute"),
-    localKey("time[].second"),
-    localKey("time[].year"),
-    localKey("time[].month"),
-    localKey("time[].day"),
-    localKey("time[].weekday"),
-    localKey("power.battery[]"),
-    localKey("power.battery.charging[]"),
-    localKey("power.battery.present[]"),
-    localKey("power.profile[]"),
-    localKey("wifi[].enabled"),
-    localKey("connect[].id"),
-    localKey("connect[].enabled"),
-    localKey("blue[].power"),
-    localKey("volume[].output.default.volume"),
-    localKey("volume[].output.default.muted"),
-    localKey("volume[].input.default.volume"),
-    localKey("volume[].input.default.muted"),
-    localKey("search[].selection"),
-    localKey("search[].results"),
-] as const;
-const UI_MIRROR_LISTS = [
-    localKey("power.profiles[]"),
-    localKey("wifi[].accessPoints"),
-    localKey("connect[].devices"),
-    localKey("blue[].devices"),
-    ...sharedCollectionKeys(localDeviceId),
-] as const;
-
-// 只记录 lid/profile 的 raw 事件，避免 time.second 之类刷满历史
 const hub = createHub({
     raw: rawRegistry,
-    user: userRegistry,
-    store: storeRegistry,
-    mirrorRaw: { keys: UI_MIRROR_KEYS, lists: UI_MIRROR_LISTS, origin: UI_MIRROR_SCOPE },
-    record: ({ source, key }) =>
-        (source !== "raw" || key === localKey("power[].lidClosed") || key === localKey("power.profile[]")) &&
-        !(source === "user" && key.startsWith(`time.${localDeviceId}.`)),
+    view: userRegistry,
+    actions: userRegistry,
 });
 
 const agentHost = myde.MUtils.createAgentHost({ deviceId: localDeviceId });
 const agentServer = createAgentServer({
     host: agentHost,
     hub,
-    user: userRegistry,
     deviceId: localDeviceId,
 });
 void agentServer.start().catch((error) => console.warn("[agent] 启动失败", error));
@@ -10977,14 +10937,6 @@ if (perfLogEnabled) {
     });
     void perfLog.init().catch((error) => console.warn("[perf] 初始化失败", error));
 }
-
-// 策略写 store 时驱动真实硬件
-const profileKey = localKey("power.profile[]");
-const actuator = hub.scope("actuator.power", { reads: [`store.${profileKey}`] });
-actuator.on(`store.${profileKey}`, (value) => {
-    if (typeof value !== "string") return;
-    MSysApi.powerProfiles.setActiveProfile(value).catch((e) => console.warn("[lid.power] setActiveProfile failed", e));
-});
 
 function updateConnectRegistry() {
     rawRegistry.setData(localKey("connect[].id"), connect.getId());
@@ -11387,9 +11339,7 @@ MSysApi.powerProfiles
         profiles.on("changed", (active) => rawRegistry.setData(localKey("power.profile[]"), active));
         userRegistry.setSetCallback(userRegistry.buildVarId("power.profile[]", [localDeviceId]), async (name) => {
             try {
-                hub.userSet(localKey("power.profile[]"), name);
                 await profiles.setActiveProfile(name);
-                rawRegistry.setData(localKey("power.profile[]"), name);
             } catch (e) {
                 console.warn("设置性能模式失败", e);
             }
@@ -12334,13 +12284,12 @@ function registerLocalDesktopWindowFocus(globalWindowId: string): void {
 function applyRemoteDesktopViewState(deviceId: string, value: unknown): void {
     const state = parseDesktopState(deviceId, value);
     if (!state) return;
-    (userRegistry.setData as (id: string, value: unknown) => void)(`desktop.${deviceId}.state`, state);
+    hub.applyRemote(`desktop.${deviceId}.state`, state);
 }
 
 desktopViewPublisher = createDesktopViewPublisher({
     deviceId: localDeviceId,
     raw: rawRegistry,
-    user: userRegistry,
     capture: () => viewData.desktopViewSnapshot(),
     registerFocusAction: registerLocalDesktopWindowFocus,
     onState: (state) => interconnectBridge.broadcastDesktopViewState(localDeviceId, state),

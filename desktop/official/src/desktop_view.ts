@@ -39,7 +39,6 @@ export interface LocalDesktopView {
 export interface DesktopViewPublisherOptions {
     deviceId: string;
     raw: Registry<any>;
-    user: Registry<any>;
     capture: () => LocalDesktopView;
     /** 新窗口出现时注册本地聚焦动作，必须早于窗口项和列表写入 */
     registerFocusAction: (globalWindowId: string) => void;
@@ -73,11 +72,11 @@ export function parseDesktopState(deviceId: string, value: unknown): DesktopStat
 }
 
 /**
- * 把 ViewData 快照发布成 raw 集合（由 hub 镜像到 user，互联桥同步到其他设备并转发动作），
- * 导航状态直接写本机 user key 并广播。
+ * 把 ViewData 快照发布成 raw 观测（由 hub 镜像到统一视图，互联桥同步到其他设备并转发动作），
+ * 导航状态也作为本机 raw 观测写入，由互联层单独广播给其他设备。
  */
 export function createDesktopViewPublisher(options: DesktopViewPublisherOptions): DesktopViewPublisher {
-    const { deviceId, raw, user } = options;
+    const { deviceId, raw } = options;
     const globalId = (localId: string) => makeUserId(deviceId, localId);
     const rawList = (key: string, value: unknown) => (raw.setData as (id: string, value: unknown) => void)(key, value);
     const rawItem = (key: string, value: unknown) => (raw.setData as (id: string, value: unknown) => void)(key, value);
@@ -167,7 +166,7 @@ export function createDesktopViewPublisher(options: DesktopViewPublisherOptions)
         if (stateJson !== nextStateJson) {
             stateJson = nextStateJson;
             lastState = state;
-            (user.setData as (id: string, value: unknown) => void)(`desktop.${deviceId}.state`, state);
+            (raw.setData as (id: string, value: unknown) => void)(`desktop.${deviceId}.state`, state);
             options.onState(state);
         }
     }

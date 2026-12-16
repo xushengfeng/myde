@@ -4,13 +4,7 @@ import { createHub, type Hub } from "../src/hub";
 import { createInterconnectBridge, type InterconnectActions, parseIconRefId } from "../src/interconnect";
 import { type BindingSource, Registry } from "../src/registry";
 import type { RegistrySchema, UserRegistrySchema } from "../src/registry_schema";
-import {
-    makeUserId,
-    type SharedSetKey,
-    sharedCollectionKey,
-    sharedCollectionKeys,
-    sharedLocalItemKey,
-} from "../src/user_registry_keys";
+import { makeUserId, type SharedSetKey, sharedCollectionKey, sharedLocalItemKey } from "../src/user_registry_keys";
 
 function userPeek<T = any>(user: Registry<UserRegistrySchema>, key: string): T | undefined {
     return (user.peek as (id: string) => unknown)(key) as T | undefined;
@@ -51,9 +45,8 @@ async function createPair(
     const userA = new Registry<UserRegistrySchema>();
     const userB = new Registry<UserRegistrySchema>();
     beforeBridge?.(rawA, rawB);
-    const mirror = (deviceId: string) => ({ lists: sharedCollectionKeys(deviceId) });
-    const hubA: Hub = createHub({ raw: rawA, user: userA, mirrorRaw: mirror(a.getId()) });
-    const hubB: Hub = createHub({ raw: rawB, user: userB, mirrorRaw: mirror(b.getId()) });
+    const hubA: Hub = createHub({ raw: rawA, view: userA, actions: userA });
+    const hubB: Hub = createHub({ raw: rawB, view: userB, actions: userB });
     const bridgeA = createInterconnectBridge({
         connect: a,
         hub: hubA,
@@ -121,6 +114,23 @@ describe("interconnect bridge", () => {
             return (ids?.length ?? 0) === 0 && !userB.has(`notification.A.set.${remoteId}`);
         });
         expect(userB.has(`notification.A.set.${remoteId}`)).toBe(false);
+    });
+
+    it("同一 key 的连续本地观测在广播前合并为最终值", async () => {
+        const { rawA, hubB } = await createPair();
+        const itemKey = rawItemKey("notification.set", "A", "1");
+        const seen: string[] = [];
+        hubB.onObservation(itemKey, (event) => {
+            const value = event.value as { title?: string } | undefined;
+            if (value?.title) seen.push(value.title);
+        });
+
+        rawA.setData(itemKey as never, { ...notification, title: "first" });
+        rawA.setData(itemKey as never, { ...notification, title: "second" });
+        rawA.setData(rawListKey("notification.set", "A"), [globalId("A", "1")] as never);
+
+        await waitFor(() => seen.includes("second"));
+        expect(seen).toEqual(["second"]);
     });
 
     it("本地 publisher 写 raw 列表不会冲掉 user 里的远端项", async () => {
@@ -708,6 +718,43 @@ describe("interconnect bridge", () => {
         expect(binding.set).toBeTypeOf("function");
         await binding.set?.(true);
         await waitFor(() => deleted === "1");
+    });
+
+    it("远端动作只在属主操作边界产生 remote 意图，本机转发侧不产生意图", async () => {
+        let deleted = "";
+        const { rawA, userB, userA, hubA, hubB, connectB } = await createPair();
+        const ownerIntents: Array<{ key: string; origin: unknown }> = [];
+        const senderIntents: unknown[] = [];
+        const observations: Array<{ source: string; key: string }> = [];
+        userA.setSetCallback(`${rawItemKey("notification.set", "A", "1")}.delete` as never, async () => {
+            deleted = "1";
+        });
+        hubA.onIntent("notification.A.set.A/1.delete", (intent) => {
+            ownerIntents.push({ key: intent.key, origin: intent.origin });
+        });
+        hubB.onIntent("*", (intent) => senderIntents.push(intent));
+        hubB.onObservation("notification.A.set.A/1", (event) => {
+            observations.push({ source: event.source, key: event.key });
+        });
+
+        rawA.setData(rawItemKey("notification.set", "A", "1") as never, notification);
+        rawA.setData(rawListKey("notification.set", "A"), [globalId("A", "1")] as never);
+        await waitFor(() => {
+            const ids = userPeek(userB, "notification.*.set") as string[] | undefined;
+            return ids?.includes("A/1") ?? false;
+        });
+        expect(observations.some((event) => event.source === "remote")).toBe(true);
+
+        const binding = userGet(userB, "notification.*.set.A/1.delete" as "notification[].set[].delete");
+        await binding.set?.(true);
+        await waitFor(() => deleted === "1");
+        expect(ownerIntents).toEqual([
+            {
+                key: "notification.A.set.A/1.delete",
+                origin: { kind: "remote", from: connectB.getId() },
+            },
+        ]);
+        expect(senderIntents).toEqual([]);
     });
 
     it("通知 item 先于 list 到达也能补发", async () => {

@@ -1,9 +1,10 @@
 /**
- * 互联桥：把本地共享集合的 raw key 状态直接转发给其他设备并写入对端 user。
+ * 互联层：位于顶层（UI/AI/策略）与 raw 之间，负责远端观测镜像和操作路由。
  *
- * - raw/user/store 使用同一套带 deviceId 的 key 形状，桥只按完整 key 转发，不解析业务结构；
- * - 本地 raw 集合由 hub 镜像到本地 user；
- * - 状态更新直接 set/del 同形状的 key；动作按完整 key 路由回属主设备执行；
+ * - raw/统一视图/动作使用同一套带 deviceId 的 key 形状，桥只按完整 key 转发，不解析业务结构；
+ * - 本地共享 raw 观测向上由 hub 镜像到视图，同时由桥广播给其他设备；
+ * - 远端观测由 hub.applyRemote 写入对端视图只读副本，不进 raw、不再广播；
+ * - 本机操作按 key 属主路由，远端动作回到属主后在操作边界发布 remote 意图并执行；
  * - 图标引用、剪贴板字节流和桌面导航状态等特殊资源单独处理。
  */
 
@@ -28,7 +29,7 @@ const ICON_REF_PREFIX = "reg-icon:";
 const ICON_FIELDS = new Set(["icon", "appIcon", "image", "cover"]);
 
 const SHARED_KEY = new RegExp(
-    `^raw\\.(${SHARED_SETS.map((key) => {
+    `^(${SHARED_SETS.map((key) => {
         const [entity, name] = key.split(".");
         return `${entity}\\.[^.]+\\.${name}`;
     }).join("|")})(\\..*)?$`,
@@ -153,16 +154,6 @@ function valueObject(value: unknown): Record<string, unknown> {
     return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
 }
 
-function sameValue(a: unknown, b: unknown): boolean {
-    if (a === b) return true;
-    if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
-    try {
-        return JSON.stringify(a) === JSON.stringify(b);
-    } catch {
-        return false;
-    }
-}
-
 function concat(parts: Uint8Array[]): Uint8Array {
     let size = 0;
     for (const part of parts) size += part.byteLength;
@@ -180,12 +171,11 @@ interface ResolvedAction {
     callback: (value: unknown, context: RegistryActionContext) => Promise<void> | void;
 }
 
-/** 互联读取本地 raw 集合的 hub scope */
+/** 互联层：位于顶层与 raw 之间，负责远端观测镜像与操作路由 */
 export class InterconnectBridge {
     readonly app: AppClient;
     private readonly myId: string;
     private readonly roots: string[];
-    private readonly scope: ReturnType<Hub["scope"]>;
     /** 每台远端设备目前同步到本机 user 的 key 集合 */
     private readonly keysByDevice = new Map<string, Set<string>>();
     private readonly remoteClipboardLocal = new Map<string, string>();
@@ -203,6 +193,8 @@ export class InterconnectBridge {
     private readonly materializing = new Map<string, Promise<void>>();
     private readonly synced = new Set<string>();
     private readonly syncing = new Set<string>();
+    private readonly pendingBroadcasts = new Map<string, WireOp>();
+    private broadcastTimer: ReturnType<typeof setTimeout> | undefined;
     private readonly cleanups: Array<() => void> = [];
     private disposed = false;
 
@@ -217,26 +209,15 @@ export class InterconnectBridge {
         this.myId = op.connect.getId();
         this.app = createAppClient(op.connect);
         this.roots = SHARED_SETS.map((key) => sharedCollectionKey(key, this.myId));
-        this.scope = op.hub.scope("interconnect", {
-            reads: [SHARED_KEY],
-        });
 
         op.user.setActionRouter((pattern) => this.resolveRemoteAction(pattern));
         this.cleanups.push(() => op.user.setActionRouter(undefined));
 
-        for (const key of SHARED_SETS) {
-            const root = sharedCollectionKey(key, this.myId);
-            this.cleanups.push(
-                this.scope.on(`raw.${root}`, (value, event) => {
-                    this.onLocalState(event.key, value);
-                }),
-            );
-            this.cleanups.push(
-                this.scope.on(`raw.${root}.*`, (value, event) => {
-                    this.onLocalState(event.key, value);
-                }),
-            );
-        }
+        this.cleanups.push(
+            op.hub.onRaw(SHARED_KEY, (event) => {
+                this.onLocalState(event.key, event.value);
+            }),
+        );
 
         this.cleanups.push(
             this.app.on<WireOp>("reg", "registry", (event) => {
@@ -396,8 +377,12 @@ export class InterconnectBridge {
         if (this.disposed) return;
         this.clearRemote();
         this.disposed = true;
+        if (this.broadcastTimer !== undefined) {
+            clearTimeout(this.broadcastTimer);
+            this.broadcastTimer = undefined;
+        }
+        this.pendingBroadcasts.clear();
         for (const cleanup of this.cleanups.splice(0)) cleanup();
-        this.scope.dispose();
         this.app.dispose();
     }
 
@@ -427,12 +412,30 @@ export class InterconnectBridge {
     private onLocalState(key: string, value: unknown): void {
         if (this.disposed) return;
         if (value === undefined) {
-            this.broadcast({ op: "del", key, ts: Date.now() });
+            this.queueBroadcast({ op: "del", key, ts: Date.now() });
             return;
         }
         const encoded = this.encodeLocalState(key, value);
         if (encoded.skip) return;
-        this.broadcast({ op: "set", key, value: encoded.value, ts: Date.now() });
+        this.queueBroadcast({ op: "set", key, value: encoded.value, ts: Date.now() });
+    }
+
+    /** 同 key 广播在一帧内合并，只发送最终状态，避免连续拖动/高频更新形成风暴 */
+    private queueBroadcast(op: WireOp): void {
+        if (this.disposed) return;
+        this.pendingBroadcasts.set(op.key, op);
+        if (this.broadcastTimer !== undefined) return;
+        this.broadcastTimer = setTimeout(() => {
+            this.broadcastTimer = undefined;
+            if (this.disposed) {
+                this.pendingBroadcasts.clear();
+                return;
+            }
+            const pending = [...this.pendingBroadcasts.values()];
+            this.pendingBroadcasts.clear();
+            for (const item of pending) this.broadcast(item);
+        }, 16);
+        this.broadcastTimer.unref?.();
     }
 
     private encodeLocalState(key: string, value: unknown): { skip: boolean; value?: unknown } {
@@ -557,14 +560,12 @@ export class InterconnectBridge {
     }
 
     private setUser(key: string, value: unknown): void {
-        const current = (this.op.user.peek as (id: string) => unknown)(key);
-        if (sameValue(current, value)) return;
-        (this.op.user.setData as (id: string, value: unknown) => void)(key, value);
+        this.op.hub.applyRemote(key, value, true);
     }
 
     private deleteUser(key: string): void {
         if (!this.op.user.has(key)) return;
-        this.op.user.deleteData(key);
+        this.op.hub.applyRemote(key, undefined, false);
     }
 
     private peekRaw(key: string): unknown {
@@ -878,7 +879,7 @@ export class InterconnectBridge {
         const task = (async () => {
             const info = this.clipboardItemInfo(key, owner);
             if (!info) return;
-            const value = valueObject((this.op.user.peek as (id: string) => unknown)(key));
+            const value = valueObject(this.op.hub.read(key).value);
             const mimes = Array.isArray(value.mimes) ? value.mimes.filter((mime) => typeof mime === "string") : [];
             if (mimes.length === 0) return;
             try {

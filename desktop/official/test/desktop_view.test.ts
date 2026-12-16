@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createDesktopViewPublisher, type LocalDesktopView, parseDesktopState } from "../src/desktop_view";
+import { createHub } from "../src/hub";
 import { Registry } from "../src/registry";
 
 function peek(registry: Registry<any>, id: string): unknown {
@@ -15,6 +16,7 @@ describe("desktop view registry", () => {
     it("发布屏、窗口和导航状态，并给 id 加设备前缀", async () => {
         const raw = new Registry<any>();
         const user = new Registry<any>();
+        createHub({ raw, view: user });
         const view: LocalDesktopView = {
             screens: [{ id: "view-1", kind: "workspace", windowIds: ["win-1"] }],
             windows: [{ id: "win-1", title: "终端", appId: "foot", kind: "wayland" }],
@@ -26,7 +28,6 @@ describe("desktop view registry", () => {
         const publisher = createDesktopViewPublisher({
             deviceId: "devA",
             raw,
-            user,
             capture: () => view,
             registerFocusAction: (id) => actions.push(id),
             onState: (state) => states.push(state),
@@ -78,7 +79,6 @@ describe("desktop view registry", () => {
 
     it("删除窗口和虚拟屏时同步移除清单项", async () => {
         const raw = new Registry<any>();
-        const user = new Registry<any>();
         const view: LocalDesktopView = {
             screens: [{ id: "view-1", kind: "workspace", windowIds: ["win-1"] }],
             windows: [{ id: "win-1", title: "窗口", appId: "", kind: "wayland" }],
@@ -88,7 +88,6 @@ describe("desktop view registry", () => {
         const publisher = createDesktopViewPublisher({
             deviceId: "devA",
             raw,
-            user,
             capture: () => view,
             registerFocusAction: () => {},
             onState: () => {},

@@ -19,8 +19,6 @@ import type {
     RegisterResult,
 } from "./agent_protocol";
 import type { Hub } from "./hub";
-import type { Registry } from "./registry";
-import type { UserRegistrySchema } from "./registry_schema";
 
 const MAX_MESSAGE_LENGTH = 100_000;
 const MAX_HISTORY = 200;
@@ -64,7 +62,6 @@ export interface TemporarySubscriptionOptions {
 export interface AgentServerOptions {
     host: AgentHost;
     hub: Hub;
-    user: Registry<UserRegistrySchema>;
     deviceId: string;
     batchWindowMs?: number;
     maxBatchEvents?: number;
@@ -188,7 +185,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
     let connectionSeq = 0;
     let started = false;
     let closed = false;
-    let disposeScope: (() => void) | undefined;
+    let unsubscribeObservations: (() => void) | undefined;
 
     const subscriptions = new Map<string, Subscription>();
     const temporaryBudgets = new Map<string, TemporaryBudget>();
@@ -208,13 +205,9 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
 
     const readState: AgentStateReader = (key) => {
         try {
-            if (!key.includes("*")) {
-                const explain = options.hub.explain(key);
-                const exists = explain.raw.has || explain.user.has || explain.store.has;
-                return stateResult(explain.effective, exists);
-            }
-            if (!options.user.has(key)) return { exists: false };
-            return stateResult(options.user.peek(key as never), true);
+            const result = options.hub.read(key);
+            if (!result.exists) return { exists: false };
+            return stateResult(result.value, true);
         } catch {
             return { exists: false };
         }
@@ -349,10 +342,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
             lastSent: jsonClone(current),
             unsubscribe: () => {},
         };
-        subscription.unsubscribe = options.user.get(key as never).subscribe(() => {
-            if (!subscriptions.has(id)) return;
-            refreshSubscription(subscription);
-        });
+        subscription.unsubscribe = () => {};
         if (temporary) {
             const timer = setTimeout(() => {
                 if (subscriptions.has(id)) removeSubscription(id);
@@ -525,7 +515,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
                 if (typeof key !== "string" || !key) {
                     throw new RpcFailure(-32602, "key must be a non-empty string", { code: "invalid-argument" });
                 }
-                const actionKey = options.user.resolveActionKey(key);
+                const actionKey = options.hub.resolveActionKey(key);
                 if (!actionKey) {
                     throw new RpcFailure(-32010, `key has no action: ${key}`, {
                         code: "read-only",
@@ -533,7 +523,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
                     });
                 }
                 createTemporarySubscriptions(actionKey);
-                void options.user.invokeAction(key, params.value, "ai");
+                void options.hub.operate(key, params.value, { kind: "ai" });
                 return { accepted: true };
             }
             default:
@@ -632,16 +622,10 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
         if (started && endpoint) return endpoint;
         const startedEndpoint: AgentHostEndpoint = await options.host.start();
         endpoint = startedEndpoint;
-        const scope = options.hub.scope(`agent.gateway.${randomId().slice(0, 8)}`, {
-            reads: ["raw.*", "user.*", "store.*"],
+        unsubscribeObservations = options.hub.onObservation("*", () => {
+            if (subscriptions.size === 0) return;
+            scheduleRecheckAll();
         });
-        for (const pattern of ["raw.*", "user.*", "store.*"]) {
-            scope.on(pattern, () => {
-                if (subscriptions.size === 0) return;
-                scheduleRecheckAll();
-            });
-        }
-        disposeScope = () => scope.dispose();
         started = true;
         return endpoint;
     }
@@ -652,8 +636,8 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
         unsubscribeLine();
         unsubscribeConnect();
         unsubscribeDisconnect();
-        disposeScope?.();
-        disposeScope = undefined;
+        unsubscribeObservations?.();
+        unsubscribeObservations = undefined;
         clearConnectionState();
         await options.host.close();
         setStatus("offline");

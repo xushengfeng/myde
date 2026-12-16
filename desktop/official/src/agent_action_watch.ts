@@ -8,6 +8,8 @@
 interface ActionWatchRule {
     pattern: RegExp;
     watch: (match: RegExpExecArray, key: string) => string[];
+    /** set：状态设置操作，同 key 后来者覆盖；command：一次性命令，按序执行 */
+    mode?: "set" | "command";
 }
 
 function volumeSuffix(action: string): "volume" | "muted" {
@@ -18,38 +20,47 @@ const ACTION_WATCH_RULES: ActionWatchRule[] = [
     {
         pattern: /^power\.([^.]+)\.profile$/,
         watch: (match) => [`power.${match[1]}.profile`],
+        mode: "set",
     },
     {
         pattern: /^wifi\.([^.]+)\.enabled$/,
         watch: (match) => [`wifi.${match[1]}.enabled`, `wifi.${match[1]}.accessPoints`],
+        mode: "set",
     },
     {
         pattern: /^connect\.([^.]+)\.enabled$/,
         watch: (match) => [`connect.${match[1]}.enabled`, `connect.${match[1]}.devices`],
+        mode: "set",
     },
     {
         pattern: /^blue\.([^.]+)\.power$/,
         watch: (match) => [`blue.${match[1]}.power`, `blue.${match[1]}.devices`],
+        mode: "set",
     },
     {
         pattern: /^volume\.([^.]+)\.output\.default\.(setVolume|setMuted)$/,
         watch: (match) => [`volume.${match[1]}.output.default.${volumeSuffix(match[2])}`],
+        mode: "set",
     },
     {
         pattern: /^volume\.([^.]+)\.input\.default\.(setVolume|setMuted)$/,
         watch: (match) => [`volume.${match[1]}.input.default.${volumeSuffix(match[2])}`],
+        mode: "set",
     },
     {
         pattern: /^volume\.([^.]+)\.(outputs|inputs|streams)\.(.+)\.(setVolume|setMuted)$/,
         watch: (match) => [`volume.${match[1]}.${match[2]}.${match[3]}`],
+        mode: "set",
     },
     {
         pattern: /^brightness\.([^.]+)\.displays\..+\.brightness$/,
         watch: (_match, key) => [key],
+        mode: "set",
     },
     {
         pattern: /^display\.([^.]+)\.screens\.(.+)\.(setMode|setRefreshRate)$/,
         watch: (match) => [`display.${match[1]}.screens.${match[2]}`],
+        mode: "set",
     },
     {
         pattern: /^fingerprint\.([^.]+)\.verify\.(request|stop)$/,
@@ -74,6 +85,7 @@ const ACTION_WATCH_RULES: ActionWatchRule[] = [
     {
         pattern: /^media\.([^.]+)\.set\.(.+)\.(play|currentTime)$/,
         watch: (match) => [`media.${match[1]}.set.${match[2]}.${match[3]}`],
+        mode: "set",
     },
     {
         pattern: /^media\.([^.]+)\.set\.(.+)\.(next|previous)$/,
@@ -152,4 +164,13 @@ export function resolveActionWatchKeys(actionKey: string): string[] {
         return keys;
     }
     return [];
+}
+
+/** 状态设置操作同 key 后来者覆盖；未声明或命令类动作按序执行。 */
+export function isStateSettingAction(actionKey: string): boolean {
+    for (const rule of ACTION_WATCH_RULES) {
+        if (!rule.pattern.test(actionKey)) continue;
+        return rule.mode === "set";
+    }
+    return false;
 }

@@ -1,335 +1,296 @@
 import { describe, expect, it } from "vitest";
-import { createHub } from "../../src/hub";
+import { createHub, type ObservationEvent, type OperationIntent } from "../../src/hub";
 import { Registry } from "../../src/registry";
 
-type Raw = {
-    lidClosed: boolean;
-    "power.profile": string;
-    "time.second"?: number;
-};
-
 function setup() {
-    const raw = new Registry<Raw>();
-    raw.setData("lidClosed", false);
-    raw.setData("power.profile", "balanced");
-    const user = new Registry<Raw>();
-    const hub = createHub({ raw, user });
-    return { raw, user, hub };
+    const raw = new Registry<any>();
+    const view = new Registry<any>();
+    raw.setData("power.profile.devA", "balanced");
+    const hub = createHub({ raw, view, actions: view });
+    return { raw, view, hub };
 }
 
-describe("layer wrap", () => {
-    it("reads raw / user / store and resolves effective", () => {
-        const { raw, hub } = setup();
-        expect(hub.raw.get("power.profile")).toBe("balanced");
-        expect(hub.get("power.profile")).toBe("balanced");
+function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((res) => {
+        resolve = res;
+    });
+    return { promise, resolve };
+}
 
-        hub.userSet("power.profile", "performance");
-        expect(hub.user.get("power.profile")).toBe("performance");
-        // store 还没值，effective 先落到 user
-        expect(hub.get("power.profile")).toBe("performance");
+async function flushMicrotasks() {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+}
 
-        const scope = hub.scope("ui", { writes: ["store.power.profile"] });
-        scope.set("power.profile", "power-saver");
-        expect(hub.store.get("power.profile")).toBe("power-saver");
-        expect(hub.get("power.profile")).toBe("power-saver");
-        expect(hub.get("store.power.profile")).toBe("power-saver");
-        expect(hub.get("user.power.profile")).toBe("performance");
-        expect(raw.peek("power.profile")).toBe("balanced");
+describe("观测层与统一视图", () => {
+    it("本地 raw 观测镜像到视图，删除也同步", () => {
+        const { raw, view, hub } = setup();
+
+        expect(view.peek("power.profile.devA")).toBe("balanced");
+        expect(hub.get("power.profile.devA")).toBe("balanced");
+        expect(hub.read("power.profile.devA")).toEqual({ exists: true, value: "balanced" });
+        expect(hub.raw.get("power.profile.devA")).toBe("balanced");
+
+        raw.setData("wifi.devA.enabled", true);
+        expect(view.peek("wifi.devA.enabled")).toBe(true);
+        expect(hub.read("wifi.devA.enabled")).toEqual({ exists: true, value: true });
+
+        raw.deleteData("wifi.devA.enabled");
+        expect(view.has("wifi.devA.enabled")).toBe(false);
+        expect(hub.read("wifi.devA.enabled")).toEqual({ exists: false });
     });
 
-    it("lets a newer user write win over store", () => {
-        const { hub } = setup();
-        const scope = hub.scope("ui", { writes: ["store.power.profile"] });
+    it("远端观测只写视图，不进 raw，并发出 remote 观测事件", () => {
+        const { raw, hub, view } = setup();
+        const observations: ObservationEvent[] = [];
+        hub.onObservation("power.profile.devB", (event) => observations.push(event));
 
-        scope.set("power.profile", "power-saver");
-        expect(hub.get("power.profile")).toBe("power-saver");
-        expect(hub.explain("power.profile").effectiveFrom).toBe("store");
+        hub.applyRemote("power.profile.devB", "power-saver");
 
-        hub.userSet("power.profile", "performance");
-        expect(hub.user.get("power.profile")).toBe("performance");
-        expect(hub.get("power.profile")).toBe("performance");
-        expect(hub.explain("power.profile").effectiveFrom).toBe("user");
+        expect(view.peek("power.profile.devB")).toBe("power-saver");
+        expect(raw.has("power.profile.devB")).toBe(false);
+        expect(hub.raw.has("power.profile.devB")).toBe(false);
+        expect(hub.read("power.profile.devB")).toEqual({ exists: true, value: "power-saver" });
+        expect(observations).toMatchObject([{ key: "power.profile.devB", value: "power-saver", source: "remote" }]);
 
-        // 策略之后再写 store，又成为更新的值
-        scope.set("power.profile", "balanced");
-        expect(hub.get("power.profile")).toBe("balanced");
+        hub.applyRemote("power.profile.devB", undefined, false);
+        expect(view.has("power.profile.devB")).toBe(false);
+        expect(hub.read("power.profile.devB")).toEqual({ exists: false });
+        expect(observations.at(-1)).toMatchObject({ exists: false, source: "remote" });
     });
 
-    it("explains the three layers and writers/readers", () => {
-        const { hub } = setup();
-        const scope = hub.scope("lid.power", {
-            reads: ["raw.lidClosed"],
-            writes: ["store.power.profile"],
+    it("直接写视图作为本地视图观测，不回写 raw", () => {
+        const { raw, hub, view } = setup();
+        const observations: ObservationEvent[] = [];
+        hub.onObservation("desktop.devA.state", (event) => observations.push(event));
+
+        view.setData("desktop.devA.state", { currentScreen: "devA/0", focusedWindow: null });
+
+        expect(raw.has("desktop.devA.state")).toBe(false);
+        expect(hub.read("desktop.devA.state")).toEqual({
+            exists: true,
+            value: { currentScreen: "devA/0", focusedWindow: null },
         });
-        scope.on("raw.lidClosed", () => {});
-        scope.set("power.profile", "power-saver");
-
-        const explain = hub.explain("power.profile");
-        expect(explain.raw).toEqual({ has: true, value: "balanced" });
-        expect(explain.store).toEqual({ has: true, value: "power-saver" });
-        expect(explain.effective).toBe("power-saver");
-        expect(explain.writers).toContain("lid.power");
-        expect(explain.readers).toEqual([]);
-
-        const lidExplain = hub.explain("raw.lidClosed");
-        expect(lidExplain.readers).toContain("lid.power");
-    });
-});
-
-describe("callback dispatch", () => {
-    it("routes raw events to scopes and records the resulting store change", () => {
-        const { raw, hub } = setup();
-        const seen: unknown[] = [];
-        const scope = hub.scope("lid.power", {
-            reads: ["raw.lidClosed"],
-            writes: ["store.power.profile"],
-        });
-        scope.on("raw.lidClosed", (closed) => {
-            seen.push(closed);
-            scope.set("power.profile", closed ? "power-saver" : "balanced");
-        });
-
-        raw.setData("lidClosed", true);
-
-        expect(seen).toEqual([true]);
-        expect(hub.store.get("power.profile")).toBe("power-saver");
-        const entries = hub.history("power.profile");
-        expect(entries).toHaveLength(1);
-        expect(entries[0].cause).toBe("raw.lidClosed");
-        expect(entries[0].changes).toEqual([
-            { key: "power.profile", from: undefined, to: "power-saver", origin: "lid.power", source: "store" },
-        ]);
+        expect(observations).toMatchObject([{ key: "desktop.devA.state", source: "view", exists: true }]);
     });
 
-    it("routes user writes to scopes", () => {
-        const { hub } = setup();
-        const seen: unknown[] = [];
-        const scope = hub.scope("lid.power", {
-            reads: ["user.power.profile"],
-            writes: ["store.power.profile"],
-        });
-        scope.on("user.power.profile", (value) => {
-            seen.push(value);
-            scope.set("power.profile", value);
-        });
+    it("通配读取聚合本地观测与远端副本", () => {
+        const { raw, hub, view } = setup();
+        raw.setData("notification.devA.set", ["devA/1"]);
+        hub.applyRemote("notification.devB.set", ["devB/2"]);
 
-        hub.userSet("power.profile", "performance");
-
-        expect(seen).toEqual(["performance"]);
-        expect(hub.store.get("power.profile")).toBe("performance");
-        expect(hub.history("user.power.profile")).toHaveLength(1);
+        const read = hub.read("notification.*.set");
+        expect(read.exists).toBe(true);
+        expect([...(read.value as string[])].sort()).toEqual(["devA/1", "devB/2"]);
+        expect(view.has("notification.*.set")).toBe(true);
     });
 
-    it("does not deliver a scope its own writes", () => {
-        const { hub } = setup();
-        const calls: string[] = [];
-        const a = hub.scope("a", { writes: ["store.x"] });
-        const b = hub.scope("b");
-        a.on("store.x", () => calls.push("a"));
-        b.on("store.x", () => calls.push("b"));
-
-        a.set("x", 1);
-
-        expect(calls).toEqual(["b"]);
-    });
-
-    it("cascades store writes through other scopes", () => {
-        const { hub } = setup();
-        const a = hub.scope("a", { writes: ["store.x"] });
-        const b = hub.scope("b", { reads: ["store.x"], writes: ["store.y"] });
-        b.on("store.x", (value) => b.set("y", Number(value) + 1));
-
-        a.set("x", 1);
-
-        expect(hub.store.get("y")).toBe(2);
-        const entries = hub.history("y");
-        expect(entries).toHaveLength(1);
-        expect(entries[0].changes.map((change) => change.key)).toEqual(["x", "y"]);
-    });
-
-    it("stops mutual recursion at maxSteps", () => {
-        const { hub } = setup();
-        const a = hub.scope("a", { reads: ["store.y"], writes: ["store.x"] });
-        const b = hub.scope("b", { reads: ["store.x"], writes: ["store.y"] });
-        a.on("store.y", (value) => a.set("x", Number(value) + 1));
-        b.on("store.x", (value) => b.set("y", Number(value) + 1));
-
-        a.set("x", 1);
-
-        const entry = hub.history().at(-1);
-        expect(entry?.rejected.some((rejection) => rejection.reason === "max-steps")).toBe(true);
-    });
-
-    it("does not dispatch unchanged values", () => {
+    it("相同观测值不重复通知", () => {
         const { raw, hub } = setup();
         let count = 0;
-        const scope = hub.scope("counter", { reads: ["raw.lidClosed"] });
-        scope.on("raw.lidClosed", () => count++);
+        hub.onRaw("power.profile.devA", () => count++);
 
-        raw.setData("lidClosed", true);
-        raw.setData("lidClosed", true);
+        raw.setData("power.profile.devA", "performance");
+        raw.setData("power.profile.devA", "performance");
 
         expect(count).toBe(1);
     });
 
-    it("disposes a scope and its subscriptions", () => {
+    it("只在 raw 观测上广播，视图镜像不重复触发 raw 订阅", () => {
         const { raw, hub } = setup();
-        const seen: unknown[] = [];
-        const scope = hub.scope("lid.power", { reads: ["raw.lidClosed"] });
-        scope.on("raw.lidClosed", (closed) => seen.push(closed));
-        scope.dispose();
+        const rawEvents: unknown[] = [];
+        const allEvents: ObservationEvent[] = [];
+        hub.onRaw("power.profile.devA", (event) => rawEvents.push(event.value));
+        hub.onObservation("power.profile.devA", (event) => allEvents.push(event));
 
-        raw.setData("lidClosed", true);
+        raw.setData("power.profile.devA", "performance");
+        hub.applyRemote("power.profile.devA", "power-saver");
+        hub.applyRemote("power.profile.devA", "balanced");
 
-        expect(seen).toEqual([]);
-        expect(hub.scopes()).toEqual([]);
-        expect(() => scope.set("x", 1)).toThrow("scope disposed");
+        expect(rawEvents).toEqual(["performance"]);
+        expect(allEvents).toMatchObject([
+            { value: "performance", source: "raw" },
+            { value: "power-saver", source: "remote" },
+            { value: "balanced", source: "remote" },
+        ]);
     });
 });
 
-describe("permissions", () => {
-    it("defaults writes to store only", () => {
+describe("操作意图边界", () => {
+    it("本地动作在执行前发布意图，并带出关联 state key", async () => {
+        const { view, hub } = setup();
+        const order: string[] = [];
+        const intents: OperationIntent[] = [];
+        const actionKey = "volume.devA.outputs.sink1.setVolume";
+        const stateKey = "volume.devA.outputs.sink1";
+
+        view.setSetCallback(actionKey, async (value: unknown) => {
+            order.push(`run:${value}`);
+        });
+        hub.onIntent(actionKey, (intent) => {
+            order.push("intent");
+            intents.push(intent);
+        });
+
+        await view.invokeAction(actionKey, 0.5, "user");
+
+        expect(order).toEqual(["intent", "run:0.5"]);
+        expect(intents).toHaveLength(1);
+        expect(intents[0]).toMatchObject({
+            key: actionKey,
+            value: 0.5,
+            origin: { kind: "ui" },
+        });
+        expect(intents[0].affectedKeys).toEqual(expect.arrayContaining([stateKey]));
+
+        const matched: OperationIntent[] = [];
+        hub.onIntent(stateKey, (intent) => matched.push(intent));
+        await view.invokeAction(actionKey, 0.25, "user");
+        expect(matched).toHaveLength(1);
+        expect(matched[0].key).toBe(actionKey);
+    });
+
+    it("状态设置操作同 key 后来者覆盖挂起操作，串行执行且意图都发布", async () => {
+        const { view, hub } = setup();
+        const gates = [deferred<void>(), deferred<void>()];
+        const calls: unknown[] = [];
+        const intents: OperationIntent[] = [];
+        let index = 0;
+        const actionKey = "volume.devA.outputs.sink1.setVolume";
+        view.setSetCallback(actionKey, async (value: unknown) => {
+            calls.push(value);
+            await gates[index++].promise;
+        });
+        hub.onIntent(actionKey, (intent) => intents.push(intent));
+
+        const p1 = view.invokeAction(actionKey, 0.1, "user");
+        const p2 = view.invokeAction(actionKey, 0.2, "user");
+        const p3 = view.invokeAction(actionKey, 0.3, "user");
+        expect(calls).toEqual([0.1]);
+        expect(intents.map((intent) => intent.value)).toEqual([0.1, 0.2, 0.3]);
+
+        gates[0].resolve();
+        await expect(p1).resolves.toBe(true);
+        await expect(p2).resolves.toBe(true);
+        await flushMicrotasks();
+        expect(calls).toEqual([0.1, 0.3]);
+
+        gates[1].resolve();
+        await expect(p3).resolves.toBe(true);
+    });
+
+    it("一次性命令按序执行，不合并", async () => {
+        const { view } = setup();
+        const gates = [deferred<void>(), deferred<void>()];
+        const order: string[] = [];
+        let index = 0;
+        const actionKey = "media.devA.set.spotify.next";
+        view.setSetCallback(actionKey, async () => {
+            const current = index++;
+            order.push(`start:${current}`);
+            await gates[current].promise;
+            order.push(`end:${current}`);
+        });
+
+        const p1 = view.invokeAction(actionKey, true, "user");
+        const p2 = view.invokeAction(actionKey, true, "user");
+        expect(order).toEqual(["start:0"]);
+
+        gates[0].resolve();
+        await flushMicrotasks();
+        expect(order).toEqual(["start:0", "end:0", "start:1"]);
+
+        gates[1].resolve();
+        await expect(Promise.all([p1, p2])).resolves.toEqual([true, true]);
+        expect(order).toEqual(["start:0", "end:0", "start:1", "end:1"]);
+    });
+
+    it("origin 能区分 ui / ai / remote / policy", async () => {
+        const { view, hub } = setup();
+        const intents: OperationIntent[] = [];
+        hub.onIntent("test.act", (intent) => intents.push(intent));
+        view.setSetCallback("test.act", async () => {});
+
+        await view.invokeAction("test.act", 1, "user");
+        await view.invokeAction("test.act", 2, "ai");
+        await view.invokeAction("test.act", 3, "remote", { from: "devB" });
+        await hub.operate("test.act", 4, { kind: "policy", id: "lid.power" });
+
+        expect(intents.map((intent) => intent.origin)).toEqual([
+            { kind: "ui" },
+            { kind: "ai" },
+            { kind: "remote", from: "devB" },
+            { kind: "policy", id: "lid.power" },
+        ]);
+        expect(intents.map((intent) => intent.value)).toEqual([1, 2, 3, 4]);
+        expect(intents.map((intent) => intent.seq)).toEqual([1, 2, 3, 4]);
+    });
+
+    it("动作路由转发到远端时不发布本机意图，由属主边界接收操作时发布", async () => {
+        const { view, hub } = setup();
+        const intents: OperationIntent[] = [];
+        const routed: unknown[] = [];
+        hub.onIntent("desktop.devB.windows.devB%2F1.focus", (intent) => intents.push(intent));
+        view.setActionRouter((pattern) =>
+            pattern === "desktop.devB.windows.devB%2F1.focus"
+                ? {
+                      key: pattern,
+                      callback: async (value: unknown) => {
+                          routed.push(value);
+                      },
+                  }
+                : undefined,
+        );
+
+        const accepted = await view.invokeAction("desktop.devB.windows.devB%2F1.focus", true, "user");
+
+        expect(accepted).toBe(true);
+        expect(routed).toEqual([true]);
+        expect(intents).toEqual([]);
+    });
+
+    it("未知动作不发布意图，返回 false", async () => {
         const { hub } = setup();
-        const scope = hub.scope("free");
+        const intents: OperationIntent[] = [];
+        hub.onIntent("*", (intent) => intents.push(intent));
 
-        scope.set("x", 1);
-        expect(hub.store.get("x")).toBe(1);
-        expect(() => scope.set("raw.lidClosed", true)).toThrow("cannot write raw.lidClosed");
-        expect(() => scope.set("user.power.profile", "performance")).toThrow("cannot write user.power.profile");
+        await expect(hub.operate("missing.act", 1, { kind: "ui" })).resolves.toBe(false);
+        expect(intents).toEqual([]);
     });
 
-    it("can write raw and user when declared", () => {
-        const { raw, hub } = setup();
-        const scope = hub.scope("bridge", { writes: ["raw.lidClosed", "user.power.profile"] });
+    it("resolveActionKey 解析通配和路由动作，供 AI 建临时订阅前校验", () => {
+        const { view, hub } = setup();
+        view.setSetCallback("notification.devA.set.devA/1.delete", async () => {});
+        view.setActionRouter((pattern) =>
+            pattern === "app.devB.set.devB%2Ffoo.launch"
+                ? {
+                      key: pattern,
+                      callback: async () => {},
+                  }
+                : undefined,
+        );
 
-        scope.set("raw.lidClosed", true);
-        scope.set("user.power.profile", "performance");
-
-        expect(raw.peek("lidClosed")).toBe(true);
-        expect(hub.user.get("power.profile")).toBe("performance");
-        expect(hub.get("power.profile")).toBe("performance");
-        expect(hub.explain("power.profile").effectiveFrom).toBe("user");
-        expect(hub.history("user.power.profile")[0].changes[0]).toMatchObject({
-            key: "power.profile",
-            origin: "bridge",
-            source: "user",
-        });
+        expect(hub.resolveActionKey("notification.*.set.devA/1.delete")).toBe("notification.devA.set.devA/1.delete");
+        expect(hub.resolveActionKey("app.devB.set.devB%2Ffoo.launch")).toBe("app.devB.set.devB%2Ffoo.launch");
+        expect(hub.resolveActionKey("power.profile.devA")).toBeUndefined();
     });
 
-    it("does not loop when a scope writes raw", () => {
-        const { hub } = setup();
-        const seen: unknown[] = [];
-        let self = 0;
-        const writer = hub.scope("bridge", { reads: ["raw.lidClosed"], writes: ["raw.lidClosed"] });
-        const observer = hub.scope("observer", { reads: ["raw.lidClosed"] });
-        writer.on("raw.lidClosed", () => self++);
-        observer.on("raw.lidClosed", (value) => seen.push(value));
+    it("dispose 停止观测和意图通知", async () => {
+        const { raw, view, hub } = setup();
+        const observations: ObservationEvent[] = [];
+        const intents: OperationIntent[] = [];
+        hub.onObservation("*", (event) => observations.push(event));
+        hub.onIntent("*", (intent) => intents.push(intent));
+        view.setSetCallback("test.act", async () => {});
 
-        writer.set("raw.lidClosed", true);
+        hub.dispose();
+        raw.setData("power.profile.devA", "performance");
+        await view.invokeAction("test.act", 1, "user");
 
-        expect(self).toBe(0);
-        expect(seen).toEqual([true]);
-    });
-
-    it("rejects reads and writes outside the scope", () => {
-        const { raw, hub } = setup();
-        const scope = hub.scope("lid.power", {
-            reads: ["raw.lidClosed"],
-            writes: ["store.power.profile"],
-        });
-
-        expect(() => scope.on("raw.power.profile", () => {})).toThrow("cannot read");
-        expect(() => scope.set("other", 1)).toThrow("cannot write");
-        expect(() => scope.set("raw.lidClosed", true)).toThrow("cannot write raw.lidClosed");
-
-        scope.on("raw.lidClosed", () => {
-            scope.set("other", 1);
-        });
-        raw.setData("lidClosed", true);
-
-        const entry = hub.history("raw.lidClosed")[0];
-        expect(entry.rejected.some((rejection) => rejection.reason === "callback-error")).toBe(true);
-        expect(entry.rejected.some((rejection) => rejection.reason === "write-denied")).toBe(true);
-    });
-
-    it("records callback errors without breaking other scopes", () => {
-        const { raw, hub } = setup();
-        const good = hub.scope("good", { reads: ["raw.lidClosed"], writes: ["store.ok"] });
-        const bad = hub.scope("bad", { reads: ["raw.lidClosed"] });
-        good.on("raw.lidClosed", () => good.set("ok", true));
-        bad.on("raw.lidClosed", () => {
-            throw new Error("boom");
-        });
-
-        raw.setData("lidClosed", true);
-
-        expect(hub.store.get("ok")).toBe(true);
-        const entry = hub.history("raw.lidClosed")[0];
-        expect(entry.rejected.some((rejection) => rejection.reason === "callback-error")).toBe(true);
-    });
-});
-
-describe("namespaces", () => {
-    it("prefixes keys and isolates memory", () => {
-        const { hub } = setup();
-        const scope = hub.scope("lid.power", { writes: ["store.lid.power.*"] });
-        const mem = scope.ns("mem");
-
-        mem.set("active", true);
-        mem.set("restore", "balanced");
-
-        expect(hub.store.get("lid.power.mem.active")).toBe(true);
-        expect(mem.get("active")).toBe(true);
-        expect(mem.has("restore")).toBe(true);
-        expect(mem.keys().sort()).toEqual(["active", "restore"]);
-
-        mem.delete("restore");
-        expect(mem.has("restore")).toBe(false);
-    });
-
-    it("uses the scope id as the default namespace", () => {
-        const { hub } = setup();
-        const scope = hub.scope("lid.power", { writes: ["store.lid.power.*"] });
-        scope.ns().set("active", true);
-        expect(hub.store.get("lid.power.active")).toBe(true);
-    });
-});
-
-describe("history", () => {
-    it("filters by key and limits entries", () => {
-        const { raw, hub } = setup();
-        const scope = hub.scope("lid.power", {
-            reads: ["raw.lidClosed"],
-            writes: ["store.power.profile"],
-        });
-        scope.on("raw.lidClosed", (closed) => scope.set("power.profile", closed ? "power-saver" : "balanced"));
-
-        raw.setData("lidClosed", true);
-        raw.setData("lidClosed", false);
-
-        expect(hub.history("power.profile")).toHaveLength(2);
-        expect(hub.history("power.profile", 1)).toHaveLength(1);
-        expect(hub.history("raw.lidClosed")).toHaveLength(2);
-        expect(hub.history("nothing")).toHaveLength(0);
-    });
-
-    it("can skip high-frequency keys", () => {
-        const raw = new Registry<Raw>();
-        raw.setData("lidClosed", false);
-        const hub = createHub({
-            raw,
-            record: ({ key }) => key !== "lidClosed" && key !== "time.second",
-        });
-        const scope = hub.scope("lid.power", {
-            reads: ["raw.lidClosed"],
-            writes: ["store.power.profile"],
-        });
-        scope.on("raw.lidClosed", (closed) => scope.set("power.profile", closed ? "power-saver" : "balanced"));
-
-        raw.setData("time.second", 1);
-        raw.setData("lidClosed", true);
-
-        expect(hub.history("power.profile")).toHaveLength(1);
-        expect(hub.history("raw.time.second")).toHaveLength(0);
+        expect(observations).toEqual([]);
+        expect(intents).toEqual([]);
     });
 });
