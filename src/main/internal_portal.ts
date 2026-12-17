@@ -6,7 +6,7 @@ const path = require("node:path") as typeof import("node:path");
 
 const PORTAL_FILE = `[portal]
 DBusName=org.freedesktop.impl.portal.desktop.myde
-Interfaces=org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.Screenshot;org.freedesktop.impl.portal.ScreenCast;org.freedesktop.impl.portal.RemoteDesktop;org.freedesktop.impl.portal.Access;
+Interfaces=org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.Screenshot;org.freedesktop.impl.portal.ScreenCast;org.freedesktop.impl.portal.RemoteDesktop;org.freedesktop.impl.portal.Access;org.freedesktop.impl.portal.Inhibit;
 UseIn=MyDE
 `;
 
@@ -16,6 +16,7 @@ org.freedesktop.impl.portal.Screenshot=myde;
 org.freedesktop.impl.portal.ScreenCast=myde;
 org.freedesktop.impl.portal.RemoteDesktop=myde;
 org.freedesktop.impl.portal.Access=myde;
+org.freedesktop.impl.portal.Inhibit=myde;
 `;
 
 export interface InternalPortalHandle {

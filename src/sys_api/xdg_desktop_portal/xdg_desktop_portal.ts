@@ -5,6 +5,7 @@ import type { RemoteDevice, RemoteInputEvent } from "../remote";
 import { AccessRequestImpl, parseAccessOptions } from "./access";
 import { portalFileBrowser } from "./browse";
 import { FileChooserRequestImpl, parseFileChooserOptions } from "./file_chooser";
+import { inhibitsIdle, parseInhibitReason } from "./inhibit";
 import { keysymToKey } from "./keysym";
 import type { PortalRequestBase } from "./portal_request";
 import {
@@ -57,6 +58,14 @@ function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
+interface InhibitEntry {
+    id: string;
+    appId: string;
+    parentWindow: string;
+    flags: number;
+    reason: string;
+}
+
 interface ScreenCastSessionState {
     id: string;
     appId: string;
@@ -89,6 +98,11 @@ export class xdgDesktopPortal extends EventEmitter<XdgPortalEvents> {
     /** 前端向应用广告的截屏目标；桌面在第一次截屏请求前可用 setScreenshotTargets 扩展 */
     private readonly screenshotTargets = new Set<ScreenshotTarget>(["screen"]);
     private readonly screenCastSessions = new Map<string, ScreenCastSessionState>();
+    /** org.freedesktop.impl.portal.Inhibit 的活跃请求（Request.Close 释放） */
+    private readonly inhibits = new Map<string, InhibitEntry>();
+    /** CreateMonitor 创建的监控会话 */
+    private readonly inhibitMonitors = new Map<string, { appId: string; parentWindow: string }>();
+    private idleInhibited = false;
     private readonly screenCastCapture?: ScreenCastCapture;
     private destroyed = false;
     readonly browse: portalFileBrowser;
@@ -212,6 +226,18 @@ export class xdgDesktopPortal extends EventEmitter<XdgPortalEvents> {
                 options: WireDict,
             ) => this.accessDialog(handle, appId, parentWindow, title, subtitle, body, options),
         });
+        this.dbusServer.addObject(this.objectPath, "org.freedesktop.impl.portal.Inhibit", {
+            Inhibit: (handle: string, appId: string, window: string, flags: number, options: WireDict) => {
+                this.inhibit(handle, appId, window, flags, options);
+                return undefined;
+            },
+            CreateMonitor: (handle: string, sessionHandle: string, appId: string, window: string) =>
+                this.createInhibitMonitor(handle, sessionHandle, appId, window),
+            QueryEndResponse: (sessionHandle: string) => {
+                this.queryEndResponse(sessionHandle);
+                return undefined;
+            },
+        });
         // myde-dbus 的服务端没有内建 Properties，这里自己实现截图接口的 version / AvailableTargets
         this.dbusServer.addObject(this.objectPath, "org.freedesktop.DBus.Properties", {
             Get: (iface: string, name: string) => this.getProperty(iface, name),
@@ -224,6 +250,11 @@ export class xdgDesktopPortal extends EventEmitter<XdgPortalEvents> {
 
     async destroy(): Promise<void> {
         this.destroyed = true;
+        for (const handle of this.inhibits.keys()) this.dbusServer.removeObject(handle);
+        this.inhibits.clear();
+        this.setIdleInhibited(false);
+        for (const sessionId of this.inhibitMonitors.keys()) this.dbusServer.removeObject(sessionId);
+        this.inhibitMonitors.clear();
         for (const sessionId of [...this.screenCastSessions.keys()]) {
             await this.stopScreenCastSession(sessionId, "error");
         }
@@ -232,6 +263,109 @@ export class xdgDesktopPortal extends EventEmitter<XdgPortalEvents> {
             this.requests.delete(request.id);
             this.dbusServer.removeObject(request.id, "org.freedesktop.impl.portal.Request");
         }
+    }
+
+    /** 当前是否有应用通过 Inhibit portal 禁止空闲/锁屏 */
+    isIdleInhibited(): boolean {
+        return this.idleInhibited;
+    }
+
+    private setIdleInhibited(inhibited: boolean): void {
+        if (this.idleInhibited === inhibited) return;
+        this.idleInhibited = inhibited;
+        this.emit("inhibit.changed", inhibited);
+    }
+
+    private inhibit(handle: string, appId: string, window: string, flags: number, options: WireDict | undefined): void {
+        if (
+            this.destroyed ||
+            !handle ||
+            !handle.startsWith("/") ||
+            this.inhibits.has(handle) ||
+            this.requests.has(handle)
+        ) {
+            throw dbusError("org.freedesktop.portal.Error.Failed", "无效或重复的 inhibit 请求");
+        }
+        this.inhibits.set(handle, {
+            id: handle,
+            appId: appId ?? "",
+            parentWindow: window ?? "",
+            flags: typeof flags === "number" ? flags : 0,
+            reason: parseInhibitReason(options),
+        });
+        this.dbusServer.addObject(handle, "org.freedesktop.impl.portal.Request", {
+            Close: async () => {
+                this.releaseInhibit(handle);
+            },
+        });
+        this.updateIdleInhibited();
+    }
+
+    private releaseInhibit(handle: string): void {
+        if (!this.inhibits.delete(handle)) return;
+        this.updateIdleInhibited();
+        setImmediate(() => {
+            if (!this.destroyed) this.dbusServer.removeObject(handle);
+        });
+    }
+
+    private updateIdleInhibited(): void {
+        let inhibited = false;
+        for (const entry of this.inhibits.values()) {
+            if (inhibitsIdle(entry.flags)) {
+                inhibited = true;
+                break;
+            }
+        }
+        this.setIdleInhibited(inhibited);
+    }
+
+    private createInhibitMonitor(
+        handle: string,
+        sessionHandle: string,
+        appId: string,
+        window: string,
+    ): { signature: "u"; value: [number] } {
+        if (
+            this.destroyed ||
+            !handle ||
+            !handle.startsWith("/") ||
+            !sessionHandle ||
+            !sessionHandle.startsWith("/") ||
+            this.requests.has(handle) ||
+            this.inhibitMonitors.has(sessionHandle) ||
+            this.screenCastSessions.has(sessionHandle)
+        ) {
+            return { signature: "u", value: [2] };
+        }
+        this.inhibitMonitors.set(sessionHandle, {
+            appId: appId ?? "",
+            parentWindow: window ?? "",
+        });
+        this.dbusServer.addObject(sessionHandle, "org.freedesktop.impl.portal.Session", {
+            Close: async () => {
+                this.closeInhibitMonitor(sessionHandle);
+            },
+        });
+        this.dbusServer.addObject(sessionHandle, "org.freedesktop.DBus.Properties", {
+            Get: (iface: string, name: string) => this.getSessionProperty(iface, name),
+            GetAll: (iface: string) => this.getSessionProperties(iface),
+            Set: () => {
+                throw dbusError("org.freedesktop.DBus.Error.PropertyReadOnly", "session 属性只读");
+            },
+        });
+        return { signature: "u", value: [0] };
+    }
+
+    private closeInhibitMonitor(sessionHandle: string): void {
+        if (!this.inhibitMonitors.delete(sessionHandle)) return;
+        setImmediate(() => {
+            if (!this.destroyed) this.dbusServer.removeObject(sessionHandle);
+        });
+    }
+
+    private queryEndResponse(sessionHandle: string): void {
+        if (!this.inhibitMonitors.has(sessionHandle)) return;
     }
 
     /**

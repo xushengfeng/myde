@@ -10791,8 +10791,19 @@ idleTracker = createIdleTracker({
         if (autoLockEnabled && idleAutoLockEnabled && state.getState() === "normal") state.setState("lock");
     },
 });
-// 客户端 Wayland idle-inhibit（视频播放等）暂停空闲自动锁屏
-server.server.on("idle.inhibit", (inhibited) => idleTracker?.setInhibited(inhibited));
+// Wayland idle-inhibit 和 xdg portal Inhibit（视频播放等）暂停空闲自动锁屏
+let waylandIdleInhibited = false;
+let portalIdleInhibited = MSysApi.portal?.isIdleInhibited() ?? false;
+const syncIdleInhibited = () => idleTracker?.setInhibited(waylandIdleInhibited || portalIdleInhibited);
+server.server.on("idle.inhibit", (inhibited) => {
+    waylandIdleInhibited = inhibited;
+    syncIdleInhibited();
+});
+MSysApi.portal?.on("inhibit.changed", (inhibited) => {
+    portalIdleInhibited = inhibited;
+    syncIdleInhibited();
+});
+syncIdleInhibited();
 
 const agentHost = myde.MUtils.createAgentHost({ deviceId: localDeviceId });
 const agentServer = createAgentServer({

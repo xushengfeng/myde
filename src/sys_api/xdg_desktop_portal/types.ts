@@ -71,6 +71,8 @@ export interface FileChooserRequest extends PortalRequest {
 
 export type XdgPortalEvents = {
     "fileChooser.request": [request: FileChooserRequest];
+    /** 是否有应用通过 org.freedesktop.portal.Inhibit（flags 含 idle）禁止空闲/锁屏 */
+    "inhibit.changed": [inhibited: boolean];
     "screenshot.request": [request: ScreenshotRequest];
     "screenshot.pickColor": [request: PickColorRequest];
     "access.request": [request: AccessRequest];

@@ -267,7 +267,7 @@ mpris，获取正在播放的媒体相关信息，并控制播放暂停等
 
 ### portal
 
-xdg-desktop-portal 后端（`org.freedesktop.impl.portal.desktop.myde`）。当前实现 `FileChooser` 的 `OpenFile` / `SaveFile` / `SaveFiles`，`Screenshot` 的 `Screenshot` / `PickColor`，`ScreenCast` 的 `CreateSession` / `SelectSources` / `Start` / `Session`，`RemoteDesktop` 的 `CreateSession` / `SelectDevices` / `Start` / `Notify*`，以及权限对话框 `Access`；由系统的 xdg-desktop-portal 前端转发，桌面只负责弹窗和返回用户选择。
+xdg-desktop-portal 后端（`org.freedesktop.impl.portal.desktop.myde`）。当前实现 `FileChooser` 的 `OpenFile` / `SaveFile` / `SaveFiles`，`Screenshot` 的 `Screenshot` / `PickColor`，`ScreenCast` 的 `CreateSession` / `SelectSources` / `Start` / `Session`，`RemoteDesktop` 的 `CreateSession` / `SelectDevices` / `Start` / `Notify*`，权限对话框 `Access`，以及 `Inhibit`；由系统的 xdg-desktop-portal 前端转发，桌面只负责弹窗和返回用户选择。
 
 ```typescript
 const portal = MSysApi.portal;
@@ -432,6 +432,17 @@ portal.on("access.request", async (req) => {
 ```
 
 没有 `access.request` 监听者时默认允许（权限记录与控制后续在 myde 侧做）；`accept()` = response 0，`deny()` = response 1。
+
+### inhibit
+
+会话抑制 portal，实现 `org.freedesktop.impl.portal.Inhibit`。`Inhibit(handle, app_id, window, flags, options)` 立即接受请求并在 `handle` 上导出 `org.freedesktop.impl.portal.Request`；应用关闭 portal 请求（前端调用后端 `Request.Close`）时释放。支持 flags 位 `1` logout、`2` user switch、`4` suspend、`8` idle；当前 `idle` 位接入桌面空闲自动锁屏（与 Wayland idle-inhibit 合并生效），其余位只记录不阻断系统操作。`CreateMonitor` 创建监控会话对象（`Session.Close` 清理），`QueryEndResponse` 空实现。
+
+```typescript
+portal.on("inhibit.changed", (inhibited) => {
+    // 当前是否有应用持有包含 idle 位（8）的抑制请求
+});
+// 也可直接读取 portal.isIdleInhibited()
+```
 
 
 ### polkit
