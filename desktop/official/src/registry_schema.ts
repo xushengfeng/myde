@@ -14,6 +14,20 @@ import type { SearchApiRequest, SearchApiResult, SearchSelectionEvent, SearchSel
 /** 特殊 id 类型，表示可以用 registry.get 获取 */
 export type id<T extends string = string> = string & { __brand: T };
 
+export interface DesktopIdleEvent {
+    /** 触发时的空闲整秒数；非空闲时为 0 */
+    time: number;
+    /** 配对触发此次事件的 idleTime promptId */
+    id: string;
+}
+
+export interface DesktopIdleTimeInput {
+    /** 空闲秒数阈值；<=0 取消该 promptId */
+    t: number;
+    /** 注册标识，触发时写入 desktop[].idle.id */
+    promptId: string;
+}
+
 /** 在指定设备上发送一条新通知；`title` 必填，其余字段可选 */
 export interface NotificationSendInput {
     title: string;
@@ -256,8 +270,12 @@ export interface RegistrySchema {
     /** 状态观测兼动作：当前刷新率 / 设置刷新率 Hz */
     "display[].screens[].refreshRate": number;
 
-    /** 只读：桌面是否因无输入达到自动锁屏时间而处于空闲状态；由官方桌面写入并同步到互联设备 */
-    "desktop[].idle": boolean;
+    /** 只读：已注册的空闲订阅 item id 列表（全局 `<dev>/<encodeURIComponent(promptId)>`）；由官方桌面写入并同步到互联设备 */
+    "desktop[].idle": id<"desktop[].idle[]">[];
+    /** 只读空闲订阅事件：item id 为 `<dev>/<encodeURIComponent(promptId)>`，非空闲时 time 为 0，每次空闲达到注册阈值时写入 {time: 空闲秒数, id: promptId}；由官方桌面写入并同步到互联设备 */
+    "desktop[].idle[]": DesktopIdleEvent;
+    /** user 动作：注册持久空闲触发。传 {t: 空闲秒数, promptId}，每次空闲达到 t 秒触发对应 desktop[].idle[] 项（id=promptId）；同一 promptId 覆盖，t<=0 取消该 promptId，null 清空全部 */
+    "desktop[].idleTime": DesktopIdleTimeInput | null;
     /** 导航状态；只读 */
     "desktop[].state": DesktopState;
     "desktop[].virtualScreens": id<"desktop[].virtualScreens[]">[];

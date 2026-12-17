@@ -16,7 +16,7 @@ Registry 的 key 是扁平字符串，不是 JS 对象路径；点号只是命�
 
 raw 和视图共用同一套 key 形状：跨设备共享集合按设备放在顶层（`notification.<dev>.set`、`media.<dev>.set`、`app.<dev>.set`、`tray.<dev>.set`、`clipboard.<dev>.set`、`brightness.<dev>.displays`、`power.<dev>.devices`、`desktop.<dev>.virtualScreens`、`desktop.<dev>.windows`），集合项 id 为全网唯一 `<deviceId>/<localId>`，所以 item/action key 设备段重复（如 `notification.devA.set.devA/42`）；UI 用 `notification.*.set`、`notification.*.set.devA/42` 这类 `*` 设备段只读聚合访问，顺序由 UI 自己决定。单设备命名空间在实体位置插入 deviceId（如 `power.profile.<dev>`、`power.battery.<dev>`、`wifi.<dev>.enabled`、`wifi.<dev>.accessPoints.<ssid>`），子项不再重复带前缀。本机 raw adapter 只写本机 deviceId 的 raw key；hub 把本机 raw 观测镜像到视图，互联桥按完整 key 将本机共享 raw 观测在一帧内按 key 合并后广播、把远端观测写入视图只读副本（不进 raw、不再广播），并把远端动作路由回属主设备在操作边界执行，不解析具体 key 结构。
 
-官方桌面把每台设备的虚拟屏、屏内顶层窗口（含本机进程 `pid` 和帧率上限 `frameRate`）、`desktop.<dev>.state`（当前屏、聚焦窗口、锁屏状态）和 `desktop.<dev>.idle`（是否空闲）作为 owner 所有的只读状态同步给互联设备（`src/desktop_view.ts` 发布快照，导航状态单独广播，空闲状态按设备级共享 key 同步）；屏按 `index` 排空间顺序，窗口属于哪张屏及层序只在虚拟屏项的 `windowIds` 里。`desktop.<dev>.windows.<id>.focus` 动作路由回属主设备，按“退出总览/搜索 → 切到窗口所在虚拟屏 → 聚焦”执行；置顶屏窗口不切当前屏，锁屏和待拉取窗口拒绝。远端镜像窗口是本机桌面的窗口，和远端原窗口是两个 id。字段语义见 [AI agent 接入协议](ai-agent.md)。
+官方桌面把每台设备的虚拟屏、屏内顶层窗口（含本机进程 `pid` 和帧率上限 `frameRate`）、`desktop.<dev>.state`（当前屏、聚焦窗口、锁屏状态）和 `desktop.<dev>.idle`（空闲订阅集合）作为 owner 所有的只读状态同步给互联设备（`src/desktop_view.ts` 发布快照，导航状态单独广播，空闲状态按设备级共享 key 同步）；屏按 `index` 排空间顺序，窗口属于哪张屏及层序只在虚拟屏项的 `windowIds` 里。`desktop.<dev>.windows.<id>.focus` 动作路由回属主设备，按“退出总览/搜索 → 切到窗口所在虚拟屏 → 聚焦”执行；置顶屏窗口不切当前屏，锁屏和待拉取窗口拒绝。远端镜像窗口是本机桌面的窗口，和远端原窗口是两个 id。字段语义见 [AI agent 接入协议](ai-agent.md)。
 
 自动化、远程互联、ai控制调控系统 成为默认桌面的特色
 
@@ -340,7 +340,7 @@ resize ↔ `move` / `all_scroll` / `all_resize` 过渡时优先用十字的一�
 
 锁屏/解锁会更新 `desktop.<deviceId>.state` 的 `locked` 字段并同步到互联设备，订阅该 key 的 UI/AI/自动化可以据此接收锁屏事件。
 
-无输入（键盘、指针、触摸、滚轮、桌面虚拟键盘等）达到空闲时间后自动进入锁屏，随后沿用锁屏 30 秒无操作息屏流程。空闲时间默认为 5 分钟，可在设置“锁屏”里选择关闭或 1/3/5/10/30 分钟，保存到 `desktop.idleLockMs`（毫秒，0 关闭）。`desktop.<deviceId>.idle` 是只读布尔值：达到空闲时间时为 `true`，任意输入后恢复 `false`，同样同步到互联设备。测试/mock 默认不因空闲自动锁屏，可用 `setAutoLock(true)` 打开。
+无输入（键盘、指针、触摸、滚轮、桌面虚拟键盘等）达到空闲时间后自动进入锁屏，随后沿用锁屏 30 秒无操作息屏流程。空闲时间默认为 5 分钟，可在设置“锁屏”里选择关闭或 1/3/5/10/30 分钟，保存到 `desktop.idleLockMs`（毫秒，0 关闭）。`desktop.<deviceId>.idleTime` 是动作：传 `{t, promptId}` 注册任意空闲秒数的触发（同一 `promptId` 覆盖阈值，`t<=0` 取消该 `promptId`，`null` 清空全部；注册持久保留，每个空闲周期触发一次）。`desktop.<deviceId>.idle` 是只读空闲订阅集合：值为已注册的全局 item id 列表（`<deviceId>/<encodeURIComponent(promptId)>`）；每个订阅项 key 为 `desktop.<deviceId>.idle.<itemId>`，值 `{time, id}`，非空闲时 `time` 为 `0`，每次空闲达到阈值写入 `time`（空闲整秒数）和 `id`（即 `promptId`），有输入后归零。可直接订阅单个订阅项 key 获取任意时长空闲事件，集合同步到互联设备。测试/mock 默认不因空闲自动锁屏，可用 `setAutoLock(true)` 打开。
 
 Wayland 客户端可通过 `zwp_idle_inhibit_manager_v1`（idle-inhibit-unstable-v1），应用也可通过 xdg portal `org.freedesktop.portal.Inhibit`（flags 含 idle）在播放视频等场景禁止空闲：生效期间暂停空闲计时且不锁屏，释放（inhibitor 销毁、surface 销毁/unmap、客户端断开或 portal `Request.Close`）后恢复，并从当前重新计算空闲时间。它只影响空闲自动锁屏，不阻止 `Super+L`、电源键、合盖等主动锁屏。
 

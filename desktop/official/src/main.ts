@@ -86,7 +86,13 @@ import {
 } from "./frame_content";
 import { createHub } from "./hub";
 import { getIconX, getIconXEl } from "./icon";
-import { createIdleTracker, DEFAULT_IDLE_LOCK_MS, type IdleTracker, normalizeIdleLockMs } from "./idle";
+import {
+    createIdleTracker,
+    createIdleTriggerStore,
+    DEFAULT_IDLE_LOCK_MS,
+    type IdleTracker,
+    normalizeIdleLockMs,
+} from "./idle";
 import { ImeController, type ImeWindowFrame } from "./ime/ime";
 import { DEFAULT_IME_BINDINGS, type KeyBinding, matchBindings } from "./ime/shortcut";
 import { createImeTool } from "./ime/tool";
@@ -10780,16 +10786,77 @@ const hub = createHub({
     actions: userRegistry,
 });
 
+const idleListKey = localKey("desktop[].idle");
+const idleTriggers = createIdleTriggerStore();
+const knownIdlePromptIds = new Set<string>();
+
+function idleItemKey(promptId: string) {
+    return localKey("desktop[].idle[]", makeUserId(localDeviceId, promptId));
+}
+
+function publishIdleList() {
+    const ids = idleTriggers
+        .list()
+        .map(({ promptId }) => makeUserId(localDeviceId, promptId)) as id<"desktop[].idle[]">[];
+    rawRegistry.setData(idleListKey, ids);
+}
+
+function setIdleItemTime(promptId: string, time: number) {
+    rawRegistry.setData(idleItemKey(promptId), { time, id: promptId });
+}
+
+function resetIdleEvents() {
+    idleTriggers.reset();
+    for (const promptId of knownIdlePromptIds) setIdleItemTime(promptId, 0);
+}
+
+function processIdleSeconds(seconds: number) {
+    if (seconds <= 0) {
+        resetIdleEvents();
+        return;
+    }
+    for (const promptId of idleTriggers.poll(seconds)) {
+        setIdleItemTime(promptId, seconds);
+    }
+}
+
+publishIdleList();
+
 idleTracker = createIdleTracker({
     getTimeoutMs: () => idleLockMs,
     now: clockNow,
     delay,
     onIdleChange: (idle) => {
-        rawRegistry.setData(localKey("desktop[].idle"), idle);
+        if (!idle) resetIdleEvents();
     },
+    onIdleSecondsChange: (seconds) => processIdleSeconds(seconds),
     onIdle: () => {
         if (autoLockEnabled && idleAutoLockEnabled && state.getState() === "normal") state.setState("lock");
     },
+});
+
+userRegistry.setSetCallback(userRegistry.buildVarId("desktop[].idleTime", [localDeviceId]), (value) => {
+    const change = idleTriggers.register(value);
+    if (change.type === "cleared") {
+        for (const promptId of change.promptIds) {
+            rawRegistry.deleteData(idleItemKey(promptId));
+            knownIdlePromptIds.delete(promptId);
+        }
+        publishIdleList();
+        return;
+    }
+    if (change.type === "removed") {
+        if (!change.existed) return;
+        rawRegistry.deleteData(idleItemKey(change.promptId));
+        knownIdlePromptIds.delete(change.promptId);
+        publishIdleList();
+        return;
+    }
+    if (change.added) knownIdlePromptIds.add(change.promptId);
+    setIdleItemTime(change.promptId, 0);
+    if (change.added) publishIdleList();
+    const seconds = idleTracker?.idleSeconds ?? 0;
+    if (seconds > 0) processIdleSeconds(seconds);
 });
 // Wayland idle-inhibit 和 xdg portal Inhibit（视频播放等）暂停空闲自动锁屏
 let waylandIdleInhibited = false;

@@ -32,6 +32,7 @@ describe("action watch matching", () => {
             "display.devA.screens.0.refreshRate",
         ]);
         expect(resolveActionWatchKeys("desktop.devA.windows.devA%2F1.focus")).toEqual(["desktop.devA.state"]);
+        expect(resolveActionWatchKeys("desktop.devA.idleTime")).toEqual(["desktop.devA.idle"]);
         expect(resolveActionWatchKeys("search.devA.select")).toEqual(["search.devA.selection"]);
         expect(resolveActionWatchKeys("search.devA.provider.devA%2Fp.results.devA%2Fr.invoke")).toEqual([]);
         expect(resolveActionWatchKeys("system.devA.refresh")).toEqual([

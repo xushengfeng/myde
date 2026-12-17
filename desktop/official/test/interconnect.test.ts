@@ -116,14 +116,17 @@ describe("interconnect bridge", () => {
         expect(userB.has(`notification.A.set.${remoteId}`)).toBe(false);
     });
 
-    it("设备级共享状态同步到其他设备但不进对端 raw", async () => {
+    it("空闲订阅集合同步到其他设备但不进对端 raw", async () => {
         const { rawA, rawB, userA, userB } = await createPair();
-        rawA.setData("desktop.A.idle" as never, false);
-        await waitFor(() => userPeek(userA, "desktop.A.idle") === false);
+        const itemKey = rawItemKey("desktop.idle", "A", "p1");
+        rawA.setData(rawListKey("desktop.idle", "A") as never, [globalId("A", "p1")] as never);
+        rawA.setData(itemKey as never, { time: 0, id: "p1" });
+        await waitFor(() => userPeek(userA, "desktop.A.idle")?.includes("A/p1") ?? false);
 
-        rawA.setData("desktop.A.idle" as never, true);
-        await waitFor(() => userPeek(userB, "desktop.A.idle") === true);
-        expect(userPeek(userB, "desktop.A.idle")).toBe(true);
+        rawA.setData(itemKey as never, { time: 12, id: "p1" });
+        await waitFor(() => userPeek(userB, itemKey as never)?.time === 12);
+        expect(userPeek(userB, itemKey as never)).toEqual({ time: 12, id: "p1" });
+        expect(rawB.has(itemKey)).toBe(false);
         expect(rawB.has("desktop.A.idle")).toBe(false);
     });
 

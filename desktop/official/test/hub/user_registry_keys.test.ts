@@ -1,10 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
-    isSharedDeviceKeyForDevice,
+    isSharedDeviceActionKeyForDevice,
     makeUserId,
     parseUserId,
     sharedCollectionKey,
-    sharedDeviceKey,
     sharedItemKey,
     sharedLocalItemKey,
     userIdLocal,
@@ -37,10 +36,11 @@ describe("registry id 规则", () => {
         );
     });
 
-    it("设备级共享状态 key 也带设备 id", () => {
-        expect(sharedDeviceKey("desktop.idle", "devA")).toBe("desktop.devA.idle");
-        expect(isSharedDeviceKeyForDevice("desktop.devA.idle", "devA")).toBe(true);
-        expect(isSharedDeviceKeyForDevice("desktop.devB.idle", "devA")).toBe(false);
-        expect(isSharedDeviceKeyForDevice("desktop.devA.idle.extra", "devA")).toBe(false);
+    it("空闲订阅是共享集合，idleTime 是设备级动作", () => {
+        expect(sharedCollectionKey("desktop.idle", "devA")).toBe("desktop.devA.idle");
+        expect(sharedLocalItemKey("desktop.idle", "devA", "p1")).toBe("desktop.devA.idle.devA/p1");
+        expect(sharedItemKey("desktop.idle", "devA", makeUserId("devA", "p1"))).toBe("desktop.devA.idle.devA/p1");
+        expect(isSharedDeviceActionKeyForDevice("desktop.devA.idleTime", "devA")).toBe(true);
+        expect(isSharedDeviceActionKeyForDevice("desktop.devB.idleTime", "devA")).toBe(false);
     });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createIdleTracker, DEFAULT_IDLE_LOCK_MS, normalizeIdleLockMs } from "../src/idle";
+import { createIdleTracker, createIdleTriggerStore, DEFAULT_IDLE_LOCK_MS, normalizeIdleLockMs } from "../src/idle";
 
 function createFakeClock() {
     let now = 0;
@@ -129,8 +129,9 @@ describe("桌面空闲检测", () => {
         clock.advance(10_000);
         expect(tracker.idle).toBe(false);
         expect(fired).toBe(2);
-        expect(clock.pending).toBe(0);
+        expect(clock.pending).toBe(1);
         tracker.dispose();
+        expect(clock.pending).toBe(0);
     });
 
     it("inhibit 暂停空闲，释放后重新计时；已空闲不因抑制撤销", () => {
@@ -170,6 +171,106 @@ describe("桌面空闲检测", () => {
         tracker.activity();
         expect(tracker.idle).toBe(false);
         tracker.dispose();
+    });
+
+    it("空闲秒数每秒更新，输入归零，关闭自动锁屏后仍计数", () => {
+        const clock = createFakeClock();
+        let timeout = 0;
+        const seconds: number[] = [];
+        const tracker = createIdleTracker({
+            getTimeoutMs: () => timeout,
+            now: clock.now,
+            delay: clock.delay,
+            onIdleSecondsChange: (value) => seconds.push(value),
+        });
+
+        expect(tracker.idleSeconds).toBe(0);
+        expect(seconds).toEqual([0]);
+        clock.advance(999);
+        expect(tracker.idleSeconds).toBe(0);
+        clock.advance(1);
+        expect(tracker.idleSeconds).toBe(1);
+        clock.advance(2500);
+        expect(tracker.idleSeconds).toBe(3);
+        expect(seconds).toEqual([0, 1, 2, 3]);
+
+        tracker.activity();
+        expect(tracker.idleSeconds).toBe(0);
+        clock.advance(1500);
+        expect(tracker.idleSeconds).toBe(1);
+
+        timeout = 5000;
+        tracker.refresh();
+        clock.advance(500);
+        expect(tracker.idleSeconds).toBe(2);
+        timeout = 0;
+        tracker.refresh();
+        clock.advance(1000);
+        expect(tracker.idleSeconds).toBe(3);
+        expect(seconds).toEqual([0, 1, 2, 3, 0, 1, 2, 3]);
+
+        tracker.dispose();
+        clock.advance(5000);
+        expect(seconds).toEqual([0, 1, 2, 3, 0, 1, 2, 3]);
+    });
+
+    it("inhibit 期间空闲秒数保持 0，释放后重新计数", () => {
+        const clock = createFakeClock();
+        const seconds: number[] = [];
+        const tracker = createIdleTracker({
+            getTimeoutMs: () => 10_000,
+            now: clock.now,
+            delay: clock.delay,
+            onIdleSecondsChange: (value) => seconds.push(value),
+        });
+
+        clock.advance(2500);
+        expect(tracker.idleSeconds).toBe(2);
+        tracker.setInhibited(true);
+        expect(tracker.idleSeconds).toBe(0);
+        clock.advance(5000);
+        expect(tracker.idleSeconds).toBe(0);
+        expect(seconds).toEqual([0, 1, 2, 0]);
+
+        tracker.setInhibited(false);
+        clock.advance(1000);
+        expect(tracker.idleSeconds).toBe(1);
+        expect(seconds).toEqual([0, 1, 2, 0, 1]);
+        tracker.dispose();
+    });
+
+    it("idleTime 注册任意秒数阈值，每个空闲周期按阈值触发一次", () => {
+        const store = createIdleTriggerStore();
+        expect(store.register({ t: 2, promptId: "a" })).toEqual({ type: "set", promptId: "a", added: true });
+        expect(store.register({ t: 1, promptId: "b" })).toEqual({ type: "set", promptId: "b", added: true });
+        expect(store.list()).toEqual([
+            { promptId: "a", t: 2 },
+            { promptId: "b", t: 1 },
+        ]);
+        expect(store.poll(1)).toEqual(["b"]);
+        expect(store.poll(2)).toEqual(["a"]);
+        expect(store.poll(3)).toEqual([]);
+        // 输入后重新开始周期
+        expect(store.poll(0)).toEqual([]);
+        expect(store.poll(1)).toEqual(["b"]);
+        expect(store.poll(2)).toEqual(["a"]);
+        // 同 promptId 覆盖阈值，t<=0 取消
+        expect(store.register({ t: 5, promptId: "a" })).toEqual({ type: "set", promptId: "a", added: false });
+        expect(store.poll(3)).toEqual([]);
+        expect(store.poll(5)).toEqual(["a"]);
+        expect(store.register({ t: 0, promptId: "a" })).toEqual({ type: "removed", promptId: "a", existed: true });
+        expect(store.poll(10)).toEqual([]);
+        store.register({ t: 3, promptId: "c" });
+        expect(store.register(null)).toEqual({ type: "cleared", promptIds: ["b", "c"] });
+        expect(store.list()).toEqual([]);
+        expect(store.poll(20)).toEqual([]);
+    });
+
+    it("idleTime 参数校验", () => {
+        const store = createIdleTriggerStore();
+        expect(() => store.register("bad")).toThrow();
+        expect(() => store.register({ t: 1, promptId: "" })).toThrow();
+        expect(() => store.register({ t: Number.NaN, promptId: "a" })).toThrow();
     });
 
     it("归一配置值并保留 0 表示关闭", () => {

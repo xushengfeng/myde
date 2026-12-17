@@ -116,7 +116,7 @@ registerMockApp({ id: "my-app-2", name: "My App 2", icon: "▦", width: 800, hei
 
 mock 页面里也可以直接 `__desktopMock.defineApp({ id, name, icon, width, height })`，会注册成 `custom` 外观并补进启动台。
 
-桌面无输入达到空闲时间（默认 5 分钟，设置里可改）会自动锁屏，锁屏后 30 秒会自动息屏；`Super+L`、电源键、合盖、挂起也会进入锁屏。mock 调试/test 实例默认不因空闲自动锁屏（可用 `setAutoLock(true)` 打开空闲自动锁屏，`setAutoLock(false)` 关闭所有自动路径），合盖/挂起/锁屏自动息屏仍默认开启，手动 `Super+L` 始终可用。空闲状态写入只读 `desktop.<dev>.idle`。
+桌面无输入达到空闲时间（默认 5 分钟，设置里可改）会自动锁屏，锁屏后 30 秒会自动息屏；`Super+L`、电源键、合盖、挂起也会进入锁屏。mock 调试/test 实例默认不因空闲自动锁屏（可用 `setAutoLock(true)` 打开空闲自动锁屏，`setAutoLock(false)` 关闭所有自动路径），合盖/挂起/锁屏自动息屏仍默认开启，手动 `Super+L` 始终可用。空闲订阅集合写入只读 `desktop.<dev>.idle`（item id 列表），项 key 为 `desktop.<dev>.idle.<itemId>`，值 `{time, id}`；可通过动作 `desktop.<dev>.idleTime` 注册任意秒数触发。
 
 ## 远程互联 mock
 

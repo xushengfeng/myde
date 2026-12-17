@@ -58,19 +58,37 @@ describe("锁屏键盘", () => {
         expect((await lockState()).state).toBe("normal");
     });
 
-    run("空闲达到时间自动锁屏并更新 idle 状态", { timeout: 60000 }, async () => {
-        const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
+    run("空闲达到时间自动锁屏", { timeout: 60000 }, async () => {
         await desktop.evaluate("__mydeTest.setAutoLock(true)");
         await desktop.evaluate("__mydeTest.setIdleLockMs(300)");
         await waitSub("lock");
         expect((await lockState()).state).toBe("lock");
-        await desktop.waitFor(`__mydeTest.userRegistry.peek('desktop.${dev}.idle') === true`, 5000);
 
         await desktop.key("a");
-        await desktop.waitFor(`__mydeTest.userRegistry.peek('desktop.${dev}.idle') === false`, 5000);
         await desktop.evaluate("__mydeTest.setIdleLockMs(0)");
         await desktop.evaluate("__mydeTest.fingerprintMatch()");
         await desktop.waitFor("__mydeTest.lock().state === 'normal'", 5000);
+    });
+
+    run("idleTime 注册后按秒触发对应 idle item 事件并携带 promptId", { timeout: 60000 }, async () => {
+        const dev = await desktop.evaluate<string>("__mydeTest.deviceId");
+        const itemKey = `desktop.${dev}.idle.${dev}/p1`;
+        await desktop.evaluate("__mydeTest.setAutoLock(false)");
+        await desktop.evaluate("__mydeTest.setIdleLockMs(0)");
+        await desktop.evaluate(
+            `__mydeTest.userRegistry.invokeAction('desktop.${dev}.idleTime', { t: 1, promptId: 'p1' })`,
+        );
+        await desktop.waitFor(
+            `__mydeTest.userRegistry.peek('desktop.${dev}.idle')?.includes('${dev}/p1') && __mydeTest.userRegistry.peek('${itemKey}')?.id === 'p1' && __mydeTest.userRegistry.peek('${itemKey}')?.time >= 1`,
+            5000,
+        );
+        await desktop.evaluate(
+            `__mydeTest.userRegistry.invokeAction('desktop.${dev}.idleTime', { t: 0, promptId: 'p1' })`,
+        );
+        await desktop.waitFor(
+            `__mydeTest.userRegistry.peek('${itemKey}') === undefined && __mydeTest.userRegistry.peek('desktop.${dev}.idle')?.length === 0`,
+            5000,
+        );
     });
 
     run("时钟界面 Enter 进密码、其它键直接输入，Esc 逐级退到熄屏", { timeout: 60000 }, async () => {

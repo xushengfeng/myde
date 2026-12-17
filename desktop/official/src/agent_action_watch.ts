@@ -112,6 +112,10 @@ const ACTION_WATCH_RULES: ActionWatchRule[] = [
         watch: (match) => [`desktop.${match[1]}.state`],
     },
     {
+        pattern: /^desktop\.([^.]+)\.idleTime$/,
+        watch: (match) => [`desktop.${match[1]}.idle`],
+    },
+    {
         pattern: /^system\.([^.]+)\.refresh$/,
         watch: (match) => [
             `system.${match[1]}.cpu`,
