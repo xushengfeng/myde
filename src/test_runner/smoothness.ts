@@ -60,8 +60,15 @@ export type FrameMark = {
     at: number;
 };
 
+export type SmoothnessAnalysisOptions = Omit<FrameRecorderOptions, "durationMs">;
+
+export type SmoothnessReportOptions = Required<Omit<FrameRecorderOptions, "region" | "durationMs">> & {
+    region?: RecordRegion;
+    durationMs?: number;
+};
+
 export type SmoothnessReport = {
-    options: Required<Omit<FrameRecorderOptions, "region">> & { region?: RecordRegion };
+    options: SmoothnessReportOptions;
     /** 分析区域的实际像素尺寸 */
     size: { width: number; height: number };
     durationMs: number;
@@ -107,13 +114,15 @@ const DEFAULTS = {
     flow: true,
 };
 
-type RawFrame = {
+export type RawSmoothnessFrame = {
     /** 绝对时间（ms） */
     time: number;
     width: number;
     height: number;
     png: Buffer;
 };
+
+type RawFrame = RawSmoothnessFrame;
 
 /**
  * 通过 CDP screencast 逐帧取图，得到每帧亮度图和相邻帧差异。
@@ -247,9 +256,28 @@ export class FrameRecorder {
     }
 }
 
-function decodePngDimensions(png: Buffer) {
+export function decodePngDimensions(png: Buffer) {
     const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
     return { width: view.getUint32(16), height: view.getUint32(20) };
+}
+
+/** 用已采集的帧（如虚拟时钟逐帧截图）生成同一套流畅度报告。 */
+export function buildSmoothnessReport(
+    raw: RawSmoothnessFrame[],
+    rawMarks: FrameMark[],
+    options: SmoothnessAnalysisOptions,
+    regionRect: { x: number; y: number; width: number; height: number } | undefined,
+    viewport: { width: number; height: number },
+    origin: number,
+): SmoothnessReport {
+    const resolved: SmoothnessReportOptions = {
+        maxSide: options.maxSide ?? DEFAULTS.maxSide,
+        tileThreshold: options.tileThreshold ?? DEFAULTS.tileThreshold,
+        tileSize: options.tileSize ?? DEFAULTS.tileSize,
+        flow: options.flow ?? DEFAULTS.flow,
+        ...(options.region ? { region: options.region } : {}),
+    };
+    return analyze(raw, rawMarks, resolved, regionRect, viewport, origin);
 }
 
 function percentile(values: number[], p: number) {
@@ -262,7 +290,7 @@ function percentile(values: number[], p: number) {
 function analyze(
     raw: RawFrame[],
     rawMarks: FrameMark[],
-    options: SmoothnessReport["options"],
+    options: SmoothnessReportOptions,
     regionRect: { x: number; y: number; width: number; height: number } | undefined,
     viewport: { width: number; height: number },
     origin: number,

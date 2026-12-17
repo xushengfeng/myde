@@ -126,9 +126,17 @@ export function backgroundEffectAppPath() {
     return "test-window-blur";
 }
 
-/** 启动浏览器里的桌面 mock（不启 weston/真实 Wayland）；默认恢复虚拟时钟跟随真实帧推进 */
-export async function startMockDesktop(): Promise<DesktopRunner> {
-    const desktop = await startDesktopRunner({ desktop: ":desktop-mock", timeout: 60000, showWindow: true });
+/**
+ * 启动浏览器里的桌面 mock（不启 weston/真实 Wayland）；默认恢复虚拟时钟跟随真实帧推进。
+ * `quiet` 跳过示例通知/Mpris 和假远端自动连接，适合逐帧像素测试。
+ */
+export async function startMockDesktop(opts: { quiet?: boolean } = {}): Promise<DesktopRunner> {
+    const desktop = await startDesktopRunner({
+        desktop: ":desktop-mock",
+        timeout: 60000,
+        showWindow: true,
+        ...(opts.quiet ? { env: { MYDE_MOCK_QUIET: "1" } } : {}),
+    });
     await desktop.waitFor("document.documentElement.dataset.desktopMockReady === '1'", 60000);
     // 默认假远端设备会带两个待拉取窗口；窗口管理用例从空桌面开始，先清掉
     await desktop.evaluate(`

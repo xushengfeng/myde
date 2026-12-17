@@ -82,7 +82,7 @@ try {
 - `test-window` / `test-window-blur` mock 软件替代 `test/simple_app` 的 `window_open` / `background_effect`：支持 `CREATE_DELAY_MS`、`BUFFER_DELAY_MS`、`CREATE_AT`、`BUFFER_AT`、`DECORATED`、`SIZE_MODE=configure`、`ALPHA` 等环境变量；`test-child-window` 替代 `child_window` 的父子窗口场景。
 - 时序敏感用例（启动动画、全屏/最大化过渡、窗口几何、总览采样、打断、overlay 等）用 `pauseClock` + `stepClock`/`__desktopMock.clock.stepFrame` 按 120Hz 虚拟时钟确定性推进并逐帧断言，不依赖 `performance.now()`/rAF 或真实 `sleep` 碰运气。
 - `window/helpers.ts` 的 `waitVirtual(desktop, ms)` 保持时钟 live 状态不变推进虚拟时间；`waitState()` 在 mock 时钟 live 时自动逐虚拟帧步进等待状态，不再按真实 40ms 轮询。官方桌面 UI 的动画/交互延迟走 `clock`（`delay`/`nextFrame`/`now`，含 `AnimationGear` 与触控板状态机），mock 页面和 mock 软件也接入同一时钟；外部系统/墙钟语义仍保留真实时间，CSS transition/animation 由浏览器真实时间驱动、不接入虚拟时钟。
-- 需要真实 Wayland/系统服务的用例（`window_open` 真实应用冒烟、`smoothness` 真实合成帧率、真实协议/系统集成）仍用 `desktop/official` + weston。
+- 需要真实 Wayland/系统服务的用例（`window_open` 真实应用冒烟、真实协议/系统集成）仍用 `desktop/official` + weston；官方桌面 `smoothness` 已改用 mock + 虚拟时钟，真实合成帧率/推流由 `src/test_runner/smoothness.test.ts` 验证。
 
 ## 流畅度测试（逐帧像素）
 
@@ -116,7 +116,8 @@ console.log(formatReport(report));
 - `spanMs`：累计到 95% 运动量的时间跨度。easeOut 动画的大部分变化在前半段，跨度会小于动画时长。
 - `maxStallMs`：运动过程中相邻变化帧的最大间隔，掉帧或停顿会变大。
 - 响应延迟：`recorder.mark()` 记输入时刻，`responseLatencies(report)` 给出每个标记到第一帧变化的延迟；`flow` 是逐帧位移估计，连续拖动应持续有变化，打断后方向应立即翻转。
-- 官方桌面的用例在 `desktop/official/test/smoothness.test.ts`：`pnpm test:smoothness`（需要先 `pnpm build:desktop`）。
+- `desktop/official/test/smoothness.test.ts` 用 mock 桌面 + 虚拟时钟：`smoothness_virtual.ts` 的 `VirtualFrameRecorder` 暂停时钟、每个虚拟帧推进后 `Page.captureScreenshot` 取图，再用同一个 `buildSmoothnessReport` 分析；时间轴确定、不依赖真实合成帧率和 rAF 抖动。`startMockDesktop({ quiet: true })` 跳过示例通知/Mpris 和假远端自动连接（`MYDE_MOCK_QUIET=1`），避免浮层落进采样窗口。切屏方向直接逐帧采样屏幕 `visual.x`，不依赖近似像素位移估计。
+- 真实推流/合成帧率由 `src/test_runner/smoothness.test.ts` 验证：`pnpm test:smoothness` 同时跑官方桌面虚拟用例和这组真实对照用例。
 - 三指手势走 evdev 触摸板，window 模式的 CDP 输入到不了 `multiStart`；用 `__mydeTest.touchpadFeed` 注入假触摸板原始事件（见下），连续输入也可以用内部窗口标题栏拖拽测“跟手”和“反向打断”。
 
 官方桌面在同步初始化（快捷键、输入聚合层、工具栏注册完毕）后设置 `document.documentElement.dataset.desktopReady = "1"`，测试要等这个标记再发输入，否则第一次按键可能落在初始化完成之前。
@@ -201,4 +202,4 @@ pnpm test:host-services
 
 `pnpm test` 先由 `src/test_runner/global_setup.ts` 构建一次 `out/`，各 runner 用 `--skipBuild` 只启动 Electron，省掉每个测试文件重复构建；测试文件仍然串行，因为 dma-buf GPU 内存、逐帧流畅度这类用例会被同时运行的 Electron 实例干扰。
 
-`pnpm test:desktop` 分成两段：`test:desktop:mock` 用 `vitest.desktop-mock.config.ts` 并行跑纯 mock、无截图的窗口/UI 用例（`vitest.desktop-tests.ts` 列表），默认 `maxWorkers=2`，可用 `MYDE_TEST_WORKERS` 调 1–4；`test:desktop:serial` 串行跑其余桌面测试，包括 `child_window`/`overview_move` 截图、`remote_mask`/`remote_window`/`mock_remote*` 远端 loopback、`smoothness`、`window_open`、`desktop.e2e`、`agent`、`file_share_ui`、`screencast_portal` 等真实链路/性能敏感用例。第一段构建 `out/`，第二段用 `MYDE_TEST_SKIP_BUILD=1` 复用。逐帧流畅度仍建议单独跑 `pnpm test:smoothness` / `pnpm test:window-open`。单独 `vitest run` 或跑 `test:xxx` 单文件脚本时仍然每个文件自己构建，保证改完源码后用的是最新产物。每个 runner 的 weston/Xwayland、私有总线、userData 都是独立的。
+`pnpm test:desktop` 分成两段：`test:desktop:mock` 用 `vitest.desktop-mock.config.ts` 并行跑纯 mock、无截图的窗口/UI 用例（`vitest.desktop-tests.ts` 列表），默认 `maxWorkers=2`，可用 `MYDE_TEST_WORKERS` 调 1–4；`test:desktop:serial` 串行跑其余桌面测试，包括 `child_window`/`overview_move`/`smoothness` 等截图/逐帧采集、`remote_mask`/`remote_window`/`mock_remote*` 远端 loopback、`window_open`、`desktop.e2e`、`agent`、`file_share_ui`、`screencast_portal` 等真实链路/性能敏感用例。第一段构建 `out/`，第二段用 `MYDE_TEST_SKIP_BUILD=1` 复用。逐帧流畅度仍建议单独跑 `pnpm test:smoothness` / `pnpm test:window-open`。单独 `vitest run` 或跑 `test:xxx` 单文件脚本时仍然每个文件自己构建，保证改完源码后用的是最新产物。每个 runner 的 weston/Xwayland、私有总线、userData 都是独立的。

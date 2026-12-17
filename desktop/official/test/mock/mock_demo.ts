@@ -59,6 +59,15 @@ setMockAppNow(() => clock.now());
 const FRAME_MS = 1000 / 120;
 
 const searchParams = new URLSearchParams(location.search);
+const queryEnv = (() => {
+    try {
+        return JSON.parse(searchParams.get("env") ?? "{}") as Record<string, string>;
+    } catch {
+        return {};
+    }
+})();
+/** 安静模式：跳过示例通知/Mpris 和假远端自动连接，逐帧像素测试不受一次性浮层干扰 */
+const quiet = queryEnv.MYDE_MOCK_QUIET === "1";
 /** iframe 里的远端桌面：由父页面注入 loopback 对端，不再自己造假远端设备 */
 const isPeerDesktop = searchParams.get("role") === "peer";
 /** 本机页面接一整台远端桌面，而不是假远端设备 */
@@ -769,6 +778,7 @@ function initMockData() {
     addMockAudioStream(84, "系统声音", "output", undefined, "system-sounds", 1.0, false);
     addMockAudioStream(85, "麦克风", "input", 3456, "speech-dispatcher", 0.6, false);
 
+    if (quiet) return;
     // 通知示例
     delay(1000, () => {
         sendMockNotification(
@@ -1145,7 +1155,7 @@ async function init() {
     }
 
     // 桌面 main 已经调用过 connect.init()；这里把 loopback 对端接上
-    await startConnect();
+    if (!quiet) await startConnect();
     document.documentElement.dataset.desktopMockReady = "1";
 }
 

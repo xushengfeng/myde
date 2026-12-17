@@ -147,5 +147,6 @@ e2e（整桌面）只留结构、事件存在性与像素；运动/时序断言�
 - 触控板测试模式把 `now`/`delay` 注入到虚拟时钟（tap/hold/多指手势状态机都跟虚拟时间）；mock 页面的示例通知/Mpris、loopback 连接超时、假远端窗口帧循环和 mock 软件时间源也接入同一个 clock。真实跨 frame 的 iframe 加载轮询和 live 模式的 rAF 泵保留真实时间。
 - `test/mock/test-window.ts` 的 `test-window`/`test-window-blur` 与 `test/mock/test-child-window.ts` 的 `test-child-window` 模拟 `window_open`、`background_effect`、`child_window` 的延迟建窗/首帧、服务端装饰、configure 重绘、半透明、模糊区域、父子窗口和着色内容。
 - 时序敏感断言暂停虚拟时钟后逐帧步进、在页内同步读取 DOM/state，例如启动动画（`launch.test.ts`）、全屏过渡（`fullscreen_animation.test.ts`）、几何跟随（`geometry.test.ts`）、设置窗口最大化（`settings.test.ts`）、预览采样（`overview.test.ts`）、置顶 mask 模糊（`pin.test.ts`）、交互打断（`interrupt.test.ts`）。
-- 保留真实链路验证：`test/window_open.test.ts`（真实 Rust 客户端与像素）、`test/smoothness.test.ts`（真实合成帧率）、`test/screencast_portal.test.ts`、`test/agent.test.ts`、`test/file_share_ui.test.ts` 等系统集成用例仍使用 `desktop/official`。
-- 并行运行用 `pnpm test:desktop:mock`（默认 2 worker）；截图、远端 loopback 和真实链路/流畅度用例留在 `pnpm test:desktop:serial`，`pnpm test:desktop` 依次执行两段。
+- `test/smoothness.test.ts` 也改为 mock 桌面 + 虚拟时钟：`smoothness_virtual.ts` 的 `VirtualFrameRecorder` 每推一虚拟帧就截图并采样，用同一套像素分析断言动画分散、响应延迟、方向和打断；用 `startMockDesktop({ quiet: true })` 关掉 mock 示例通知/互联浮层。真实合成帧率/推流链路由 `src/test_runner/smoothness.test.ts` 验证。
+- 保留真实链路验证：`test/window_open.test.ts`（真实 Rust 客户端与像素）、`test/screencast_portal.test.ts`、`test/agent.test.ts`、`test/file_share_ui.test.ts` 等系统集成用例仍使用 `desktop/official`。
+- 并行运行用 `pnpm test:desktop:mock`（默认 2 worker）；截图/逐帧采集（含虚拟时钟 `smoothness`）、远端 loopback 和真实链路用例留在 `pnpm test:desktop:serial`，`pnpm test:desktop` 依次执行两段。

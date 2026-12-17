@@ -48,7 +48,7 @@ __desktopMock.launch("bouncing-ball", { openDelayMs: 500 }); // 走真实启动�
 __desktopMock.clock.step(1000); // 500ms 时创建窗口，随后逐帧执行启动/窗口/mock 软件动画
 ```
 
-页面默认跟随真实 rAF 播放，`?clock=paused` 可让它一开始就停住。页面还会设置 `__mydeTestMode=1`，让桌面挂出 `__mydeTest` 入口（浏览器构建里 `process.env` 会被 Vite 定死，不能靠 `testMode=on`）。
+页面默认跟随真实 rAF 播放，`?clock=paused` 可让它一开始就停住。页面还会设置 `__mydeTestMode=1`，让桌面挂出 `__mydeTest` 入口（浏览器构建里 `process.env` 会被 Vite 定死，不能靠 `testMode=on`）。环境变量 `MYDE_MOCK_QUIET=1`（经 `startDesktopRunner` 的 `env` 传入）会跳过示例通知/Mpris 和假远端自动连接，适合逐帧像素测试避免一次性浮层干扰。
 
 | `__desktopMock` | 说明 |
 |---|---|
