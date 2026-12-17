@@ -1,13 +1,17 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
-import { sleep } from "../../../../src/test_runner/process_utils";
-import { currentScreen, launchMock, mockAppPath, resetDesktop, startFingerGesture, state, waitState } from "./helpers";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import {
+    currentScreen,
+    launchMock,
+    resetDesktop,
+    startFingerGesture,
+    startMockDesktop,
+    state,
+    waitState,
+    waitVirtual,
+} from "./helpers";
 
-const entry = path.join(__dirname, "../../dist/index.js");
-const hasBuild = fs.existsSync(entry) && fs.existsSync(mockAppPath());
-const run = hasBuild ? it : it.skip;
+const run = it;
 const META = 4;
 const ALT = 1;
 
@@ -39,8 +43,7 @@ const enterOverview = async () => {
 
 describe("搜索与全局模式", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     beforeEach(async () => {
@@ -198,7 +201,7 @@ describe("搜索与全局模式", () => {
         await desktop.evaluate(
             `__mydeTest.placeWindow(${JSON.stringify(win.handle)}, ${JSON.stringify(win.screen)}, 80, 120)`,
         );
-        await sleep(200);
+        await waitVirtual(desktop, 200);
 
         await desktop.key("Tab", { modifiers: META });
         const exited = await waitState(
@@ -291,7 +294,7 @@ describe("搜索与全局模式", () => {
         await waitState(desktop, (value) => value.launcher?.focused === true);
 
         await desktop.key("Space", { modifiers: ALT });
-        await sleep(250);
+        await waitVirtual(desktop, 250);
         const stillOpen = await state(desktop);
         expect(stillOpen.overview).toBe(true);
         expect(stillOpen.launcher?.binding).toEqual({ kind: "line", level: 1 });

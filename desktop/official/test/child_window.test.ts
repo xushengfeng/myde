@@ -1,15 +1,10 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../src/test_runner/desktop_runner";
+import type { DesktopRunner } from "../../../src/test_runner/desktop_runner";
 import { decodePng } from "../../../src/test_runner/png";
-import { sleep } from "../../../src/test_runner/process_utils";
-import { getProjectRoot } from "../../../src/test_runner/test_runner";
+import { startMockDesktop, waitVirtual } from "./window/helpers";
 
-const entry = path.join(__dirname, "../dist/index.js");
-const binary = path.join(getProjectRoot(), "test/simple_app/target/debug/child_window");
-const hasBuild = fs.existsSync(entry) && fs.existsSync(binary);
-const run = hasBuild ? it : it.skip;
+const run = it;
+const mockExec = "test-child-window";
 
 const APP_ID = "child-window-test";
 
@@ -70,14 +65,14 @@ async function centerPixel(snapshot: Snapshot, child: FrameInfo) {
 async function launchChildWindowApp(env: Record<string, string>) {
     await desktop.evaluate(`
         __mydeTest.launchApp({
-            exec: ${JSON.stringify(binary)},
+            exec: ${JSON.stringify(mockExec)},
             name: "Child Window Test",
             appid: ${JSON.stringify(APP_ID)},
-            env: { APP_ID: ${JSON.stringify(APP_ID)}, LIFETIME_MS: "9000", ...${JSON.stringify(env)} },
+            env: { APP_ID: ${JSON.stringify(APP_ID)}, ...${JSON.stringify(env)} },
         })
     `);
     await desktop.waitFor(`document.querySelectorAll("[data-client-frame]").length === 2`, 15000);
-    await sleep(1500);
+    await waitVirtual(desktop, 1500);
     return desktop.evaluate<Snapshot>(snapshotExpr);
 }
 
@@ -110,13 +105,8 @@ function expectChildOnTop(snapshot: Snapshot) {
 
 describe("父窗口的弹窗子窗口层叠", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({
-            desktop: "desktop/official",
-            timeout: 60000,
-            showWindow: true,
-        });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
-        await sleep(400);
+        desktop = await startMockDesktop();
+        await waitVirtual(desktop, 400);
     });
 
     afterAll(async () => {

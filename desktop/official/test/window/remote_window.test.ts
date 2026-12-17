@@ -1,13 +1,12 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
-import { resetDesktop, state, waitState } from "./helpers";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import { resetDesktop, startMockDesktop, state, waitState, waitVirtual } from "./helpers";
 
 let desktop: DesktopRunner;
 
 describe("远端窗口 content", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     afterEach(async () => {
@@ -152,7 +151,7 @@ describe("远端窗口 content", () => {
         const id = "remote-window:test-device/w3";
         await desktop.waitFor(`!!document.querySelector("[data-internal-window='${id}']")`, 5000);
         // 打开时会短暂忽略在途的旧元数据
-        await new Promise((resolve) => setTimeout(resolve, 800));
+        await waitVirtual(desktop, 800);
         const uiScale = await desktop.evaluate<number>(
             `Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--desktop-ui-scale")) || 1`,
         );
@@ -413,6 +412,11 @@ describe("远端窗口 content", () => {
         );
         await desktop.waitFor(`!!document.querySelector("[data-internal-window='${mirrorId}']")`, 5000);
         await desktop.waitFor(`!document.querySelector("[data-internal-window='${pendingId}']")`, 5000);
+        // 等拉取后的整框过渡收尾再测尺寸
+        await desktop.waitFor(
+            `Math.abs((document.querySelector("[data-internal-window='${mirrorId}']")?.getBoundingClientRect().width ?? 0) - ${900 * uiScale}) < 0.05`,
+            5000,
+        );
         // 普通状态拉取后沿用源窗口当前尺寸，视觉尺寸乘接收方界面缩放
         const mirrorBox = await desktop.evaluate<{ width: number; height: number; titlebar: number }>(`
             (() => {

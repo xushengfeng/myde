@@ -1,12 +1,8 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
-import { resetDesktop, state } from "./helpers";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import { pauseClock, resetDesktop, startMockDesktop, state, stepClock } from "./helpers";
 
-const entry = path.join(__dirname, "../../dist/index.js");
-const hasBuild = fs.existsSync(entry);
-const run = hasBuild ? it : it.skip;
+const run = it;
 
 const SETTINGS = "internal:settings";
 
@@ -16,8 +12,7 @@ const closeSettings = () => desktop.evaluate(`__mydeTest.closeInternalWindow(${J
 
 describe("设置窗口", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     beforeEach(async () => {
@@ -36,38 +31,34 @@ describe("设置窗口", () => {
 
     run("从图标启动并飞入，落地后露出设置内容", { timeout: 30000 }, async () => {
         await desktop.evaluate("__mydeTest.setAnimationSpeed(1)");
-        // 先开始采样，再打开设置：飞行时间很短，轮询状态可能错过中间帧
-        await desktop.evaluate(`
+        await pauseClock(desktop);
+        const { samples, finalWidth, launches } = await desktop.evaluate<{
+            samples: { t: number; width: number; mask: boolean }[];
+            finalWidth: number;
+            launches: number;
+        }>(`
             (() => {
-                window.__settingsLaunchSamples = [];
-                const started = performance.now();
-                const tick = () => {
+                __mydeTest.openSettings({ rect: { left: 600, top: 400, width: 64, height: 64 } });
+                const dt = 1000 / 120;
+                const samples = [];
+                for (let i = 1; i <= 420; i++) {
+                    __desktopMock.clock.stepFrame(dt);
                     const el = document.querySelector("[data-internal-window='${SETTINGS}']");
                     const rect = el?.getBoundingClientRect();
-                    window.__settingsLaunchSamples.push({
-                        t: performance.now() - started,
+                    samples.push({
+                        t: i * dt,
                         width: rect?.width ?? 0,
                         mask: !!el?.querySelector("[data-desktop-ui='pending-frame']"),
                     });
-                    if (performance.now() - started < 3000) requestAnimationFrame(tick);
+                }
+                const el = document.querySelector("[data-internal-window='${SETTINGS}']");
+                return {
+                    samples,
+                    finalWidth: el ? el.getBoundingClientRect().width : -1,
+                    launches: __mydeTest.state().launches.length,
                 };
-                requestAnimationFrame(tick);
             })()
         `);
-        await desktop.evaluate(`
-            __mydeTest.openSettings({
-                rect: { left: 600, top: 400, width: 64, height: 64 },
-            })
-        `);
-
-        await desktop.waitFor("__mydeTest.state().launches.length === 0", 10000);
-        await desktop.waitFor(
-            `!document.querySelector("[data-internal-window='${SETTINGS}'] [data-desktop-ui='pending-frame']")`,
-            5000,
-        );
-        const samples = await desktop.evaluate<{ t: number; width: number; mask: boolean }[]>(
-            "window.__settingsLaunchSamples ?? []",
-        );
         const widths = samples.flatMap((sample) => (sample.width > 0 ? [sample.width] : []));
         expect(widths.length).toBeGreaterThan(5);
         expect(Math.min(...widths), "飞入时窗口还比最终尺寸小").toBeLessThan(500);
@@ -75,17 +66,12 @@ describe("设置窗口", () => {
             samples.some((sample) => sample.mask),
             "飞入期间由启动 mask 盖住设置内容",
         ).toBe(true);
+        expect(launches, "启动应该已经收尾").toBe(0);
 
         const opened = await state(desktop);
         const win = opened.windows.find((item) => item.handle === SETTINGS);
         expect(win).toBeTruthy();
         expect(win?.rect).toBeTruthy();
-        const finalWidth = await desktop.evaluate<number>(`
-            (() => {
-                const el = document.querySelector("[data-internal-window='${SETTINGS}']");
-                return el ? el.getBoundingClientRect().width : -1;
-            })()
-        `);
         expect(finalWidth, "起飞后回到正常窗口宽度").toBeGreaterThan(600);
         // 客户端样式标题栏带最大化按钮
         const hasMaximize = await desktop.evaluate<boolean>(
@@ -96,48 +82,45 @@ describe("设置窗口", () => {
 
     run("最大化/恢复由 frame 播放动画并处理装饰状态", { timeout: 40000 }, async () => {
         await desktop.evaluate("__mydeTest.setAnimationSpeed(1)");
+        await pauseClock(desktop);
         await desktop.evaluate(`__mydeTest.openSettings({ rect: { left: 600, top: 400, width: 64, height: 64 } })`);
-        await desktop.waitFor("__mydeTest.state().launches.length === 0", 10000);
+        await stepClock(desktop, 500);
         const before = await state(desktop);
         const beforeWin = before.windows.find((item) => item.handle === SETTINGS);
         expect(beforeWin?.rect).toBeTruthy();
         const normal = beforeWin?.rect;
-        const startSampling = (key: string) =>
-            desktop.evaluate(`
-                (() => {
-                    window.${key} = [];
-                    const started = performance.now();
-                    const tick = () => {
-                        const el = document.querySelector("[data-internal-window='${SETTINGS}']");
-                        const rect = el?.getBoundingClientRect();
-                        if (rect) window.${key}.push({ t: performance.now() - started, w: rect.width });
-                        if (performance.now() - started < 2000) requestAnimationFrame(tick);
-                    };
-                    requestAnimationFrame(tick);
-                })()
-            `);
+        expect(before.launches.length).toBe(0);
 
-        await startSampling("__maxSamples");
-        await desktop.evaluate(`__mydeTest.toggleMaximize(${JSON.stringify(SETTINGS)})`);
-        await desktop.waitFor(
-            `(() => {
-                const el = document.querySelector("[data-internal-window='${SETTINGS}']");
-                if (!el) return false;
-                const box = el.getBoundingClientRect();
-                return Math.abs(box.width - ${before.available.width}) < 2 &&
-                    Math.abs(box.height - ${before.available.height}) < 2 &&
-                    Math.abs(box.left - ${before.available.x}) < 2 &&
-                    Math.abs(box.top - ${before.available.y}) < 2;
-            })()`,
-            5000,
-        );
-        const maxSamples = await desktop.evaluate<{ t: number; w: number }[]>("window.__maxSamples ?? []");
+        const maxSamples = await desktop.evaluate<{ t: number; w: number }[]>(`
+            (() => {
+                __mydeTest.toggleMaximize(${JSON.stringify(SETTINGS)});
+                const dt = 1000 / 120;
+                const samples = [];
+                for (let i = 1; i <= 120; i++) {
+                    __desktopMock.clock.stepFrame(dt);
+                    const el = document.querySelector("[data-internal-window='${SETTINGS}']");
+                    const rect = el?.getBoundingClientRect();
+                    if (rect) samples.push({ t: i * dt, w: rect.width });
+                }
+                return samples;
+            })()
+        `);
         const growing = maxSamples.filter(
             (sample) => sample.w > (normal?.w ?? 0) + 5 && sample.w < before.available.width - 5,
         );
         expect(growing.length, "最大化应该由 frame 动画到可用区，而不是瞬间跳").toBeGreaterThan(2);
         const maxedState = await state(desktop);
         expect(maxedState.windows.find((item) => item.handle === SETTINGS)?.maximized).toBe(true);
+        const maxBox = await desktop.evaluate<{ x: number; y: number; width: number; height: number } | null>(`
+            (() => {
+                const el = document.querySelector("[data-internal-window='${SETTINGS}']");
+                if (!el) return null;
+                const box = el.getBoundingClientRect();
+                return { x: box.left, y: box.top, width: box.width, height: box.height };
+            })()
+        `);
+        expect(maxBox?.width).toBeCloseTo(before.available.width, 0);
+        expect(maxBox?.height).toBeCloseTo(before.available.height, 0);
         const maxChrome = await desktop.evaluate<{ radius: string; maximized: boolean }>(`
             (() => {
                 const el = document.querySelector("[data-internal-window='${SETTINGS}']");
@@ -147,17 +130,20 @@ describe("设置窗口", () => {
         expect(maxChrome.maximized).toBe(true);
         expect(maxChrome.radius, "最大化时由 frame 收掉圆角").toBe("0px");
 
-        await startSampling("__unmaxSamples");
-        await desktop.evaluate(`__mydeTest.toggleMaximize(${JSON.stringify(SETTINGS)})`);
-        await desktop.waitFor(
-            `(() => {
-                const el = document.querySelector("[data-internal-window='${SETTINGS}']");
-                if (!el) return false;
-                return Math.abs(el.getBoundingClientRect().width - ${normal?.w ?? 0}) < 2;
-            })()`,
-            5000,
-        );
-        const unmaxSamples = await desktop.evaluate<{ t: number; w: number }[]>("window.__unmaxSamples ?? []");
+        const unmaxSamples = await desktop.evaluate<{ t: number; w: number }[]>(`
+            (() => {
+                __mydeTest.toggleMaximize(${JSON.stringify(SETTINGS)});
+                const dt = 1000 / 120;
+                const samples = [];
+                for (let i = 1; i <= 120; i++) {
+                    __desktopMock.clock.stepFrame(dt);
+                    const el = document.querySelector("[data-internal-window='${SETTINGS}']");
+                    const rect = el?.getBoundingClientRect();
+                    if (rect) samples.push({ t: i * dt, w: rect.width });
+                }
+                return samples;
+            })()
+        `);
         const shrinking = unmaxSamples.filter(
             (sample) => sample.w < before.available.width - 5 && sample.w > (normal?.w ?? 0) + 5,
         );

@@ -115,6 +115,15 @@ export async function createMockRemoteDevice(
         if (key.startsWith("input.") || key === "window.close") {
             inputs.push({ key, args, at: Date.now() });
         }
+        if (key === "window.setSize") {
+            const handle = args[0] as string;
+            const size = args[1] as { width?: number; height?: number } | undefined;
+            const info = server.windows.get(handle);
+            if (info && size?.width && size.width > 0 && size?.height && size.height > 0) {
+                info.rect = { ...info.rect, w: size.width, h: size.height };
+                server.emit("window.changed", info);
+            }
+        }
         rawNotify(key, ...args);
     };
     const rawRequest = server.request.bind(server);

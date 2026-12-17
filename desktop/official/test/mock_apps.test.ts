@@ -1,14 +1,9 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../src/test_runner/desktop_runner";
-import { sleep } from "../../../src/test_runner/process_utils";
-import { getProjectRoot } from "../../../src/test_runner/test_runner";
+import type { DesktopRunner } from "../../../src/test_runner/desktop_runner";
+import { mockAppPath, startMockDesktop, waitVirtual } from "./window/helpers";
 
-const entry = path.join(__dirname, "../dist/index.js");
-const mockApp = path.join(getProjectRoot(), "test/simple_app/target/debug/window_open");
-const hasBuild = fs.existsSync(entry) && fs.existsSync(mockApp);
-const run = hasBuild ? it : it.skip;
+const mockApp = mockAppPath();
+const run = it;
 
 type ScreenState = {
     id: string;
@@ -74,8 +69,7 @@ const apps = () => [
 
 describe("mock 应用", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     afterAll(async () => {
@@ -141,7 +135,7 @@ describe("mock 应用", () => {
         await desktop.key("Enter");
         await desktop.waitFor("__mydeTest.state().screens.some((screen) => screen.launchpad && screen.current)", 10000);
         // 等切屏动画结束，格子矩形才是最终位置
-        await sleep(800);
+        await waitVirtual(desktop, 800);
 
         const point = await desktop.evaluate<{ x: number; y: number } | null>(`
             (() => {
@@ -179,7 +173,7 @@ describe("mock 应用", () => {
             "长按应打开快捷动作菜单",
         );
         await desktop.mouse({ type: "up", x: point.x, y: point.y });
-        await sleep(300);
+        await waitVirtual(desktop, 300);
         expect((await state()).windows.length, "长按松手不应启动应用").toBe(0);
         expect(await desktop.evaluate(`document.querySelector("[data-desktop-ui='app-menu']") !== null`)).toBe(true);
 
@@ -240,7 +234,7 @@ describe("mock 应用", () => {
         expect(point).toBeTruthy();
         if (!point) return;
         await desktop.click(point.x, point.y, "right");
-        await sleep(300);
+        await waitVirtual(desktop, 300);
         expect(
             await desktop.evaluate(`document.querySelector("[data-desktop-ui='app-menu']") !== null`),
             "搜索结果右键不应打开动作菜单",
@@ -376,7 +370,7 @@ describe("mock 应用", () => {
         await desktop.waitFor(`document.querySelector("[data-launcher-input]")?.textContent.includes("启动台")`, 10000);
         await desktop.key("Enter");
         await desktop.waitFor("__mydeTest.state().screens.some((screen) => screen.launchpad && screen.current)", 10000);
-        await sleep(800);
+        await waitVirtual(desktop, 800);
         const point = await desktop.evaluate<{ x: number; y: number } | null>(`
             (() => {
                 const el = document.querySelector("[data-app-tile='${remoteId}']");

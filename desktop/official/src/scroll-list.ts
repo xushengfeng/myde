@@ -1,6 +1,7 @@
 import { view } from "dkh-ui";
 import { AnimationGear, type Time, timingFunction } from "myde-ui";
 import type { SemanticWheelEvent } from "../../../src/desktop-api";
+import { type Cancel, now as clockNow, delay } from "./clock";
 
 type Direction = "up" | "down" | "left" | "right";
 
@@ -442,10 +443,8 @@ export function dynamicScrollList<T>(options: {
     }
 
     function stopInertia() {
-        if (inertiaAnimId !== null) {
-            clearTimeout(inertiaAnimId);
-            inertiaAnimId = null;
-        }
+        inertiaAnimId?.();
+        inertiaAnimId = null;
     }
 
     function stopSmoothScroll() {
@@ -467,7 +466,7 @@ export function dynamicScrollList<T>(options: {
             velocity *= friction;
             const newScroll = Math.max(0, Math.min(currentScroll + velocity, getMaxScroll()));
             scrollGear.moveTo({ scroll: newScroll }, 0);
-            inertiaAnimId = setTimeout(animate, 16);
+            inertiaAnimId = delay(16, animate);
         };
         animate();
     }
@@ -516,13 +515,13 @@ export function dynamicScrollList<T>(options: {
     let touchVelocity = 0;
     let lastTouchTime = 0;
     let lastTouchPos = 0;
-    let inertiaAnimId: ReturnType<typeof setTimeout> | null = null;
+    let inertiaAnimId: Cancel | null = null;
     const friction = 0.9;
     const minVelocity = 2;
 
     let touchStartPos = 0;
     let touchStartScroll = 0;
-    let snapTimer: ReturnType<typeof setTimeout> | null = null;
+    let snapTimer: Cancel | null = null;
     // 合成事件（inputSim 模拟）没有活动指针，setPointerCapture 会失败，
     // 用拖拽指针 id 兜底，保证合成事件拖拽与指针捕获表现一致
     let dragPointerId: number | null = null;
@@ -549,10 +548,8 @@ export function dynamicScrollList<T>(options: {
 
         // 鼠标一个 wheel 事件切一页
         if (mouseWheel) {
-            if (snapTimer) {
-                clearTimeout(snapTimer);
-                snapTimer = null;
-            }
+            snapTimer?.();
+            snapTimer = null;
             if (delta > 0) nextPage();
             else if (delta < 0) prevPage();
             return;
@@ -560,17 +557,15 @@ export function dynamicScrollList<T>(options: {
 
         // 触控板/无法区分：按 dx dy 累计滚动，抬手或停顿后吸附
         if (wheel.wheelEnd) {
-            if (snapTimer) {
-                clearTimeout(snapTimer);
-                snapTimer = null;
-            }
+            snapTimer?.();
+            snapTimer = null;
             snapToNearest();
             return;
         }
         if (delta === 0) return;
         smoothScrollTo(smoothScrollTarget + delta);
-        if (snapTimer) clearTimeout(snapTimer);
-        snapTimer = setTimeout(snapToNearest, 150);
+        snapTimer?.();
+        snapTimer = delay(150, snapToNearest);
     });
 
     container.el.addEventListener("pointerdown", (e) => {
@@ -580,7 +575,7 @@ export function dynamicScrollList<T>(options: {
         touchStartPos = vertical ? e.clientY : e.clientX;
         touchStartScroll = currentScroll;
         lastTouchPos = touchStartPos;
-        lastTouchTime = Date.now();
+        lastTouchTime = clockNow();
         touchVelocity = 0;
         dragPointerId = e.pointerId;
         try {
@@ -596,7 +591,7 @@ export function dynamicScrollList<T>(options: {
         if (!container.el.hasPointerCapture(e.pointerId) && dragPointerId !== e.pointerId) return;
         e.preventDefault();
         const pos = vertical ? e.clientY : e.clientX;
-        const now = Date.now();
+        const now = clockNow();
         const dt = now - lastTouchTime;
         if (dt > 0) {
             touchVelocity = (lastTouchPos - pos) / dt;

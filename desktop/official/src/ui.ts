@@ -2,6 +2,7 @@ import { button, type ElType, image, pack, spacer, trackPoint, txt, view } from 
 import { AnimationGear, timingFunction } from "myde-ui";
 import type { ImComposeState } from "../../../src/sys_api/input_method";
 import { throttle } from "../../../src/utils/throttle";
+import { now as clockNow, nextFrame } from "./clock";
 import { getIconXEl } from "./icon";
 import { isInputEventComposing, uInput } from "./input";
 import type { BindingSource } from "./registry";
@@ -346,7 +347,7 @@ export function uPasswdInput() {
     }
     const resizeObserver = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(syncWidth);
     resizeObserver?.observe(textEl.el);
-    requestAnimationFrame(syncWidth);
+    nextFrame(syncWidth);
 
     function setKeys() {
         field.setList(keys.slice());
@@ -2454,7 +2455,7 @@ export function imeCandidatePopup(op: ImeCandidateHandlers) {
     el.on("wheel", (e) => {
         e.preventDefault();
         e.stopPropagation();
-        const now = performance.now();
+        const now = clockNow();
         if (now - wheelAt < 80) return;
         wheelAt = now;
         if (e.deltaY > 0) op.nextPage();

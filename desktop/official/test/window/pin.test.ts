@@ -1,24 +1,23 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
 import {
     drag,
     elementBox,
     frameBox,
     launchMock,
     mockAppPath,
+    pauseClock,
     resetDesktop,
     screenById,
     startFingerGesture,
+    startMockDesktop,
     state,
     waitState,
+    waitVirtual,
     windowByAppid,
 } from "./helpers";
 
-const entry = path.join(__dirname, "../../dist/index.js");
-const hasBuild = fs.existsSync(entry) && fs.existsSync(mockAppPath());
-const run = hasBuild ? it : it.skip;
+const run = it;
 const META = 4;
 
 let desktop: DesktopRunner;
@@ -27,7 +26,7 @@ const enterOverview = async () => {
     await desktop.key("Tab", { modifiers: META });
     const value = await waitState(desktop, (state) => state.overviewProgress >= 0.999, 8000, "进入全局预览");
     // 等 grid 卡片落定后再取按钮坐标
-    await new Promise((resolve) => setTimeout(resolve, 360));
+    await waitVirtual(desktop, 360);
     return value;
 };
 
@@ -36,8 +35,7 @@ const pinButtonBox = (handle: string) =>
 
 describe("全局置顶", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     beforeEach(async () => {
@@ -198,7 +196,7 @@ describe("全局置顶", () => {
         const beforeCount = pinned.screens.length;
 
         // 置顶屏是新插入的卡片，等 grid 重排落定后再取按钮坐标
-        await new Promise((resolve) => setTimeout(resolve, 420));
+        await waitVirtual(desktop, 420);
         const box2 = await pinButtonBox(first.handle);
         expect(box2).toBeTruthy();
         if (!box2) return;
@@ -229,7 +227,7 @@ describe("全局置顶", () => {
         await desktop.click(firstBox.x + firstBox.width / 2, firstBox.y + firstBox.height / 2);
         await waitState(desktop, (value) => windowByAppid(value, "pin-m1")?.pinned === true, 8000, "第一个窗口置顶");
 
-        await new Promise((resolve) => setTimeout(resolve, 420));
+        await waitVirtual(desktop, 420);
         const secondBox = await pinButtonBox(second.handle);
         expect(secondBox).toBeTruthy();
         if (!secondBox) return;
@@ -252,7 +250,7 @@ describe("全局置顶", () => {
         expect(both.overview).toBe(true);
 
         // 退出置顶其中一个，另一个保持置顶，预览不退出
-        await new Promise((resolve) => setTimeout(resolve, 420));
+        await waitVirtual(desktop, 420);
         const firstBoxAgain = await pinButtonBox(first.handle);
         expect(firstBoxAgain).toBeTruthy();
         if (!firstBoxAgain) return;
@@ -284,12 +282,12 @@ describe("全局置顶", () => {
         await desktop.click(firstBox.x + firstBox.width / 2, firstBox.y + firstBox.height / 2);
         await waitState(desktop, (value) => windowByAppid(value, "pin-full-a")?.pinned === true);
 
-        await new Promise((resolve) => setTimeout(resolve, 420));
+        await waitVirtual(desktop, 420);
         const secondBox = await pinButtonBox(second.handle);
         expect(secondBox).toBeTruthy();
         if (!secondBox) return;
         await desktop.click(secondBox.x + secondBox.width / 2, secondBox.y + secondBox.height / 2);
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        await waitVirtual(desktop, 500);
 
         const after = await state(desktop);
         const pinnedScreens = after.screens.filter((screen) => screen.pinned);
@@ -319,7 +317,7 @@ describe("全局置顶", () => {
         if (!firstBox) return;
         await desktop.click(firstBox.x + firstBox.width / 2, firstBox.y + firstBox.height / 2);
         await waitState(desktop, (value) => windowByAppid(value, "pin-resize-a")?.pinned === true);
-        await new Promise((resolve) => setTimeout(resolve, 420));
+        await waitVirtual(desktop, 420);
         const secondBox = await pinButtonBox(second.handle);
         expect(secondBox).toBeTruthy();
         if (!secondBox) return;
@@ -335,7 +333,7 @@ describe("全局置顶", () => {
 
         await desktop.key("Tab", { modifiers: META });
         await waitState(desktop, (value) => !value.overview);
-        await new Promise((resolve) => setTimeout(resolve, 600));
+        await waitVirtual(desktop, 600);
         expect((await state(desktop)).overview, "拖动前应仍在常规模式").toBe(false);
 
         const a = windowByAppid(pinned, "pin-resize-a");
@@ -350,7 +348,7 @@ describe("全局置顶", () => {
         await desktop.evaluate(
             `__mydeTest.placeWindow(${JSON.stringify(b.handle)}, ${JSON.stringify(pinnedScreenId)}, 0, 28)`,
         );
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        await waitVirtual(desktop, 300);
 
         const frame = await frameBox(desktop, b.handle);
         expect(frame).toBeTruthy();
@@ -385,12 +383,12 @@ describe("全局置顶", () => {
         // 回到常规，再用手势上滑一点点：置顶窗口应随屏一起缩小
         await desktop.key("Tab", { modifiers: META });
         await waitState(desktop, (value) => !value.overview);
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        await waitVirtual(desktop, 500);
         await desktop.evaluate("__mydeTest.setAnimationSpeed(1)");
 
         const gesture = await startFingerGesture(desktop);
         await gesture.move(0, -70, 4);
-        await new Promise((resolve) => setTimeout(resolve, 120));
+        await waitVirtual(desktop, 120);
         const mid = await gesture.state();
         expect(mid.overviewProgress).toBeGreaterThan(0);
 
@@ -430,64 +428,55 @@ describe("全局置顶", () => {
 
         // 只出托盘、不建窗：启动 mask 会停在桌面接管后的占位状态
         await desktop.evaluate("__mydeTest.setAnimationSpeed(1)");
-        await desktop.evaluate(`
+        await pauseClock(desktop);
+        const { blurs, z, launched } = await desktop.evaluate<{
+            blurs: number[];
+            z: { mask: number; pinned: number };
+            launched: boolean;
+        }>(`
             (() => {
-                window.__launchMaskBlur = [];
-                const started = performance.now();
-                const tick = () => {
+                const blurs = [];
+                const zOf = (el) => Number(el?.closest("[data-window-slot]")?.style.zIndex ?? NaN);
+                __mydeTest.launchApp({
+                    exec: ${JSON.stringify(mockAppPath())},
+                    name: "pin-mask-pending",
+                    appid: "pin-mask-pending",
+                    sourceRect: { left: 600, top: 400, width: 64, height: 64 },
+                    env: { APP_ID: "pin-mask-pending", LIFETIME_MS: "60000", CREATE_AT: "never" },
+                });
+                const dt = 1000 / 120;
+                for (let i = 1; i <= 420; i++) {
+                    __desktopMock.clock.stepFrame(dt);
                     const mask = document.querySelector("[data-desktop-ui='pending-frame']");
                     const frame = mask?.closest("[data-client-frame]");
                     const filter = frame ? getComputedStyle(frame).filter : "none";
                     const match = /blur\\(([\\d.]+)px\\)/.exec(filter);
-                    window.__launchMaskBlur.push(match ? Number(match[1]) : 0);
-                    if (performance.now() - started < 3000) requestAnimationFrame(tick);
-                };
-                requestAnimationFrame(tick);
-            })()
-        `);
-        await desktop.evaluate(`
-            __mydeTest.launchApp({
-                exec: ${JSON.stringify(mockAppPath())},
-                name: "pin-mask-pending",
-                appid: "pin-mask-pending",
-                sourceRect: { left: 600, top: 400, width: 64, height: 64 },
-                env: { APP_ID: "pin-mask-pending", LIFETIME_MS: "60000", CREATE_AT: "never" },
-            })
-        `);
-        await waitState(
-            desktop,
-            (value) => value.launches.some((launch) => launch.phase === "embedded"),
-            8000,
-            "启动 mask 被桌面接管",
-        );
-        // 和置顶窗口重叠：先模糊，换层后再恢复清晰；等整个过渡结束
-        await desktop.waitFor(
-            `(() => {
-                const zOf = (el) => Number(el?.closest("[data-window-slot]")?.style.zIndex ?? NaN);
-                const mask = document.querySelector("[data-desktop-ui='pending-frame']");
-                const frame = mask?.closest("[data-client-frame]");
-                const zMask = zOf(mask);
-                const zPinned = zOf(document.querySelector("[data-client-window='${pinnedWin.handle}']"));
-                const filter = frame ? getComputedStyle(frame).filter : "none";
-                return Number.isFinite(zMask) && Number.isFinite(zPinned) && zPinned > zMask && filter === "none";
-            })()`,
-            5000,
-        );
-        const z = await desktop.evaluate<{ mask: number; pinned: number }>(`
-            (() => {
-                const zOf = (el) => Number(el?.closest("[data-window-slot]")?.style.zIndex ?? NaN);
-                return {
-                    mask: zOf(document.querySelector("[data-desktop-ui='pending-frame']")),
+                    blurs.push(match ? Number(match[1]) : 0);
+                }
+                const maskEl = document.querySelector("[data-desktop-ui='pending-frame']");
+                const z = {
+                    mask: zOf(maskEl),
                     pinned: zOf(document.querySelector("[data-client-window='${pinnedWin.handle}']")),
                 };
+                const launched = __mydeTest.state().launches.some((launch) => launch.phase === "embedded");
+                return { blurs, z, launched };
             })()
         `);
+        expect(launched, "启动 mask 被桌面接管").toBe(true);
+        // 和置顶窗口重叠：先模糊，换层后再恢复清晰；等整个过渡结束
         expect(Number.isFinite(z.mask)).toBe(true);
         expect(Number.isFinite(z.pinned)).toBe(true);
         expect(z.pinned).toBeGreaterThan(z.mask);
-        const blurs = await desktop.evaluate<number[]>("window.__launchMaskBlur ?? []");
         expect(Math.max(...blurs), "换层前应该先模糊").toBeGreaterThan(2);
         expect(blurs[blurs.length - 1], "换层后应该恢复清晰").toBeLessThan(0.1);
+        const lastFilter = await desktop.evaluate<string>(`
+            (() => {
+                const mask = document.querySelector("[data-desktop-ui='pending-frame']");
+                const frame = mask?.closest("[data-client-frame]");
+                return frame ? getComputedStyle(frame).filter : "none";
+            })()
+        `);
+        expect(lastFilter, "换层后 filter 恢复 none").toBe("none");
         await desktop.evaluate("__mydeTest.closeLaunchPanels();");
     });
 });

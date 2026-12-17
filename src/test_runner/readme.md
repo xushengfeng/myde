@@ -14,6 +14,7 @@
 任何自动化测试都不允许直接使用宿主的 `DISPLAY`/`WAYLAND_DISPLAY`，也不允许在宿主桌面上开窗口。
 
 - `testRunnerRaw` / `startDesktopRunner` 先启动私有的 **weston headless + Xwayland**，把 `DISPLAY=:N` 只给 Electron 测试宿主；宿主的显示变量在子进程环境里被删除。
+- 内置桌面 mock 页面（`:desktop-mock` / `:desktop-peer`）不跑真实 Wayland 和 GPU，直接走 Electron headless ozone，不启动 weston/Xwayland。
 - weston 没有输出窗口，Electron 窗口在 weston 里且处于隐藏状态；宿主合成器看不到它。
 - 被测应用仍然连测试桌面自己的 Wayland server（`runApp` 设置的 `WAYLAND_DISPLAY`），不碰 weston，也不碰宿主。
 - 没有 `weston`/`Xwayland` 时退回 Electron `--ozone-platform=headless`（固定屏幕尺寸）。这个模式没有 GPU，`dma-buf`/shared texture 相关测试可能失败，runner 会打一次警告。
@@ -63,7 +64,7 @@ try {
 
 或使用 `testRunnerDesktop(fn, opts)`，失败也会关闭。
 
-- `desktop`：相对项目根的桌面目录，或绝对路径；内置页面有 `:test`（测试桌面）、`:frame-harness`（frame 视觉 harness）、`:desktop-mock`（桌面 mock + 假远端设备）、`:desktop-peer`（桌面 mock + 整台远端桌面）；两个 mock 页面默认暂停虚拟时钟。
+- `desktop`：相对项目根的桌面目录，或绝对路径；内置页面有 `:test`（测试桌面）、`:frame-harness`（frame 视觉 harness）、`:desktop-mock`（桌面 mock + 假远端设备）、`:desktop-peer`（桌面 mock + 整台远端桌面）；两个 mock 页面默认暂停虚拟时钟，且不需要 weston。
 - 桌面需要先构建：`desktop/official` 读 `dist/index.js`，先 `pnpm build:desktop`；其他桌面按各自 README 构建。
 - `showWindow`：在私有 headless 显示里真正显示窗口（默认隐藏）。逐帧像素/流畅度测试需要持续合成帧时必须打开；窗口不会出现在宿主桌面上。
 - 接口：`evaluate`、`waitFor`、`screenshot`（可传 `clip`/`format`）、`move`/`click`/`mouse`、`key`/`text`、`logs`、`output`、`send`、`on`。
@@ -72,6 +73,16 @@ try {
 - `logs()` 收 renderer 的 console、异常和 CDP browser log；`output()` 是 electron-vite/Electron 原始输出，启动失败时用于排查。
 
 示例见 `desktop_runner.test.ts` 和 `desktop/official/test/desktop.e2e.test.ts`。
+
+
+### 官方桌面窗口测试（浏览器 + 桌面 mock）
+
+`desktop/official/test/window/` 下的窗口管理/交互测试，以及 `child_window`、`overview_move`、`color_ui`、`registry_lists`、`mock_apps` 都跑在 `:desktop-mock` 页面上（`window/helpers.ts` 的 `startMockDesktop()`），不启动 weston、真实 Wayland 客户端或 Rust 测试应用：
+
+- `test-window` / `test-window-blur` mock 软件替代 `test/simple_app` 的 `window_open` / `background_effect`：支持 `CREATE_DELAY_MS`、`BUFFER_DELAY_MS`、`CREATE_AT`、`BUFFER_AT`、`DECORATED`、`SIZE_MODE=configure`、`ALPHA` 等环境变量；`test-child-window` 替代 `child_window` 的父子窗口场景。
+- 时序敏感用例（启动动画、全屏/最大化过渡、窗口几何、总览采样、打断、overlay 等）用 `pauseClock` + `stepClock`/`__desktopMock.clock.stepFrame` 按 120Hz 虚拟时钟确定性推进并逐帧断言，不依赖 `performance.now()`/rAF 或真实 `sleep` 碰运气。
+- `window/helpers.ts` 的 `waitVirtual(desktop, ms)` 保持时钟 live 状态不变推进虚拟时间；`waitState()` 在 mock 时钟 live 时自动逐虚拟帧步进等待状态，不再按真实 40ms 轮询。官方桌面 UI 的动画/交互延迟走 `clock`（`delay`/`nextFrame`/`now`），外部系统/墙钟语义仍保留真实时间。
+- 需要真实 Wayland/系统服务的用例（`window_open` 真实应用冒烟、`smoothness` 真实合成帧率、真实协议/系统集成）仍用 `desktop/official` + weston。
 
 ## 流畅度测试（逐帧像素）
 
@@ -174,8 +185,11 @@ pnpm test
 npx vitest run src/wayland
 npx vitest run src/test_runner/desktop_runner.test.ts
 npx vitest run desktop/official/test/desktop.e2e.test.ts
-# 桌面 UI/e2e 一组：构建一次 out/ 后并行跑，比逐个文件串行快
+# 桌面测试：mock 安全组并行（默认 2 个 worker），其余（截图/远端/真实链路/流畅度）串行
 pnpm test:desktop
+# 只跑安全并行组 / 只跑串行组
+pnpm test:desktop:mock
+pnpm test:desktop:serial
 # 官方桌面逐帧流畅度（需要先 pnpm build:desktop）
 pnpm test:smoothness
 # 官方桌面窗口打开动画（还需要 pnpm build:test-apps）
@@ -187,4 +201,4 @@ pnpm test:host-services
 
 `pnpm test` 先由 `src/test_runner/global_setup.ts` 构建一次 `out/`，各 runner 用 `--skipBuild` 只启动 Electron，省掉每个测试文件重复构建；测试文件仍然串行，因为 dma-buf GPU 内存、逐帧流畅度这类用例会被同时运行的 Electron 实例干扰。
 
-`pnpm test:desktop` 只跑桌面 UI/e2e 用例并加 `--fileParallelism`：这些用例互不测 GPU 内存，并行不会互相影响。逐帧流畅度用例默认配置不变（`flow` 开、`maxSide` 800），并行时实测采样率和中位间隔与单独跑一致；如果要最干净的帧间隔数据，还是单独跑 `pnpm test:smoothness` / `pnpm test:window-open`。单独 `vitest run` 或跑 `test:xxx` 单文件脚本时仍然每个文件自己构建，保证改完源码后用的是最新产物。每个 runner 的 weston/Xwayland、私有总线、userData 都是独立的。
+`pnpm test:desktop` 分成两段：`test:desktop:mock` 用 `vitest.desktop-mock.config.ts` 并行跑纯 mock、无截图的窗口/UI 用例（`vitest.desktop-tests.ts` 列表），默认 `maxWorkers=2`，可用 `MYDE_TEST_WORKERS` 调 1–4；`test:desktop:serial` 串行跑其余桌面测试，包括 `child_window`/`overview_move` 截图、`remote_mask`/`remote_window`/`mock_remote*` 远端 loopback、`smoothness`、`window_open`、`desktop.e2e`、`agent`、`file_share_ui`、`screencast_portal` 等真实链路/性能敏感用例。第一段构建 `out/`，第二段用 `MYDE_TEST_SKIP_BUILD=1` 复用。逐帧流畅度仍建议单独跑 `pnpm test:smoothness` / `pnpm test:window-open`。单独 `vitest run` 或跑 `test:xxx` 单文件脚本时仍然每个文件自己构建，保证改完源码后用的是最新产物。每个 runner 的 weston/Xwayland、私有总线、userData 都是独立的。

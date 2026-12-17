@@ -638,7 +638,7 @@ type ToastItem = {
     id: number;
     /** 同一 key 的提示更新同一条，而不是再压一条新的 */
     key?: string;
-    timer?: number;
+    timer?: Cancel;
 };
 
 class Tools {
@@ -656,7 +656,7 @@ class Tools {
     private toastList: ReturnType<typeof uScrollList<ToastItem>> | undefined;
     private toastGear: AnimationGear<{ show: number }> | undefined;
     private toastId = 0;
-    private toastHideTimer: number | undefined;
+    private toastHideTimer: Cancel | undefined;
     /** 每个弹窗一个隐藏的锚点替身：真实锚点被移除后，弹窗位置不会跟着失效 */
     private anchorProbes = new WeakMap<HTMLElement, HTMLElement>();
     constructor() {
@@ -882,19 +882,17 @@ class Tools {
     }
 
     private scheduleToastHide(item: ToastItem, duration: number) {
-        if (item.timer !== undefined) clearTimeout(item.timer);
-        item.timer = window.setTimeout(() => {
+        item.timer?.();
+        item.timer = delay(duration, () => {
             item.timer = undefined;
             this.removeToast(item);
-        }, duration);
+        });
     }
 
     private removeToast(item: ToastItem) {
         if (!this.toastItems.includes(item)) return;
-        if (item.timer !== undefined) {
-            clearTimeout(item.timer);
-            item.timer = undefined;
-        }
+        item.timer?.();
+        item.timer = undefined;
         this.toastItems = this.toastItems.filter((candidate) => candidate !== item);
         this.syncToastList();
         this.toastEls.delete(item.id);
@@ -903,27 +901,23 @@ class Tools {
 
     /** 最后一条淡出动画结束后再隐藏 L1，期间有新提示则取消隐藏 */
     private hideToastHost() {
-        if (this.toastHideTimer !== undefined) clearTimeout(this.toastHideTimer);
-        this.toastHideTimer = window.setTimeout(() => {
+        this.toastHideTimer?.();
+        this.toastHideTimer = delay(OSD_ANIMATION_DURATION, () => {
             this.toastHideTimer = undefined;
             if (this.toastItems.length > 0) return;
             if (!this.toastHost || !this.toastGear) return;
             this.freeze(this.toastHost, this.toastRoot);
             this.toastGear.moveTo("hide");
-        }, OSD_ANIMATION_DURATION);
+        });
     }
 
     /** 打开下拉弹窗前收起全部提示，避免两个浮层同时出现 */
     private hideToastNow() {
-        if (this.toastHideTimer !== undefined) {
-            clearTimeout(this.toastHideTimer);
-            this.toastHideTimer = undefined;
-        }
+        this.toastHideTimer?.();
+        this.toastHideTimer = undefined;
         for (const item of this.toastItems) {
-            if (item.timer !== undefined) {
-                clearTimeout(item.timer);
-                item.timer = undefined;
-            }
+            item.timer?.();
+            item.timer = undefined;
         }
         const hadItems = this.toastItems.length > 0;
         if (hadItems) {
@@ -2148,7 +2142,7 @@ class ViewData {
             cleanup();
             clearHighlight();
             if (!moved) return;
-            this.suppressOverviewClickUntil = performance.now() + 250;
+            this.suppressOverviewClickUntil = clockNow() + 250;
             if (ev.type === "pointercancel" || !target) return;
             const winid = topWin(source);
             if (!winid) return;
@@ -2577,7 +2571,7 @@ class ViewData {
     }
 
     private selectFromOverview(id: string) {
-        if (performance.now() < this.suppressOverviewClickUntil) return;
+        if (clockNow() < this.suppressOverviewClickUntil) return;
         this.commitOverviewSelection(id);
     }
 
@@ -4158,27 +4152,28 @@ function isCopilotKey(e: KeyboardEvent) {
 const LOCK_BINDINGS: KeyBinding[] = [{ code: "KeyL", meta: true }];
 
 class Timer {
-    private timerId: number | undefined;
+    private cancel: Cancel | undefined;
     private onxcb: () => void = () => {};
-    private delay = 0;
+    private duration = 0;
     end = true;
-    constructor(delay: number) {
-        this.delay = delay;
+    constructor(duration: number) {
+        this.duration = duration;
     }
     reset() {
-        clearTimeout(this.timerId);
+        this.cancel?.();
+        this.cancel = undefined;
     }
     on(cb: () => void) {
         this.onxcb = cb;
     }
     start() {
         this.end = false;
-        clearTimeout(this.timerId);
-        this.timerId = window.setTimeout(() => {
+        this.reset();
+        this.cancel = delay(this.duration, () => {
+            this.cancel = undefined;
             this.onxcb();
             this.end = true;
-            clearTimeout(this.timerId);
-        }, this.delay);
+        });
     }
 }
 
@@ -4610,7 +4605,7 @@ function syncCursorUnderPointer() {
 function scheduleCursorSync() {
     if (cursorSyncScheduled || !cursorReady) return;
     cursorSyncScheduled = true;
-    requestAnimationFrame(() => {
+    nextFrame(() => {
         cursorSyncScheduled = false;
         syncCursorUnderPointer();
     });
@@ -4807,16 +4802,16 @@ function beginWindowResize(
 
     resizingWindowId = windowId;
 
-    let rafId = 0;
+    let rafCancel: Cancel | undefined;
     let pendingSize: { width: number; height: number } | undefined;
     let resized = false;
     let resizeBlockedByOverlap = false;
     let desired: { left: number; top: number; width: number; height: number } | undefined;
 
     function flushSize() {
-        if (rafId) {
-            cancelAnimationFrame(rafId);
-            rafId = 0;
+        if (rafCancel) {
+            rafCancel();
+            rafCancel = undefined;
         }
         if (pendingSize) {
             server.server.notify("window.setSize", windowId, pendingSize);
@@ -4890,9 +4885,9 @@ function beginWindowResize(
             height = logical.height * scale;
             pendingSize = logical;
             // 指针事件可能远高于刷新率，configure 每帧最多发一次
-            if (!rafId) {
-                rafId = requestAnimationFrame(() => {
-                    rafId = 0;
+            if (!rafCancel) {
+                rafCancel = nextFrame(() => {
+                    rafCancel = undefined;
                     if (pendingSize) {
                         server.server.notify("window.setSize", windowId, pendingSize);
                         pendingSize = undefined;
@@ -5089,14 +5084,14 @@ function isTitlebarDoubleClick(handle: WinHandle, x: number, y: number): boolean
     return (
         last !== undefined &&
         last.handle === handle &&
-        performance.now() - last.time <= TITLEBAR_DOUBLE_CLICK_MS &&
+        clockNow() - last.time <= TITLEBAR_DOUBLE_CLICK_MS &&
         Math.abs(x - last.x) <= TITLEBAR_CLICK_MOVE_TOLERANCE &&
         Math.abs(y - last.y) <= TITLEBAR_CLICK_MOVE_TOLERANCE
     );
 }
 
 function recordTitlebarClick(handle: WinHandle, x: number, y: number): void {
-    lastTitlebarClick = { handle, time: performance.now(), x, y };
+    lastTitlebarClick = { handle, time: clockNow(), x, y };
 }
 
 // ── 父子窗口 ──────────────────────────────────────────────────────────────────────────
@@ -8217,11 +8212,11 @@ function sendPointerEvent(type: "move" | "down" | "up", p: PointerEvent): Pointe
             showClipboardTip?.({ state: "show", anchorEl: clipboardToolEl });
         }
         const overStation = clipboardStationTool?.containsPoint(p.x, p.y) ?? false;
-        if (overStation && !stationWasHover) stationHoverAt = performance.now();
+        if (overStation && !stationWasHover) stationHoverAt = clockNow();
         stationWasHover = overStation;
         clipboardStationTool?.setDropHover(overStation);
         // 刚自动弹出时指针可能正好在弹窗上；停留一小会儿才当成有意投递
-        const stationArmed = overStation && performance.now() - stationHoverAt >= 160;
+        const stationArmed = overStation && clockNow() - stationHoverAt >= 160;
         if (stationArmed) {
             if (type === "up") {
                 if (p.pointerType === "touch") endTouchRoute(p.pointerId ?? 1);
@@ -8937,7 +8932,7 @@ function applyFullscreenFrame(frame: ClientWindowFrame, info: WindowInfo): Windo
 
 /** server 已更新窗口 DOM 尺寸；最大化/全屏窗口要用新的可用区重新 configure */
 function reconfigureMaximizedWindows() {
-    requestAnimationFrame(() => {
+    nextFrame(() => {
         let hasFullscreen = false;
         for (const info of server.server.windows.list()) {
             // 远端占用的窗口按远端显示器重排，本地可用区变化不参与
@@ -9438,7 +9433,7 @@ server.server.on("window.created", (info) => {
     if (parent !== undefined) {
         placeChildWindow(wid, true);
         // 客户端提交首帧后尺寸才确定，下一帧再摆一次（用户拖过之后 placeChildWindow 自己会跳过）
-        requestAnimationFrame(() => placeChildWindow(wid, true));
+        nextFrame(() => placeChildWindow(wid, true));
     }
 });
 
@@ -9767,18 +9762,16 @@ const toolsEl = view()
 tools.setTipEl(toolsEl.el);
 
 /** OSD 层：独立于工具栏，全屏隐藏工具栏时提示仍然显示 */
-const toastEl = view()
-    .data({ "desktop-ui": "toast" })
-    .style({
-        position: "absolute",
-        top: 0,
-        left: 0,
-        width: "100%",
-        height: "100%",
-        zIndex: "11",
-        zoom: "var(--desktop-ui-scale, 1)",
-        pointerEvents: "none",
-    });
+const toastEl = view().data({ "desktop-ui": "toast" }).style({
+    position: "absolute",
+    top: 0,
+    left: 0,
+    width: "100%",
+    height: "100%",
+    zIndex: "11",
+    zoom: "var(--desktop-ui-scale, 1)",
+    pointerEvents: "none",
+});
 tools.setToastRoot(toastEl.el);
 
 const lockScreen = view()
@@ -10244,7 +10237,7 @@ function handleScreenWheel(e: ScreenWheelEvent) {
         return false;
     }
     const touchpad = isTouchpadWheel(e);
-    const now = performance.now();
+    const now = clockNow();
     // 触摸板序列由 wheelStart/wheelEnd 界定：中途停顿只是停在中间值，不能当新序列拆开
     const newSequence =
         e.wheelStart === true || ((!touchpad || !screenWheelDriving) && now - screenWheelAt > SCREEN_WHEEL_GAP);
@@ -10294,8 +10287,6 @@ windowCenterManager.setShouldCenter((id) => {
     // 最大化/全屏的位置由布局明确给出，不能按可用区居中（否则退出全屏时旧尺寸会被顶到负坐标）
     const frame = clientWindowFrames.get(id);
     if (frame?.semantic.maximized || frame?.semantic.fullscreen) return false;
-    const info = server.server.windows.get(id);
-    if (info?.states.maximized || info?.states.fullscreen) return false;
     return (viewData.screenOf(id)?.winIds.length ?? 0) <= 1;
 });
 const launcher = createLauncher();
@@ -11221,12 +11212,12 @@ function watchConnectedItems<K extends string, V extends { connected: boolean }>
     const pendingAdded = new Set<string>();
     const pendingConnect = new Set<string>();
     const pendingDisconnect = new Set<string>();
-    let flushTimer: number | undefined;
+    let flushTimer: Cancel | undefined;
     let seeded = false;
     /** 设备切换网络时成对出现断开/连接，延后一点合并，最终留下连接提示 */
     const scheduleFlush = () => {
-        if (flushTimer !== undefined) return;
-        flushTimer = window.setTimeout(() => {
+        if (flushTimer) return;
+        flushTimer = delay(80, () => {
             flushTimer = undefined;
             for (const label of pendingDisconnect) op.onDisconnect(label);
             for (const label of pendingAdded) op.onAdded?.(label);
@@ -11234,7 +11225,7 @@ function watchConnectedItems<K extends string, V extends { connected: boolean }>
             pendingDisconnect.clear();
             pendingAdded.clear();
             pendingConnect.clear();
-        }, 80);
+        });
     };
     const addDisconnect = (label: string) => {
         pendingDisconnect.add(label);
@@ -11280,7 +11271,8 @@ function watchConnectedItems<K extends string, V extends { connected: boolean }>
         seeded = true;
     });
     return () => {
-        if (flushTimer !== undefined) clearTimeout(flushTimer);
+        flushTimer?.();
+        flushTimer = undefined;
         listUnsub();
         for (const unsubscribe of unsubs.values()) unsubscribe();
     };
@@ -12915,7 +12907,7 @@ type LaunchPlaceholder = {
     id: string;
     mask: PendingRemoteMask;
     cancelMark: () => void;
-    timer: ReturnType<typeof setTimeout>;
+    timer: Cancel;
 };
 
 const LAUNCH_PLACEHOLDER_TIMEOUT = 60_000;
@@ -12930,7 +12922,7 @@ function closeLaunchPlaceholder(pkey: string): void {
     const placeholder = launchPlaceholders.get(pkey);
     if (!placeholder) return;
     launchPlaceholders.delete(pkey);
-    clearTimeout(placeholder.timer);
+    placeholder.timer();
     placeholder.cancelMark();
     placeholder.mask.handle.close();
 }
@@ -12941,7 +12933,7 @@ function takeLaunchPlaceholder(remote: RemoteWindow): LaunchPlaceholder | undefi
     const placeholder = launchPlaceholders.get(pkey);
     if (!placeholder) return undefined;
     launchPlaceholders.delete(pkey);
-    clearTimeout(placeholder.timer);
+    placeholder.timer();
     placeholder.cancelMark();
     return placeholder;
 }
@@ -12986,17 +12978,17 @@ function whenLaunchSettled(winid: MWinId, cb: () => void): void {
         cb();
         return;
     }
-    const timer = setInterval(() => {
+    const check = () => {
         const current = internalWindowFrames.get(winid);
         // 占位卡被关掉：放弃替换
-        if (!current) {
-            clearInterval(timer);
+        if (!current) return;
+        if (current.launching) {
+            delay(60, check);
             return;
         }
-        if (current.launching) return;
-        clearInterval(timer);
         cb();
-    }, 60);
+    };
+    delay(60, check);
 }
 
 /**
@@ -13067,7 +13059,7 @@ function createRemoteLaunchPlaceholder(
         id: mask.id,
         mask,
         cancelMark,
-        timer: setTimeout(() => closeLaunchPlaceholder(pkey), LAUNCH_PLACEHOLDER_TIMEOUT),
+        timer: delay(LAUNCH_PLACEHOLDER_TIMEOUT, () => closeLaunchPlaceholder(pkey)),
     });
     return true;
 }
@@ -13228,7 +13220,7 @@ function pullRemoteWindow(key: string, auto = false): void {
     /** 远端 deco canvas 的内容体：挂到镜像 frame 的几何轴上跟随内容区 */
     let remoteBodyEl: HTMLElement | undefined;
     let handle: InternalWindowHandle | undefined;
-    let requestTimer: ReturnType<typeof setTimeout> | undefined;
+    let requestTimer: Cancel | undefined;
     let pendingRequest: RemoteDisplay | undefined;
     /** 打开/恢复时桌面先定盒，等源端按请求重排；这段时间忽略在途的旧元数据 */
     let metadataSuppressUntil = 0;
@@ -13332,30 +13324,26 @@ function pullRemoteWindow(key: string, auto = false): void {
     /** 拖拽期间合并请求，避免每个 pointermove 都让源端重排/重编码 */
     const queueDisplayRequest = (next: RemoteDisplay) => {
         pendingRequest = next;
-        if (requestTimer !== undefined) return;
-        requestTimer = setTimeout(() => {
+        if (requestTimer) return;
+        requestTimer = delay(90, () => {
             requestTimer = undefined;
             const request = pendingRequest;
             pendingRequest = undefined;
             if (request) requestRemoteDisplay(request);
-        }, 90);
+        });
     };
 
     const flushDisplayRequest = () => {
-        if (requestTimer !== undefined) {
-            clearTimeout(requestTimer);
-            requestTimer = undefined;
-        }
+        requestTimer?.();
+        requestTimer = undefined;
         const request = pendingRequest;
         pendingRequest = undefined;
         if (request) requestRemoteDisplay(request);
     };
 
     const cancelDisplayRequest = () => {
-        if (requestTimer !== undefined) {
-            clearTimeout(requestTimer);
-            requestTimer = undefined;
-        }
+        requestTimer?.();
+        requestTimer = undefined;
         pendingRequest = undefined;
     };
 
@@ -13417,7 +13405,7 @@ function pullRemoteWindow(key: string, auto = false): void {
             requestRemoteDisplay(displayForBox(target, mode));
         }
         if (options.suppressMetadata && mode === "normal") {
-            metadataSuppressUntil = performance.now() + 600;
+            metadataSuppressUntil = clockNow() + 600;
         }
     };
 
@@ -13719,7 +13707,7 @@ function pullRemoteWindow(key: string, auto = false): void {
             setInternalWindowTitle(id, windowTitle);
             if (mirror.maximized || mirror.fullscreen) return;
             if (mirror.box.gear) return;
-            if (performance.now() < metadataSuppressUntil) return;
+            if (clockNow() < metadataSuppressUntil) return;
             const natural = {
                 width: Math.max(1, Math.round(remote.window.width)),
                 height: Math.max(1, Math.round(remote.window.height)),
@@ -13884,11 +13872,11 @@ function pullRemoteWindow(key: string, auto = false): void {
         if (!viewData.isCurrentWin(id)) jump2Win(id);
     }
     // 等源端按请求重排，期间忽略在途的旧尺寸。
-    metadataSuppressUntil = performance.now() + 600;
+    metadataSuppressUntil = clockNow() + 600;
     // 等居中完成后记住普通尺寸，最大化/全屏恢复时用；按源状态打开的窗口保留打开时的普通尺寸。
     // 自动拉取在出场飞行里不能按半路的盒记账，restore 已经是 mask 的普通盒，不用补记。
     if (!auto) {
-        requestAnimationFrame(() => {
+        nextFrame(() => {
             if (!remoteMirrors.has(key)) return;
             if (mirror.maximized || mirror.fullscreen) return;
             saveLayout();
@@ -14754,11 +14742,10 @@ function attachAppActionMenu(
     op?: { sourceEl?: HTMLElement; onLaunch?: () => void; runAction?: AppActionRunner },
 ) {
     if (!app.actions?.length) return;
-    let timer: number | undefined;
+    let timer: Cancel | undefined;
     let start = { x: 0, y: 0 };
     const cancel = () => {
-        if (timer === undefined) return;
-        clearTimeout(timer);
+        timer?.();
         timer = undefined;
     };
     el.on("pointerdown", (e) => {
@@ -14770,11 +14757,11 @@ function attachAppActionMenu(
         }
         if (e.button !== 0) return;
         start = { x: e.clientX, y: e.clientY };
-        timer = window.setTimeout(() => {
+        timer = delay(APP_MENU_LONG_PRESS_MS, () => {
             timer = undefined;
             suppressAppMenuClick = true;
             openAppActionMenu(app, start.x, start.y, op);
-        }, APP_MENU_LONG_PRESS_MS);
+        });
     });
     el.on("pointermove", (e) => {
         if (timer === undefined) return;
@@ -15004,15 +14991,15 @@ function createAppTileFactory(op: AppTileFactoryOptions) {
 
 /** 远端应用格子的增删刷新（启动台/开始菜单各挂一份），registry 变化合并成一次刷新 */
 const remoteAppTileRefreshers = new Set<() => void>();
-let remoteAppTileRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+let remoteAppTileRefreshTimer: Cancel | undefined;
 
 userRegistry.onAny((key) => {
     if (!key.startsWith("app.") || !key.includes(".set")) return;
     if (remoteAppTileRefreshTimer) return;
-    remoteAppTileRefreshTimer = setTimeout(() => {
+    remoteAppTileRefreshTimer = delay(100, () => {
         remoteAppTileRefreshTimer = undefined;
         for (const refresh of [...remoteAppTileRefreshers]) refresh();
-    }, 100);
+    });
 });
 
 /** 远端应用格子：跟在本地应用之后，互联条目变化时增删 */
@@ -15128,7 +15115,7 @@ function createLauncher(): LauncherController {
     // ── 搜索结果 ──────────────────────────────────────────────────────────────────────────────
     let querySeq = 0;
     let aiSeq = 0;
-    let queryTimer: number | undefined;
+    let queryTimer: Cancel | undefined;
     let currentResults: SearchResult[] = [];
     let currentQuery = "";
     let currentResolvedQuery: string | undefined;
@@ -15147,13 +15134,11 @@ function createLauncher(): LauncherController {
         };
     }
 
-    function requestSearch(value: string, delay = 80) {
+    function requestSearch(value: string, delayMs = 80) {
         const seq = ++querySeq;
         aiSeq++;
-        if (queryTimer !== undefined) {
-            clearTimeout(queryTimer);
-            queryTimer = undefined;
-        }
+        queryTimer?.();
+        queryTimer = undefined;
         if (!value.trim()) {
             search.cancel();
             currentResults = [];
@@ -15162,7 +15147,7 @@ function createLauncher(): LauncherController {
             bar.hideResults();
             return;
         }
-        queryTimer = window.setTimeout(async () => {
+        queryTimer = delay(delayMs, async () => {
             queryTimer = undefined;
             const response = await search.search(value);
             // 输入已经变了，或者这次搜索被中断；异步结果直接丢弃
@@ -15185,7 +15170,7 @@ function createLauncher(): LauncherController {
                 bar.setItems(response.results.map(toSearchBarItem));
             }
             bar.setSelected(0);
-        }, delay);
+        });
     }
 
     function activateResult(item: SearchBarItem, iconEl?: HTMLElement) {
@@ -15223,10 +15208,8 @@ function createLauncher(): LauncherController {
     function clearSearch() {
         querySeq++;
         aiSeq++;
-        if (queryTimer !== undefined) {
-            clearTimeout(queryTimer);
-            queryTimer = undefined;
-        }
+        queryTimer?.();
+        queryTimer = undefined;
         search.cancel();
         currentResults = [];
         currentQuery = "";
@@ -16198,7 +16181,7 @@ tools.registerTool(
                 bubble.add(txt(entry.text));
                 history.add(bubble);
             }
-            requestAnimationFrame(() => {
+            nextFrame(() => {
                 history.el.scrollTop = history.el.scrollHeight;
             });
         };
@@ -17010,7 +16993,7 @@ const exitModifiers = { meta: false, shift: false, ctrl: false, alt: false };
 // 只能从 Chromium 的 Ctrl+wheel 里还原 scale。物理 Ctrl+滚轮不在这里处理。
 type PointerInput = Extract<UniInputEvent, { kind: "pointer" }>;
 const hostGestureMode = MSysApi.display.getType() !== "desktop";
-let hostPinch: { target: WinHandle; scale: number; timer?: ReturnType<typeof setTimeout> } | undefined;
+let hostPinch: { target: WinHandle; scale: number; timer?: Cancel } | undefined;
 
 function isHostPinch(e: PointerInput): boolean {
     return hostGestureMode && e.ctrlKey === true && !exitModifiers.ctrl;
@@ -17018,7 +17001,7 @@ function isHostPinch(e: PointerInput): boolean {
 
 function endHostPinch(): void {
     if (!hostPinch) return;
-    if (hostPinch.timer !== undefined) clearTimeout(hostPinch.timer);
+    hostPinch.timer?.();
     notifyGesture(hostPinch.target, { type: "pinch", phase: "end", cancelled: false });
     hostPinch = undefined;
 }
@@ -17041,10 +17024,8 @@ function handleHostPinch(e: PointerInput): void {
         scale: hostPinch.scale,
         rotation: 0,
     });
-    if (hostPinch.timer !== undefined) clearTimeout(hostPinch.timer);
-    const timer = setTimeout(endHostPinch, 120);
-    (timer as { unref?: () => void }).unref?.();
-    hostPinch.timer = timer;
+    hostPinch.timer?.();
+    hostPinch.timer = delay(120, endHostPinch);
 }
 
 /** 退出桌面进程；logout 为 true 时同时注销登录会话，回到登录界面 */
@@ -17422,7 +17403,7 @@ let fullscreenChromeEntering = false;
 /** 进入全屏后的第一次偏移（换屏动画）已经出现，等它停稳再结束“进入中” */
 let fullscreenChromeSawOffset = false;
 /** 全屏屏还在移动时的逐帧复核 */
-let fullscreenChromeRecheck: number | undefined;
+let fullscreenChromeRecheck: Cancel | undefined;
 /** 全屏窗口最近一次下发的尺寸，避免重复 configure */
 const lastFullscreenBox = new Map<WinHandle, string>();
 
@@ -17534,7 +17515,7 @@ function syncFullscreenChrome(animate = true, reflow = true) {
 /** 全屏屏移动期间的轻量复核：只重算工具栏状态，不重复铺窗口 */
 function scheduleFullscreenChromeRecheck() {
     if (fullscreenChromeRecheck !== undefined) return;
-    fullscreenChromeRecheck = requestAnimationFrame(() => {
+    fullscreenChromeRecheck = nextFrame(() => {
         fullscreenChromeRecheck = undefined;
         syncFullscreenChrome(true, false);
     });
@@ -18118,10 +18099,9 @@ function useEvdevDevice(
 
     // ── 滚轮序列：原生 evdev 能给出开始/结束，桌面据此区分鼠标格数与触摸板距离 ──
     let wheelActive = false;
-    let wheelEndTimer: ReturnType<typeof setTimeout> | undefined;
+    let wheelEndTimer: Cancel | undefined;
     const clearWheelEnd = () => {
-        if (wheelEndTimer === undefined) return;
-        clearTimeout(wheelEndTimer);
+        wheelEndTimer?.();
         wheelEndTimer = undefined;
     };
     const beginWheel = () => {
@@ -18150,12 +18130,10 @@ function useEvdevDevice(
     /** 鼠标滚轮没有显式抬手，连续滚动停顿后补一个 end；触摸板由 scrollEnd 立即结束 */
     const endWheelLater = (device: "mouse" | "touchpad") => {
         clearWheelEnd();
-        const timer = setTimeout(() => {
+        wheelEndTimer = delay(WHEEL_SEQUENCE_DELAY, () => {
             wheelEndTimer = undefined;
             endWheel(device);
-        }, WHEEL_SEQUENCE_DELAY);
-        (timer as { unref?: () => void }).unref?.();
-        wheelEndTimer = timer;
+        });
     };
 
     // ── 触摸板：设备事件交给 utils/touchpad 封装，绝对坐标只用于算位移和手指数 ──
@@ -18208,6 +18186,7 @@ function useEvdevDevice(
                       return ratio === undefined ? undefined : ratioToView(ratio, window.innerHeight);
                   },
                   ignoreAbs: companionActive,
+                  now: testMode ? clockNow : undefined,
                   acceleration: {
                       enabled: () => getConfig().acceleration,
                       speed: () => getConfig().speed,

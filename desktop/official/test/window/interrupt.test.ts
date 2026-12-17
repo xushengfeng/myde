@@ -1,13 +1,17 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
-import { sleep } from "../../../../src/test_runner/process_utils";
-import { currentScreen, launchMock, mockAppPath, resetDesktop, startFingerGesture, state, waitState } from "./helpers";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import {
+    launchMock,
+    pauseClock,
+    resetDesktop,
+    startFingerGesture,
+    startMockDesktop,
+    state,
+    stepClock,
+    waitState,
+} from "./helpers";
 
-const entry = path.join(__dirname, "../../dist/index.js");
-const hasBuild = fs.existsSync(entry) && fs.existsSync(mockAppPath());
-const run = hasBuild ? it : it.skip;
+const run = it;
 const META = 4;
 
 let desktop: DesktopRunner;
@@ -24,8 +28,7 @@ const enterOverview = async () => {
 
 describe("交互打断", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     beforeEach(async () => {
@@ -41,16 +44,20 @@ describe("交互打断", () => {
     });
 
     run("切屏动画中途反向，最终落在最后按下的屏", { timeout: 30000 }, async () => {
-        const first = await launchMock(desktop, { appid: "interrupt-a", width: 480, height: 360 });
+        await launchMock(desktop, { appid: "interrupt-a", width: 480, height: 360 });
         const second = await launchMock(desktop, { appid: "interrupt-b", width: 480, height: 360 });
         expect((await state(desktop)).current).toBe(second.screen);
         const screensBefore = (await state(desktop)).screens.map((screen) => screen.id);
 
+        await desktop.evaluate("__mydeTest.setAnimationSpeed(1)");
+        await pauseClock(desktop);
         await desktop.key("ArrowRight", { modifiers: META });
-        await sleep(90);
+        await stepClock(desktop, 90);
         await desktop.key("ArrowLeft", { modifiers: META });
+        await stepClock(desktop, 500);
 
-        const settled = await waitState(desktop, (value) => value.current === second.screen);
+        const settled = await state(desktop);
+        expect(settled.current).toBe(second.screen);
         expect(settled.screens.map((screen) => screen.id)).toEqual(screensBefore);
         expect(settled.windows.length).toBe(2);
     });
@@ -59,16 +66,20 @@ describe("交互打断", () => {
         const first = await launchMock(desktop, { appid: "interrupt-c", width: 480, height: 360 });
         const second = await launchMock(desktop, { appid: "interrupt-d", width: 480, height: 360 });
 
+        await desktop.evaluate("__mydeTest.setAnimationSpeed(1)");
+        await pauseClock(desktop);
         await desktop.key("ArrowRight", { modifiers: META });
-        await sleep(30);
+        await stepClock(desktop, 30);
         const before = await state(desktop);
         expect(before.current).toBe(first.screen);
 
         const gesture = await startFingerGesture(desktop);
         await gesture.move(-before.stage.width * 0.08, 0, 4);
         await gesture.end();
+        await stepClock(desktop, 500);
 
-        const settled = await waitState(desktop, (value) => value.current === first.screen);
+        const settled = await state(desktop);
+        expect(settled.current).toBe(first.screen);
         expect(settled.gesture).toBeUndefined();
         expect(settled.windows.some((win) => win.handle === second.handle)).toBe(true);
     });

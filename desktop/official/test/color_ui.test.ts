@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../src/test_runner/desktop_runner";
+import type { DesktopRunner } from "../../../src/test_runner/desktop_runner";
+import { startMockDesktop } from "./window/helpers";
 
 let desktop: DesktopRunner;
 
 describe("设置 · 色彩", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 90000 });
+        desktop = await startMockDesktop();
     }, 120000);
 
     afterAll(async () => {

@@ -1,25 +1,23 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
-import { sleep } from "../../../../src/test_runner/process_utils";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
 import {
     closeWindow,
     currentScreen,
     type DesktopState,
     launchMock,
-    mockAppPath,
+    pauseClock,
     resetDesktop,
     screenById,
     startFingerGesture,
+    startMockDesktop,
     state,
+    stepClock,
     waitState,
+    waitVirtual,
     windowByAppid,
 } from "./helpers";
 
-const entry = path.join(__dirname, "../../dist/index.js");
-const hasBuild = fs.existsSync(entry) && fs.existsSync(mockAppPath());
-const run = hasBuild ? it : it.skip;
+const run = it;
 const META = 4;
 
 const appScreens = (value: DesktopState) => value.screens.filter((screen) => !screen.empty && !screen.launchpad);
@@ -28,8 +26,7 @@ let desktop: DesktopRunner;
 
 describe("虚拟屏与启动", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     beforeEach(async () => {
@@ -160,7 +157,7 @@ describe("虚拟屏与启动", () => {
     run("Super+D 在空桌面和最近使用应用之间切换", { timeout: 40000 }, async () => {
         const emptyOnly = await state(desktop);
         await desktop.key("KeyD", { modifiers: META });
-        await sleep(120);
+        await waitVirtual(desktop, 120);
         expect((await state(desktop)).current, "没有应用屏时 Super+D 不动").toBe(emptyOnly.current);
 
         const first = await launchMock(desktop, { appid: "screen-h" });
@@ -198,21 +195,26 @@ describe("虚拟屏与启动", () => {
             third.screen,
         ]);
 
+        await pauseClock(desktop);
         await desktop.key("ArrowRight", { modifiers: META });
-        await waitState(desktop, (value) => value.current === second.screen);
+        await stepClock(desktop, 100);
+        expect((await state(desktop)).current).toBe(second.screen);
         await desktop.key("ArrowRight", { modifiers: META });
-        await waitState(desktop, (value) => value.current === first.screen);
+        await stepClock(desktop, 100);
+        expect((await state(desktop)).current).toBe(first.screen);
 
-        await sleep(500);
+        await stepClock(desktop, 500);
         const reordered = await state(desktop);
         expect(appScreens(reordered).map((screen) => screen.id)).toEqual([second.screen, third.screen, first.screen]);
         expect(screenById(reordered, second.screen)?.used).toBeLessThan(screenById(reordered, third.screen)?.used ?? 0);
         expect(screenById(reordered, third.screen)?.used).toBeLessThan(screenById(reordered, first.screen)?.used ?? 0);
 
         await desktop.key("KeyD", { modifiers: META });
-        await waitState(desktop, (value) => currentScreen(value)?.empty === true);
+        await stepClock(desktop, 100);
+        expect(currentScreen(await state(desktop))?.empty).toBe(true);
         await desktop.key("KeyD", { modifiers: META });
-        await waitState(desktop, (value) => value.current === first.screen);
+        await stepClock(desktop, 100);
+        expect((await state(desktop)).current).toBe(first.screen);
     });
 
     run("Super+F 全屏把窗口移到新屏，退出全屏留在该屏", { timeout: 30000 }, async () => {

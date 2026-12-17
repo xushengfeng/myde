@@ -1,13 +1,8 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
-import { sleep } from "../../../../src/test_runner/process_utils";
-import { currentScreen, resetDesktop, state, waitState } from "./helpers";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import { currentScreen, resetDesktop, startMockDesktop, state, waitState, waitVirtual } from "./helpers";
 
-const entry = path.join(__dirname, "../../dist/index.js");
-const hasBuild = fs.existsSync(entry);
-const run = hasBuild ? it : it.skip;
+const run = it;
 
 let desktop: DesktopRunner;
 
@@ -55,8 +50,7 @@ const scrollPerScreen = (value: { stage: { width: number } }) => value.stage.wid
 
 describe("顶部工具栏", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     afterAll(async () => {
@@ -68,7 +62,7 @@ describe("顶部工具栏", () => {
 
         await wheelTool("overview", 120);
         await waitState(desktop, (value) => currentScreen(value)?.launchpad === true, 5000, "滚轮切到启动台");
-        await sleep(150);
+        await waitVirtual(desktop, 150);
         await wheelTool("overview", -120);
         await waitState(desktop, (value) => currentScreen(value)?.empty === true, 5000, "滚轮切回空桌面");
     });
@@ -82,7 +76,7 @@ describe("顶部工具栏", () => {
             nativeVirtualKeyCode: 91,
         };
         await desktop.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...meta, modifiers: 4 });
-        await sleep(150);
+        await waitVirtual(desktop, 150);
         try {
             await desktop.send("Input.dispatchMouseEvent", {
                 type: "mouseWheel",
@@ -93,7 +87,7 @@ describe("顶部工具栏", () => {
                 modifiers: 4,
             });
             await waitState(desktop, (value) => currentScreen(value)?.launchpad === true, 5000, "Super+滚轮切到启动台");
-            await sleep(150);
+            await waitVirtual(desktop, 150);
             await desktop.send("Input.dispatchMouseEvent", {
                 type: "mouseWheel",
                 x: 600,
@@ -125,7 +119,7 @@ describe("顶部工具栏", () => {
         );
         expect(currentScreen(await state(desktop))?.empty, "中间值不算切屏").toBe(true);
         // 停顿不会自动吸附：中间值由用户支配
-        await sleep(300);
+        await waitVirtual(desktop, 300);
         const held = await state(desktop);
         expect(held.axis.focus, "停顿保持中间值").toBeGreaterThan(0.2);
         expect(held.axis.focus).toBeLessThan(0.45);

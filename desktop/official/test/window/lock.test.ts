@@ -1,11 +1,8 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import { startMockDesktop } from "./helpers";
 
-const entry = path.join(__dirname, "../../dist/index.js");
-const hasBuild = fs.existsSync(entry);
-const run = hasBuild ? it : it.skip;
+const run = it;
 const META = 4;
 
 let desktop: DesktopRunner;
@@ -18,8 +15,7 @@ const waitSub = (sub: LockState["sub"], timeout = 5000) =>
 
 describe("锁屏键盘", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     afterAll(async () => {

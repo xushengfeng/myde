@@ -1,6 +1,7 @@
 import { button, type ElType, txt, view } from "dkh-ui";
 import type { FileChooserRequest, NativeFsEntry, PortalChoice, PortalFilter } from "../../../src/desktop-api";
 import { matchFilter } from "../../../src/sys_api/xdg_desktop_portal/filters";
+import { now as clockNow, nextFrame } from "./clock";
 import { createDropdown } from "./dropdown";
 import { isInputEventComposing, uInput } from "./input";
 import { aLineText, gGlassStyle, gTextStyle, px, sSize2 } from "./ui";
@@ -735,7 +736,7 @@ export function createFileChooserContent(op: FileChooserContentOptions): FileCho
             }
             crumbs.add(btn);
         });
-        requestAnimationFrame(() => {
+        nextFrame(() => {
             crumbs.el.scrollLeft = crumbs.el.scrollWidth;
         });
     }
@@ -929,7 +930,7 @@ export function createFileChooserContent(op: FileChooserContentOptions): FileCho
     }
 
     function selectRow(entry: NativeFsEntry): void {
-        const now = performance.now();
+        const now = clockNow();
         const doubleClick = lastClick?.path === entry.path && now - lastClick.time < 450;
         if (doubleClick) {
             lastClick = undefined;

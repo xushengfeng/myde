@@ -1,13 +1,8 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
-import { sleep } from "../../../../src/test_runner/process_utils";
-import { launchMock, mockAppPath, resetDesktop, state } from "./helpers";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import { launchMock, pauseClock, resetDesktop, startMockDesktop, state } from "./helpers";
 
-const entry = path.join(__dirname, "../../dist/index.js");
-const hasBuild = fs.existsSync(entry) && fs.existsSync(mockAppPath());
-const run = hasBuild ? it : it.skip;
+const run = it;
 const META = 4;
 
 type Rect = { x: number; y: number; w: number; h: number };
@@ -29,63 +24,55 @@ type Sample = {
 
 let desktop: DesktopRunner;
 
-const readSamples = () => desktop.evaluate<Sample[]>("window.__geomSamples ?? []");
+const readSampleExpr = (t: number) => `(() => {
+    const state = __mydeTest.state();
+    const frames = new Map(
+        [...document.querySelectorAll("[data-client-window]")].map((el) => [
+            el.getAttribute("data-client-window"),
+            el,
+        ]),
+    );
+    return {
+        t: ${t},
+        overview: state.overview,
+        current: state.current,
+        screens: state.screens.map((screen) => ({
+            id: screen.id,
+            visual: screen.visual,
+            target: screen.target,
+        })),
+        windows: state.windows.map((win) => {
+            const screen = state.screens.find((item) => item.id === win.screen);
+            const rect = frames.get(win.handle)?.getBoundingClientRect();
+            return {
+                handle: win.handle,
+                screen: win.screen,
+                local: win.rect,
+                visual: screen?.visual,
+                dom: rect
+                    ? { x: rect.left, y: rect.top, width: rect.width, height: rect.height }
+                    : null,
+            };
+        }),
+    };
+})()`;
 
-/**
- * 页内按 rAF 采样：同一任务里读 `state()` 和窗口 DOM 矩形，避免跨进程读取时
- * 动画已经又推进一帧，导致“视觉盒 vs 屏内盒”的断言误报。
- */
-async function startSampling(duration: number) {
-    await desktop.evaluate(`(() => {
-        const started = performance.now();
-        const samples = [];
-        window.__geomSamples = samples;
-        const read = () => {
-            const state = __mydeTest.state();
-            const frames = new Map(
-                [...document.querySelectorAll("[data-client-window]")].map((el) => [
-                    el.getAttribute("data-client-window"),
-                    el,
-                ]),
-            );
-            samples.push({
-                t: performance.now() - started,
-                overview: state.overview,
-                current: state.current,
-                screens: state.screens.map((screen) => ({
-                    id: screen.id,
-                    visual: screen.visual,
-                    target: screen.target,
-                })),
-                windows: state.windows.map((win) => {
-                    const screen = state.screens.find((item) => item.id === win.screen);
-                    const rect = frames.get(win.handle)?.getBoundingClientRect();
-                    return {
-                        handle: win.handle,
-                        screen: win.screen,
-                        local: win.rect,
-                        visual: screen?.visual,
-                        dom: rect
-                            ? { x: rect.left, y: rect.top, width: rect.width, height: rect.height }
-                            : null,
-                    };
-                }),
-            });
-        };
-        const tick = () => {
-            read();
-            if (performance.now() - started < ${duration}) requestAnimationFrame(tick);
-        };
-        requestAnimationFrame(tick);
-        return true;
-    })()`);
-}
-
+/** 暂停虚拟时钟，执行动作后按 120Hz 逐帧采样（确定性，不依赖 rAF/wall time） */
 async function sampleAround(action: () => Promise<void>, duration = 900) {
-    await startSampling(duration);
+    await pauseClock(desktop);
     await action();
-    await sleep(duration + 150);
-    return readSamples();
+    return desktop.evaluate<Sample[]>(`
+        (() => {
+            const dt = 1000 / 120;
+            const steps = Math.ceil(${duration} / dt);
+            const samples = (window.__geomSamples = []);
+            for (let i = 1; i <= steps; i++) {
+                __desktopMock.clock.stepFrame(dt);
+                samples.push(${readSampleExpr(0).replace("t: 0,", "t: i * dt,")});
+            }
+            return samples;
+        })()
+    `);
 }
 
 /** 每个窗口的视觉矩形都必须等于「屏 visual × 屏内盒」，包括动画中间帧 */
@@ -151,8 +138,7 @@ function expectScreenMotion(samples: Sample[]) {
 
 describe("窗口几何", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     beforeEach(async () => {

@@ -614,12 +614,18 @@ async function killProcessTree(proc: child_process.ChildProcess): Promise<void> 
  * - 这里加载真实桌面包，测试通过 CDP 操作它的 DOM（点击、输入、截图、日志），
  *   适合桌面 UI/窗口管理/面板等端到端测试。
  *
- * 显示仍然是私有的 weston headless + Xwayland，宿主桌面看不到窗口。
+ * 显示仍然是私有的 weston headless + Xwayland（`:desktop-mock`/`:desktop-peer` 直接走 headless ozone），
+ * 宿主桌面看不到窗口。
  */
+/** 内置 mock 页面不跑真实 Wayland/GPU，不需要私有 weston 显示，直接 headless ozone。 */
+function needsHeadlessDisplay(desktop: string): boolean {
+    return desktop !== ":desktop-mock" && desktop !== ":desktop-peer";
+}
+
 export async function startDesktopRunner(opts: DesktopRunnerOptions = {}): Promise<DesktopRunner> {
     const root = getProjectRoot();
     const desktop = resolveDesktop(opts.desktop ?? "desktop/official", root);
-    const display = startHeadlessDisplay();
+    const display = needsHeadlessDisplay(desktop) ? startHeadlessDisplay() : undefined;
     const bus = startPrivateBus();
     const port = await getFreePort();
     const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "myde-test-userdata-"));

@@ -1,12 +1,8 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
-import { launchMock, mockAppPath, resetDesktop, startFingerGesture, state, waitState } from "./helpers";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import { launchMock, resetDesktop, startFingerGesture, startMockDesktop, state, waitState } from "./helpers";
 
-const entry = path.join(__dirname, "../../dist/index.js");
-const hasBuild = fs.existsSync(entry) && fs.existsSync(mockAppPath());
-const run = hasBuild ? it : it.skip;
+const run = it;
 const META = 4;
 const ALT = 1;
 
@@ -18,8 +14,7 @@ let desktop: DesktopRunner;
  */
 describe("桌面模式焦点", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     beforeEach(async () => {

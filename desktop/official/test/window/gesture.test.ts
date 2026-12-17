@@ -1,13 +1,17 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
-import { sleep } from "../../../../src/test_runner/process_utils";
-import { currentScreen, launchMock, mockAppPath, resetDesktop, startFingerGesture, state, waitState } from "./helpers";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import {
+    currentScreen,
+    launchMock,
+    resetDesktop,
+    startFingerGesture,
+    startMockDesktop,
+    state,
+    waitState,
+    waitVirtual,
+} from "./helpers";
 
-const entry = path.join(__dirname, "../../dist/index.js");
-const hasBuild = fs.existsSync(entry) && fs.existsSync(mockAppPath());
-const run = hasBuild ? it : it.skip;
+const run = it;
 const META = 4;
 const ALT = 1;
 
@@ -38,8 +42,7 @@ const enterOverview = async () => {
 
 describe("三指手势", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     beforeEach(async () => {
@@ -81,7 +84,7 @@ describe("三指手势", () => {
         let gesture = await startFingerGesture(desktop);
         await gesture.move(-initial.stage.width * 0.08, 0, 4);
         await gesture.end();
-        await sleep(150);
+        await waitVirtual(desktop, 150);
         expect((await state(desktop)).current, "不到半屏应该回弹").toBe(initial.current);
 
         gesture = await startFingerGesture(desktop);
@@ -117,7 +120,7 @@ describe("三指手势", () => {
         let gesture = await startFingerGesture(desktop);
         await gesture.move(-initial.stage.width * 0.4, 0, 8);
         await gesture.end();
-        await sleep(200);
+        await waitVirtual(desktop, 200);
         expect((await state(desktop)).current, "启动台已经是最右").toBe(launchpad.id);
 
         gesture = await startFingerGesture(desktop);
@@ -178,7 +181,7 @@ describe("三指手势", () => {
         const first = await launchMock(desktop, { appid: "gesture-c", width: 480, height: 360 });
         const second = await launchMock(desktop, { appid: "gesture-d", width: 480, height: 360 });
         const entered = await enterOverview();
-        await sleep(400);
+        await waitVirtual(desktop, 400);
         expect(entered.overviewFocus).toBe(second.screen);
 
         const gesture = await startFingerGesture(desktop);
@@ -215,7 +218,7 @@ describe("三指手势", () => {
         const gesture = await startFingerGesture(desktop, 4);
         await gesture.move(-before.stage.width * 0.2, -before.stage.height * 0.2, 8);
         await gesture.end();
-        await sleep(200);
+        await waitVirtual(desktop, 200);
 
         const after = await state(desktop);
         expect(after.overview).toBe(false);

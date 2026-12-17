@@ -1,18 +1,14 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import { startMockDesktop } from "../window/helpers";
 
-const entry = path.join(__dirname, "../../dist/index.js");
-const hasBuild = fs.existsSync(entry);
-const run = hasBuild ? it : it.skip;
+const run = it;
 
 let desktop: DesktopRunner;
 
 describe("registry 列表", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     afterAll(async () => {

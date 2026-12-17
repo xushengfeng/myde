@@ -1,5 +1,6 @@
 import { button, type ElType, image, view } from "dkh-ui";
 import type { ClipboardItem, ClipboardItemKind, ClipboardStation } from "./clipboard";
+import { now as clockNow } from "./clock";
 import { getIconXEl } from "./icon";
 import { aLineText, gGlassStyle, iItem, px, sourceTag, sSize, sSize2, ui, uScrollList } from "./ui";
 
@@ -112,7 +113,7 @@ export function createClipboardStationTool(op: {
                 .style({ width: px(20), height: px(20), flexShrink: 0 })
                 .on("click", (e) => {
                     e.stopPropagation();
-                    if (Date.now() < suppressClicksUntil) return;
+                    if (clockNow() < suppressClicksUntil) return;
                     station.remove(id);
                 });
             del.addInto(head);
@@ -129,13 +130,13 @@ export function createClipboardStationTool(op: {
 
             row.add([head, meta]);
             row.on("click", () => {
-                if (dragActive || Date.now() < suppressClicksUntil) return;
+                if (dragActive || clockNow() < suppressClicksUntil) return;
                 station.copy(id);
                 op.onCopy?.();
             });
             row.on("pointerdown", (e) => {
                 const pe = e as PointerEvent;
-                if (dragActive || Date.now() < suppressClicksUntil) return;
+                if (dragActive || clockNow() < suppressClicksUntil) return;
                 if ((pe.target as HTMLElement | null)?.closest("button")) return;
                 dragItem = item;
                 dragOrigin = { x: pe.clientX, y: pe.clientY };
@@ -160,7 +161,7 @@ export function createClipboardStationTool(op: {
             })
             .add(aLineText().sv(label))
             .on("click", () => {
-                if (Date.now() < suppressClicksUntil) return;
+                if (clockNow() < suppressClicksUntil) return;
                 station.clear(kind);
             });
     }
@@ -217,7 +218,7 @@ export function createClipboardStationTool(op: {
     const onPointerUp = (e: PointerEvent) => {
         if (dragItem && draggingOut) {
             op.onDragItem?.(dragItem, "end", e.clientX, e.clientY);
-            suppressClicksUntil = Date.now() + 400;
+            suppressClicksUntil = clockNow() + 400;
         }
         dragItem = undefined;
         draggingOut = false;
@@ -243,7 +244,7 @@ export function createClipboardStationTool(op: {
         setDragActive(active) {
             dragActive = active;
             listItem.style({ backgroundColor: active ? DROP_READY_BG : DROP_IDLE_BG });
-            if (!active) suppressClicksUntil = Date.now() + 400;
+            if (!active) suppressClicksUntil = clockNow() + 400;
         },
         setDropHover(hover) {
             if (!dragActive) {

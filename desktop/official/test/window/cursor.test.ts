@@ -1,13 +1,8 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
-import { sleep } from "../../../../src/test_runner/process_utils";
-import { drag, frameBox, launchMock, mockAppPath, resetDesktop, state, waitState } from "./helpers";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import { drag, frameBox, launchMock, resetDesktop, startMockDesktop, state, waitState, waitVirtual } from "./helpers";
 
-const entry = path.join(__dirname, "../../dist/index.js");
-const hasBuild = fs.existsSync(entry) && fs.existsSync(mockAppPath());
-const run = hasBuild ? it : it.skip;
+const run = it;
 const META = 4;
 
 let desktop: DesktopRunner;
@@ -39,8 +34,7 @@ async function centerPoint(handle: string) {
 
 describe("光标判断", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     beforeEach(async () => {
@@ -136,7 +130,7 @@ describe("光标判断", () => {
         }
         // 滚动不穿透到被占用的窗口
         await desktop.evaluate(`__mydeTest.clearNotifyCalls(); __mydeTest.testScroll(${center.x}, ${center.y})`);
-        await sleep(200);
+        await waitVirtual(desktop, 200);
         const calls = await desktop.evaluate<{ key: string }[]>("__mydeTest.notifyCalls()");
         expect(
             calls.some((call) => call.key === "input.scroll"),
@@ -147,7 +141,7 @@ describe("光标判断", () => {
         await desktop.evaluate(
             `__mydeTest.setWindowCursor(${JSON.stringify(win.handle)}, { kind: "shape", shape: "pointer" })`,
         );
-        await sleep(200);
+        await waitVirtual(desktop, 200);
         expect((await cursorState()).state.type, "mask 期间的光标事件不该上屏").toBe("default");
 
         // 取回：归属恢复、记忆回到 mask 之前（期间被忽略的更新不生效）
@@ -179,7 +173,7 @@ describe("光标判断", () => {
         // 切屏重启重排定时；两轴停稳即可重排，不要求用户静止
         await desktop.key("ArrowRight", { modifiers: META });
         await waitState(desktop, (next) => next.current === first.screen, 8000, "切到左屏");
-        await sleep(700);
+        await waitVirtual(desktop, 700);
         const during = await state(desktop);
         expect(usedOfFirst(during), "按住期间重排应照常发生").toBeGreaterThan(usedOfFirst(baseline));
         expect((await cursorState()).window, "重排/切屏不能改判 grab 归属").toBe(second.handle);

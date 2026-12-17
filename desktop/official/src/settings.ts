@@ -12,6 +12,7 @@ import type {
 import type { InputDeviceKind } from "../../../src/input_map/device";
 import type { AgentStatusState } from "./agent_protocol";
 import { createBatteryChart } from "./battery_chart";
+import { type Cancel, delay } from "./clock";
 import { createDropdown } from "./dropdown";
 import { createFrameChart } from "./frame_chart";
 import { uInput } from "./input";
@@ -1269,7 +1270,7 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
             name: "外观",
             build: () => {
                 const themeInput = fieldStyle(uInput({ value: op.getIconTheme() }));
-                let saveTimer: number | undefined;
+                let saveTimer: Cancel | undefined;
                 const saveTheme = () => {
                     const theme = themeInput.gv.trim();
                     if (!theme) {
@@ -1280,8 +1281,8 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                 };
                 themeInput.on("change", saveTheme);
                 themeInput.on("input", () => {
-                    clearTimeout(saveTimer);
-                    saveTimer = window.setTimeout(saveTheme, 400);
+                    saveTimer?.();
+                    saveTimer = delay(400, saveTheme);
                 });
                 const desktopWallpaper = createWallpaperControl(op, "desktop");
                 const lockWallpaper = createWallpaperControl(op, "lock");
@@ -1572,7 +1573,7 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                 const summary = view("y").style({ gap: px(sSize2.padding + 8) });
                 const chart = createBatteryChart();
                 let disposed = false;
-                let timer: number | undefined;
+                let timer: Cancel | undefined;
 
                 const render = () => {
                     if (disposed) return;
@@ -1626,14 +1627,14 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
 
                 const unsubscribe = op.subscribeBatteryLog(() => {
                     if (disposed || timer) return;
-                    timer = window.setTimeout(() => {
+                    timer = delay(300, () => {
                         timer = undefined;
                         render();
-                    }, 300);
+                    });
                 });
                 sectionCleanup = () => {
                     disposed = true;
-                    if (timer) clearTimeout(timer);
+                    timer?.();
                     timer = undefined;
                     unsubscribe();
                     chart.destroy();

@@ -33,6 +33,7 @@ import {
     type MockApp,
     type MockAppConfig,
     registerCustomMockApp,
+    registerMockApp,
     setMockAppFrameScheduler,
 } from "../../../../test/mock/apps";
 import { MockRenderTools } from "../../../../test/mock/render-tools";
@@ -40,6 +41,8 @@ import { delay, installVirtualClock, nextFrame } from "../../src/clock";
 import type { LaunchChild } from "../../src/launch_controller";
 import { createLoopbackLink, type LoopbackLink } from "./loopback";
 import { createMockRemoteDevice, type MockRemoteDevice } from "./remote";
+import { createChildWindowApp } from "./test-child-window";
+import { TestWindowApp } from "./test-window";
 
 // 浏览器 mock 页面按测试实例跑：启用 __mydeTest 入口，并关掉需要 node 文件系统的 perf 日志
 (globalThis as { __mydeTestMode?: boolean }).__mydeTestMode = true;
@@ -821,6 +824,17 @@ function registerMockApps() {
 async function init() {
     // 注册mock应用
     registerMockApps();
+    registerMockApp({ id: "test-window", name: "Test Window", icon: "▦", width: 800, height: 600 }, (config) => {
+        return new TestWindowApp(config);
+    });
+    registerMockApp(
+        { id: "test-window-blur", name: "Test Window Blur", icon: "▦", width: 700, height: 480 },
+        (config) => new TestWindowApp({ ...config, style: "background-effect" }),
+    );
+    registerMockApp(
+        { id: "test-child-window", name: "Child Window Test", icon: "▦", width: 800, height: 600 },
+        (config) => createChildWindowApp(config),
+    );
 
     // 初始化示例数据
     initMockData();
@@ -914,8 +928,45 @@ async function init() {
                 const serverHost = {
                     runApp: (exec: string, runOp?: { env?: Record<string, string> }) => {
                         const env = runOp?.env ?? {};
-                        const rawDelay = Number(env.MOCK_OPEN_DELAY_MS ?? 0);
-                        const openDelayMs = Number.isFinite(rawDelay) ? Math.max(0, rawDelay) : 0;
+                        const launchWall = Date.now();
+                        const parseWhen = (value: string | undefined): number | "never" | undefined => {
+                            if (value === undefined || value === "") return undefined;
+                            if (value.toLowerCase() === "never") return "never";
+                            const at = Number(value);
+                            return Number.isFinite(at) ? Math.max(0, at - launchWall) : undefined;
+                        };
+                        const legacyCreate = parseWhen(env.CREATE_AT);
+                        const createNever = legacyCreate === "never";
+                        const legacyOpenDelay =
+                            env.CREATE_DELAY_MS !== undefined && Number.isFinite(Number(env.CREATE_DELAY_MS))
+                                ? Math.max(0, Number(env.CREATE_DELAY_MS))
+                                : typeof legacyCreate === "number"
+                                  ? legacyCreate
+                                  : 0;
+                        const rawOpenDelay = env.MOCK_OPEN_DELAY_MS;
+                        const explicitOpenDelay = rawOpenDelay === undefined ? undefined : Number(rawOpenDelay);
+                        const openDelayMs =
+                            explicitOpenDelay !== undefined && Number.isFinite(explicitOpenDelay)
+                                ? Math.max(0, explicitOpenDelay)
+                                : legacyOpenDelay;
+                        const legacyBuffer = parseWhen(env.BUFFER_AT);
+                        const bufferNever = legacyBuffer === "never";
+                        const rawBufferDelay = env.MOCK_BUFFER_DELAY_MS;
+                        const explicitBufferDelay = rawBufferDelay === undefined ? undefined : Number(rawBufferDelay);
+                        const bufferDelayFromLaunch =
+                            env.BUFFER_DELAY_MS !== undefined && Number.isFinite(Number(env.BUFFER_DELAY_MS))
+                                ? Math.max(0, Number(env.BUFFER_DELAY_MS))
+                                : undefined;
+                        const bufferDelayMs = bufferNever
+                            ? Infinity
+                            : explicitBufferDelay !== undefined && Number.isFinite(explicitBufferDelay)
+                              ? Math.max(0, explicitBufferDelay)
+                              : bufferDelayFromLaunch !== undefined
+                                ? Math.max(0, bufferDelayFromLaunch - openDelayMs)
+                                : typeof legacyBuffer === "number"
+                                  ? Math.max(0, legacyBuffer - openDelayMs)
+                                  : 0;
+                        const deferred = bufferNever || bufferDelayMs > 0;
 
                         // 为每个应用创建一个 Wayland 连接；clientId 可由测试指定
                         let clientId = env.MOCK_CLIENT_ID?.trim();
@@ -936,6 +987,7 @@ async function init() {
                         let clientClosed = false;
                         let app: MockApp | undefined;
                         let cancelOpen: (() => void) | undefined;
+                        let cancelBuffer: (() => void) | undefined;
                         const exitListeners: Array<() => void> = [];
 
                         const emitExit = () => {
@@ -943,6 +995,9 @@ async function init() {
                             exited = true;
                             alive = false;
                             cancelOpen?.();
+                            cancelBuffer?.();
+                            cancelOpen = undefined;
+                            cancelBuffer = undefined;
                             for (const listener of exitListeners) listener();
                             exitListeners.length = 0;
                         };
@@ -964,16 +1019,46 @@ async function init() {
                         const openWindow = () => {
                             cancelOpen = undefined;
                             if (!alive) return;
-                            const width = env.MOCK_WIDTH ? Number(env.MOCK_WIDTH) : undefined;
-                            const height = env.MOCK_HEIGHT ? Number(env.MOCK_HEIGHT) : undefined;
+                            const width =
+                                (env.MOCK_WIDTH ?? env.WIDTH) ? Number(env.MOCK_WIDTH ?? env.WIDTH) : undefined;
+                            const height =
+                                (env.MOCK_HEIGHT ?? env.HEIGHT) ? Number(env.MOCK_HEIGHT ?? env.HEIGHT) : undefined;
+                            const alphaText = env.MOCK_ALPHA ?? env.ALPHA;
+                            const alpha = alphaText === undefined ? undefined : Number(alphaText);
+                            const decorated =
+                                env.MOCK_DECORATED !== undefined
+                                    ? env.MOCK_DECORATED === "1"
+                                    : env.DECORATED !== undefined
+                                      ? env.DECORATED !== "0"
+                                      : undefined;
+                            const style =
+                                env.MOCK_STYLE ?? (exec === "test-window-blur" ? "background-effect" : undefined);
                             // 创建应用，传入render；窗口创建时机由虚拟时钟的 openDelayMs 决定
                             const result = createMockApp(exec, mockClient, render, {
-                                appid: env.MOCK_APPID,
-                                title: env.MOCK_TITLE,
-                                width: Number.isFinite(width) ? width : undefined,
-                                height: Number.isFinite(height) ? height : undefined,
+                                appid:
+                                    env.MOCK_APPID ??
+                                    env.APP_ID ??
+                                    (exec === "test-window-blur" ? "background_effect_test" : undefined),
+                                title:
+                                    env.MOCK_TITLE ?? (exec.startsWith("test-window") ? "Window Open Test" : undefined),
+                                width: width !== undefined && Number.isFinite(width) ? width : undefined,
+                                height: height !== undefined && Number.isFinite(height) ? height : undefined,
                                 color: env.MOCK_COLOR,
                                 label: env.MOCK_LABEL,
+                                decorated,
+                                deferred,
+                                sizeMode:
+                                    env.MOCK_SIZE_MODE === "configure" || env.SIZE_MODE === "configure"
+                                        ? "configure"
+                                        : env.MOCK_SIZE_MODE === "fixed" || env.SIZE_MODE === "fixed"
+                                          ? "fixed"
+                                          : undefined,
+                                alpha: alpha !== undefined && Number.isFinite(alpha) ? alpha : undefined,
+                                style,
+                                childDelayMs: env.CHILD_DELAY_MS === undefined ? undefined : Number(env.CHILD_DELAY_MS),
+                                maximizeParent: env.MAXIMIZE === undefined ? undefined : env.MAXIMIZE !== "0",
+                                maximizeAfterChild: env.MAXIMIZE_AFTER_CHILD === "1" ? true : undefined,
+                                lateParent: env.LATE_PARENT === "1" ? true : undefined,
                             });
                             if (!result) {
                                 emitExit();
@@ -982,9 +1067,16 @@ async function init() {
                             app = result.app;
                             // 应用抛出 windowCreated → server 分配全局 handle 并发 window.created
                             mockClient.emit("windowCreated", result.app.windowId, result.renderId);
+                            if (bufferNever) return;
+                            if (bufferDelayMs > 0) {
+                                cancelBuffer = delay(bufferDelayMs, () => {
+                                    cancelBuffer = undefined;
+                                    if (alive) app?.startAnimation();
+                                });
+                            }
                         };
                         // 0 也走 delay：窗口在下一个虚拟帧出现，和真实启动的异步性一致
-                        cancelOpen = delay(openDelayMs, openWindow);
+                        if (!createNever) cancelOpen = delay(openDelayMs, openWindow);
 
                         const child: LaunchChild = {
                             pid: 100000 + ++processCounter,
@@ -992,6 +1084,7 @@ async function init() {
                                 if (!alive) return;
                                 alive = false;
                                 cancelOpen?.();
+                                cancelBuffer?.();
                                 app?.destroy();
                                 mockClient.close();
                                 emitExit();

@@ -136,5 +136,15 @@ e2e（整桌面）只留结构、事件存在性与像素；运动/时序断言�
 | 首帧亮度（棋盘格替换白底） | ✅ `frame_visual.test.ts` 截图像素；window_open 冒烟留一份 |
 | 拉伸不变形、resize 硬切无新旧合成 | ✅ `frame_visual.test.ts`（棋盘游程量格子尺寸、切换后直接是新内容） |
 | 虚拟屏只增一个、应用屏创建时刻 | window_open 留集成断言（数量口径）；创建时刻采样断言删除，ScreenPort 桩测试随编排抽取补 |
-| 切全屏过渡动画（中间帧/单帧跳变） | 待下沉：暂无确定性替身 |
+| 切全屏过渡动画（中间帧/单帧跳变） | ✅ `window/fullscreen_animation.test.ts`：虚拟时钟逐帧断言内容和外框贴合、无快照/淡化 |
 | 响应延迟 ≤500ms（输入→画面变化） | 留 e2e：真实链路延迟，mock 无意义 |
+
+## 窗口管理与交互测试（浏览器 + 桌面 mock）
+
+`test/window/*.test.ts`、`test/child_window.test.ts`、`test/overview_move.test.ts`、`test/color_ui.test.ts`、`test/registry/registry_lists.test.ts`、`test/mock_apps.test.ts` 使用 `:desktop-mock` 页面和虚拟时钟，不启动 weston 或 Rust 测试应用：
+
+- `test/window/helpers.ts` 提供 `startMockDesktop()`、`launchMock()`、`pauseClock()`、`stepClock()`、`waitVirtual()`；reset、动画等待和原真实 `sleep` 走桌面 mock 虚拟时钟，`waitState()` 在时钟 live 时逐帧步进推进状态。
+- `test/mock/test-window.ts` 的 `test-window`/`test-window-blur` 与 `test/mock/test-child-window.ts` 的 `test-child-window` 模拟 `window_open`、`background_effect`、`child_window` 的延迟建窗/首帧、服务端装饰、configure 重绘、半透明、模糊区域、父子窗口和着色内容。
+- 时序敏感断言暂停虚拟时钟后逐帧步进、在页内同步读取 DOM/state，例如启动动画（`launch.test.ts`）、全屏过渡（`fullscreen_animation.test.ts`）、几何跟随（`geometry.test.ts`）、设置窗口最大化（`settings.test.ts`）、预览采样（`overview.test.ts`）、置顶 mask 模糊（`pin.test.ts`）、交互打断（`interrupt.test.ts`）。
+- 保留真实链路验证：`test/window_open.test.ts`（真实 Rust 客户端与像素）、`test/smoothness.test.ts`（真实合成帧率）、`test/screencast_portal.test.ts`、`test/agent.test.ts`、`test/file_share_ui.test.ts` 等系统集成用例仍使用 `desktop/official`。
+- 并行运行用 `pnpm test:desktop:mock`（默认 2 worker）；截图、远端 loopback 和真实链路/流畅度用例留在 `pnpm test:desktop:serial`，`pnpm test:desktop` 依次执行两段。

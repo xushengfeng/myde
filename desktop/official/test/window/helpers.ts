@@ -1,8 +1,6 @@
-import * as path from "node:path";
 import { InputEventCodes } from "../../../../src/input_codes/types";
-import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
 import { sleep } from "../../../../src/test_runner/process_utils";
-import { getProjectRoot } from "../../../../src/test_runner/test_runner";
 
 export type Rect = { x: number; y: number; w: number; h: number };
 export type Box = { x: number; y: number; width: number; height: number };
@@ -89,13 +87,29 @@ export async function waitState(
 ): Promise<DesktopState> {
     const deadline = Date.now() + timeout;
     let last: DesktopState | undefined;
-    while (Date.now() < deadline) {
-        last = await state(desktop);
-        if (predicate(last)) return last;
-        await sleep(40);
+    // mock 桌面时钟实时推进时，等状态改为同步逐虚拟帧步进，避免真实 sleep 和动画帧耗时
+    const stepping = await desktop.evaluate<boolean>("globalThis.__desktopMock?.clock?.live === true");
+    if (stepping) await desktop.evaluate("__desktopMock.clock.pause()");
+    const finish = async () => {
+        if (stepping) await desktop.evaluate("__desktopMock.clock.resume()").catch(() => {});
+    };
+    try {
+        while (Date.now() < deadline) {
+            last = await state(desktop);
+            if (predicate(last)) {
+                await finish();
+                return last;
+            }
+            if (stepping) await desktop.evaluate("__desktopMock.clock.stepFrame()");
+            else await sleep(40);
+        }
+    } catch (error) {
+        await finish();
+        throw error;
     }
+    await finish();
     throw new Error(
-        `等待${label}超时（${timeout}ms）：${JSON.stringify(last && { screens: last.screens, current: last.current, focus: last.focus, overview: last.overview, launcher: last.launcher, windows: last.windows })}`,
+        `等待${label}超时（${timeout}ms）：${JSON.stringify(last && { screens: last.screens, current: last.current, focus: last.focus, overview: last.overview, launcher: last.launcher, windows: last.windows })}\n${desktop.logs().slice(-8).join("\n")}`,
     );
 }
 
@@ -103,12 +117,30 @@ export const currentScreen = (value: DesktopState) => value.screens.find((screen
 export const screenById = (value: DesktopState, id: string) => value.screens.find((screen) => screen.id === id);
 export const windowByAppid = (value: DesktopState, appid: string) => value.windows.find((win) => win.appid === appid);
 
+/** 内置桌面 mock 页面里替代 window_open 的 mock 应用 id */
 export function mockAppPath() {
-    return path.join(getProjectRoot(), "test/simple_app/target/debug/window_open");
+    return "test-window";
 }
 
 export function backgroundEffectAppPath() {
-    return path.join(getProjectRoot(), "test/simple_app/target/debug/background_effect");
+    return "test-window-blur";
+}
+
+/** 启动浏览器里的桌面 mock（不启 weston/真实 Wayland）；默认恢复虚拟时钟跟随真实帧推进 */
+export async function startMockDesktop(): Promise<DesktopRunner> {
+    const desktop = await startDesktopRunner({ desktop: ":desktop-mock", timeout: 60000, showWindow: true });
+    await desktop.waitFor("document.documentElement.dataset.desktopMockReady === '1'", 60000);
+    // 默认假远端设备会带两个待拉取窗口；窗口管理用例从空桌面开始，先清掉
+    await desktop.evaluate(`
+        (() => {
+            const remote = globalThis.__desktopMock?.remote;
+            if (!remote) return;
+            for (const win of remote.listWindows()) remote.removeWindow(win.handle);
+        })()
+    `);
+    await desktop.waitFor("__mydeTest.state().screens.length === 2", 5000);
+    await desktop.evaluate("__desktopMock.clock.resume()");
+    return desktop;
 }
 
 export type MockWindowSpec = {
@@ -159,7 +191,7 @@ export async function launchMock(desktop: DesktopRunner, spec: MockWindowSpec): 
 /** 关掉所有窗口、取消手势、退出预览、收起搜索并回到空桌面 */
 export async function resetDesktop(desktop: DesktopRunner) {
     await desktop.evaluate(
-        "__mydeTest.touchpadDetach(); __mydeTest.setAnimationSpeed(6); __mydeTest.resetView(); __mydeTest.setReorderDelay(3000)",
+        "if (globalThis.__desktopMock && !__desktopMock.clock.live) __desktopMock.clock.resume(); __mydeTest.touchpadDetach(); __mydeTest.setAnimationSpeed(6); __mydeTest.resetView(); __mydeTest.setReorderDelay(3000)",
     );
     await waitState(
         desktop,
@@ -175,6 +207,24 @@ export async function resetDesktop(desktop: DesktopRunner) {
     );
     // 关闭淡出是异步的；等 DOM 也收干净，避免下一用例的计数看到旧窗口
     await desktop.waitFor("document.querySelectorAll('[data-client-frame]').length === 0", 5000).catch(() => {});
+}
+
+/** 暂停桌面 mock 的虚拟时钟，之后用 stepClock/stepFrame 精确推进 */
+export const pauseClock = (desktop: DesktopRunner) => desktop.evaluate("__desktopMock.clock.pause()");
+
+export const resumeClock = (desktop: DesktopRunner) => desktop.evaluate("__desktopMock.clock.resume()");
+
+/** 按 120Hz 步进虚拟时间（延迟和帧回调都按顺序触发） */
+export const stepClock = (desktop: DesktopRunner, ms: number) => desktop.evaluate(`__desktopMock.clock.step(${ms})`);
+
+export const stepFrame = (desktop: DesktopRunner, dt = 1000 / 120) =>
+    desktop.evaluate(`__desktopMock.clock.stepFrame(${dt})`);
+
+/** 按虚拟时钟推进 ms；推进前若在实时跟随则推进后恢复 */
+export async function waitVirtual(desktop: DesktopRunner, ms: number) {
+    const live = await desktop.evaluate<boolean>("__desktopMock.clock.live");
+    await stepClock(desktop, ms);
+    if (live) await desktop.evaluate("__desktopMock.clock.resume()");
 }
 
 /** 等桌面收到某个窗口的关窗请求（标题栏按钮或 __mydeTest.closeWindow） */
@@ -229,7 +279,7 @@ export async function drag(desktop: DesktopRunner, from: Point, to: Point, steps
             x: from.x + ((to.x - from.x) * i) / steps,
             y: from.y + ((to.y - from.y) * i) / steps,
         });
-        await sleep(16);
+        await waitVirtual(desktop, 16);
     }
     await desktop.mouse({ type: "up", x: to.x, y: to.y });
 }
@@ -286,7 +336,7 @@ export async function startFingerGesture(desktop: DesktopRunner, fingers = 3): P
         ...base.flatMap((point, slot) => contactEvents(slot, slot + 1, point.x, point.y)),
         { type: "sync" },
     ]);
-    await sleep(25);
+    await waitVirtual(desktop, 25);
 
     return {
         async move(dx, dy, frames = 1) {
@@ -299,12 +349,12 @@ export async function startFingerGesture(desktop: DesktopRunner, fingers = 3): P
                     ...base.flatMap((point, slot) => moveEvents(slot, point.x + ox, point.y + oy)),
                     { type: "sync" },
                 ]);
-                if (frames > 1) await sleep(16);
+                if (frames > 1) await waitVirtual(desktop, 16);
             }
         },
         async end() {
             await feed(desktop, [...base.flatMap((_, slot) => liftEvents(slot)), { type: "sync" }]);
-            await sleep(60);
+            await waitVirtual(desktop, 60);
         },
         async state() {
             return state(desktop);

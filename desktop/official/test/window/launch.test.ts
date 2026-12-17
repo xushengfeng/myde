@@ -1,13 +1,8 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
-import { sleep } from "../../../../src/test_runner/process_utils";
-import { launchMock, mockAppPath, resetDesktop, state, waitState } from "./helpers";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import { launchMock, mockAppPath, pauseClock, resetDesktop, startMockDesktop, state, stepClock } from "./helpers";
 
-const entry = path.join(__dirname, "../../dist/index.js");
-const hasBuild = fs.existsSync(entry) && fs.existsSync(mockAppPath());
-const run = hasBuild ? it : it.skip;
+const run = it;
 
 type Rect = { x: number; y: number; width: number; height: number };
 
@@ -80,25 +75,57 @@ const collectExpr = `(() => {
     };
 })()`;
 
-async function sampleLaunch(duration: number) {
-    await desktop.evaluate(`(() => {
-        const started = performance.now();
-        const samples = [];
-        window.__launchSamples = samples;
-        const tick = () => {
-            const value = ${collectExpr};
-            samples.push({ t: performance.now() - started, ...value });
-            if (performance.now() - started < ${duration}) requestAnimationFrame(tick);
-        };
-        requestAnimationFrame(tick);
-        return true;
-    })()`);
+/** 暂停虚拟时钟后按 120Hz 逐帧采样（确定性，不依赖 rAF / 墙钟） */
+async function sampleFrames(frames: number, append = false): Promise<Sample[]> {
+    return desktop.evaluate<Sample[]>(`
+        (() => {
+            const samples = ${append ? "(window.__launchSamples ??= [])" : "[]"};
+            const dt = 1000 / 120;
+            const start = __desktopMock.clock.now();
+            if (!${append}) samples.push({ t: 0, ...${collectExpr} });
+            for (let i = 1; i <= ${frames}; i++) {
+                __desktopMock.clock.stepFrame(dt);
+                samples.push({ t: __desktopMock.clock.now() - start, ...${collectExpr} });
+            }
+            window.__launchSamples = samples;
+            return [...samples];
+        })()
+    `);
 }
+
+async function stepUntil(condition: string, maxFrames = 720): Promise<number> {
+    return desktop.evaluate<number>(`
+        (() => {
+            const dt = 1000 / 120;
+            for (let i = 1; i <= ${maxFrames}; i++) {
+                __desktopMock.clock.stepFrame(dt);
+                const s = __mydeTest.state();
+                if (${condition}) return i;
+            }
+            return -1;
+        })()
+    `);
+}
+
+const launchApp = (options: {
+    name: string;
+    appid: string;
+    env: Record<string, string>;
+    sourceRect?: { left: number; top: number; width: number; height: number };
+}) =>
+    desktop.evaluate<unknown>(`
+        __mydeTest.launchApp({
+            exec: ${JSON.stringify(mockAppPath())},
+            name: ${JSON.stringify(options.name)},
+            appid: ${JSON.stringify(options.appid)},
+            sourceRect: ${JSON.stringify(options.sourceRect ?? { left: 600, top: 400, width: 64, height: 64 })},
+            env: ${JSON.stringify(options.env)},
+        })
+    `);
 
 describe("应用启动槽", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     beforeEach(async () => {
@@ -114,25 +141,18 @@ describe("应用启动槽", () => {
     });
 
     run("启动外壳和真实窗口共用同一个窗口槽", { timeout: 30000 }, async () => {
-        const createAt = Date.now() + 2500;
-        await desktop.evaluate(`
-            __mydeTest.launchApp({
-                exec: ${JSON.stringify(mockAppPath())},
-                name: "launch-slot",
-                appid: "launch-slot",
-                sourceRect: { left: 600, top: 400, width: 64, height: 64 },
-                env: {
-                    APP_ID: "launch-slot",
-                    LIFETIME_MS: "60000",
-                    WIDTH: "640",
-                    HEIGHT: "420",
-                    CREATE_AT: String(${createAt}),
-                },
-            })
-        `);
-        await sampleLaunch(4000);
-        await sleep(4200);
-        const samples = await desktop.evaluate<Sample[]>("window.__launchSamples ?? []");
+        await pauseClock(desktop);
+        await launchApp({
+            name: "launch-slot",
+            appid: "launch-slot",
+            env: {
+                APP_ID: "launch-slot",
+                WIDTH: "640",
+                HEIGHT: "420",
+                CREATE_DELAY_MS: "2500",
+            },
+        });
+        const samples = await sampleFrames(480);
         expect(samples.length).toBeGreaterThan(10);
 
         // 外壳从第一帧起就在舞台槽里，不再挂到虚拟屏卡片下
@@ -179,26 +199,20 @@ describe("应用启动槽", () => {
     });
 
     run("没有窗口时进入全局预览，外壳跟随卡片缩放", { timeout: 30000 }, async () => {
-        await desktop.evaluate(`
-            __mydeTest.launchApp({
-                exec: ${JSON.stringify(mockAppPath())},
-                name: "launch-overview",
-                appid: "launch-overview",
-                sourceRect: { left: 600, top: 400, width: 64, height: 64 },
-                env: {
-                    APP_ID: "launch-overview",
-                    LIFETIME_MS: "60000",
-                    WIDTH: "640",
-                    HEIGHT: "420",
-                    CREATE_AT: "never",
-                },
-            })
-        `);
-        await desktop.waitFor("__mydeTest.state().launches.some((x) => x.phase === 'embedded')", 8000);
-        await sampleLaunch(900);
+        await pauseClock(desktop);
+        await launchApp({
+            name: "launch-overview",
+            appid: "launch-overview",
+            env: { APP_ID: "launch-overview", WIDTH: "640", HEIGHT: "420", CREATE_AT: "never" },
+        });
+        expect(
+            await stepUntil("s.launches.some((x) => x.phase === 'embedded')", 600),
+            "启动外壳应该落地",
+        ).toBeGreaterThan(0);
+        const before = await sampleFrames(60);
         await desktop.key("Tab", { modifiers: 4 });
-        await sleep(1050);
-        const samples = await desktop.evaluate<Sample[]>("window.__launchSamples ?? []");
+        const after = await sampleFrames(120, true);
+        const samples = [...before, ...after];
         const embedded = samples.filter((sample) => sample.panel && sample.screen);
         expect(embedded.length).toBeGreaterThan(5);
         for (const sample of embedded) {
@@ -212,67 +226,51 @@ describe("应用启动槽", () => {
         expect(
             samples.some((sample) => sample.screen?.visual.scale !== undefined && sample.screen.visual.scale < 0.9),
         ).toBe(true);
-        await desktop.key("Tab", { modifiers: 4 });
         await desktop.evaluate("__mydeTest.closeLaunchPanels()");
     });
 
     run("托盘占位还在时，再次启动的窗口认领新启动槽", { timeout: 40000 }, async () => {
+        await pauseClock(desktop);
         // 第一次启动只出托盘、不建窗，留下落地后的空 mask 占位
-        await desktop.evaluate(`
-            __mydeTest.launchApp({
-                exec: ${JSON.stringify(mockAppPath())},
-                name: "launch-tray",
-                appid: "launch-tray",
-                sourceRect: { left: 600, top: 400, width: 64, height: 64 },
-                env: {
-                    APP_ID: "launch-tray",
-                    LIFETIME_MS: "60000",
-                    CREATE_AT: "never",
-                },
-            })
-        `);
-        const tray = await waitState(
-            desktop,
-            (value) => value.launches.length === 1 && value.launches[0].phase === "embedded",
-            8000,
-            "托盘占位落地",
-        );
+        await launchApp({
+            name: "launch-tray",
+            appid: "launch-tray",
+            env: { APP_ID: "launch-tray", CREATE_AT: "never" },
+        });
+        expect(
+            await stepUntil("s.launches.length === 1 && s.launches[0].phase === 'embedded'", 600),
+            "托盘占位应该落地",
+        ).toBeGreaterThan(0);
+        const tray = await state(desktop);
         const trayScreen = tray.launches[0]?.screen;
         expect(trayScreen, "托盘占位应该占一张虚拟屏").toBeTruthy();
 
         // 再次启动同一个应用，窗口在启动动画落地之后才创建；窗口应该认领这一次启动，而不是旧的托盘占位
-        const epoch = Date.now();
-        await desktop.evaluate(`
-            __mydeTest.launchApp({
-                exec: ${JSON.stringify(mockAppPath())},
-                name: "launch-tray",
-                appid: "launch-tray",
-                sourceRect: { left: 600, top: 400, width: 64, height: 64 },
-                env: {
-                    APP_ID: "launch-tray",
-                    LIFETIME_MS: "60000",
-                    CREATE_AT: String(${epoch + 1500}),
-                    BUFFER_AT: String(${epoch + 2500}),
-                    WIDTH: "640",
-                    HEIGHT: "420",
-                },
-            })
-        `);
-        const launching = await waitState(
-            desktop,
-            (value) => value.launches.length === 2 && !!value.launches[1]?.screen,
-            8000,
-            "第二次启动落地",
-        );
+        await launchApp({
+            name: "launch-tray",
+            appid: "launch-tray",
+            env: {
+                APP_ID: "launch-tray",
+                CREATE_DELAY_MS: "1500",
+                BUFFER_DELAY_MS: "2500",
+                WIDTH: "640",
+                HEIGHT: "420",
+            },
+        });
+        expect(
+            await stepUntil("s.launches.length === 2 && !!s.launches[1]?.screen", 600),
+            "第二次启动应该占一张新的虚拟屏",
+        ).toBeGreaterThan(0);
+        const launching = await state(desktop);
         const freshScreen = launching.launches[1]?.screen;
-        expect(freshScreen, "第二次启动应该占一张新的虚拟屏").toBeTruthy();
+        expect(freshScreen).toBeTruthy();
         expect(freshScreen).not.toBe(trayScreen);
 
-        await desktop.waitFor(
-            "(() => { const s = __mydeTest.state(); return s.windows.length === 1 && s.windows[0].painted; })()",
-            15000,
-        );
-        await sleep(600);
+        expect(
+            await stepUntil("s.windows.length === 1 && s.windows[0].painted", 720),
+            "第二次启动的窗口应该拿到首帧",
+        ).toBeGreaterThan(0);
+        await stepClock(desktop, 600);
         const opened = await state(desktop);
         expect(opened.windows[0]?.screen, "窗口应该和这次的 mask 在同一张虚拟屏").toBe(freshScreen);
         expect(opened.launches.length, "这次启动应该已经收尾").toBe(1);
@@ -281,60 +279,45 @@ describe("应用启动槽", () => {
     });
 
     run("托盘占位不妨碍新启动按时间兜底认领", { timeout: 40000 }, async () => {
+        await pauseClock(desktop);
         // 托盘占位没有 appid 可匹配时，晚于启动动画创建的新窗口仍应认领这一次启动
-        await desktop.evaluate(`
-            __mydeTest.launchApp({
-                exec: ${JSON.stringify(mockAppPath())},
-                name: "launch-tray-hold",
-                appid: "launch-tray-hold",
-                sourceRect: { left: 600, top: 400, width: 64, height: 64 },
-                env: {
-                    APP_ID: "launch-tray-hold",
-                    LIFETIME_MS: "60000",
-                    CREATE_AT: "never",
-                },
-            })
-        `);
-        const tray = await waitState(
-            desktop,
-            (value) => value.launches.length === 1 && value.launches[0].phase === "embedded",
-            8000,
-            "托盘占位落地",
-        );
+        await launchApp({
+            name: "launch-tray-hold",
+            appid: "launch-tray-hold",
+            env: { APP_ID: "launch-tray-hold", CREATE_AT: "never" },
+        });
+        expect(
+            await stepUntil("s.launches.length === 1 && s.launches[0].phase === 'embedded'", 600),
+            "托盘占位应该落地",
+        ).toBeGreaterThan(0);
+        const tray = await state(desktop);
         const trayScreen = tray.launches[0]?.screen;
         expect(trayScreen).toBeTruthy();
 
-        const epoch = Date.now();
-        await desktop.evaluate(`
-            __mydeTest.launchApp({
-                exec: ${JSON.stringify(mockAppPath())},
-                name: "launch-unknown",
-                appid: "launch-unknown",
-                sourceRect: { left: 600, top: 400, width: 64, height: 64 },
-                env: {
-                    APP_ID: "",
-                    LIFETIME_MS: "60000",
-                    CREATE_AT: String(${epoch + 1500}),
-                    BUFFER_AT: String(${epoch + 2500}),
-                    WIDTH: "640",
-                    HEIGHT: "420",
-                },
-            })
-        `);
-        const launching = await waitState(
-            desktop,
-            (value) => value.launches.length === 2 && !!value.launches[1]?.screen,
-            8000,
-            "第二次启动落地",
-        );
+        await launchApp({
+            name: "launch-unknown",
+            appid: "launch-unknown",
+            env: {
+                APP_ID: "",
+                CREATE_DELAY_MS: "1500",
+                BUFFER_DELAY_MS: "2500",
+                WIDTH: "640",
+                HEIGHT: "420",
+            },
+        });
+        expect(
+            await stepUntil("s.launches.length === 2 && !!s.launches[1]?.screen", 600),
+            "第二次启动应该占一张新的虚拟屏",
+        ).toBeGreaterThan(0);
+        const launching = await state(desktop);
         const freshScreen = launching.launches[1]?.screen;
         expect(freshScreen).not.toBe(trayScreen);
 
-        await desktop.waitFor(
-            "(() => { const s = __mydeTest.state(); return s.windows.length === 1 && s.windows[0].painted; })()",
-            15000,
-        );
-        await sleep(600);
+        expect(
+            await stepUntil("s.windows.length === 1 && s.windows[0].painted", 720),
+            "第二次启动的窗口应该拿到首帧",
+        ).toBeGreaterThan(0);
+        await stepClock(desktop, 600);
         const opened = await state(desktop);
         expect(opened.windows[0]?.screen, "窗口应该和这次的 mask 在同一张虚拟屏").toBe(freshScreen);
         expect(opened.launches.length, "只有托盘占位还应该待着").toBe(1);
@@ -411,23 +394,13 @@ describe("应用启动槽", () => {
     });
 
     run("飞行只动位置，盒自己长大，槽不缩放", { timeout: 30000 }, async () => {
-        await desktop.evaluate(`
-            __mydeTest.launchApp({
-                exec: ${JSON.stringify(mockAppPath())},
-                name: "launch-box",
-                appid: "launch-box",
-                sourceRect: { left: 600, top: 400, width: 64, height: 64 },
-                env: {
-                    APP_ID: "launch-box",
-                    LIFETIME_MS: "60000",
-                    WIDTH: "640",
-                    HEIGHT: "420",
-                },
-            })
-        `);
-        await sampleLaunch(1400);
-        await sleep(1500);
-        const samples = await desktop.evaluate<Sample[]>("window.__launchSamples ?? []");
+        await pauseClock(desktop);
+        await launchApp({
+            name: "launch-box",
+            appid: "launch-box",
+            env: { APP_ID: "launch-box", WIDTH: "640", HEIGHT: "420" },
+        });
+        const samples = await sampleFrames(360);
         const flying = samples.filter((sample) => sample.frameEl && sample.frameEl.width > 1);
         expect(flying.length).toBeGreaterThan(8);
         // 槽保持恒等：盒的大小变化只来自渲染轴
@@ -462,8 +435,10 @@ describe("应用启动槽", () => {
         }
         const transformed = samples.filter((sample) => sample.contentTransform && sample.contentTransform !== "none");
         expect(transformed.length, "飞行中内容应该被拉伸").toBeGreaterThan(0);
-        await desktop.waitFor("__mydeTest.state().launches.length === 0", 8000);
-        await desktop.waitFor("__mydeTest.state().windows.every((w) => !w.resizing)", 8000);
+        expect(
+            await stepUntil("s.launches.length === 0 && s.windows.every((w) => !w.resizing)", 480),
+            "启动应该已经收尾",
+        ).toBeGreaterThanOrEqual(0);
         const final = await desktop.evaluate<Sample>(collectExpr);
         expect(final.contentTransform, "收尾后取消缩放").toBe("none");
         if (final.content && final.frameEl) {
@@ -475,27 +450,20 @@ describe("应用启动槽", () => {
     run("首帧出来才替换 mask，替换和 resize 同时结束", { timeout: 40000 }, async () => {
         // 这段要看清淡出过程，用真实动画时长
         await desktop.evaluate("__mydeTest.setAnimationSpeed(1)");
-        const epoch = Date.now();
-        await desktop.evaluate(`
-            __mydeTest.launchApp({
-                exec: ${JSON.stringify(mockAppPath())},
-                name: "launch-reveal",
-                appid: "launch-reveal",
-                sourceRect: { left: 600, top: 400, width: 64, height: 64 },
-                env: {
-                    APP_ID: "launch-reveal",
-                    LIFETIME_MS: "60000",
-                    CREATE_AT: String(${epoch}),
-                    BUFFER_AT: String(${epoch + 1400}),
-                    WIDTH: "1000",
-                    HEIGHT: "700",
-                    SIZE_MODE: "fixed",
-                },
-            })
-        `);
-        await sampleLaunch(3200);
-        await sleep(3400);
-        const samples = await desktop.evaluate<Sample[]>("window.__launchSamples ?? []");
+        await pauseClock(desktop);
+        await launchApp({
+            name: "launch-reveal",
+            appid: "launch-reveal",
+            env: {
+                APP_ID: "launch-reveal",
+                CREATE_DELAY_MS: "0",
+                BUFFER_DELAY_MS: "1400",
+                WIDTH: "1000",
+                HEIGHT: "700",
+                SIZE_MODE: "fixed",
+            },
+        });
+        const samples = await sampleFrames(384);
 
         // 支配之后、首帧之前：mask 还盖着，盒停在占位的 800×600
         const covered = samples.filter(
@@ -522,37 +490,34 @@ describe("应用启动槽", () => {
     });
 
     run("启动收尾后 resize 仍独立继续", { timeout: 30000 }, async () => {
-        const epoch = Date.now();
-        await desktop.evaluate(`
-            __mydeTest.launchApp({
-                exec: ${JSON.stringify(mockAppPath())},
-                name: "launch-resize",
-                appid: "launch-resize",
-                sourceRect: { left: 600, top: 400, width: 64, height: 64 },
-                env: {
-                    APP_ID: "launch-resize",
-                    LIFETIME_MS: "60000",
-                    BUFFER_AT: String(${epoch + 600}),
-                    WIDTH: "1000",
-                    HEIGHT: "700",
-                    SIZE_MODE: "fixed",
-                },
-            })
-        `);
-        await desktop.waitFor(
-            "(() => { const s = __mydeTest.state(); return s.launches.length === 0 && s.windows.some((w) => w.appid === 'launch-resize' && w.rect && w.rect.w > 800); })()",
-            8000,
-        );
+        await pauseClock(desktop);
+        await launchApp({
+            name: "launch-resize",
+            appid: "launch-resize",
+            env: {
+                APP_ID: "launch-resize",
+                BUFFER_DELAY_MS: "600",
+                WIDTH: "1000",
+                HEIGHT: "700",
+                SIZE_MODE: "fixed",
+            },
+        });
+        expect(
+            await stepUntil(
+                "s.launches.length === 0 && s.windows.some((w) => w.appid === 'launch-resize' && !!w.rect && w.rect.w > 800)",
+                600,
+            ),
+            "启动应该已经收尾",
+        ).toBeGreaterThan(0);
         const value = await state(desktop);
         const win = value.windows.find((item) => item.appid === "launch-resize");
         expect(win).toBeTruthy();
         expect(value.launches.length, "启动应该已经收尾").toBe(0);
         if (win?.rect && win.rect.w < 990) {
             expect(win.resizing, "收尾后盒子应该还在独立 resize").toBe(true);
-            await desktop.waitFor(
-                "(() => { const w = __mydeTest.state().windows.find((x) => x.appid === 'launch-resize'); return !!w && !!w.rect && w.rect.w > 990; })()",
-                4000,
-            );
+            await stepClock(desktop, 500);
+            const final = (await state(desktop)).windows.find((item) => item.appid === "launch-resize");
+            expect(final?.rect?.w ?? 0).toBeGreaterThan(990);
         }
         await desktop.evaluate("__mydeTest.closeWindows();");
     });

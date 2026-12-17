@@ -150,7 +150,8 @@ export function createIdleTracker(op: IdleTrackerOptions): IdleTracker {
         clearTick();
         if (disposed || inhibited) return;
         const elapsed = Math.max(0, op.now() - lastActivity);
-        const wait = 1000 - (elapsed % 1000);
+        // 浮点虚拟时刻可能落在整秒边界内侧极近处；至少等 1ms，避免 0 延迟自我续排
+        const wait = Math.max(1, 1000 - (elapsed % 1000));
         tickCancel = op.delay(wait, () => {
             tickCancel = undefined;
             if (disposed || inhibited) return;

@@ -1,27 +1,23 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
-import { sleep } from "../../../../src/test_runner/process_utils";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
 import {
     cardPoint,
     currentScreen,
     drag,
     elementBox,
-    forceCloseWindow,
     launchMock,
-    mockAppPath,
+    pauseClock,
     resetDesktop,
     screenById,
+    startMockDesktop,
     state,
     waitCloseRequest,
     waitState,
+    waitVirtual,
     windowByAppid,
 } from "./helpers";
 
-const entry = path.join(__dirname, "../../dist/index.js");
-const hasBuild = fs.existsSync(entry) && fs.existsSync(mockAppPath());
-const run = hasBuild ? it : it.skip;
+const run = it;
 const META = 4;
 const ALT = 1;
 
@@ -39,8 +35,7 @@ const enterOverview = async () => {
 
 describe("全局预览", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     beforeEach(async () => {
@@ -151,7 +146,7 @@ describe("全局预览", () => {
 
         await desktop.key("Tab", { modifiers: META });
         await waitState(desktop, (value) => value.overview);
-        await sleep(400);
+        await waitVirtual(desktop, 400);
         const point = await cardPoint(desktop, first.screen);
         await desktop.click(point.x, point.y);
 
@@ -170,34 +165,27 @@ describe("全局预览", () => {
             8000,
             "进入全局预览",
         );
-        await sleep(400);
         // 用 1x 时间轴观察 level 的退出动画
         await desktop.evaluate("__mydeTest.setAnimationSpeed(1)");
-        await desktop.evaluate(`(() => {
-            const samples = [];
-            window.__focusSamples = samples;
-            const tick = () => {
-                const value = __mydeTest.state();
-                samples.push({ focus: value.axis.focus, target: value.axis.focusTarget, level: value.axis.level });
-                if (samples.length < 600 && (value.axis.level > 0.001 || value.overview)) requestAnimationFrame(tick);
-            };
-            requestAnimationFrame(tick);
-            return true;
-        })()`);
-
+        await pauseClock(desktop);
         const point = await cardPoint(desktop, first.screen);
         await desktop.click(point.x, point.y);
-        await waitState(
-            desktop,
-            (value) => !value.overview && value.current === first.screen && value.axis.level === 0,
-            8000,
-            "退出预览并切到点击的屏",
-        );
-
-        const samples =
-            await desktop.evaluate<Array<{ focus: number; target: number; level: number }>>(
-                "window.__focusSamples ?? []",
-            );
+        const samples = await desktop.evaluate<Array<{ focus: number; target: number; level: number }>>(`
+            (() => {
+                const samples = [];
+                const dt = 1000 / 120;
+                for (let i = 1; i <= 120; i++) {
+                    __desktopMock.clock.stepFrame(dt);
+                    const value = __mydeTest.state();
+                    samples.push({ focus: value.axis.focus, target: value.axis.focusTarget, level: value.axis.level });
+                }
+                return samples;
+            })()
+        `);
+        const exited = await state(desktop);
+        expect(exited.overview).toBe(false);
+        expect(exited.current).toBe(first.screen);
+        expect(exited.axis.level).toBe(0);
         expect(samples.length).toBeGreaterThan(2);
         expect(
             samples.some((sample) => sample.level > 0.05 && sample.level < 0.95),
@@ -246,14 +234,14 @@ describe("全局预览", () => {
 
         await desktop.key("Tab", { modifiers: META });
         await waitState(desktop, (value) => value.overview);
-        await sleep(400);
+        await waitVirtual(desktop, 400);
         const padPoint = await cardPoint(desktop, launchpad.id);
         await desktop.click(padPoint.x, padPoint.y);
         await waitState(desktop, (value) => !value.overview && value.current === launchpad.id);
 
         await desktop.key("Tab", { modifiers: META });
         await waitState(desktop, (value) => value.overview);
-        await sleep(400);
+        await waitVirtual(desktop, 400);
         const emptyPoint = await cardPoint(desktop, empty.id);
         await desktop.click(emptyPoint.x, emptyPoint.y);
         const selected = await waitState(desktop, (value) => !value.overview && value.current === empty.id);
@@ -264,7 +252,7 @@ describe("全局预览", () => {
         const before = await state(desktop);
         await desktop.key("Tab", { modifiers: META });
         await waitState(desktop, (value) => value.overview);
-        await sleep(400);
+        await waitVirtual(desktop, 400);
 
         const blank = await desktop.evaluate<{ x: number; y: number }>(`
             (() => {
@@ -311,7 +299,7 @@ describe("全局预览", () => {
         ] as const) {
             await desktop.key(key, { modifiers });
         }
-        await sleep(300);
+        await waitVirtual(desktop, 300);
 
         const after = await state(desktop);
         expect(after.overview).toBe(true);
@@ -340,7 +328,7 @@ describe("全局预览", () => {
         );
         expect(inputValue).toBe("ok");
         await desktop.key("ArrowRight");
-        await sleep(300);
+        await waitVirtual(desktop, 300);
         expect((await state(desktop)).current).toBe(targetScreen);
 
         // 清空后在聚焦屏上回车，退出预览并切过去
@@ -383,7 +371,7 @@ describe("全局预览", () => {
         const win = await launchMock(desktop, { appid: "overview-d" });
         await desktop.key("Tab", { modifiers: META });
         await waitState(desktop, (value) => value.overview);
-        await sleep(400);
+        await waitVirtual(desktop, 400);
 
         const before = await state(desktop);
         const anchor = before.screens.find((screen) => screen.empty);
@@ -400,26 +388,34 @@ describe("全局预览", () => {
         await desktop.click(button.x + button.width / 2, button.y + button.height / 2);
         await waitCloseRequest(desktop, win.handle);
         // 客户端退出后的 peer end 在测试环境里可能延迟，先确认请求再回收桌面侧窗口
-        await forceCloseWindow(desktop, win.handle);
 
         // 回收一张卡片后，其余卡片应该重新排布，而不是直接跳到新位置
-        const samples: { dx: number; ds: number }[] = [];
-        const deadline = Date.now() + 700;
-        while (Date.now() < deadline) {
-            const value = await state(desktop);
-            if (!value.windows.some((item) => item.handle === win.handle)) {
-                const card = anchor ? value.screens.find((screen) => screen.id === anchor.id) : undefined;
-                if (card)
-                    samples.push({ dx: card.visual.x - card.target.x, ds: card.visual.scale - card.target.scale });
-            }
-            await sleep(20);
-        }
+        await pauseClock(desktop);
+        const samples = await desktop.evaluate<{ dx: number; ds: number }[]>(`
+            (() => {
+                const anchorId = ${JSON.stringify(anchor?.id ?? "")};
+                const samples = [];
+                __mydeTest.forceCloseWindow(${JSON.stringify(win.handle)});
+                const dt = 1000 / 120;
+                for (let i = 1; i <= 90; i++) {
+                    __desktopMock.clock.stepFrame(dt);
+                    const value = __mydeTest.state();
+                    if (!value.windows.some((item) => item.handle === ${JSON.stringify(win.handle)})) {
+                        const card = anchorId ? value.screens.find((screen) => screen.id === anchorId) : undefined;
+                        if (card)
+                            samples.push({ dx: card.visual.x - card.target.x, ds: card.visual.scale - card.target.scale });
+                    }
+                }
+                return samples;
+            })()
+        `);
         expect(
             samples.some((item) => Math.abs(item.dx) > 1 || Math.abs(item.ds) > 0.001),
             "关窗回收屏后应该播放重新布局动画",
         ).toBe(true);
 
-        const closed = await waitState(desktop, (value) => !value.windows.some((item) => item.handle === win.handle));
+        const closed = await state(desktop);
+        expect(closed.windows.some((item) => item.handle === win.handle)).toBe(false);
         expect(closed.overview).toBe(true);
         expect(closed.screens.some((screen) => screen.id === win.screen)).toBe(false);
     });
@@ -431,30 +427,28 @@ describe("全局预览", () => {
         await waitState(desktop, (value) => value.overview && value.launcher?.binding.level === 1);
         // 面板停在最后一张应用屏（新窗口所在屏），关掉它触发回收
         await waitState(desktop, (value) => value.current === second.screen, 8000, "面板在最后一张应用屏");
-        await desktop.evaluate(`(() => {
-            const samples = [];
-            window.__panelSamples = samples;
-            const read = () => {
-                const el = document.querySelector("[data-desktop-ui='focus-panel']");
-                const transform = el ? getComputedStyle(el).transform : "none";
-                const m = transform === "none" ? undefined : new DOMMatrix(transform);
-                samples.push(m ? { x: m.e, y: m.f } : null);
-            };
-            read();
-            const tick = () => { read(); requestAnimationFrame(tick); };
-            requestAnimationFrame(tick);
-            return true;
-        })()`);
-        await forceCloseWindow(desktop, second.handle);
-        await waitState(
-            desktop,
-            (value) => !value.screens.some((screen) => screen.id === second.screen),
-            8000,
-            "回收最后一张应用屏",
-        );
-        await sleep(600);
+        await desktop.evaluate("__mydeTest.setAnimationSpeed(1)");
+        await pauseClock(desktop);
         const samples = (
-            await desktop.evaluate<Array<{ x: number; y: number } | null>>("window.__panelSamples")
+            await desktop.evaluate<Array<{ x: number; y: number } | null>>(`
+                (() => {
+                    const samples = [];
+                    const read = () => {
+                        const el = document.querySelector("[data-desktop-ui='focus-panel']");
+                        const transform = el ? getComputedStyle(el).transform : "none";
+                        const m = transform === "none" ? undefined : new DOMMatrix(transform);
+                        samples.push(m ? { x: m.e, y: m.f } : null);
+                    };
+                    read();
+                    __mydeTest.forceCloseWindow(${JSON.stringify(second.handle)});
+                    const dt = 1000 / 120;
+                    for (let i = 1; i <= 90; i++) {
+                        __desktopMock.clock.stepFrame(dt);
+                        read();
+                    }
+                    return samples;
+                })()
+            `)
         ).filter((item): item is { x: number; y: number } => item !== null);
         let maxStep = 0;
         for (let i = 1; i < samples.length; i++) {
@@ -479,12 +473,12 @@ describe("全局预览", () => {
 
         await desktop.key("Tab", { modifiers: META });
         await waitState(desktop, (value) => value.overview);
-        await sleep(400);
+        await waitVirtual(desktop, 400);
 
         const from = await cardPoint(desktop, first.screen, 0.2, 0.5);
         const to = await cardPoint(desktop, second.screen, 0.5, 0.5);
         await drag(desktop, from, to, 8);
-        await sleep(400);
+        await waitVirtual(desktop, 400);
 
         const moved = await waitState(
             desktop,

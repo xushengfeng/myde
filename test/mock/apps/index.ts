@@ -74,6 +74,18 @@ export type MockAppLaunchOptions = {
     /** custom mock 的内容颜色 / 标签 */
     color?: string;
     label?: string;
+    decorated?: boolean;
+    ownTitleBar?: boolean;
+    deferred?: boolean;
+    reportInitialSize?: boolean;
+    deferGeometry?: boolean;
+    sizeMode?: "fixed" | "configure";
+    alpha?: number;
+    style?: string;
+    childDelayMs?: number;
+    maximizeParent?: boolean;
+    maximizeAfterChild?: boolean;
+    lateParent?: boolean;
 };
 
 export function createMockApp(
@@ -93,6 +105,18 @@ export function createMockApp(
         ...(options.height === undefined ? {} : { height: options.height }),
         ...(options.color === undefined ? {} : { color: options.color }),
         ...(options.label === undefined ? {} : { label: options.label }),
+        ...(options.decorated === undefined ? {} : { decorated: options.decorated }),
+        ...(options.ownTitleBar === undefined ? {} : { ownTitleBar: options.ownTitleBar }),
+        ...(options.deferred === undefined ? {} : { deferred: options.deferred }),
+        ...(options.reportInitialSize === undefined ? {} : { reportInitialSize: options.reportInitialSize }),
+        ...(options.deferGeometry === undefined ? {} : { deferGeometry: options.deferGeometry }),
+        ...(options.sizeMode === undefined ? {} : { sizeMode: options.sizeMode }),
+        ...(options.alpha === undefined ? {} : { alpha: options.alpha }),
+        ...(options.style === undefined ? {} : { style: options.style }),
+        ...(options.childDelayMs === undefined ? {} : { childDelayMs: options.childDelayMs }),
+        ...(options.maximizeParent === undefined ? {} : { maximizeParent: options.maximizeParent }),
+        ...(options.maximizeAfterChild === undefined ? {} : { maximizeAfterChild: options.maximizeAfterChild }),
+        ...(options.lateParent === undefined ? {} : { lateParent: options.lateParent }),
     };
 
     const app = factory(config);

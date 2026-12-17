@@ -13,6 +13,23 @@ export interface MockAppConfig {
     /** custom mock 的内容颜色 / 标签 */
     color?: string;
     label?: string;
+    /** 请求服务端装饰（桌面画标题栏），默认 false */
+    decorated?: boolean;
+    /** 是否自己画标题栏，默认 true；服务端装饰的测试窗口用 false */
+    ownTitleBar?: boolean;
+    /** 窗口创建后先不提交首帧/几何（等 mock 时钟推进后再 startAnimation） */
+    deferred?: boolean;
+    /** 首帧前向服务端报告 0×0（桌面按默认尺寸起启动动画） */
+    reportInitialSize?: boolean;
+    /** 首帧前不设置 xdg 几何 */
+    deferGeometry?: boolean;
+    sizeMode?: "fixed" | "configure";
+    alpha?: number;
+    style?: string;
+    childDelayMs?: number;
+    maximizeParent?: boolean;
+    maximizeAfterChild?: boolean;
+    lateParent?: boolean;
 }
 
 /** 帧调度器：默认真实 rAF；桌面 mock 可注入虚拟时钟（如 official 的 clock.nextFrame） */
@@ -35,6 +52,8 @@ export abstract class MockApp {
     protected animationActive = false;
     protected width: number;
     protected height: number;
+    protected readonly ownTitleBar: boolean;
+    protected readonly titleBarHeight: number;
     protected client: MockWaylandClient | null = null;
     protected window: MockWaylandWindow | null = null;
     public windowId: string | null = null;
@@ -48,8 +67,10 @@ export abstract class MockApp {
         this.width = config.width;
         this.height = config.height;
         this.title = config.name;
+        this.ownTitleBar = config.ownTitleBar !== false;
+        this.titleBarHeight = this.ownTitleBar ? TITLE_BAR_HEIGHT : 0;
         // canvas总高度 = 标题栏高度 + 内容高度
-        this.canvas = new OffscreenCanvas(this.width, this.height + TITLE_BAR_HEIGHT);
+        this.canvas = new OffscreenCanvas(this.width, this.height + this.titleBarHeight);
         this.ctx = this.canvas.getContext("2d") as OffscreenCanvasRenderingContext2D;
     }
 
@@ -75,7 +96,10 @@ export abstract class MockApp {
             onTitleChanged: (title) => this.client?.emit("windowTitle", this.windowId, title),
         });
 
-        this.window.setWinBoxData({ width: this.width, height: this.height + TITLE_BAR_HEIGHT });
+        const initialWidth = this.config.reportInitialSize === false ? 0 : this.width;
+        const initialHeight = this.config.reportInitialSize === false ? 0 : this.height + this.titleBarHeight;
+        this.window.setWinBoxData({ width: initialWidth, height: initialHeight });
+        this.window.setDecorated?.(this.config.decorated === true);
 
         // clientId 是连接，appid 是每个 xdg toplevel 自己的身份：两边都设，窗口值优先
         const appid = this.config.appid ?? this.config.id;
@@ -89,7 +113,9 @@ export abstract class MockApp {
             this.renderTools.bindCanvas(this.surfaceId);
             this.renderTools.createXdgSurfaceEle(this.surfaceId, this.surfaceId);
             this.renderTools.asToplevel(this.surfaceId);
-            this.renderTools.setXdgSurfaceGeo(this.surfaceId, this.width, this.height + TITLE_BAR_HEIGHT, 0, 0);
+            if (this.config.deferGeometry !== true) {
+                this.renderTools.setXdgSurfaceGeo(this.surfaceId, this.width, this.height + this.titleBarHeight, 0, 0);
+            }
 
             // 设置renderId
             (this.window as any).setRenderId(this.surfaceId);
@@ -104,11 +130,12 @@ export abstract class MockApp {
 
         this.client.getWindows().set(this.windowId, this.window);
 
-        this.client.on("windowResized", (id: string, width: number, height: number) => {
-            if (id === this.windowId) {
-                this.resize(width, height - TITLE_BAR_HEIGHT);
-            }
-        });
+        this.client.on(
+            "windowConfigure",
+            (id: string, configure: { width: number; height: number; states: Record<string, boolean> }) => {
+                if (id === this.windowId) this.onConfigure(configure.width, configure.height, configure.states);
+            },
+        );
 
         this.client.on("windowMaximized", (id: string) => {
             if (id === this.windowId) {
@@ -128,30 +155,33 @@ export abstract class MockApp {
         });
 
         this.init();
-        this.startAnimation();
+        if (this.config.deferred !== true) this.startAnimation();
 
         return this.surfaceId || this.windowId;
     }
+
+    /** 桌面下发 configure（最大化/全屏/尺寸）时调用；默认固定尺寸应用不跟随 */
+    protected onConfigure(_width: number, _height: number, _states: Record<string, boolean>): void {}
 
     protected drawTitleBar(): void {
         const ctx = this.ctx;
 
         // 标题栏背景
-        const gradient = ctx.createLinearGradient(0, 0, 0, TITLE_BAR_HEIGHT);
+        const gradient = ctx.createLinearGradient(0, 0, 0, this.titleBarHeight);
         gradient.addColorStop(0, "#4a4a6a");
         gradient.addColorStop(1, "#3a3a5a");
         ctx.fillStyle = gradient;
-        ctx.fillRect(0, 0, this.width, TITLE_BAR_HEIGHT);
+        ctx.fillRect(0, 0, this.width, this.titleBarHeight);
 
         // 标题文本
         ctx.fillStyle = "#ffffff";
         ctx.font = "13px system-ui, -apple-system, sans-serif";
         ctx.textBaseline = "middle";
-        ctx.fillText(this.title, 12, TITLE_BAR_HEIGHT / 2);
+        ctx.fillText(this.title, 12, this.titleBarHeight / 2);
 
         // 按钮
         const buttonRadius = 7;
-        const buttonY = TITLE_BAR_HEIGHT / 2;
+        const buttonY = this.titleBarHeight / 2;
         const buttonSpacing = 24;
         const buttonsStartX = this.width - 12 - buttonSpacing * 2;
 
@@ -176,11 +206,11 @@ export abstract class MockApp {
 
     protected handlePointer(event: "move" | "down" | "up", x: number, y: number): void {
         // 检查是否在标题栏区域
-        if (y < TITLE_BAR_HEIGHT) {
+        if (y < this.titleBarHeight) {
             if (event === "down") {
                 // 检查是否点击了按钮
                 const buttonRadius = 7;
-                const buttonY = TITLE_BAR_HEIGHT / 2;
+                const buttonY = this.titleBarHeight / 2;
                 const buttonSpacing = 24;
                 const buttonsStartX = this.width - 12 - buttonSpacing * 2;
 
@@ -212,7 +242,7 @@ export abstract class MockApp {
         }
 
         // 内容区域的事件
-        this.handlePointerInContent(event, x, y - TITLE_BAR_HEIGHT);
+        this.handlePointerInContent(event, x, y - this.titleBarHeight);
     }
 
     protected toggleMaximize(): void {
@@ -238,9 +268,9 @@ export abstract class MockApp {
         this.width = width;
         this.height = height;
         this.canvas.width = width;
-        this.canvas.height = height + TITLE_BAR_HEIGHT;
+        this.canvas.height = height + this.titleBarHeight;
         if (this.renderTools && this.surfaceId) {
-            this.renderTools.setXdgSurfaceGeo(this.surfaceId, width, height + TITLE_BAR_HEIGHT, 0, 0);
+            this.renderTools.setXdgSurfaceGeo(this.surfaceId, width, height + this.titleBarHeight, 0, 0);
         }
     }
 
@@ -249,11 +279,11 @@ export abstract class MockApp {
         this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
 
         // 绘制标题栏
-        this.drawTitleBar();
+        if (this.ownTitleBar) this.drawTitleBar();
 
         // 绘制内容
         this.ctx.save();
-        this.ctx.translate(0, TITLE_BAR_HEIGHT);
+        if (this.ownTitleBar) this.ctx.translate(0, this.titleBarHeight);
         this.renderContent();
         this.ctx.restore();
     }

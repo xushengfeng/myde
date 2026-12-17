@@ -8,6 +8,7 @@ import { button, type ElType, txt, view } from "dkh-ui";
 import type { PortalScreenCastSource, RemoteDesktopRequest, ScreenCastRequest } from "../../../src/desktop-api";
 import type { WaylandServer } from "../../../src/wayland";
 import type { renderToolsHtmlEl } from "../../../src/wayland/render_tools_el";
+import { type Cancel, now as clockNow, nextFrame } from "./clock";
 import { getIconXEl } from "./icon";
 import { gGlassStyle, gRadius, gShadowStyle, gTextStyle, px, sSize2 } from "./ui";
 
@@ -95,7 +96,7 @@ export function chooseShareSources(
     host.leaveOverview();
     return new Promise((resolve) => {
         let done = false;
-        let previewFrame: number | undefined;
+        let previewFrame: Cancel | undefined;
         let lastPreviewDraw = 0;
         const cleanup: (() => void)[] = [];
 
@@ -132,7 +133,8 @@ export function chooseShareSources(
         const finish = (sources?: PortalScreenCastSource[]) => {
             if (done) return;
             done = true;
-            if (previewFrame !== undefined) cancelAnimationFrame(previewFrame);
+            previewFrame?.();
+            previewFrame = undefined;
             for (const fn of cleanup) fn();
             overlay.remove();
             resolve(sources);
@@ -181,8 +183,9 @@ export function chooseShareSources(
 
         /** 窗口缩略图：有合成帧就持续刷新，画不出时保留深色底板。 */
         const previews: { handle: string; canvas: HTMLCanvasElement }[] = [];
-        const drawPreviews = (time: number) => {
-            previewFrame = requestAnimationFrame(drawPreviews);
+        const drawPreviews = () => {
+            previewFrame = nextFrame(drawPreviews);
+            const time = clockNow();
             if (time - lastPreviewDraw < 100) return;
             lastPreviewDraw = time;
             for (const item of previews) {
@@ -526,6 +529,6 @@ export function chooseShareSources(
         document.addEventListener("keydown", onKey, true);
         cleanup.push(() => document.removeEventListener("keydown", onKey, true));
 
-        if (previews.length > 0) previewFrame = requestAnimationFrame(drawPreviews);
+        if (previews.length > 0) previewFrame = nextFrame(drawPreviews);
     });
 }

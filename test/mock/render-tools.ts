@@ -134,6 +134,7 @@ export class MockRenderTools implements renderTools {
         }
         if (!blur) {
             blur = document.createElement("div");
+            blur.dataset.backgroundBlur = "";
             blur.style.position = "absolute";
             blur.style.pointerEvents = "none";
             this.blurEls.set(id, blur);

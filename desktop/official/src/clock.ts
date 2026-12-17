@@ -17,8 +17,8 @@ type ClockDriver = {
     now(): number;
     /** 延迟触发，返回取消 */
     delay(ms: number, cb: () => void): Cancel;
-    /** 下一帧回调 */
-    requestFrame(cb: () => void): void;
+    /** 下一帧回调，返回取消 */
+    requestFrame(cb: () => void): Cancel;
 };
 
 /** 齿轮时间轴：真实司机下跟随动画速度倍率，虚拟司机下就是虚拟时刻 */
@@ -38,7 +38,8 @@ const realDriver: ClockDriver = {
         return () => clearTimeout(id);
     },
     requestFrame: (cb) => {
-        requestAnimationFrame(cb);
+        const id = requestAnimationFrame(cb);
+        return () => cancelAnimationFrame(id);
     },
 };
 
@@ -55,8 +56,8 @@ export function delay(ms: number, cb: () => void): Cancel {
 }
 
 /** 下一帧回调：真实司机=rAF；虚拟司机=下一次 stepFrame */
-export function nextFrame(cb: () => void): void {
-    driver.requestFrame(cb);
+export function nextFrame(cb: () => void): Cancel {
+    return driver.requestFrame(cb);
 }
 
 /** 测试加速：倍率作用于齿轮时间轴（动画时间），不影响 now/delay 的世界时间 */
@@ -126,7 +127,8 @@ export function installVirtualClock(startMs = 0): VirtualClock {
     let seq = 0;
     type VirtualTimer = { at: number; seq: number; cb: () => void; done: boolean };
     const timers: VirtualTimer[] = [];
-    let frameQueue: Array<() => void> = [];
+    type VirtualFrame = { cb: () => void; done: boolean };
+    let frameQueue: VirtualFrame[] = [];
 
     driver = {
         now: () => virtualNow,
@@ -138,7 +140,11 @@ export function installVirtualClock(startMs = 0): VirtualClock {
             };
         },
         requestFrame: (cb) => {
-            frameQueue.push(cb);
+            const frame: VirtualFrame = { cb, done: false };
+            frameQueue.push(frame);
+            return () => {
+                frame.done = true;
+            };
         },
     };
     gearTimeMs = () => virtualNow;
@@ -169,7 +175,7 @@ export function installVirtualClock(startMs = 0): VirtualClock {
             fireDue(virtualNow + Math.max(0, dtMs));
             const queue = frameQueue;
             frameQueue = [];
-            for (const cb of queue) cb();
+            for (const frame of queue) if (!frame.done) frame.cb();
         },
         uninstall: () => {
             driver = realDriver;

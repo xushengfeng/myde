@@ -15,6 +15,7 @@ import type { TrayEvents, TrayItemEvents, tray } from "../../src/sys_api/appIndi
 import type { BlueDeviceEvents, BlueEvents, blue } from "../../src/sys_api/blue";
 import type { display, Rect, ScreenColor, Transform } from "../../src/sys_api/display";
 import type { ExecOptions, ExecResult } from "../../src/sys_api/exec";
+import { fingerprintVerifySession } from "../../src/sys_api/fingerprint";
 import { inputSim } from "../../src/sys_api/input_sim";
 import type { LidEvents, lid } from "../../src/sys_api/lid";
 import type { MenuItem } from "../../src/sys_api/menu";
@@ -72,7 +73,10 @@ export interface MockWaylandWindow {
     /** 该 toplevel 的 xdg app_id（和连接级 clientId 分开） */
     getAppid(): string;
     setAppid(appid: string): void;
+    getTitle(): string;
     setTitle(title: string): void;
+    getDecorated(): boolean;
+    setDecorated(decorated: boolean): void;
     point: {
         renderId(): string;
         inWin(p: { x: number; y: number }): boolean;
@@ -82,7 +86,6 @@ export interface MockWaylandWindow {
         sendKeyEvent(code: number, state: "pressed" | "released"): void;
     };
     getPreview(): OffscreenCanvas;
-    getTitle(): string;
 }
 
 /** 与 `src/wayland/api.ts` 的 WindowInfo 同形 */
@@ -136,6 +139,8 @@ export interface MockWaylandServer {
         lookupExport(exported: string): string | undefined;
     };
     cursor: { get(clientId: string): unknown };
+    /** 当前 client 指针 grab 的窗口；mock 不模拟 grab，永远没有 */
+    pointerGrab(seat?: string): string | null;
     /** 输出配置（单屏 mock） */
     outputs: {
         get(): {
@@ -298,6 +303,7 @@ export function createMockClient(op?: string | { id?: string; server?: MockWayla
                         renderId: args[1] as string,
                         width: size?.width,
                         height: size?.height,
+                        decorated: win?.getDecorated() ?? false,
                         // 窗口没有自己的 appid/标题时回退到连接级默认值
                         appid: win?.getAppid() || undefined,
                         title: win?.getTitle() || undefined,
@@ -307,6 +313,26 @@ export function createMockClient(op?: string | { id?: string; server?: MockWayla
                 case "windowClosed":
                     if (winId) server.closeWindowOf(id, winId);
                     break;
+                case "windowResized": {
+                    if (!handle) break;
+                    const info = server.windows.get(handle);
+                    const width = args[1] as number;
+                    const height = args[2] as number;
+                    if (!info || width <= 0 || height <= 0) break;
+                    if (info.rect.w === width && info.rect.h === height) break;
+                    info.rect = { ...info.rect, w: width, h: height };
+                    server.emit("window.changed", info);
+                    break;
+                }
+                case "windowDecorated": {
+                    if (!handle) break;
+                    const info = server.windows.get(handle);
+                    const decorated = Boolean(args[1]);
+                    if (!info || info.decorated === decorated) break;
+                    info.decorated = decorated;
+                    server.emit("window.changed", info);
+                    break;
+                }
                 case "windowAppid":
                     if (handle) server.setWindowAppid(handle, args[1] as string);
                     break;
@@ -319,18 +345,48 @@ export function createMockClient(op?: string | { id?: string; server?: MockWayla
                 case "windowStartMove":
                     if (handle) server.emit("window.startMove", handle);
                     break;
-                case "windowMaximized":
-                    if (handle) server.notify("window.maximize", handle);
+                case "windowMaximized": {
+                    if (!handle) break;
+                    const info = server.windows.get(handle);
+                    if (!info) break;
+                    info.states.maximized = true;
+                    info.states.fullscreen = false;
+                    info.states.minimized = false;
+                    server.emit("window.changed", info);
                     break;
-                case "windowUnMaximized":
-                    if (handle) server.notify("window.unmaximize", handle);
+                }
+                case "windowUnMaximized": {
+                    if (!handle) break;
+                    const info = server.windows.get(handle);
+                    if (!info) break;
+                    info.states.maximized = false;
+                    server.emit("window.changed", info);
                     break;
-                case "windowFullscreen":
-                    if (handle) server.notify("window.fullscreen", handle);
+                }
+                case "windowFullscreen": {
+                    if (!handle) break;
+                    const info = server.windows.get(handle);
+                    if (!info) break;
+                    info.states.fullscreen = true;
+                    info.states.maximized = false;
+                    server.emit("window.changed", info);
                     break;
-                case "windowUnFullscreen":
-                    if (handle) server.notify("window.unfullscreen", handle);
+                }
+                case "windowUnFullscreen": {
+                    if (!handle) break;
+                    const info = server.windows.get(handle);
+                    if (!info) break;
+                    info.states.fullscreen = false;
+                    server.emit("window.changed", info);
                     break;
+                }
+                case "windowParent": {
+                    if (!handle) break;
+                    const parentWinId = args[1] as string | undefined;
+                    const parentHandle = parentWinId === undefined ? null : (server.handleOf(id, parentWinId) ?? null);
+                    server.setWindowParent(handle, parentHandle);
+                    break;
+                }
             }
         },
         close() {
@@ -354,6 +410,7 @@ export function createMockServer(): MockWaylandServer {
     const infos = new Map<string, MockWindowInfo>();
     const handleByWin = new Map<string, string>();
     const winByHandle = new Map<string, string>();
+    const fullscreenRestoreMaximized = new Map<string, boolean>();
     let nextHandle = 1;
 
     const dispatch = (event: string, ...args: any[]) => {
@@ -366,6 +423,16 @@ export function createMockServer(): MockWaylandServer {
     const winOf = (info: MockWindowInfo) => {
         const winId = winByHandle.get(info.handle);
         return winId === undefined ? undefined : clients.get(info.clientId)?.getWindows().get(winId);
+    };
+    /** 桌面发来的 configure 通知到应用侧（状态/尺寸变化），由应用决定是否重绘提交 */
+    const notifyConfigure = (info: MockWindowInfo, size?: { width?: number; height?: number }) => {
+        const winId = winByHandle.get(info.handle);
+        if (winId === undefined) return;
+        clients.get(info.clientId)?.emit("windowConfigure", winId, {
+            width: size?.width && size.width > 0 ? size.width : info.rect.w,
+            height: size?.height && size.height > 0 ? size.height : info.rect.h,
+            states: { ...info.states },
+        });
     };
     let output = {
         name: "output0",
@@ -398,6 +465,7 @@ export function createMockServer(): MockWaylandServer {
             lookupExport: () => undefined,
         },
         cursor: { get: (clientId) => (clients.has(clientId) ? "default" : undefined) },
+        pointerGrab: () => null,
         outputs: {
             get: () => output,
             set(next) {
@@ -445,6 +513,7 @@ export function createMockServer(): MockWaylandServer {
             const winId = winByHandle.get(handle);
             infos.delete(handle);
             winByHandle.delete(handle);
+            fullscreenRestoreMaximized.delete(handle);
             for (const [k, v] of handleByWin) if (v === handle) handleByWin.delete(k);
             // 桌面或远端关闭窗口时，客户端应用也要停下来（surface/帧循环）
             if (winId !== undefined) clients.get(info.clientId)?.emit("windowClosed", winId);
@@ -504,43 +573,55 @@ export function createMockServer(): MockWaylandServer {
                 case "window.focus":
                     info.states.activated = true;
                     info.states.minimized = false;
-                    changed(info);
+                    notifyConfigure(info);
                     break;
                 case "window.blur":
                     info.states.activated = false;
-                    changed(info);
+                    notifyConfigure(info);
                     break;
-                case "window.maximize":
+                case "window.maximize": {
+                    const size = args[1] as { width?: number; height?: number } | undefined;
                     info.states.activated = true;
                     info.states.maximized = true;
                     info.states.fullscreen = false;
                     info.states.minimized = false;
-                    changed(info);
+                    fullscreenRestoreMaximized.delete(handle);
+                    notifyConfigure(info, size);
                     break;
-                case "window.unmaximize":
+                }
+                case "window.unmaximize": {
+                    const size = args[1] as { width?: number; height?: number } | undefined;
                     info.states.maximized = false;
-                    changed(info);
+                    fullscreenRestoreMaximized.delete(handle);
+                    notifyConfigure(info, size);
                     break;
-                case "window.fullscreen":
+                }
+                case "window.fullscreen": {
+                    const size = args[1] as { width?: number; height?: number } | undefined;
+                    if (!info.states.fullscreen) fullscreenRestoreMaximized.set(handle, info.states.maximized);
                     info.states.activated = true;
                     info.states.fullscreen = true;
                     info.states.maximized = false;
                     info.states.minimized = false;
-                    changed(info);
+                    notifyConfigure(info, size);
                     break;
-                case "window.unfullscreen":
+                }
+                case "window.unfullscreen": {
+                    const size = args[1] as { width?: number; height?: number } | undefined;
                     info.states.fullscreen = false;
-                    changed(info);
+                    if (fullscreenRestoreMaximized.get(handle)) info.states.maximized = true;
+                    fullscreenRestoreMaximized.delete(handle);
+                    notifyConfigure(info, size);
                     break;
+                }
                 case "window.minimize":
                     info.states.activated = false;
                     info.states.minimized = true;
-                    changed(info);
+                    notifyConfigure(info);
                     break;
                 case "window.setSize": {
-                    const size = args[1] as { width: number; height: number };
-                    info.rect = { ...info.rect, w: size.width, h: size.height };
-                    changed(info);
+                    const size = args[1] as { width?: number; height?: number } | undefined;
+                    notifyConfigure(info, size);
                     break;
                 }
                 case "window.close":
@@ -607,6 +688,7 @@ export type MockWindowHooks = {
 export function createMockWindow(id: string, hooks?: MockWindowHooks): MockWaylandWindow {
     let title = "";
     let appid = "";
+    let decorated = false;
     let width = 0;
     let height = 0;
     let actived = false;
@@ -659,6 +741,12 @@ export function createMockWindow(id: string, hooks?: MockWindowHooks): MockWayla
             title = next;
             hooks?.onTitleChanged?.(next);
         },
+        getDecorated() {
+            return decorated;
+        },
+        setDecorated(next) {
+            decorated = next;
+        },
         point: {
             renderId() {
                 return renderId;
@@ -692,26 +780,35 @@ export function createMockWindow(id: string, hooks?: MockWindowHooks): MockWayla
     return window;
 }
 
-function createMockSettingInstance(): SettingInitReturn {
+function createMockSettingInstance(op?: {
+    nameSpace?: string;
+    defaultSetting?: Record<string, unknown>;
+    defaultNsSetting?: Record<string, unknown>;
+}): SettingInitReturn {
     const store = new Map<string, unknown>();
-    const nsStore = new Map<string, Map<string, unknown>>();
+    const nsStores = new Map<string, Map<string, unknown>>();
+    const namespace = op?.nameSpace ?? "default";
+    const defaults = op?.defaultNsSetting ?? {};
+    const mainDefaults = op?.defaultSetting ?? {};
 
     return {
         get<K extends string>(key: K): any {
-            return store.get(key);
+            if (store.has(key)) return store.get(key);
+            return mainDefaults[key];
         },
         set<K extends string>(key: K, value: any): void {
             store.set(key, value);
         },
         nget<K extends string>(key: K): any {
-            const ns = nsStore.get("default");
-            return ns?.get(key);
+            const ns = nsStores.get(namespace);
+            if (ns?.has(key)) return ns.get(key);
+            return defaults[key];
         },
         nset<K extends string>(key: K, value: any): void {
-            let ns = nsStore.get("default");
+            let ns = nsStores.get(namespace);
             if (!ns) {
                 ns = new Map();
-                nsStore.set("default", ns);
+                nsStores.set(namespace, ns);
             }
             ns.set(key, value);
         },
@@ -1781,7 +1878,7 @@ function createMockDisplay(log: (...args: any[]) => void): MockType<display> {
             log("display.renderToScreen", screenIndex, rect, transform);
         },
         async getScreens() {
-            return [];
+            return [{ name: "mock", width: 1920, height: 1080, refresh_rate: 60 }];
         },
         async setScreenMode(screenIndex: number, mode: { width: number; height: number; refresh_rate: number }) {
             log("display.setScreenMode", screenIndex, mode);
@@ -2439,7 +2536,7 @@ export function createMockMyde(config: MockConfig = {}): DesktopApi {
     const defaultSetting: DesktopApi["MSetting"] = {
         init: (_op: any) => {
             log("MSetting.init", _op);
-            return createMockSettingInstance();
+            return createMockSettingInstance(_op);
         },
     } as DesktopApi["MSetting"];
 
@@ -2462,10 +2559,62 @@ export function createMockMyde(config: MockConfig = {}): DesktopApi {
         return mockConnect;
     };
 
+    const fingerprintSession = new fingerprintVerifySession(
+        {
+            reset() {},
+            refreshDevices: async () => {},
+            init: async () => {},
+            getDefaultDevice: async () => undefined,
+            on() {},
+            off() {},
+        } as any,
+        { testMode: true },
+    );
+    const mockFingerprint = {
+        verifySession: () => fingerprintSession,
+        isReady: () => false,
+        isAvailable: () => false,
+        getDevices: () => [],
+        hasEnrolledFingers: async () => false,
+        getDefaultDevice: async () => undefined,
+        refreshDevices: async () => {},
+        reset: () => {},
+        destroy: () => {},
+        on() {
+            return mockFingerprint;
+        },
+        off() {
+            return mockFingerprint;
+        },
+        emit() {
+            return false;
+        },
+    };
+
     return {
-        MSysApi: { ...defaultSysApi, ...sysApiOverrides },
+        MSysApi: { fingerprint: mockFingerprint as any, ...defaultSysApi, ...sysApiOverrides },
         MInputMap: { ...defaultInputMap, ...inputMapOverrides },
         MUtils: {
+            createAgentHost: (options: { deviceId: string }) => {
+                const endpoint = {
+                    protocolVersion: 1,
+                    socketPath: `/tmp/mock/agent-${options.deviceId}.sock`,
+                    token: "mock-token",
+                    pid: 0,
+                    deviceId: options.deviceId,
+                    createdAt: Date.now(),
+                };
+                return {
+                    start: async () => endpoint,
+                    close: async () => {},
+                    endpoint: () => endpoint,
+                    connected: () => false,
+                    sendLine: () => false,
+                    onLine: () => () => {},
+                    onConnect: () => () => {},
+                    onDisconnect: () => () => {},
+                };
+            },
             loadScriptModule: () => {
                 throw new Error("mock 未实现自定义脚本运行时");
             },

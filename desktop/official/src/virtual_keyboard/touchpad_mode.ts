@@ -1,5 +1,6 @@
 import type { UniInputEvent, UniPointerEvent, WinHandle } from "../../../../src/desktop-api";
 import type { GestureCommand } from "../../../../src/wayland";
+import { type Cancel, now as clockNow, delay } from "../clock";
 
 export interface TouchpadModeDeps {
     /** 走桌面的统一输入分发，保证 Wayland 客户端、光标和桌面 UI 同步 */
@@ -68,7 +69,7 @@ export class TouchpadMode {
     private startAt = 0;
     private maxContacts = 0;
     private moved = 0;
-    private holdTimer: number | undefined;
+    private holdTimer: Cancel | undefined;
     private lastCentroid = { x: 0, y: 0 };
     private startCentroid = { x: 0, y: 0 };
 
@@ -241,7 +242,7 @@ export class TouchpadMode {
         this.mode = "cursor";
         this.maxContacts = 0;
         this.moved = 0;
-        this.startAt = performance.now();
+        this.startAt = clockNow();
         this.syncPos();
         this.startCentroid = { x: e.x, y: e.y };
         this.lastCentroid = { x: e.x, y: e.y };
@@ -353,7 +354,7 @@ export class TouchpadMode {
         this.endSwipe();
         this.cancelHold();
 
-        const tap = this.moved <= TAP_MAX_MOVE && performance.now() - this.startAt < 600;
+        const tap = this.moved <= TAP_MAX_MOVE && clockNow() - this.startAt < 600;
         if (tap) {
             if (this.maxContacts === 1) this.clickButton(0);
             else if (this.maxContacts === 2) this.clickButton(2);
@@ -378,17 +379,16 @@ export class TouchpadMode {
 
     private startHold() {
         this.cancelHold();
-        this.holdTimer = window.setTimeout(() => {
+        this.holdTimer = delay(HOLD_DELAY, () => {
             this.holdTimer = undefined;
             if (this.contacts.size !== 1 || this.moved > TAP_MAX_MOVE || this.mode !== "cursor") return;
             this.mode = "drag";
             this.emitPointer({ type: "down", x: this.pos.x, y: this.pos.y, button: 0 });
-        }, HOLD_DELAY);
+        });
     }
 
     private cancelHold() {
-        if (this.holdTimer === undefined) return;
-        clearTimeout(this.holdTimer);
+        this.holdTimer?.();
         this.holdTimer = undefined;
     }
 

@@ -1,15 +1,9 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../src/test_runner/desktop_runner";
+import type { DesktopRunner } from "../../../src/test_runner/desktop_runner";
 import { decodePng, toLuma } from "../../../src/test_runner/png";
-import { sleep } from "../../../src/test_runner/process_utils";
-import { getProjectRoot } from "../../../src/test_runner/test_runner";
+import { mockAppPath, startMockDesktop, waitVirtual } from "./window/helpers";
 
-const entry = path.join(__dirname, "../dist/index.js");
-const binary = path.join(getProjectRoot(), "test/simple_app/target/debug/child_window");
-const hasBuild = fs.existsSync(entry) && fs.existsSync(binary);
-const run = hasBuild ? it : it.skip;
+const run = it;
 
 /** 界面缩放取非整数，标题栏的 transform 缩放更容易暴露出缩小时留下的低分辨率栅格 */
 const UI_SCALE = 1.25;
@@ -58,9 +52,9 @@ const cards = () =>
 async function parkPointer() {
     for (let i = 0; i < 3; i++) {
         await desktop.mouse({ type: "move", x: 1180 + i, y: 760 });
-        await sleep(80);
+        await waitVirtual(desktop, 80);
     }
-    await sleep(400);
+    await waitVirtual(desktop, 400);
 }
 
 /** 标题栏左侧文字的横向梯度均值；文字越锐利数值越大 */
@@ -100,43 +94,38 @@ async function dragAndReturn(handle: string) {
     await desktop.mouse({ type: "down", x: gx, y: gy });
     for (let i = 1; i <= 5; i++) {
         await desktop.mouse({ type: "move", x: gx + i * 10, y: gy + i * 5 });
-        await sleep(16);
+        await waitVirtual(desktop, 16);
     }
     for (let i = 1; i <= 5; i++) {
         await desktop.mouse({ type: "move", x: gx + 50 - i * 10, y: gy + 25 - i * 5 });
-        await sleep(16);
+        await waitVirtual(desktop, 16);
     }
     await desktop.mouse({ type: "up", x: gx, y: gy });
-    await sleep(600);
+    await waitVirtual(desktop, 600);
 }
 
 async function launchWindow() {
     await desktop.evaluate(`
         __mydeTest.launchApp({
-            exec: ${JSON.stringify(binary)},
+            exec: ${JSON.stringify(mockAppPath())},
             name: "Overview Move",
             appid: "overview-move-test",
             env: {
                 APP_ID: "overview-move-test",
-                MAXIMIZE: "0",
-                CHILD_DELAY_MS: "999999",
-                LIFETIME_MS: "60000",
+                WIDTH: "800",
+                HEIGHT: "600",
+                DECORATED: "1",
             },
         })
     `);
     await desktop.waitFor(`document.querySelectorAll("[data-client-frame]").length === 1`, 15000);
-    await sleep(1200);
+    await waitVirtual(desktop, 1200);
 }
 
 describe("全局预览把窗口搬到其他屏", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({
-            desktop: "desktop/official",
-            timeout: 60000,
-            showWindow: true,
-        });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
-        await sleep(400);
+        desktop = await startMockDesktop();
+        await waitVirtual(desktop, 400);
     });
 
     afterAll(async () => {
@@ -147,13 +136,13 @@ describe("全局预览把窗口搬到其他屏", () => {
         await launchWindow();
         // 窗口先在 1x 下创建，再切到非整数缩放；和实际修改显示缩放后的状态一致
         await desktop.evaluate(`__mydeTest.applyUiScale(${UI_SCALE})`);
-        await sleep(600);
+        await waitVirtual(desktop, 600);
         const handle = (await frames())[0]?.handle;
         expect(handle, "应该有一个窗口").toBeTruthy();
         if (!handle) return;
 
         await desktop.key("Tab", { modifiers: 4 });
-        await sleep(1200);
+        await waitVirtual(desktop, 1200);
         const source = (await frames()).find((f) => f.handle === handle);
         const list = await cards();
         const sourceCard = list.find((c) => c.id === source?.screen);
@@ -170,13 +159,13 @@ describe("全局预览把窗口搬到其他屏", () => {
         await desktop.mouse({ type: "down", x: sx, y: sy });
         for (let i = 1; i <= 5; i++) {
             await desktop.mouse({ type: "move", x: sx + ((tx - sx) * i) / 5, y: sy + ((ty - sy) * i) / 5 });
-            await sleep(20);
+            await waitVirtual(desktop, 20);
         }
         await desktop.mouse({ type: "up", x: tx, y: ty });
-        await sleep(700);
+        await waitVirtual(desktop, 700);
 
         await desktop.key("Escape");
-        await sleep(1600);
+        await waitVirtual(desktop, 1600);
 
         const moved = (await frames()).find((f) => f.handle === handle);
         expect(moved?.screen, "窗口应该在目标屏上").toBe(targetCard.id);

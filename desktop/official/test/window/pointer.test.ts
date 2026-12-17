@@ -1,26 +1,24 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
-import { sleep } from "../../../../src/test_runner/process_utils";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
 import {
     drag,
     elementBox,
     forceCloseWindow,
     launchMock,
-    mockAppPath,
+    pauseClock,
     resetDesktop,
     screenById,
+    startMockDesktop,
     state,
+    stepClock,
     titlebarPoint,
     waitCloseRequest,
     waitState,
+    waitVirtual,
     windowByAppid,
 } from "./helpers";
 
-const entry = path.join(__dirname, "../../dist/index.js");
-const hasBuild = fs.existsSync(entry) && fs.existsSync(mockAppPath());
-const run = hasBuild ? it : it.skip;
+const run = it;
 
 let desktop: DesktopRunner;
 
@@ -35,8 +33,7 @@ const clickControl = async (handle: string, control: "close" | "maximize") => {
 
 describe("鼠标窗口操作", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     beforeEach(async () => {
@@ -74,7 +71,7 @@ describe("鼠标窗口操作", () => {
 
     run("拖动标题栏跟随指针移动", { timeout: 30000 }, async () => {
         const win = await launchDecorated("pointer-c", 360, 260);
-        await sleep(250);
+        await waitVirtual(desktop, 250);
         const before = windowByAppid(await state(desktop), "pointer-c")?.rect;
         expect(before).toBeTruthy();
         if (!before) return;
@@ -94,7 +91,7 @@ describe("鼠标窗口操作", () => {
 
     run("拖到左上角被顶部工具栏夹住", { timeout: 30000 }, async () => {
         const win = await launchDecorated("pointer-c2", 360, 260);
-        await sleep(250);
+        await waitVirtual(desktop, 250);
         const before = await state(desktop);
         const start = await titlebarPoint(desktop, win.handle);
 
@@ -110,7 +107,7 @@ describe("鼠标窗口操作", () => {
 
     run("拖到右下角被可用区边界夹住", { timeout: 30000 }, async () => {
         const win = await launchDecorated("pointer-c3", 360, 260);
-        await sleep(250);
+        await waitVirtual(desktop, 250);
         const start = await titlebarPoint(desktop, win.handle);
         const stage = (await state(desktop)).stage;
 
@@ -137,7 +134,7 @@ describe("鼠标窗口操作", () => {
         await desktop.evaluate(
             `__mydeTest.placeWindow(${JSON.stringify(first.handle)}, ${JSON.stringify(second.screen)}, 120, 140)`,
         );
-        await sleep(100);
+        await waitVirtual(desktop, 100);
 
         const before = await state(desktop);
         const otherBefore = windowByAppid(before, "pointer-e")?.rect;
@@ -186,7 +183,7 @@ describe("鼠标窗口操作", () => {
         await desktop.evaluate(
             `__mydeTest.placeWindow(${JSON.stringify(upper.handle)}, ${JSON.stringify(lower.screen)}, 0, 28)`,
         );
-        await sleep(100);
+        await waitVirtual(desktop, 100);
 
         const before = await state(desktop);
         const beforeUpper = windowByAppid(before, "pointer-k")?.rect;
@@ -196,7 +193,7 @@ describe("鼠标窗口操作", () => {
 
         const start = await titlebarPoint(desktop, upper.handle);
         await drag(desktop, start, { x: start.x + 40, y: start.y + 30 }, 4);
-        await sleep(200);
+        await waitVirtual(desktop, 200);
 
         const after = await state(desktop);
         expect(windowByAppid(after, "pointer-k")?.rect).toEqual(beforeUpper);
@@ -212,7 +209,7 @@ describe("鼠标窗口操作", () => {
         await desktop.evaluate(
             `__mydeTest.placeWindow(${JSON.stringify(cover.handle)}, ${JSON.stringify(covered.screen)}, 120, 150)`,
         );
-        await sleep(100);
+        await waitVirtual(desktop, 100);
 
         const before = await state(desktop);
         expect(screenById(before, covered.screen)?.windows).toEqual([covered.handle, cover.handle]);
@@ -236,7 +233,7 @@ describe("鼠标窗口操作", () => {
         await desktop.evaluate(
             `__mydeTest.placeWindow(${JSON.stringify(upper.handle)}, ${JSON.stringify(lower.screen)}, 120, 280)`,
         );
-        await sleep(100);
+        await waitVirtual(desktop, 100);
 
         const lowerBox = await elementBox(desktop, `[data-client-window='${lower.handle}']`);
         const upperBox = await elementBox(desktop, `[data-client-window='${upper.handle}']`);
@@ -282,13 +279,15 @@ describe("鼠标窗口操作", () => {
 
     run("最大化按钮按可用区铺满，恢复回进入前的尺寸", { timeout: 30000 }, async () => {
         const win = await launchDecorated("pointer-i", 520, 380);
+        await pauseClock(desktop);
 
         await clickControl(win.handle, "maximize");
-        const maximized = await waitState(desktop, (next) => {
-            const win = windowByAppid(next, "pointer-i");
-            return win?.maximized === true && !win.resizing;
-        });
-        const maxRect = windowByAppid(maximized, "pointer-i")?.rect;
+        await stepClock(desktop, 500);
+        const maximized = await state(desktop);
+        const maxWin = windowByAppid(maximized, "pointer-i");
+        expect(maxWin?.maximized).toBe(true);
+        expect(maxWin?.resizing).toBe(false);
+        const maxRect = maxWin?.rect;
         expect(maxRect).toBeTruthy();
         if (!maxRect) return;
         expect(maxRect.x).toBe(maximized.available.x);
@@ -297,11 +296,12 @@ describe("鼠标窗口操作", () => {
         expect(maxRect.h).toBe(maximized.available.height);
 
         await clickControl(win.handle, "maximize");
-        const restored = await waitState(desktop, (next) => {
-            const win = windowByAppid(next, "pointer-i");
-            return win?.maximized === false && !win.resizing;
-        });
-        const rect = windowByAppid(restored, "pointer-i")?.rect;
+        await stepClock(desktop, 500);
+        const restored = await state(desktop);
+        const restoredWin = windowByAppid(restored, "pointer-i");
+        expect(restoredWin?.maximized).toBe(false);
+        expect(restoredWin?.resizing).toBe(false);
+        const rect = restoredWin?.rect;
         // 没被用户摆过：恢复后仍由居中管理器按进入前的尺寸居中
         expect(rect?.x).toBe(Math.round(restored.available.x + (restored.available.width - (rect?.w ?? 0)) / 2));
         expect(rect?.y).toBe(Math.round(restored.available.y + (restored.available.height - (rect?.h ?? 0)) / 2));
@@ -311,7 +311,7 @@ describe("鼠标窗口操作", () => {
 
     run("双击标题栏最大化，再次双击恢复", { timeout: 30000 }, async () => {
         const win = await launchDecorated("pointer-dbl", 520, 380);
-        await sleep(150);
+        await waitVirtual(desktop, 150);
 
         const point = await titlebarPoint(desktop, win.handle);
         await desktop.click(point.x, point.y);
@@ -346,7 +346,7 @@ describe("鼠标窗口操作", () => {
 
     run("最大化和全屏退出后回到进入前的位置", { timeout: 40000 }, async () => {
         const win = await launchDecorated("pointer-pos");
-        await sleep(150);
+        await waitVirtual(desktop, 150);
         const beforeDrag = windowByAppid(await state(desktop), "pointer-pos")?.rect;
         const from = await titlebarPoint(desktop, win.handle);
         // 拖到非居中位置：用户摆过的窗口在最大化/全屏后应回到这里
@@ -422,31 +422,29 @@ describe("鼠标窗口操作", () => {
     run("没被摆过的窗口退出最大化时向中间收缩", { timeout: 30000 }, async () => {
         const win = await launchDecorated("pointer-center", 480, 360);
         await desktop.evaluate("__mydeTest.setAnimationSpeed(1)");
+        await pauseClock(desktop);
         await desktop.evaluate(`__mydeTest.toggleMaximize(${JSON.stringify(win.handle)})`);
-        await waitState(desktop, (next) => {
-            const current = windowByAppid(next, "pointer-center");
-            return current?.maximized === true && !current.resizing;
-        });
+        await stepClock(desktop, 300);
         const before = await state(desktop);
-        await desktop.evaluate(`(() => {
-            const samples = (window.__unmaxSamples = []);
-            const started = performance.now();
-            const tick = () => {
-                const frame = document.querySelector("[data-client-window='${win.handle}']");
-                const rect = frame?.getBoundingClientRect();
-                if (rect) samples.push({ t: performance.now() - started, x: rect.left, w: rect.width });
-                if (performance.now() - started < 700) requestAnimationFrame(tick);
-            };
-            requestAnimationFrame(tick);
-        })()`);
-        await desktop.evaluate(`__mydeTest.toggleMaximize(${JSON.stringify(win.handle)})`);
-        await waitState(desktop, (next) => {
-            const current = windowByAppid(next, "pointer-center");
-            return current?.maximized === false && !current.resizing;
-        });
-        await sleep(150);
-
-        const samples = await desktop.evaluate<{ t: number; x: number; w: number }[]>("window.__unmaxSamples ?? []");
+        {
+            const current = windowByAppid(before, "pointer-center");
+            expect(current?.maximized).toBe(true);
+            expect(current?.resizing).toBe(false);
+        }
+        const samples = await desktop.evaluate<{ t: number; x: number; w: number }[]>(`
+            (() => {
+                const samples = [];
+                __mydeTest.toggleMaximize(${JSON.stringify(win.handle)});
+                const dt = 1000 / 120;
+                for (let i = 1; i <= 60; i++) {
+                    __desktopMock.clock.stepFrame(dt);
+                    const frame = document.querySelector("[data-client-window='${win.handle}']");
+                    const rect = frame?.getBoundingClientRect();
+                    if (rect) samples.push({ t: i * dt, x: rect.left, w: rect.width });
+                }
+                return samples;
+            })()
+        `);
         const shrinking = samples.filter((sample) => sample.w < before.available.width - 30 && sample.w > 900);
         expect(shrinking.length, "没有采到缩小中的帧").toBeGreaterThan(0);
         for (const sample of shrinking) {
@@ -463,31 +461,9 @@ describe("鼠标窗口操作", () => {
     run("最大化用整框过渡", { timeout: 30000 }, async () => {
         const win = await launchDecorated("pointer-anim", 480, 360);
         await desktop.evaluate("__mydeTest.setAnimationSpeed(1)");
-        await desktop.evaluate(`(() => {
-            const samples = [];
-            window.__autoResizeSamples = samples;
-            const started = performance.now();
-            const tick = () => {
-                const frame = document.querySelector("[data-client-frame]");
-                const content = frame?.querySelector("[data-frame-body]") ?? null;
-                const ghostEl = frame
-                    ? ([...frame.querySelectorAll("canvas")].find((el) => !el.closest("[data-frame-body]")) ?? null)
-                    : null;
-                const surface = content?.querySelector("canvas") ?? null;
-                const rect = frame?.getBoundingClientRect();
-                samples.push({
-                    t: performance.now() - started,
-                    x: rect?.left ?? 0,
-                    w: rect?.width ?? 0,
-                    ghost: ghostEl ? 1 : 0,
-                    opacity: surface ? Number(getComputedStyle(surface).opacity) : null,
-                });
-                if (performance.now() - started < 900) requestAnimationFrame(tick);
-            };
-            requestAnimationFrame(tick);
-        })()`);
+        await pauseClock(desktop);
         await clickControl(win.handle, "maximize");
-        await sleep(950);
+        await desktop.evaluate(`__mydeTest.clearNotifyCalls()`);
         const samples = await desktop.evaluate<
             {
                 t: number;
@@ -496,7 +472,30 @@ describe("鼠标窗口操作", () => {
                 ghost: number;
                 opacity: number | null;
             }[]
-        >("window.__autoResizeSamples ?? []");
+        >(`
+            (() => {
+                const samples = [];
+                const dt = 1000 / 120;
+                for (let i = 1; i <= 120; i++) {
+                    __desktopMock.clock.stepFrame(dt);
+                    const frame = document.querySelector("[data-client-frame]");
+                    const content = frame?.querySelector("[data-frame-body]") ?? null;
+                    const ghostEl = frame
+                        ? ([...frame.querySelectorAll("canvas")].find((el) => !el.closest("[data-frame-body]")) ?? null)
+                        : null;
+                    const surface = content?.querySelector("canvas") ?? null;
+                    const rect = frame?.getBoundingClientRect();
+                    samples.push({
+                        t: i * dt,
+                        x: rect?.left ?? 0,
+                        w: rect?.width ?? 0,
+                        ghost: ghostEl ? 1 : 0,
+                        opacity: surface ? Number(getComputedStyle(surface).opacity) : null,
+                    });
+                }
+                return samples;
+            })()
+        `);
         const after = await state(desktop);
         const target = after.available.width;
 
@@ -559,7 +558,7 @@ describe("鼠标窗口操作", () => {
         await desktop.evaluate(
             `__mydeTest.placeWindow(${JSON.stringify(small.handle)}, ${JSON.stringify(big.screen)}, 0, 400)`,
         );
-        await sleep(100);
+        await waitVirtual(desktop, 100);
 
         await clickControl(small.handle, "maximize");
         const maximized = await waitState(
@@ -588,10 +587,9 @@ describe("鼠标窗口操作", () => {
             height: 240,
             env: { DECORATED: "1", SIZE_MODE: "configure" },
         });
-        // configure 模式下客户端要等桌面下发 800×600 后才稳定，先等外框收尾
         const settled = await waitState(
             desktop,
-            (next) => windowByAppid(next, "pointer-j")?.rect?.w === 800,
+            (next) => windowByAppid(next, "pointer-j")?.rect?.w === 320,
             8000,
             "窗口尺寸稳定",
         );

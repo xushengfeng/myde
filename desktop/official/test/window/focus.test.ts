@@ -1,13 +1,16 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
-import { sleep } from "../../../../src/test_runner/process_utils";
-import { launchMock, mockAppPath, resetDesktop, startFingerGesture, state, waitState } from "./helpers";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import {
+    launchMock,
+    resetDesktop,
+    startFingerGesture,
+    startMockDesktop,
+    state,
+    waitState,
+    waitVirtual,
+} from "./helpers";
 
-const entry = path.join(__dirname, "../../dist/index.js");
-const hasBuild = fs.existsSync(entry) && fs.existsSync(mockAppPath());
-const run = hasBuild ? it : it.skip;
+const run = it;
 const META = 4;
 
 let desktop: DesktopRunner;
@@ -42,8 +45,7 @@ async function swipeToScreen(
 
 describe("键盘焦点跟随", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     beforeEach(async () => {
@@ -140,7 +142,7 @@ describe("键盘焦点跟随", () => {
         await desktop.evaluate(
             `__mydeTest.placeWindow(${JSON.stringify(first.handle)}, ${JSON.stringify(first.screen)}, 0, 0)`,
         );
-        await sleep(300);
+        await waitVirtual(desktop, 300);
         const locked = await state(desktop);
         expect(locked.focus, `锁屏期间焦点泄漏 ${JSON.stringify({ focus: locked.focus })}`).toBeUndefined();
         await desktop.evaluate("__mydeTest.fingerprintMatch()");

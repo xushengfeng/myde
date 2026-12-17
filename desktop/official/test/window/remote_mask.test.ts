@@ -1,14 +1,12 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { type DesktopRunner, startDesktopRunner } from "../../../../src/test_runner/desktop_runner";
-import { sleep } from "../../../../src/test_runner/process_utils";
-import { frameBox, launchMock, resetDesktop, state } from "./helpers";
+import type { DesktopRunner } from "../../../../src/test_runner/desktop_runner";
+import { frameBox, launchMock, resetDesktop, startMockDesktop, state, waitVirtual } from "./helpers";
 
 let desktop: DesktopRunner;
 
 describe("远端 mask 内容替换", () => {
     beforeAll(async () => {
-        desktop = await startDesktopRunner({ desktop: "desktop/official", timeout: 60000, showWindow: true });
-        await desktop.waitFor("document.documentElement.dataset.desktopReady === '1'", 60000);
+        desktop = await startMockDesktop();
     });
 
     afterEach(async () => {
@@ -185,7 +183,7 @@ describe("远端 mask 内容替换", () => {
             `__mydeTest.state().windows.find((item) => item.handle === '${handle}')?.maximized === true`,
             5000,
         );
-        await sleep(300);
+        await waitVirtual(desktop, 300);
         const frozen = await desktop.evaluate<{ width: number; height: number; maximized: boolean }>(`
             (() => {
                 const frame = document.querySelector("[data-client-window='${handle}']");
