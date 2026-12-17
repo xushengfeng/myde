@@ -119,6 +119,13 @@ const supportedProtocols: Array<{
         ],
     },
     {
+        name: "idle-inhibit-unstable-v1",
+        interfaces: [
+            { name: "zwp_idle_inhibit_manager_v1", version: 1 },
+            { name: "zwp_idle_inhibitor_v1", version: 1 },
+        ],
+    },
+    {
         name: "pointer-gestures-unstable-v1",
         interfaces: [
             { name: "zwp_pointer_gestures_v1", version: 3 },

@@ -99,6 +99,13 @@
       输出 scale。Chromium / Electron 用物理尺寸与逻辑尺寸的比值反推显示缩放，
       `wl_output.scale` 只有整数，分数缩放必须靠这个协议。
 
+- idle-inhibit-unstable-v1
+    - zwp_idle_inhibit_manager_v1
+    - zwp_idle_inhibitor_v1
+    - inhibitor 只在关联 surface 存在且当前映射（提交带 buffer）时生效；surface 销毁/unmap 自动失效，
+      重新 map 后恢复。server 汇总所有连接的生效状态，只在 0↔>0 翻转时向桌面发 `idle.inhibit` 事件；
+      桌面据此暂停空闲计时（官方桌面用于禁止空闲自动锁屏）。
+
 - text-input-unstable-v1
     - zwp_text_input_v1 部分
     - zwp_text_input_manager_v1
@@ -158,7 +165,8 @@ commit」的，被丢掉的提交不会有人再补画。所以像素链路分�
 `WinHandle` / `CursorState` …）。
 
 - **事件**：`server.on("window.created" | "window.changed" | "window.frame" | "window.closed" | "window.startMove" |
-  "cursor.changed" | "clipboard.changed" | "dnd.started" | "dnd.icon" | "dnd.finished" | "client.opened" | "client.closed", …)`
+  "cursor.changed" | "clipboard.changed" | "dnd.started" | "dnd.icon" | "dnd.finished" | "idle.inhibit" | "client.opened" | "client.closed", …)`
+  （`idle.inhibit` 带 bool，表示当前是否有 Wayland 客户端持有生效的 idle inhibitor）
   ——`window.changed` 覆盖 rect / states / title / appid / decorated / `parent` / `modal`
   （rect 取 xdg `set_window_geometry`，提交后生效并裁剪到 surface 边界；从未设置时取主 surface
   与纯子 surface 的并集，同步模式 subsurface 可以超出父 surface，xdg popup 根和 desync

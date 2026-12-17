@@ -342,6 +342,8 @@ resize ↔ `move` / `all_scroll` / `all_resize` 过渡时优先用十字的一�
 
 无输入（键盘、指针、触摸、滚轮、桌面虚拟键盘等）达到空闲时间后自动进入锁屏，随后沿用锁屏 30 秒无操作息屏流程。空闲时间默认为 5 分钟，可在设置“锁屏”里选择关闭或 1/3/5/10/30 分钟，保存到 `desktop.idleLockMs`（毫秒，0 关闭）。`desktop.<deviceId>.idle` 是只读布尔值：达到空闲时间时为 `true`，任意输入后恢复 `false`，同样同步到互联设备。测试/mock 默认不因空闲自动锁屏，可用 `setAutoLock(true)` 打开。
 
+Wayland 客户端可通过 `zwp_idle_inhibit_manager_v1`（idle-inhibit-unstable-v1）在播放视频等场景禁止空闲：inhibitor 关联的 surface 已映射时暂停空闲计时且不锁屏，inhibitor 销毁、surface 销毁或 unmap、客户端断开后恢复，恢复后从当前重新计算空闲时间。它只影响空闲自动锁屏，不阻止 `Super+L`、电源键、合盖等主动锁屏。
+
 ## 退出
 
 `Super+Shift+E` 或 `Ctrl+Alt+Delete` 关闭桌面窗口，结束当前桌面进程。

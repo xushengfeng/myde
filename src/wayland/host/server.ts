@@ -164,6 +164,8 @@ class WaylandServer {
     private dnd: DndHub;
     /** CapsLock/NumLock 是整机状态：新客户端创建时补一次，之后靠 `input.locks` 更新 */
     private keyboardLocks: KeyboardLocks = { capsLock: false, numLock: false };
+    /** 当前持有生效 idle-inhibitor 的连接；用于汇总成 `idle.inhibit` 全局事件 */
+    private idleInhibitedClients = new Set<string>();
     /** 跨 client 的 pointer/keyboard/touch 归属；协议细节仍由各连接的 core 状态机处理 */
     private seatRouter = new SeatRouter((clientId) => this.seatClientActions(clientId));
 
@@ -703,10 +705,20 @@ class WaylandServer {
         client.on("toplevelUnexported", (handle) => {
             this.exportedHandles.delete(handle);
         });
+        client.on("idleInhibit", (active) => this.setIdleInhibited(clientId, active));
+    }
+
+    private setIdleInhibited(clientId: string, inhibited: boolean): void {
+        const was = this.idleInhibitedClients.size > 0;
+        if (inhibited) this.idleInhibitedClients.add(clientId);
+        else this.idleInhibitedClients.delete(clientId);
+        const now = this.idleInhibitedClients.size > 0;
+        if (was !== now) this.emitEvent("idle.inhibit", now);
     }
 
     /** 断开：先补发该客户端全部窗口的关闭，再报 client.closed —— 残留窗口由 server 兜底 */
     private dropClient(clientId: string) {
+        this.setIdleInhibited(clientId, false);
         this.seatRouter.clientClosed(clientId);
         const handles = this.handlesByClient.get(clientId);
         if (handles !== undefined) {

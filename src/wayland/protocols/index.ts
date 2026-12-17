@@ -4,6 +4,7 @@ import { backgroundEffectModule } from "./ext/background_effect";
 import { cursorShapeModule } from "./ext/cursor_shape";
 import { dmabufModule } from "./ext/dmabuf";
 import { fractionalScaleModule } from "./ext/fractional_scale";
+import { idleInhibitModule } from "./ext/idle_inhibit";
 import { pointerGesturesModule } from "./ext/pointer_gestures";
 import { presentationModule } from "./ext/presentation";
 import { textInputV1Module } from "./ext/text_input_v1";
@@ -39,6 +40,7 @@ export const protocolModules: readonly ProtocolModule[] = [
     textInputV1Module,
     textInputV3Module,
     pointerGesturesModule,
+    idleInhibitModule,
 ];
 
 /** 启动时校验请求键与命令键冲突，重复即抛 */

@@ -10791,6 +10791,8 @@ idleTracker = createIdleTracker({
         if (autoLockEnabled && idleAutoLockEnabled && state.getState() === "normal") state.setState("lock");
     },
 });
+// 客户端 Wayland idle-inhibit（视频播放等）暂停空闲自动锁屏
+server.server.on("idle.inhibit", (inhibited) => idleTracker?.setInhibited(inhibited));
 
 const agentHost = myde.MUtils.createAgentHost({ deviceId: localDeviceId });
 const agentServer = createAgentServer({

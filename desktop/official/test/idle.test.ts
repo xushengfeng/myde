@@ -133,6 +133,45 @@ describe("桌面空闲检测", () => {
         tracker.dispose();
     });
 
+    it("inhibit 暂停空闲，释放后重新计时；已空闲不因抑制撤销", () => {
+        const clock = createFakeClock();
+        let fired = 0;
+        const tracker = createIdleTracker({
+            getTimeoutMs: () => 1000,
+            now: clock.now,
+            delay: clock.delay,
+            onIdle: () => fired++,
+        });
+
+        clock.advance(600);
+        tracker.setInhibited(true);
+        expect(tracker.inhibited).toBe(true);
+        clock.advance(10_000);
+        expect(tracker.idle).toBe(false);
+        expect(fired).toBe(0);
+        // 抑制期间输入不报错，仍保持抑制
+        tracker.activity();
+        expect(tracker.idle).toBe(false);
+        tracker.setInhibited(false);
+        expect(tracker.inhibited).toBe(false);
+        clock.advance(999);
+        expect(tracker.idle).toBe(false);
+        clock.advance(1);
+        expect(tracker.idle).toBe(true);
+        expect(fired).toBe(1);
+
+        // 已经空闲后申请 suppress 不会把 idle 撤销，也不会重复触发
+        tracker.setInhibited(true);
+        expect(tracker.idle).toBe(true);
+        expect(fired).toBe(1);
+        tracker.setInhibited(false);
+        expect(tracker.idle).toBe(true);
+        expect(fired).toBe(1);
+        tracker.activity();
+        expect(tracker.idle).toBe(false);
+        tracker.dispose();
+    });
+
     it("归一配置值并保留 0 表示关闭", () => {
         expect(normalizeIdleLockMs(0)).toBe(0);
         expect(normalizeIdleLockMs(-1)).toBe(0);

@@ -4343,6 +4343,50 @@
       ]
     }
   ],
+  "idle-inhibit-unstable-v1": [
+    {
+      "name": "zwp_idle_inhibit_manager_v1",
+      "version": 1,
+      "request": [
+        {
+          "name": "destroy",
+          "args": [],
+          "isDestructor": true
+        },
+        {
+          "name": "create_inhibitor",
+          "args": [
+            {
+              "name": "id",
+              "type": "new_id",
+              "interface": "zwp_idle_inhibitor_v1"
+            },
+            {
+              "name": "surface",
+              "type": "object",
+              "interface": "wl_surface",
+              "summary": "the surface that inhibits the idle behavior"
+            }
+          ]
+        }
+      ],
+      "event": [],
+      "enum": []
+    },
+    {
+      "name": "zwp_idle_inhibitor_v1",
+      "version": 1,
+      "request": [
+        {
+          "name": "destroy",
+          "args": [],
+          "isDestructor": true
+        }
+      ],
+      "event": [],
+      "enum": []
+    }
+  ],
   "pointer-gestures-unstable-v1": [
     {
       "name": "zwp_pointer_gestures_v1",

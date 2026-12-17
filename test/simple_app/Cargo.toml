@@ -36,3 +36,7 @@ path = "src/bin/window_open.rs"
 [[bin]]
 name = "child_window"
 path = "src/bin/child_window.rs"
+
+[[bin]]
+name = "idle_inhibit"
+path = "src/bin/idle_inhibit.rs"

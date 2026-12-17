@@ -360,6 +360,12 @@ export type ServerEvents = {
     "dnd.icon": [token: string, icon: DragIcon | null];
     /** 拖拽结束；`reason` 区分正常 drop 与取消 */
     "dnd.finished": [token: string, reason: DragEndReason];
+    /**
+     * 是否有任意 Wayland 客户端持有生效的 idle-inhibitor
+     * （idle-inhibit-unstable-v1 / zwp_idle_inhibit_manager_v1）。
+     * 只在整体状态翻转时触发；桌面据此暂停空闲计时和自动锁屏。
+     */
+    "idle.inhibit": [inhibited: boolean];
     "client.opened": [clientId: string];
     /** 该客户端的窗口已在此之前逐个发出 `window.closed` */
     "client.closed": [clientId: string];

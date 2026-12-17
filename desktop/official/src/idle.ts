@@ -25,16 +25,20 @@ export interface IdleTrackerOptions {
 
 export interface IdleTracker {
     readonly idle: boolean;
+    readonly inhibited: boolean;
     /** 任意用户输入 */
     activity(): void;
     /** 配置的时长变化后重新按最近输入时间计算 */
     refresh(): void;
+    /** Wayland 客户端持有 idle inhibitor 时暂停空闲；释放后重新计时 */
+    setInhibited(inhibited: boolean): void;
     dispose(): void;
 }
 
 export function createIdleTracker(op: IdleTrackerOptions): IdleTracker {
     let lastActivity = op.now();
     let idle = false;
+    let inhibited = false;
     let cancel: (() => void) | undefined;
     let disposed = false;
 
@@ -58,7 +62,7 @@ export function createIdleTracker(op: IdleTrackerOptions): IdleTracker {
 
     function schedule() {
         clearTimer();
-        if (disposed) return;
+        if (disposed || inhibited) return;
         const timeout = op.getTimeoutMs();
         if (!(timeout > 0)) {
             setIdle(false);
@@ -93,6 +97,9 @@ export function createIdleTracker(op: IdleTrackerOptions): IdleTracker {
         get idle() {
             return idle;
         },
+        get inhibited() {
+            return inhibited;
+        },
         activity() {
             if (disposed) return;
             lastActivity = op.now();
@@ -107,12 +114,29 @@ export function createIdleTracker(op: IdleTrackerOptions): IdleTracker {
                 setIdle(false);
                 return;
             }
+            if (inhibited) {
+                clearTimer();
+                return;
+            }
             const elapsed = Math.max(0, op.now() - lastActivity);
             if (elapsed >= timeout) {
                 trigger();
                 return;
             }
             setIdle(false);
+            schedule();
+        },
+        setInhibited(next) {
+            if (disposed || inhibited === next) return;
+            inhibited = next;
+            clearTimer();
+            if (inhibited) {
+                // 已经进入空闲/锁屏的不因后来申请的 inhibit 撤销；只是不再继续计时。
+                return;
+            }
+            // 抑制结束从当前重新计时，避免长时间播放后立刻进入空闲。
+            lastActivity = op.now();
+            if (idle) return;
             schedule();
         },
         dispose() {

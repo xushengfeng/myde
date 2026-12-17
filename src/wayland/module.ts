@@ -593,6 +593,8 @@ export interface WaylandClientEventMap {
     /** 客户端用 xdg-foreign 导出（或撤销导出）窗口句柄；portal 的 parent_window 用它解析 */
     toplevelExported: (handle: string, xdgToplevelId: WaylandWinId) => void;
     toplevelUnexported: (handle: string) => void;
+    /** 该连接当前是否有生效的 idle-inhibitor（zwp_idle_inhibit_manager_v1） */
+    idleInhibit: (active: boolean) => void;
 }
 
 // ───────────── 语义 Store 与客户端自身（结构化实现，由 host 注入） ─────────────
