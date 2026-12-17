@@ -144,6 +144,7 @@ e2e（整桌面）只留结构、事件存在性与像素；运动/时序断言�
 `test/window/*.test.ts`、`test/child_window.test.ts`、`test/overview_move.test.ts`、`test/color_ui.test.ts`、`test/registry/registry_lists.test.ts`、`test/mock_apps.test.ts` 使用 `:desktop-mock` 页面和虚拟时钟，不启动 weston 或 Rust 测试应用：
 
 - `test/window/helpers.ts` 提供 `startMockDesktop()`、`launchMock()`、`pauseClock()`、`stepClock()`、`waitVirtual()`；reset、动画等待和原真实 `sleep` 走桌面 mock 虚拟时钟，`waitState()` 在时钟 live 时逐帧步进推进状态。
+- 触控板测试模式把 `now`/`delay` 注入到虚拟时钟（tap/hold/多指手势状态机都跟虚拟时间）；mock 页面的示例通知/Mpris、loopback 连接超时、假远端窗口帧循环和 mock 软件时间源也接入同一个 clock。真实跨 frame 的 iframe 加载轮询和 live 模式的 rAF 泵保留真实时间。
 - `test/mock/test-window.ts` 的 `test-window`/`test-window-blur` 与 `test/mock/test-child-window.ts` 的 `test-child-window` 模拟 `window_open`、`background_effect`、`child_window` 的延迟建窗/首帧、服务端装饰、configure 重绘、半透明、模糊区域、父子窗口和着色内容。
 - 时序敏感断言暂停虚拟时钟后逐帧步进、在页内同步读取 DOM/state，例如启动动画（`launch.test.ts`）、全屏过渡（`fullscreen_animation.test.ts`）、几何跟随（`geometry.test.ts`）、设置窗口最大化（`settings.test.ts`）、预览采样（`overview.test.ts`）、置顶 mask 模糊（`pin.test.ts`）、交互打断（`interrupt.test.ts`）。
 - 保留真实链路验证：`test/window_open.test.ts`（真实 Rust 客户端与像素）、`test/smoothness.test.ts`（真实合成帧率）、`test/screencast_portal.test.ts`、`test/agent.test.ts`、`test/file_share_ui.test.ts` 等系统集成用例仍使用 `desktop/official`。

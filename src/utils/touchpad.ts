@@ -96,6 +96,8 @@ export interface TouchpadInputOptions {
     /** 伴随鼠标节点在出事件时，绝对坐标不能再用（避免双倍移动；滚动仍用触摸板 ABS） */
     ignoreAbs?(): boolean;
     now?(): number;
+    /** 定时器注入，返回取消；默认 setTimeout，测试可接虚拟时钟 */
+    delay?(ms: number, cb: () => void): () => void;
     /** 单指移动的指针加速；不设置时位移原样输出 */
     acceleration?: {
         /** 是否使用自适应曲线；关闭时只按速度设置缩放 */
@@ -202,7 +204,7 @@ export class TouchpadInput extends EventEmitter<TouchpadEvents> {
     /** 已经按下、还没抬起的键 */
     private pressedButton: number | undefined;
     /** touch 超时 / tapped 窗口 / second 判断 / dragWait 锁定 */
-    private timer: ReturnType<typeof setTimeout> | undefined;
+    private timerCancel: (() => void) | undefined;
     /** 当前三指及以上手势的手指数，0 表示没有 */
     private multiFingers = 0;
     /** 本轮接触出现过多指：之后残留的两指/单指不再产生滚动、捏合、hold 或光标移动 */
@@ -225,7 +227,7 @@ export class TouchpadInput extends EventEmitter<TouchpadEvents> {
         | undefined;
     /** 按住状态；active=false 表示计时中 */
     private hold: { active: boolean; fingers: number; x: number; y: number } | undefined;
-    private holdTimer: ReturnType<typeof setTimeout> | undefined;
+    private holdTimerCancel: (() => void) | undefined;
     /** 本轮接触已经取消过 hold（移动或手指数变化），不再重新计时 */
     private holdBlocked = false;
 
@@ -642,17 +644,15 @@ export class TouchpadInput extends EventEmitter<TouchpadEvents> {
         if (!center) return;
         const hold = { active: false, fingers: count, x: center.x, y: center.y };
         this.hold = hold;
-        const timer = setTimeout(() => {
-            this.holdTimer = undefined;
+        this.holdTimerCancel = this.scheduleTimeout(HOLD_TIMEOUT, () => {
+            this.holdTimerCancel = undefined;
             if (this.hold !== hold || !this.roundActive || this.pinch?.active) {
                 if (this.hold === hold) this.hold = undefined;
                 return;
             }
             hold.active = true;
             this.emit("holdStart", hold.fingers);
-        }, HOLD_TIMEOUT);
-        (timer as { unref?: () => void }).unref?.();
-        this.holdTimer = timer;
+        });
     }
 
     /** 结束 hold；只有已经发过 begin 才补 end。 */
@@ -670,9 +670,8 @@ export class TouchpadInput extends EventEmitter<TouchpadEvents> {
     }
 
     private cancelHoldTimer(): void {
-        if (this.holdTimer === undefined) return;
-        clearTimeout(this.holdTimer);
-        this.holdTimer = undefined;
+        this.holdTimerCancel?.();
+        this.holdTimerCancel = undefined;
     }
 
     private absolute(code: number, value: number): void {
@@ -1113,18 +1112,22 @@ export class TouchpadInput extends EventEmitter<TouchpadEvents> {
 
     private schedule(delay: number, fn: () => void): void {
         this.cancelTimer();
-        const timer = setTimeout(() => {
-            this.timer = undefined;
+        this.timerCancel = this.scheduleTimeout(delay, () => {
+            this.timerCancel = undefined;
             fn();
-        }, delay);
-        (timer as { unref?: () => void }).unref?.();
-        this.timer = timer;
+        });
     }
 
     private cancelTimer(): void {
-        if (this.timer === undefined) return;
-        clearTimeout(this.timer);
-        this.timer = undefined;
+        this.timerCancel?.();
+        this.timerCancel = undefined;
+    }
+
+    private scheduleTimeout(ms: number, cb: () => void): () => void {
+        if (this.options.delay) return this.options.delay(ms, cb);
+        const timer = setTimeout(cb, ms);
+        (timer as { unref?: () => void }).unref?.();
+        return () => clearTimeout(timer);
     }
 
     private tapButton(fingers: number): number | undefined {

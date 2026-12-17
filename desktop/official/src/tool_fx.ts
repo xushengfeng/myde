@@ -1,5 +1,6 @@
 import { type ElType, view } from "dkh-ui";
-import { AnimationGear, timingFunction } from "myde-ui";
+import { type AnimationGear, timingFunction } from "myde-ui";
+import { now as clockNow, createAnimationGear } from "./clock";
 import { gGlassStyle, gSurfaceStyle } from "./ui";
 
 /**
@@ -72,7 +73,7 @@ function createFxLayer(row: ElType<HTMLElement>) {
 
 /** 从中心向外扩开的圆形遮罩；收起时反向缩回 */
 function createReveal(layer: ElType<HTMLElement>) {
-    const gear = new AnimationGear({ r: 0 }, { transition: REVEAL_IN });
+    const gear = createAnimationGear({ r: 0 }, { transition: REVEAL_IN });
     const apply = (r: number) => {
         layer.style({
             maskImage: `radial-gradient(circle at 50% 50%, #000 ${Math.max(0, r - REVEAL_EDGE)}%, transparent ${r}%)`,
@@ -110,7 +111,7 @@ function createActivity(row: ElType<HTMLElement>, layer: ElType<HTMLElement>, lo
     // L2 底色从半透明白过渡到 L3 实心白，和遮罩使用同一组时长
     const rowBase = parseColor(gGlassStyle.itemInBg.backgroundColor);
     const rowSolid = parseColor(gSurfaceStyle.solid.backgroundColor);
-    const background = new AnimationGear({ progress: 0 }, { transition: REVEAL_IN });
+    const background = createAnimationGear({ progress: 0 }, { transition: REVEAL_IN });
     background.setUpdateCallback(({ progress }) =>
         row.style({ backgroundColor: rgba(mixColor(rowBase, rowSolid, progress)) }),
     );
@@ -202,7 +203,7 @@ export function attachRippleFx(
 
     let phase = 0;
     let running = false;
-    const gear = new AnimationGear({ phase: 0 }, { transition: { duration: cycleMs, map: timingFunction.linear } });
+    const gear = createAnimationGear({ phase: 0 }, { transition: { duration: cycleMs, map: timingFunction.linear } });
     gear.setUpdateCallback((value) => {
         phase = value.phase;
         render(phase);
@@ -312,7 +313,7 @@ export function attachOrbitFx(row: ElType<HTMLElement>, op: { color: string; tra
 
         const speed = Math.max(0.1, speeds[i] ?? speeds[speeds.length - 1] ?? 5);
         const direction = i % 2 === 0 ? 1 : -1;
-        const gear = new AnimationGear(
+        const gear = createAnimationGear(
             { angle: 0 },
             { transition: { duration: speed * 1000, map: timingFunction.linear } },
         );
@@ -486,7 +487,7 @@ export function attachBatteryFx(row: ElType<HTMLElement>) {
     let visible = false;
 
     // 分界点：填充宽度、分界线位置、充电线起点都由它驱动，保证电量变化时三者同步
-    const boundary = new AnimationGear({ percent: 0 }, { transition: BOUNDARY_TRANSITION });
+    const boundary = createAnimationGear({ percent: 0 }, { transition: BOUNDARY_TRANSITION });
     boundary.setUpdateCallback(({ percent }) => {
         const value = Math.min(100, Math.max(0, percent));
         fill.style({ width: `${value}%` });
@@ -495,21 +496,21 @@ export function attachBatteryFx(row: ElType<HTMLElement>) {
     });
 
     const initialPalette = batteryPalette("", false, 0);
-    const baseColor = new AnimationGear(initialPalette.base, { transition: COLOR_TRANSITION });
+    const baseColor = createAnimationGear(initialPalette.base, { transition: COLOR_TRANSITION });
     baseColor.setUpdateCallback((color) => fill.style({ backgroundColor: rgba(color) }));
-    const edgeColor = new AnimationGear(initialPalette.edge, { transition: COLOR_TRANSITION });
+    const edgeColor = createAnimationGear(initialPalette.edge, { transition: COLOR_TRANSITION });
     edgeColor.setUpdateCallback((color) => edge.style({ backgroundColor: rgba(color) }));
-    const stripeColor = new AnimationGear(initialPalette.stripe, { transition: COLOR_TRANSITION });
+    const stripeColor = createAnimationGear(initialPalette.stripe, { transition: COLOR_TRANSITION });
     stripeColor.setUpdateCallback((color) => fillStripes.style({ backgroundImage: stripeGradient(color) }));
 
     // 右侧充电线：透明度控制出现和消失，淡出结束后再隐藏
-    const chargeMix = new AnimationGear({ show: 0 }, { transition: CHARGE_FADE });
+    const chargeMix = createAnimationGear({ show: 0 }, { transition: CHARGE_FADE });
     chargeMix.setUpdateCallback(({ show }) => {
         tail.style({ opacity: `${show}`, display: show > 0 ? "block" : "none" });
     });
 
     let tailPhase = 0;
-    const tailStripes = new AnimationGear(
+    const tailStripes = createAnimationGear(
         { phase: 0 },
         {
             transition: { duration: CHARGE_TAIL_DURATION * 1000, map: timingFunction.linear },
@@ -526,22 +527,22 @@ export function attachBatteryFx(row: ElType<HTMLElement>) {
     let liveFillSpeed = fillSpeed;
     let lastFillPhase = 0;
     let lastFillAt = 0;
-    const fillLoop = new AnimationGear(
+    const fillLoop = createAnimationGear(
         { phase: 0 },
         {
             transition: { duration: 1000 / fillSpeed, map: timingFunction.linear },
         },
     );
     fillLoop.setUpdateCallback(({ phase }) => {
-        const now = Date.now();
+        const current = clockNow();
         if (lastFillAt > 0) {
-            const elapsed = (now - lastFillAt) / 1000;
+            const elapsed = (current - lastFillAt) / 1000;
             let delta = phase - lastFillPhase;
             if (delta < -0.5) delta += 1;
             if (delta >= 0 && delta < 0.5 && elapsed > 0) liveFillSpeed = delta / elapsed;
         }
         lastFillPhase = phase;
-        lastFillAt = now;
+        lastFillAt = current;
         fillPhase = phase;
         // 图案以分界点为锚点，分界线移动时条纹不会跟着错位
         fillStripes.style({ backgroundPositionX: `calc(100% - ${phase * STRIPE_PERIOD}px)` });

@@ -36,10 +36,21 @@ export interface MockAppConfig {
 export type MockAppFrameScheduler = (cb: () => void) => void;
 
 let frameScheduler: MockAppFrameScheduler = (cb) => requestAnimationFrame(cb);
+let appNow: () => number = () => Date.now();
 
 /** 替换 mock 应用的帧调度器；传 undefined 恢复真实 rAF */
 export function setMockAppFrameScheduler(scheduler?: MockAppFrameScheduler): void {
     frameScheduler = scheduler ?? ((cb) => requestAnimationFrame(cb));
+}
+
+/** 替换 mock 应用的当前时间源；传 undefined 恢复 Date.now */
+export function setMockAppNow(now?: () => number): void {
+    appNow = now ?? (() => Date.now());
+}
+
+/** mock 应用当前时间（和帧调度器一起接入桌面 mock 时钟） */
+export function mockNow(): number {
+    return appNow();
 }
 
 const TITLE_BAR_HEIGHT = 32;

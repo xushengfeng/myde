@@ -1,6 +1,7 @@
 import type { ElType } from "dkh-ui";
 import { txt } from "dkh-ui";
-import { AnimationGear, timingFunction } from "myde-ui";
+import { timingFunction } from "myde-ui";
+import { createAnimationGear } from "./clock";
 import type { Registry } from "./registry";
 import type { UserRegistrySchema } from "./registry_schema";
 import { attachBatteryFx, attachOrbitFx, attachRippleFx } from "./tool_fx";
@@ -49,7 +50,7 @@ function tAnimatedListPanel(rows: ElType<HTMLElement> | ElType<HTMLElement>[], h
     });
     bar.add(rows);
 
-    const gear = new AnimationGear(
+    const gear = createAnimationGear(
         { height: 0, opacity: 0 },
         { transition: { duration: LIST_SHOW_DURATION, map: timingFunction.easeInOut } },
     );

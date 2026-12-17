@@ -1,7 +1,7 @@
 import { view } from "dkh-ui";
 import { AnimationGear, type Time, timingFunction } from "myde-ui";
 import type { SemanticWheelEvent } from "../../../src/desktop-api";
-import { type Cancel, now as clockNow, delay } from "./clock";
+import { type Cancel, now as clockNow, delay, time as sharedTime } from "./clock";
 
 type Direction = "up" | "down" | "left" | "right";
 
@@ -69,8 +69,9 @@ export function dynamicScrollList<T>(options: {
         animationDuration = 300,
         dragByMouse: dragbymouse = false,
         onContainerSizeChange,
-        time,
+        time: timeOption,
     } = options;
+    const gearTime = timeOption ?? sharedTime;
 
     const vertical = isVertical(direction);
     const gap = Math.max(0, gapOption);
@@ -95,7 +96,7 @@ export function dynamicScrollList<T>(options: {
 
     const scrollGear = new AnimationGear(
         { scroll: 0 },
-        { transition: { duration: 0, map: timingFunction.linear }, time },
+        { transition: { duration: 0, map: timingFunction.linear }, time: gearTime },
     );
 
     /** 内容小于容器时的主轴偏移（目标值） */
@@ -130,7 +131,7 @@ export function dynamicScrollList<T>(options: {
         const el = renderItem(data, index, structuredClone(items));
         const gear = new AnimationGear<{ show: number }>(
             { show: 0 },
-            { transition: { duration: animationDuration, map: timingFunction.easeOut }, time },
+            { transition: { duration: animationDuration, map: timingFunction.easeOut }, time: gearTime },
         );
 
         el.style({
@@ -151,7 +152,7 @@ export function dynamicScrollList<T>(options: {
 
         const moveGear = new AnimationGear<{ pos: number }>(
             { pos: alignOffset() + index * stride - currentScroll },
-            { transition: { duration: animationDuration, map: timingFunction.easeInOut }, time },
+            { transition: { duration: animationDuration, map: timingFunction.easeInOut }, time: gearTime },
         );
 
         moveGear.setUpdateCallback((state) => {
@@ -340,7 +341,7 @@ export function dynamicScrollList<T>(options: {
 
     const alignGear = new AnimationGear(
         { offset: 0 },
-        { transition: { duration: 0, map: timingFunction.linear }, time },
+        { transition: { duration: 0, map: timingFunction.linear }, time: gearTime },
     );
 
     alignGear.setUpdateCallback((state) => {
@@ -368,7 +369,7 @@ export function dynamicScrollList<T>(options: {
 
     const sizeGear = new AnimationGear(
         { size: containerSize },
-        { transition: { duration: 0, map: timingFunction.linear }, time },
+        { transition: { duration: 0, map: timingFunction.linear }, time: gearTime },
     );
 
     sizeGear.setUpdateCallback((state) => {

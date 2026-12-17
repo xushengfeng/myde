@@ -1,4 +1,4 @@
-import { MockApp } from "./base";
+import { MockApp, mockNow } from "./base";
 
 interface Point {
     x: number;
@@ -23,7 +23,7 @@ export class MouseTrailApp extends MockApp {
 
         if (this.points.length < 2) return;
 
-        const now = Date.now();
+        const now = mockNow();
         this.points = this.points.filter((p) => now - p.timestamp < 3000);
 
         for (let i = 1; i < this.points.length; i++) {
@@ -52,7 +52,7 @@ export class MouseTrailApp extends MockApp {
         } else if (event === "up") {
             this.isDrawing = false;
         } else if (event === "move" && this.isDrawing) {
-            this.points.push({ x, y, timestamp: Date.now() });
+            this.points.push({ x, y, timestamp: mockNow() });
         }
     }
 

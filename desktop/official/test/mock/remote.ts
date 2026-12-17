@@ -95,11 +95,26 @@ function sourceColor(index: number): string {
  * 然后等桌面启动后再主动 connect。
  */
 export async function createMockRemoteDevice(
-    options: { deviceName?: string; localName?: string } = {},
+    options: {
+        deviceName?: string;
+        localName?: string;
+        /** 定时器注入，默认 setTimeout；mock 页面接虚拟时钟 */
+        delay?: (ms: number, cb: () => void) => () => void;
+        /** 输入时间戳时间源，默认 Date.now */
+        now?: () => number;
+    } = {},
 ): Promise<MockRemoteDevice> {
     const remoteName = options.deviceName ?? "模拟远程设备";
     const localName = options.localName ?? "本机";
-    const link = createLoopbackLink({ localName, remoteName });
+    const now = options.now ?? (() => Date.now());
+    const schedule = (ms: number, cb: () => void): (() => void) =>
+        options.delay
+            ? options.delay(ms, cb)
+            : (() => {
+                  const timer = setTimeout(cb, ms);
+                  return () => clearTimeout(timer);
+              })();
+    const link = createLoopbackLink({ localName, remoteName, delay: options.delay });
     const { local, remote } = link;
 
     // 远端先就绪，等桌面连上来；此时还没有建立连接
@@ -113,7 +128,7 @@ export async function createMockRemoteDevice(
     const rawNotify = server.notify.bind(server);
     server.notify = (key, ...args) => {
         if (key.startsWith("input.") || key === "window.close") {
-            inputs.push({ key, args, at: Date.now() });
+            inputs.push({ key, args, at: now() });
         }
         if (key === "window.setSize") {
             const handle = args[0] as string;
@@ -293,9 +308,12 @@ export async function createMockRemoteDevice(
         label: "Remote Terminal",
     });
 
-    const timer = setInterval(() => {
+    let frameTimer: (() => void) | undefined;
+    const tickFrames = () => {
         for (const handle of sourceWindows.keys()) drawWindow(handle);
-    }, FRAME_INTERVAL_MS);
+        frameTimer = schedule(FRAME_INTERVAL_MS, tickFrames);
+    };
+    frameTimer = schedule(FRAME_INTERVAL_MS, tickFrames);
 
     return {
         connect: local,
@@ -321,7 +339,8 @@ export async function createMockRemoteDevice(
         },
         start: link.start,
         dispose: () => {
-            clearInterval(timer);
+            frameTimer?.();
+            frameTimer = undefined;
             for (const handle of [...sourceWindows.keys()]) removeWindow(handle);
             hub.dispose();
             link.dispose();

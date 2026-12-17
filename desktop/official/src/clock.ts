@@ -88,7 +88,7 @@ export function createAnimationGear<T extends Record<string, number> = Record<st
 const timerCancels = new Map<number, Cancel>();
 let timerSeq = 0;
 
-const time: Time = {
+export const time: Time = {
     getTimeMs: () => gearTimeMs(),
     setTimeOut: (ms, callback) => {
         const id = ++timerSeq;

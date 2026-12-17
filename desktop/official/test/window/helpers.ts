@@ -109,7 +109,7 @@ export async function waitState(
     }
     await finish();
     throw new Error(
-        `等待${label}超时（${timeout}ms）：${JSON.stringify(last && { screens: last.screens, current: last.current, focus: last.focus, overview: last.overview, launcher: last.launcher, windows: last.windows })}\n${desktop.logs().slice(-8).join("\n")}`,
+        `等待${label}超时（${timeout}ms）：${JSON.stringify(last && { screens: last.screens, current: last.current, focus: last.focus, axis: last.axis, gesture: last.gesture, overview: last.overview, launcher: last.launcher, windows: last.windows })}\n${desktop.logs().slice(-8).join("\n")}`,
     );
 }
 

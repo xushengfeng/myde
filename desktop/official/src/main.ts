@@ -638,7 +638,6 @@ type ToastItem = {
     id: number;
     /** 同一 key 的提示更新同一条，而不是再压一条新的 */
     key?: string;
-    timer?: Cancel;
 };
 
 class Tools {
@@ -656,6 +655,7 @@ class Tools {
     private toastList: ReturnType<typeof uScrollList<ToastItem>> | undefined;
     private toastGear: AnimationGear<{ show: number }> | undefined;
     private toastId = 0;
+    private toastTimers = new Map<number, Cancel>();
     private toastHideTimer: Cancel | undefined;
     /** 每个弹窗一个隐藏的锚点替身：真实锚点被移除后，弹窗位置不会跟着失效 */
     private anchorProbes = new WeakMap<HTMLElement, HTMLElement>();
@@ -882,17 +882,20 @@ class Tools {
     }
 
     private scheduleToastHide(item: ToastItem, duration: number) {
-        item.timer?.();
-        item.timer = delay(duration, () => {
-            item.timer = undefined;
-            this.removeToast(item);
-        });
+        this.toastTimers.get(item.id)?.();
+        this.toastTimers.set(
+            item.id,
+            delay(duration, () => {
+                this.toastTimers.delete(item.id);
+                this.removeToast(item);
+            }),
+        );
     }
 
     private removeToast(item: ToastItem) {
         if (!this.toastItems.includes(item)) return;
-        item.timer?.();
-        item.timer = undefined;
+        this.toastTimers.get(item.id)?.();
+        this.toastTimers.delete(item.id);
         this.toastItems = this.toastItems.filter((candidate) => candidate !== item);
         this.syncToastList();
         this.toastEls.delete(item.id);
@@ -915,10 +918,8 @@ class Tools {
     private hideToastNow() {
         this.toastHideTimer?.();
         this.toastHideTimer = undefined;
-        for (const item of this.toastItems) {
-            item.timer?.();
-            item.timer = undefined;
-        }
+        for (const cancel of this.toastTimers.values()) cancel();
+        this.toastTimers.clear();
         const hadItems = this.toastItems.length > 0;
         if (hadItems) {
             this.toastItems = [];
@@ -18187,6 +18188,7 @@ function useEvdevDevice(
                   },
                   ignoreAbs: companionActive,
                   now: testMode ? clockNow : undefined,
+                  delay: testMode ? delay : undefined,
                   acceleration: {
                       enabled: () => getConfig().acceleration,
                       speed: () => getConfig().speed,

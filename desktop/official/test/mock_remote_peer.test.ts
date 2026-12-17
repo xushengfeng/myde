@@ -76,7 +76,7 @@ describe("远程桌面 mock", () => {
             })()
         `);
         await desktop.waitFor(`!!document.querySelector("[data-internal-window='${key}'] canvas")`, 10000);
-        await desktop.evaluate("__desktopMock.clock.step(2000)");
+        await desktop.evaluate("__desktopMock.clock.step(2000); __desktopMock.clock.resume()");
         await desktop.waitFor(
             `(() => {
                 const canvas = document.querySelector("[data-internal-window='${key}'] canvas");
@@ -122,7 +122,7 @@ describe("远程桌面 mock", () => {
             })
         `);
         // 本机 step 会同时推进远端桌面时钟，启动动画和窗口创建都走完
-        await desktop.evaluate("__desktopMock.clock.step(2000)");
+        await desktop.evaluate("__desktopMock.clock.step(2000); __desktopMock.clock.resume()");
         await desktop.waitFor(
             `[...document.querySelectorAll("[data-internal-window^='remote-pending:']")].some((el) =>
                 el.textContent?.includes("Remote Notes"),

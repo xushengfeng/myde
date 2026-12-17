@@ -30,11 +30,12 @@ const { MSysApi, MInputMap, MSetting } = myde;
 mock 应用默认用真实 `requestAnimationFrame` 动画。桌面 mock 可以把 frame 测试用的虚拟时钟注入进来，让 mock 软件的窗口创建和逐帧渲染都走同一个时钟：
 
 ```typescript
-import { setMockAppFrameScheduler } from "test/mock/apps";
+import { setMockAppFrameScheduler, setMockAppNow } from "test/mock/apps";
 import { installVirtualClock, nextFrame } from "desktop/official/src/clock"; // 桌面实现自己的时钟
 
 const clock = installVirtualClock(0);
 setMockAppFrameScheduler(nextFrame);
+setMockAppNow(() => clock.now());
 ```
 
 之后 `clock.stepFrame()` 会驱动 mock 应用渲染；`runApp` 收到的 `MOCK_OPEN_DELAY_MS` 环境变量同样走 `clock.delay`，窗口创建时机由虚拟时间决定。
@@ -320,6 +321,7 @@ brightnessManager.setBrightness("backlight:eDP-1", 40);
 | `unregisterMockApp` | 函数 | 移除注册的 mock 软件 |
 | `MockApp` | 类 | 自定义 mock 软件的基类 |
 | `setMockAppFrameScheduler` | 函数 | 替换 mock 软件的帧调度器（如虚拟时钟） |
+| `setMockAppNow` / `mockNow` | 函数 | 替换/读取 mock 软件的当前时间源（如虚拟时钟） |
 | `MockAppLaunchOptions` / `MockAppFactory` | 类型 | 单次启动覆盖 / 自定义工厂 |
 | `MockVfsStore` | 类 | 内存文件系统 |
 | `MockBlueManager` | 类 | 蓝牙设备管理器 |

@@ -1,5 +1,6 @@
 import { type ElType, trackPoint, txt, view } from "dkh-ui";
-import { AnimationGear, timingFunction } from "myde-ui";
+import { timingFunction } from "myde-ui";
+import { createAnimationGear } from "../clock";
 import { getIconXEl } from "../icon";
 import {
     aLineText,
@@ -1663,7 +1664,7 @@ export function createFullKeyboard(op: FullKeyboardOptions): FullKeyboardHandle 
         },
     });
 
-    const gear = new AnimationGear<{ v: number }>(
+    const gear = createAnimationGear<{ v: number }>(
         { v: 0 },
         { transition: { duration: 200, map: (x) => timingFunction.easeOut(x) } },
     );

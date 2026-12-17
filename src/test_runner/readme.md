@@ -81,7 +81,7 @@ try {
 
 - `test-window` / `test-window-blur` mock 软件替代 `test/simple_app` 的 `window_open` / `background_effect`：支持 `CREATE_DELAY_MS`、`BUFFER_DELAY_MS`、`CREATE_AT`、`BUFFER_AT`、`DECORATED`、`SIZE_MODE=configure`、`ALPHA` 等环境变量；`test-child-window` 替代 `child_window` 的父子窗口场景。
 - 时序敏感用例（启动动画、全屏/最大化过渡、窗口几何、总览采样、打断、overlay 等）用 `pauseClock` + `stepClock`/`__desktopMock.clock.stepFrame` 按 120Hz 虚拟时钟确定性推进并逐帧断言，不依赖 `performance.now()`/rAF 或真实 `sleep` 碰运气。
-- `window/helpers.ts` 的 `waitVirtual(desktop, ms)` 保持时钟 live 状态不变推进虚拟时间；`waitState()` 在 mock 时钟 live 时自动逐虚拟帧步进等待状态，不再按真实 40ms 轮询。官方桌面 UI 的动画/交互延迟走 `clock`（`delay`/`nextFrame`/`now`），外部系统/墙钟语义仍保留真实时间。
+- `window/helpers.ts` 的 `waitVirtual(desktop, ms)` 保持时钟 live 状态不变推进虚拟时间；`waitState()` 在 mock 时钟 live 时自动逐虚拟帧步进等待状态，不再按真实 40ms 轮询。官方桌面 UI 的动画/交互延迟走 `clock`（`delay`/`nextFrame`/`now`，含 `AnimationGear` 与触控板状态机），mock 页面和 mock 软件也接入同一时钟；外部系统/墙钟语义仍保留真实时间，CSS transition/animation 由浏览器真实时间驱动、不接入虚拟时钟。
 - 需要真实 Wayland/系统服务的用例（`window_open` 真实应用冒烟、`smoothness` 真实合成帧率、真实协议/系统集成）仍用 `desktop/official` + weston。
 
 ## 流畅度测试（逐帧像素）

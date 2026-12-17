@@ -35,9 +35,10 @@ import {
     registerCustomMockApp,
     registerMockApp,
     setMockAppFrameScheduler,
+    setMockAppNow,
 } from "../../../../test/mock/apps";
 import { MockRenderTools } from "../../../../test/mock/render-tools";
-import { delay, installVirtualClock, nextFrame } from "../../src/clock";
+import { now as clockNow, delay, installVirtualClock, nextFrame } from "../../src/clock";
 import type { LaunchChild } from "../../src/launch_controller";
 import { createLoopbackLink, type LoopbackLink } from "./loopback";
 import { createMockRemoteDevice, type MockRemoteDevice } from "./remote";
@@ -53,6 +54,7 @@ import { TestWindowApp } from "./test-window";
  */
 const clock = installVirtualClock(0);
 setMockAppFrameScheduler(nextFrame);
+setMockAppNow(() => clock.now());
 
 const FRAME_MS = 1000 / 120;
 
@@ -768,19 +770,19 @@ function initMockData() {
     addMockAudioStream(85, "麦克风", "input", 3456, "speech-dispatcher", 0.6, false);
 
     // 通知示例
-    setTimeout(() => {
+    delay(1000, () => {
         sendMockNotification(
             "系统更新",
             "系统更新可用",
             "有新的系统更新可用，点击查看详情。",
             "system-software-update",
         );
-    }, 1000);
-    setTimeout(() => {
+    });
+    delay(2000, () => {
         sendMockNotification("蓝牙", "设备已连接", "WH-1000XM5 已成功连接。", "bluetooth");
-    }, 2000);
+    });
 
-    setTimeout(() => {
+    delay(3000, () => {
         // 音乐播放器示例
         const spotify = addMockMprisPlayer("org.mpris.MediaPlayer2.spotify.xx", "Spotify");
         spotify.setMetadata({
@@ -801,7 +803,7 @@ function initMockData() {
         });
         vlc.setDuration(0);
         vlc.setPlaybackStatus("Paused");
-    }, 3000);
+    });
 }
 
 // 注册mock应用到桌面条目
@@ -862,7 +864,7 @@ async function init() {
         if (!host?.connect) throw new Error("mock 远端桌面：父页面没有注入 __mydeMockPeerLink");
         connectProvider = () => host.connect;
     } else if (useRemoteDesktop) {
-        const link = createLoopbackLink({ localName: "本机", remoteName: "模拟远程桌面" });
+        const link = createLoopbackLink({ localName: "本机", remoteName: "模拟远程桌面", delay });
         peerLink = link;
         (globalThis as { __mydeMockPeerLink?: unknown }).__mydeMockPeerLink = { connect: link.remote };
         mountPeerDesktop();
@@ -870,7 +872,7 @@ async function init() {
         startConnect = link.start;
     } else {
         // 假远端设备：桌面拿到的仍是普通 Connect，只是对端在同一个页面里的 loopback
-        const device = await createMockRemoteDevice();
+        const device = await createMockRemoteDevice({ delay, now: clockNow });
         remoteDevice = device;
         connectProvider = () => device.connect;
         startConnect = device.start;
@@ -928,7 +930,7 @@ async function init() {
                 const serverHost = {
                     runApp: (exec: string, runOp?: { env?: Record<string, string> }) => {
                         const env = runOp?.env ?? {};
-                        const launchWall = Date.now();
+                        const launchWall = clockNow();
                         const parseWhen = (value: string | undefined): number | "never" | undefined => {
                             if (value === undefined || value === "") return undefined;
                             if (value.toLowerCase() === "never") return "never";

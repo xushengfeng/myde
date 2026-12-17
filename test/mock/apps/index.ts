@@ -7,7 +7,7 @@ import { MouseTrailApp } from "./mouse-trail";
 import { RotatingShapeApp } from "./rotating-shape";
 
 export type { MockAppConfig, MockAppFrameScheduler } from "./base";
-export { MockApp, setMockAppFrameScheduler } from "./base";
+export { MockApp, mockNow, setMockAppFrameScheduler, setMockAppNow } from "./base";
 
 export const mockApps: Record<string, MockAppConfig> = {
     "bouncing-ball": {

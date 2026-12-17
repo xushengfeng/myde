@@ -1,8 +1,8 @@
 import { button, type ElType, image, pack, spacer, trackPoint, txt, view } from "dkh-ui";
-import { AnimationGear, timingFunction } from "myde-ui";
+import { timingFunction } from "myde-ui";
 import type { ImComposeState } from "../../../src/sys_api/input_method";
 import { throttle } from "../../../src/utils/throttle";
-import { now as clockNow, nextFrame } from "./clock";
+import { now as clockNow, createAnimationGear, nextFrame } from "./clock";
 import { getIconXEl } from "./icon";
 import { isInputEventComposing, uInput } from "./input";
 import type { BindingSource } from "./registry";
@@ -515,7 +515,7 @@ export function uScrollList<T>(op: {
     });
     wrap.add([list.el, emptyEl]);
 
-    const crossGear = new AnimationGear(
+    const crossGear = createAnimationGear(
         { size: typeof crossSize === "number" ? crossSize : 0 },
         { transition: { duration: 0, map: timingFunction.linear } },
     );

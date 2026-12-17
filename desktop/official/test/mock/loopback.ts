@@ -31,7 +31,14 @@ function idempotentInit(connect: Connect): void {
     connect.init = () => (inited ??= rawInit().then(() => {}));
 }
 
-export function createLoopbackLink(op: { localName?: string; remoteName?: string } = {}): LoopbackLink {
+export function createLoopbackLink(
+    op: {
+        localName?: string;
+        remoteName?: string;
+        /** 连接等待超时使用的定时器；默认 setTimeout，mock 页面接虚拟时钟 */
+        delay?: (ms: number, cb: () => void) => () => void;
+    } = {},
+): LoopbackLink {
     const localName = op.localName ?? "本机";
     const remoteName = op.remoteName ?? "模拟远程桌面";
     const manager = new LoopbackAdapterManager();
@@ -60,7 +67,7 @@ export function createLoopbackLink(op: { localName?: string; remoteName?: string
     idempotentInit(remote);
 
     let started = false;
-    let connectTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelConnectTimeout: (() => void) | undefined;
     const start = async () => {
         if (started) return;
         started = true;
@@ -70,13 +77,20 @@ export function createLoopbackLink(op: { localName?: string; remoteName?: string
             const off = local.on("connected", (targetId: string) => {
                 if (targetId !== REMOTE_DEVICE_ID) return;
                 off();
-                if (connectTimer) clearTimeout(connectTimer);
+                cancelConnectTimeout?.();
+                cancelConnectTimeout = undefined;
                 resolve();
             });
-            connectTimer = setTimeout(() => {
+            const timeout = () => {
                 off();
                 resolve();
-            }, 3000);
+            };
+            if (op.delay) {
+                cancelConnectTimeout = op.delay(3000, timeout);
+            } else {
+                const timer = setTimeout(timeout, 3000);
+                cancelConnectTimeout = () => clearTimeout(timer);
+            }
         });
         try {
             await remote.init();
@@ -89,7 +103,8 @@ export function createLoopbackLink(op: { localName?: string; remoteName?: string
     };
 
     const dispose = () => {
-        if (connectTimer) clearTimeout(connectTimer);
+        cancelConnectTimeout?.();
+        cancelConnectTimeout = undefined;
         // setEnabled(false) 会销毁两端的 SConnect、心跳和 Peer，事件监听一并释放
         void local.setEnabled(false).catch(() => {});
         void remote.setEnabled(false).catch(() => {});

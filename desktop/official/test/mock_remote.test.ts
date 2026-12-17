@@ -56,7 +56,7 @@ describe("远程互联 mock", () => {
         const id = "remote-window:remote/w1";
         await desktop.waitFor(`!!document.querySelector("[data-internal-window='${id}'] canvas")`, 10000);
         // 让镜像的盒动画/切屏走完
-        await desktop.evaluate("__desktopMock.clock.step(2000)");
+        await desktop.evaluate("__desktopMock.clock.step(2000); __desktopMock.clock.resume()");
         await desktop.waitFor(
             `(() => {
                 const canvas = document.querySelector("[data-internal-window='${id}'] canvas");
@@ -148,7 +148,7 @@ describe("远程互联 mock", () => {
         expect(pending).not.toContain(`remote-pending:remote/${handle}`);
 
         // 等一次重排：后台屏按「待拉取 → 后台 → 常规」定位
-        await desktop.evaluate("__desktopMock.clock.step(10000)");
+        await desktop.evaluate("__desktopMock.clock.step(10000); __desktopMock.clock.resume()");
         const state = await desktop.evaluate<{
             current: string;
             focus?: string;
@@ -255,7 +255,7 @@ describe("远程互联 mock", () => {
                 height: 500,
             })`,
         );
-        await desktop.evaluate("__desktopMock.clock.step(3000)");
+        await desktop.evaluate("__desktopMock.clock.step(3000); __desktopMock.clock.resume()");
         const id = `remote-window:remote/${handle}`;
         await desktop.waitFor(`!!document.querySelector("[data-internal-window='${id}']")`, 10000);
 
@@ -346,7 +346,7 @@ describe("远程互联 mock", () => {
         );
 
         // 子镜像的指针输入也转发到源端子窗口
-        await desktop.evaluate("__desktopMock.clock.step(3000)");
+        await desktop.evaluate("__desktopMock.clock.step(3000); __desktopMock.clock.resume()");
         const childPoint = await desktop.evaluate<{ x: number; y: number } | null>(`
             (() => {
                 const canvas = document.querySelector("[data-internal-window='${childId}'] canvas");
@@ -449,7 +449,7 @@ describe("远程互联 mock", () => {
         );
 
         // 子镜像跟着源端提交后的尺寸
-        await desktop.evaluate("__desktopMock.clock.step(3000)");
+        await desktop.evaluate("__desktopMock.clock.step(3000); __desktopMock.clock.resume()");
         const mirrorRect = await desktop.evaluate<{ width: number; height: number }>(`
             (() => {
                 const rect = document.querySelector(
@@ -501,7 +501,7 @@ describe("远程互联 mock", () => {
         })()`);
         const childId = `remote-window:remote/${childHandle}`;
         await desktop.waitFor(`!!document.querySelector("[data-internal-window='${childId}']")`, 10000);
-        await desktop.evaluate("__desktopMock.clock.step(3000)");
+        await desktop.evaluate("__desktopMock.clock.step(3000); __desktopMock.clock.resume()");
         const rect = await desktop.evaluate<{ width: number; height: number }>(`
             (() => {
                 const rect = document.querySelector("[data-internal-window='${childId}']")?.getBoundingClientRect();

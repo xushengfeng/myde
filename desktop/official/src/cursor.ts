@@ -1,5 +1,6 @@
 import { type ElType, ele, view } from "dkh-ui";
-import { AnimationGear, timingFunction } from "myde-ui";
+import { type AnimationGear, timingFunction } from "myde-ui";
+import { createAnimationGear } from "./clock";
 
 type cursorState =
     | { type: "default" }
@@ -573,7 +574,7 @@ class CursorShapeAnimator {
     constructor() {
         this.view = createCursorShapeView();
         this.el = this.view.el;
-        this.gear = new AnimationGear(CURSOR_METRICS.default, { transition: SHAPE_TRANSITION });
+        this.gear = createAnimationGear(CURSOR_METRICS.default, { transition: SHAPE_TRANSITION });
         for (const [name, metrics] of Object.entries(CURSOR_METRICS)) {
             this.gear.addState(name, metrics, []);
         }
