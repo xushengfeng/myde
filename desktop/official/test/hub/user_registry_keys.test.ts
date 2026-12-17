@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+    isSharedDeviceKeyForDevice,
     makeUserId,
     parseUserId,
     sharedCollectionKey,
+    sharedDeviceKey,
     sharedItemKey,
     sharedLocalItemKey,
     userIdLocal,
@@ -33,5 +35,12 @@ describe("registry id 规则", () => {
         expect(sharedItemKey("brightness.displays", "devA", makeUserId("devA", "d1"), ".brightness")).toBe(
             "brightness.devA.displays.devA/d1.brightness",
         );
+    });
+
+    it("设备级共享状态 key 也带设备 id", () => {
+        expect(sharedDeviceKey("desktop.idle", "devA")).toBe("desktop.devA.idle");
+        expect(isSharedDeviceKeyForDevice("desktop.devA.idle", "devA")).toBe(true);
+        expect(isSharedDeviceKeyForDevice("desktop.devB.idle", "devA")).toBe(false);
+        expect(isSharedDeviceKeyForDevice("desktop.devA.idle.extra", "devA")).toBe(false);
     });
 });

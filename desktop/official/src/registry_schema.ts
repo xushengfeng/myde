@@ -256,12 +256,15 @@ export interface RegistrySchema {
     /** 状态观测兼动作：当前刷新率 / 设置刷新率 Hz */
     "display[].screens[].refreshRate": number;
 
+    /** 只读：桌面是否因无输入达到自动锁屏时间而处于空闲状态；由官方桌面写入并同步到互联设备 */
+    "desktop[].idle": boolean;
+    /** 导航状态；只读 */
+    "desktop[].state": DesktopState;
     "desktop[].virtualScreens": id<"desktop[].virtualScreens[]">[];
     "desktop[].virtualScreens[]": DesktopScreen;
     "desktop[].windows": id<"desktop[].windows[]">[];
     "desktop[].windows[]": DesktopWindow;
     "desktop[].windows[].focus": true;
-    "desktop[].state": DesktopState;
 
     "clipboard[].set": id<"clipboard[].set[]">[];
     "clipboard[].set[]": {

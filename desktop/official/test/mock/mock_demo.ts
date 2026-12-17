@@ -302,6 +302,7 @@ type DesktopTestApi = {
     }): unknown;
     state?(): unknown;
     setAutoLock?(enabled: boolean): void;
+    setIdleLockMs?(ms: number): void;
     setApps?(apps: unknown[]): void;
     notifyCalls?(): Array<{ key: string; args: unknown[] }>;
     clearNotifyCalls?(): void;

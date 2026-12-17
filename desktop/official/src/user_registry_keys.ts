@@ -54,6 +54,31 @@ export const SHARED_COLLECTIONS: SharedCollectionSpec[] = [
 
 export const SHARED_SETS: SharedSetKey[] = SHARED_COLLECTIONS.map((spec) => spec.key);
 
+export type SharedDeviceKey = "desktop.idle";
+
+export interface SharedDeviceKeySpec {
+    /** 互联 wire 上的字段名 */
+    key: SharedDeviceKey;
+    /** user key 的实体前缀 */
+    entity: string;
+    /** user key 的字段名 */
+    name: string;
+}
+
+/** 设备级共享只读状态（不是集合）：key 为 `<entity>.<deviceId>.<name>` */
+export const SHARED_DEVICE_KEYS: SharedDeviceKeySpec[] = [{ key: "desktop.idle", entity: "desktop", name: "idle" }];
+
+/** 某台设备的共享设备级状态 key，如 `desktop.devA.idle` */
+export function sharedDeviceKey(key: SharedDeviceKey, deviceId: string): string {
+    const spec = SHARED_DEVICE_KEYS.find((item) => item.key === key);
+    if (!spec) throw new Error(`unknown shared device key: ${key}`);
+    return `${spec.entity}.${deviceId}.${spec.name}`;
+}
+
+export function isSharedDeviceKeyForDevice(key: string, deviceId: string): boolean {
+    return SHARED_DEVICE_KEYS.some((spec) => key === `${spec.entity}.${deviceId}.${spec.name}`);
+}
+
 /** 共享实体上的设备级动作（不在集合根下，互联同样按属主路由） */
 export const SHARED_DEVICE_ACTIONS = [{ key: "notification.send", entity: "notification", action: "send" }] as const;
 

@@ -21,7 +21,15 @@ import { AnyTarget, type Connect } from "../../../src/connect/connect";
 import type { Hub } from "./hub";
 import type { Registry, RegistryActionContext } from "./registry";
 import type { UserRegistrySchema } from "./registry_schema";
-import { isSharedDeviceActionKeyForDevice, parseUserId, SHARED_SETS, sharedCollectionKey } from "./user_registry_keys";
+import {
+    isSharedDeviceActionKeyForDevice,
+    isSharedDeviceKeyForDevice,
+    parseUserId,
+    SHARED_DEVICE_KEYS,
+    SHARED_SETS,
+    sharedCollectionKey,
+    sharedDeviceKey,
+} from "./user_registry_keys";
 
 const CLIPBOARD_CHUNK = 256 * 1024;
 const INLINE_ICON_MAX_LENGTH = 32 * 1024;
@@ -29,10 +37,13 @@ const ICON_REF_PREFIX = "reg-icon:";
 const ICON_FIELDS = new Set(["icon", "appIcon", "image", "cover"]);
 
 const SHARED_KEY = new RegExp(
-    `^(${SHARED_SETS.map((key) => {
-        const [entity, name] = key.split(".");
-        return `${entity}\\.[^.]+\\.${name}`;
-    }).join("|")})(\\..*)?$`,
+    `^(${[
+        ...SHARED_SETS.map((key) => {
+            const [entity, name] = key.split(".");
+            return `${entity}\\.[^.]+\\.${name}(\\..*)?`;
+        }),
+        ...SHARED_DEVICE_KEYS.map((spec) => `${spec.entity}\\.[^.]+\\.${spec.name}`),
+    ].join("|")})$`,
 );
 
 export interface InterconnectActions {
@@ -208,7 +219,10 @@ export class InterconnectBridge {
     ) {
         this.myId = op.connect.getId();
         this.app = createAppClient(op.connect);
-        this.roots = SHARED_SETS.map((key) => sharedCollectionKey(key, this.myId));
+        this.roots = [
+            ...SHARED_SETS.map((key) => sharedCollectionKey(key, this.myId)),
+            ...SHARED_DEVICE_KEYS.map((spec) => sharedDeviceKey(spec.key, this.myId)),
+        ];
 
         op.user.setActionRouter((pattern) => this.resolveRemoteAction(pattern));
         this.cleanups.push(() => op.user.setActionRouter(undefined));
@@ -401,6 +415,7 @@ export class InterconnectBridge {
     }
 
     private isSharedKeyForDevice(key: string, deviceId: string): boolean {
+        if (isSharedDeviceKeyForDevice(key, deviceId)) return true;
         return SHARED_SETS.some((collection) => {
             const root = sharedCollectionKey(collection, deviceId);
             return key === root || key.startsWith(`${root}.`);

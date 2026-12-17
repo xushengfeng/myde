@@ -133,6 +133,9 @@ export type SettingsContentOptions = {
     /** 切屏后重排新旧顺序的延迟（毫秒） */
     getReorderDelay(): number;
     setReorderDelay(delay: number): void;
+    /** 无输入后自动锁屏的时长（毫秒）；0 关闭 */
+    getIdleLockMs(): number;
+    setIdleLockMs(ms: number): void;
     inputMethodAvailable: boolean;
     connectAvailable: boolean;
     getConnectEnabled(): boolean;
@@ -2062,6 +2065,33 @@ export function createSettingsContent(op: SettingsContentOptions): SettingsConte
                             "新窗口居中",
                             "新开的窗口和尺寸变化后的窗口自动放到当前桌面区域中央。",
                             createToggle(op.getCenterWindows, op.setCenterWindows),
+                        ),
+                    ]);
+            },
+        },
+        {
+            id: "lock",
+            name: "锁屏",
+            build: () => {
+                return view("y")
+                    .style({ gap: px(sSize2.padding + 8) })
+                    .add([
+                        sectionTitle("锁屏", "空闲自动锁屏与息屏。"),
+                        settingRow(
+                            "空闲自动锁屏",
+                            "桌面无键盘、鼠标或触摸输入达到该时长后自动锁屏；锁屏界面 30 秒无操作会自动息屏。",
+                            createSegmented(
+                                [
+                                    { name: "关闭", value: 0 },
+                                    { name: "1 分钟", value: 60_000 },
+                                    { name: "3 分钟", value: 3 * 60_000 },
+                                    { name: "5 分钟", value: 5 * 60_000 },
+                                    { name: "10 分钟", value: 10 * 60_000 },
+                                    { name: "30 分钟", value: 30 * 60_000 },
+                                ],
+                                op.getIdleLockMs,
+                                op.setIdleLockMs,
+                            ),
                         ),
                     ]);
             },

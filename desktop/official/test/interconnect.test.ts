@@ -116,6 +116,17 @@ describe("interconnect bridge", () => {
         expect(userB.has(`notification.A.set.${remoteId}`)).toBe(false);
     });
 
+    it("设备级共享状态同步到其他设备但不进对端 raw", async () => {
+        const { rawA, rawB, userA, userB } = await createPair();
+        rawA.setData("desktop.A.idle" as never, false);
+        await waitFor(() => userPeek(userA, "desktop.A.idle") === false);
+
+        rawA.setData("desktop.A.idle" as never, true);
+        await waitFor(() => userPeek(userB, "desktop.A.idle") === true);
+        expect(userPeek(userB, "desktop.A.idle")).toBe(true);
+        expect(rawB.has("desktop.A.idle")).toBe(false);
+    });
+
     it("同一 key 的连续本地观测在广播前合并为最终值", async () => {
         const { rawA, hubB } = await createPair();
         const itemKey = rawItemKey("notification.set", "A", "1");

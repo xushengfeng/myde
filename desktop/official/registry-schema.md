@@ -60,7 +60,7 @@ key 是扁平字符串，点号只是命名约定；`[]` 是模板占位符，�
 
 ### 纯桌面视图状态
 
-`desktop.<dev>.virtualScreens`、`desktop.<dev>.windows`、`desktop.<dev>.state` 这类由官方桌面自己生产、不来自系统 API 的状态，按现有 `desktop_view.ts` 的发布方式写入统一视图并由互联广播；不要再额外造一套 raw 镜像。普通系统观测仍走 raw → hub → 视图。
+`desktop.<dev>.virtualScreens`、`desktop.<dev>.windows`、`desktop.<dev>.state` 这类由官方桌面自己生产、不来自系统 API 的状态，按现有 `desktop_view.ts` 的发布方式写入统一视图并由互联广播；不要再额外造一套 raw 镜像。设备级只读标量（如 `desktop.<dev>.idle`）在 `user_registry_keys.ts` 的 `SHARED_DEVICE_KEYS` 登记，桌面直接写本机 raw，由互联按属主/设备校验后同步只读副本。普通系统观测仍走 raw → hub → 视图。
 
 ## 4. 远程同步范围与过滤（互联）
 

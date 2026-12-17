@@ -63,7 +63,7 @@ __desktopMock.clock.step(1000); // 500ms 时创建窗口，随后逐帧执行启
 | `remote` | 假远端设备：`addWindow` / `updateWindow` / `removeWindow` / `inputs` |
 | `remoteDesktop` | 整台远端桌面（`:desktop-peer`）：`launch` / `clock` / `state` / `inputs` |
 | `lid.setClosed(bool)` | 模拟合盖/开盖，配合 `setAutoLock` 验证锁屏 |
-| `setAutoLock(enabled)` | 关闭自动锁屏（合盖/挂起/锁屏后自动息屏）；手动 Super+L 不受影响 |
+| `setAutoLock(enabled)` | 开关自动锁屏（空闲/合盖/挂起/锁屏后自动息屏）；测试/mock 默认不因空闲自动锁屏，手动 Super+L 不受影响 |
 
 `launch` 的 `options` 支持：
 
@@ -116,7 +116,7 @@ registerMockApp({ id: "my-app-2", name: "My App 2", icon: "▦", width: 800, hei
 
 mock 页面里也可以直接 `__desktopMock.defineApp({ id, name, icon, width, height })`，会注册成 `custom` 外观并补进启动台。
 
-现在桌面没有空闲自动锁屏；只有 `Super+L`、电源键、合盖、挂起会进入锁屏。锁屏后 30 秒会自动息屏，`setAutoLock(false)` 同时关掉合盖/挂起/锁屏自动息屏这几条自动路径。
+桌面无输入达到空闲时间（默认 5 分钟，设置里可改）会自动锁屏，锁屏后 30 秒会自动息屏；`Super+L`、电源键、合盖、挂起也会进入锁屏。mock 调试/test 实例默认不因空闲自动锁屏（可用 `setAutoLock(true)` 打开空闲自动锁屏，`setAutoLock(false)` 关闭所有自动路径），合盖/挂起/锁屏自动息屏仍默认开启，手动 `Super+L` 始终可用。空闲状态写入只读 `desktop.<dev>.idle`。
 
 ## 远程互联 mock
 

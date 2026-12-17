@@ -16,7 +16,7 @@ Registry 的 key 是扁平字符串，不是 JS 对象路径；点号只是命�
 
 raw 和视图共用同一套 key 形状：跨设备共享集合按设备放在顶层（`notification.<dev>.set`、`media.<dev>.set`、`app.<dev>.set`、`tray.<dev>.set`、`clipboard.<dev>.set`、`brightness.<dev>.displays`、`power.<dev>.devices`、`desktop.<dev>.virtualScreens`、`desktop.<dev>.windows`），集合项 id 为全网唯一 `<deviceId>/<localId>`，所以 item/action key 设备段重复（如 `notification.devA.set.devA/42`）；UI 用 `notification.*.set`、`notification.*.set.devA/42` 这类 `*` 设备段只读聚合访问，顺序由 UI 自己决定。单设备命名空间在实体位置插入 deviceId（如 `power.profile.<dev>`、`power.battery.<dev>`、`wifi.<dev>.enabled`、`wifi.<dev>.accessPoints.<ssid>`），子项不再重复带前缀。本机 raw adapter 只写本机 deviceId 的 raw key；hub 把本机 raw 观测镜像到视图，互联桥按完整 key 将本机共享 raw 观测在一帧内按 key 合并后广播、把远端观测写入视图只读副本（不进 raw、不再广播），并把远端动作路由回属主设备在操作边界执行，不解析具体 key 结构。
 
-官方桌面把每台设备的虚拟屏、屏内顶层窗口（含本机进程 `pid` 和帧率上限 `frameRate`）和 `desktop.<dev>.state`（当前屏、聚焦窗口、锁屏状态）作为 owner 所有的只读状态同步给互联设备（`src/desktop_view.ts` 发布快照，导航状态单独广播）；屏按 `index` 排空间顺序，窗口属于哪张屏及层序只在虚拟屏项的 `windowIds` 里。`desktop.<dev>.windows.<id>.focus` 动作路由回属主设备，按“退出总览/搜索 → 切到窗口所在虚拟屏 → 聚焦”执行；置顶屏窗口不切当前屏，锁屏和待拉取窗口拒绝。远端镜像窗口是本机桌面的窗口，和远端原窗口是两个 id。字段语义见 [AI agent 接入协议](ai-agent.md)。
+官方桌面把每台设备的虚拟屏、屏内顶层窗口（含本机进程 `pid` 和帧率上限 `frameRate`）、`desktop.<dev>.state`（当前屏、聚焦窗口、锁屏状态）和 `desktop.<dev>.idle`（是否空闲）作为 owner 所有的只读状态同步给互联设备（`src/desktop_view.ts` 发布快照，导航状态单独广播，空闲状态按设备级共享 key 同步）；屏按 `index` 排空间顺序，窗口属于哪张屏及层序只在虚拟屏项的 `windowIds` 里。`desktop.<dev>.windows.<id>.focus` 动作路由回属主设备，按“退出总览/搜索 → 切到窗口所在虚拟屏 → 聚焦”执行；置顶屏窗口不切当前屏，锁屏和待拉取窗口拒绝。远端镜像窗口是本机桌面的窗口，和远端原窗口是两个 id。字段语义见 [AI agent 接入协议](ai-agent.md)。
 
 自动化、远程互联、ai控制调控系统 成为默认桌面的特色
 
@@ -340,6 +340,8 @@ resize ↔ `move` / `all_scroll` / `all_resize` 过渡时优先用十字的一�
 
 锁屏/解锁会更新 `desktop.<deviceId>.state` 的 `locked` 字段并同步到互联设备，订阅该 key 的 UI/AI/自动化可以据此接收锁屏事件。
 
+无输入（键盘、指针、触摸、滚轮、桌面虚拟键盘等）达到空闲时间后自动进入锁屏，随后沿用锁屏 30 秒无操作息屏流程。空闲时间默认为 5 分钟，可在设置“锁屏”里选择关闭或 1/3/5/10/30 分钟，保存到 `desktop.idleLockMs`（毫秒，0 关闭）。`desktop.<deviceId>.idle` 是只读布尔值：达到空闲时间时为 `true`，任意输入后恢复 `false`，同样同步到互联设备。测试/mock 默认不因空闲自动锁屏，可用 `setAutoLock(true)` 打开。
+
 ## 退出
 
 `Super+Shift+E` 或 `Ctrl+Alt+Delete` 关闭桌面窗口，结束当前桌面进程。
@@ -369,6 +371,7 @@ resize ↔ `move` / `all_scroll` / `all_resize` 过渡时优先用十字的一�
 - 输入法：候选窗预编辑 `ime.panelPreedit`（`auto` / `always` / `never`）
 - 互联：启用开关、本机 ID、重设本机 ID、已配对设备列表和忘记设备；重设会重新生成 8 位本机 ID 并重新加载桌面，已配对设备需要重新配对，连接中时按钮禁用；添加设备时显示本机配对 ID/PIN，输入对方配对 ID/PIN 和是否记住
 - 窗口：新窗口居中，保存到 `desktop.centerWindows` 命名空间
+- 锁屏：空闲自动锁屏时间 `desktop.idleLockMs`（默认 5 分钟，关闭 / 1 / 3 / 5 / 10 / 30 分钟），到点自动锁屏，再由锁屏 30 秒无操作息屏
 - 录屏：是否弹出源选择器 `desktop.screencastPicker`（默认关闭；关闭时直接整屏，`multiple=true` 时给整屏 + 所有窗口）
 - AI：实时显示桌面 agent adapter 的连接状态（未连接 / 空闲 / 忙碌）；模型、密钥和会话由用户自己的 agent 管理
 - 关于：重启桌面，重新载入桌面界面（会关闭正在运行的窗口）；不会重启 myde 进程

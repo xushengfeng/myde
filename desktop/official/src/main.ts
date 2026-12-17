@@ -32,7 +32,7 @@ import type { AgentMessageNotification, AgentStatusState } from "./agent_protoco
 import { createAgentServer } from "./agent_server";
 import { type ClipboardItem, type ClipboardStation, initClipboard } from "./clipboard";
 import { clipboardPreview, clipboardTime, createClipboardStationTool } from "./clipboard_tool";
-import { type Cancel, createAnimationGear, delay, nextFrame, setAnimationSpeed } from "./clock";
+import { type Cancel, now as clockNow, createAnimationGear, delay, nextFrame, setAnimationSpeed } from "./clock";
 import { DEFAULT_COLOR_TEMPERATURE, parseCubeLut } from "./color";
 import { Cursor } from "./cursor";
 import {
@@ -86,6 +86,7 @@ import {
 } from "./frame_content";
 import { createHub } from "./hub";
 import { getIconX, getIconXEl } from "./icon";
+import { createIdleTracker, DEFAULT_IDLE_LOCK_MS, type IdleTracker, normalizeIdleLockMs } from "./idle";
 import { ImeController, type ImeWindowFrame } from "./ime/ime";
 import { DEFAULT_IME_BINDINGS, type KeyBinding, matchBindings } from "./ime/shortcut";
 import { createImeTool } from "./ime/tool";
@@ -4099,8 +4100,11 @@ const stateLock = new stateMachine({
     out: { next: [] },
 });
 
-/** 测试/调试：关闭自动锁屏（合盖、挂起、锁屏后自动息屏）；手动 Super+L 仍可用 */
+/** 测试/mock 默认关闭空闲自动锁屏；其它自动锁屏（合盖、挂起、锁屏后自动息屏）仍默认开启。手动 Super+L 不受影响 */
 let autoLockEnabled = true;
+let idleAutoLockEnabled = !testMode;
+/** 空闲检测；registry 建好后创建 */
+let idleTracker: IdleTracker | undefined;
 
 /** 退出桌面的按键：Super+Shift+E 或 Ctrl+Alt+Delete。
  * 在输入聚合层判定，早于桌面 UI 和状态机，页面部分逻辑失效时仍能退出。 */
@@ -6810,6 +6814,8 @@ function openSettingsWindow(source?: { rect?: LaunchRect; iconSrc?: string }) {
                     reorderDelay = normalizeReorderDelay(delay);
                     desktopSetting.nset("reorderDelay", reorderDelay);
                 },
+                getIdleLockMs: () => getIdleLockMs(),
+                setIdleLockMs: (ms) => setIdleLockMs(ms),
                 inputMethodAvailable: !!MSysApi.inputMethod,
                 connectAvailable: !!myde.MConnect,
                 getConnectEnabled,
@@ -8399,6 +8405,8 @@ const desktopSetting = MSetting.init({
         switchGestureGain: DEFAULT_GESTURE_GAIN,
         /** 切屏后重排新旧顺序的延迟（毫秒） */
         reorderDelay: DEFAULT_REORDER_DELAY,
+        /** 无输入后自动锁屏的时长（毫秒）；0 关闭 */
+        idleLockMs: DEFAULT_IDLE_LOCK_MS,
         /** 桌面绘制的窗口圆角（px，视觉值） */
         windowRadius: 18,
         /** 录屏时是否弹出源选择器；关闭时直接给整屏 */
@@ -8603,6 +8611,17 @@ let uiScaleReady = false;
 document.documentElement.style.setProperty("--desktop-ui-scale", "1");
 gestureSwitchGain = normalizeGestureGain(desktopSetting.nget("switchGestureGain"));
 reorderDelay = normalizeReorderDelay(desktopSetting.nget("reorderDelay"));
+let idleLockMs = normalizeIdleLockMs(desktopSetting.nget("idleLockMs"));
+
+function getIdleLockMs(): number {
+    return idleLockMs;
+}
+
+function setIdleLockMs(value: number): void {
+    idleLockMs = normalizeIdleLockMs(value);
+    desktopSetting.nset("idleLockMs", idleLockMs);
+    idleTracker?.refresh();
+}
 
 windowCenterManager.setEnabled(desktopSetting.nget("centerWindows"));
 
@@ -10603,11 +10622,15 @@ function asciiPresses(text: string): VkbKeyPress[] {
 
 const vkbDispatcher: VkbDispatcher = {
     key: (press) => {
+        idleTracker?.activity();
         const dom = vkbDomEditable();
         if (dom) vkbSendDomKey(dom, press);
         else vkbSendImeKey(press);
     },
-    text: (text) => vkbInsertText(text),
+    text: (text) => {
+        idleTracker?.activity();
+        vkbInsertText(text);
+    },
 };
 
 const vkbIme: VkbImeAccess = {
@@ -10755,6 +10778,18 @@ const hub = createHub({
     raw: rawRegistry,
     view: userRegistry,
     actions: userRegistry,
+});
+
+idleTracker = createIdleTracker({
+    getTimeoutMs: () => idleLockMs,
+    now: clockNow,
+    delay,
+    onIdleChange: (idle) => {
+        rawRegistry.setData(localKey("desktop[].idle"), idle);
+    },
+    onIdle: () => {
+        if (autoLockEnabled && idleAutoLockEnabled && state.getState() === "normal") state.setState("lock");
+    },
 });
 
 const agentHost = myde.MUtils.createAgentHost({ deviceId: localDeviceId });
@@ -17073,6 +17108,7 @@ function checkMediaKey(e: UniInputEvent): boolean {
 
 /** 分发：统一传入新 api（当前行为为模拟 DOM 事件） */
 function dispatchInput(e: UniInputEvent) {
+    idleTracker?.activity();
     if (checkExitKey(e)) {
         // 锁屏界面退出时连登录会话一起注销，避免留下无人看的会话
         exitDesktop(state.getState() === "lock");
@@ -18807,10 +18843,13 @@ if (testMode) {
             reorderDelay = normalizeReorderDelay(ms);
         },
         setAnimationSpeed: (value: number) => setAnimationSpeed(value),
-        /** 关闭自动锁屏（合盖/挂起/锁屏后自动息屏）；手动 Super+L 不受影响 */
+        /** 开关自动锁屏（空闲/合盖/挂起/锁屏后自动息屏）；手动 Super+L 不受影响 */
         setAutoLock: (enabled: boolean) => {
             autoLockEnabled = enabled;
+            idleAutoLockEnabled = enabled;
         },
+        /** 测试用：修改空闲自动锁屏时间（毫秒，0 关闭） */
+        setIdleLockMs: (ms: number) => setIdleLockMs(ms),
         closeRequests: () => [...closeRequests],
         clearCloseRequests: () => {
             closeRequests.length = 0;
